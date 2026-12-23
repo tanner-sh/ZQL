@@ -86,6 +86,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("id".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "order_no".into(),
@@ -95,6 +96,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("order_no".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "customer".into(),
@@ -104,6 +106,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("customer".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "amount".into(),
@@ -113,6 +116,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("amount".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "status".into(),
@@ -122,6 +126,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("status".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "region".into(),
@@ -131,6 +136,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("region".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "is_vip".into(),
@@ -140,6 +146,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("is_vip".into()),
             editable: true,
+            remarks: None,
         },
         ResultColumn {
             key: "remark".into(),
@@ -149,6 +156,7 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
             source_table: Some("bench_orders".into()),
             source_column: Some("remark".into()),
             editable: true,
+            remarks: None,
         },
     ];
     let statuses = ["PAID", "PENDING", "SHIPPED", "COMPLETED", "REFUNDED"];

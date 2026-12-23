@@ -120,6 +120,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("id".into()),
                     editable: true,
+                    remarks: None,
                 },
                 ResultColumn {
                     key: "c1".into(),
@@ -129,6 +130,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("name".into()),
                     editable: true,
+                    remarks: None,
                 },
             ],
             rows: vec![
@@ -217,6 +219,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("id".into()),
                     editable: true,
+                    remarks: None,
                 },
                 ResultColumn {
                     key: "c1".into(),
@@ -226,6 +229,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("name".into()),
                     editable: true,
+                    remarks: None,
                 },
             ],
             rows: vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]],
@@ -287,6 +291,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("age".into()),
                     editable: true,
+                    remarks: None,
                 },
                 ResultColumn {
                     key: "c1".into(),
@@ -296,6 +301,7 @@ mod tests {
                     source_table: Some("users".into()),
                     source_column: Some("email".into()),
                     editable: true,
+                    remarks: None,
                 },
             ],
             rows: vec![

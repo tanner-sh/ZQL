@@ -6,8 +6,8 @@ use crate::{
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -16,13 +16,17 @@ use gpui_kit::{
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
+        tooltip::Tooltip,
     },
     div, px,
 };
 use zql_core::{
-    CellValue, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult, ResultColumn, SortDirection,
-    SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule, WorkspaceStatus,
-    sql_export::format_sql_inserts,
+    CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult, ResultColumn,
+    SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
+    WorkspaceStatus,
+    sql_export::{
+        format_csv, format_json, format_markdown, format_sql_inserts, format_sql_inserts_for_db,
+    },
 };
 use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
@@ -31,9 +35,9 @@ use zql_ui_shell::{
     AppState, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
     FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_WIDE_WIDTH,
     OVERLAY_WORKSPACE_PRIORITY, PanelLoading, ROW_GRID, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font,
-    animate_modal_card, hairline_v, null_pill, shortcuts::CloseModal, status_dot, tinted_badge,
-    window_overlay, workspace_footer_bar,
+    SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, animate_modal_card, hairline_v,
+    null_pill, shortcuts::CloseModal, status_dot, tinted_badge, window_overlay,
+    workspace_footer_bar,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +47,7 @@ use std::sync::Arc;
 
 pub type RetryCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type PageCallback = Arc<dyn Fn(usize, TableQuery, &mut Window, &mut App) + Send + Sync>;
+pub type PageSizeCallback = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
 pub type ExportCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type EditCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 pub type ViewCellCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
@@ -50,6 +55,237 @@ pub type PushdownChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type PaneModeCallback = Rc<dyn Fn(ResultsPaneMode, &mut Window, &mut App)>;
 pub type ToggleRowCallback = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 pub type ToggleAllRowsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type CellMouseDownCallback =
+    Rc<dyn Fn(usize, usize, bool, usize, Point<Pixels>, &mut Window, &mut App)>;
+
+pub const SQL_PAGE_SIZE_PRESETS: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
+const RESULT_LEAD_COL_WIDTH: f32 = 52.0;
+
+/// 结果集剪贴板默认复制格式（支持单格、二维矩形框选与整行勾选统一按所选格式输出）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResultCopyFormat {
+    #[default]
+    Tsv,
+    Pipe,
+    Markdown,
+    InsertSql,
+    Csv,
+    Json,
+}
+
+impl ResultCopyFormat {
+    pub const ALL: &'static [Self] = &[
+        Self::Tsv,
+        Self::Pipe,
+        Self::Markdown,
+        Self::InsertSql,
+        Self::Csv,
+        Self::Json,
+    ];
+
+    pub fn from_code(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pipe" => Self::Pipe,
+            "markdown" => Self::Markdown,
+            "insert" => Self::InsertSql,
+            "csv" => Self::Csv,
+            "json" => Self::Json,
+            _ => Self::Tsv,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Tsv => "tsv",
+            Self::Pipe => "pipe",
+            Self::Markdown => "markdown",
+            Self::InsertSql => "insert",
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Tsv => "TSV",
+            Self::Pipe => "管道 |",
+            Self::Markdown => "管道表 MD",
+            Self::InsertSql => "INSERT",
+            Self::Csv => "CSV",
+            Self::Json => "JSON",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Tsv => "TSV（制表符分隔）",
+            Self::Pipe => "管道风格（| 分隔）",
+            Self::Markdown => "管道表格（Markdown）",
+            Self::InsertSql => "SQL INSERT 语句",
+            Self::Csv => "CSV（含表头）",
+            Self::Json => "JSON 数组",
+        }
+    }
+}
+
+/// 推断复制为 `INSERT` 语句时的目标表名：优先采用可编辑结果表名，其次采用所选列唯一共同物理来源表，最后回退 `"query_result"`。
+pub fn resolve_copy_insert_table(
+    edit_table: Option<&str>,
+    selected_cols: &[ResultColumn],
+) -> String {
+    if let Some(tbl) = edit_table.map(str::trim).filter(|s| !s.is_empty()) {
+        return tbl.to_string();
+    }
+    let mut candidate: Option<&str> = None;
+    for col in selected_cols {
+        if let Some(src) = col.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match candidate {
+                None => candidate = Some(src),
+                Some(prev) if prev.eq_ignore_ascii_case(src) => {}
+                Some(_) => return "query_result".to_string(),
+            }
+        }
+    }
+    candidate.unwrap_or("query_result").to_string()
+}
+
+/// 将任意尺寸的结果子矩阵（含 `1×1` 单格、`R×C` 矩形框选或整行选择）按指定格式编码为剪贴板文本。
+pub fn format_selection_for_copy(
+    format: ResultCopyFormat,
+    db_type: Option<DbType>,
+    target_table: &str,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+) -> String {
+    match format {
+        ResultCopyFormat::Tsv => format_rows_delimited(rows, "\t"),
+        ResultCopyFormat::Pipe => format_rows_delimited(rows, "|"),
+        ResultCopyFormat::Markdown => format_markdown(columns, rows)
+            .trim_end_matches('\n')
+            .to_string(),
+        ResultCopyFormat::InsertSql => {
+            let sql = match db_type {
+                Some(db) => format_sql_inserts_for_db(db, target_table, columns, rows),
+                None => format_sql_inserts(target_table, columns, rows),
+            };
+            sql.trim_end_matches('\n').to_string()
+        }
+        ResultCopyFormat::Csv => String::from_utf8_lossy(&format_csv(columns, rows, false))
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+        ResultCopyFormat::Json => format_json(columns, rows)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|_| "[]".to_string()),
+    }
+}
+
+/// 二维单元格矩形框选区间（坐标均为 `(visible_row_ix, data_col_ix)`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRangeSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+}
+
+impl CellRangeSelection {
+    pub fn single(vis_row: usize, data_col: usize) -> Self {
+        Self {
+            anchor: (vis_row, data_col),
+            focus: (vis_row, data_col),
+        }
+    }
+
+    pub fn normalized(&self) -> ((usize, usize), (usize, usize)) {
+        let r0 = self.anchor.0.min(self.focus.0);
+        let r1 = self.anchor.0.max(self.focus.0);
+        let c0 = self.anchor.1.min(self.focus.1);
+        let c1 = self.anchor.1.max(self.focus.1);
+        ((r0, r1), (c0, c1))
+    }
+
+    pub fn contains(&self, vis_row: usize, data_col: usize) -> bool {
+        let ((r0, r1), (c0, c1)) = self.normalized();
+        vis_row >= r0 && vis_row <= r1 && data_col >= c0 && data_col <= c1
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        let ((r0, r1), (c0, c1)) = self.normalized();
+        (r1 - r0 + 1, c1 - c0 + 1)
+    }
+
+    pub fn cell_count(&self) -> usize {
+        let (r, c) = self.dimensions();
+        r * c
+    }
+}
+
+fn visual_text_width_px(s: &str, max_chars: usize) -> f32 {
+    s.chars()
+        .take(max_chars)
+        .map(|ch| if ch.is_ascii() { 8.4 } else { 14.2 })
+        .sum()
+}
+
+/// 根据列名完整字符长度与前 32 行抽样值估算结果列自适应初始宽度（`112px..=320px`），避免列名默认被截断。
+pub fn estimate_result_column_width(
+    col: &ResultColumn,
+    rows: &[Vec<CellValue>],
+    data_col: usize,
+    show_readonly_lock: bool,
+) -> f32 {
+    let lock_px = if show_readonly_lock { 14.0 } else { 0.0 };
+    let header_px =
+        visual_text_width_px(&col.label, 64) + SPACE_MD * 2.0 + 28.0 + lock_px;
+    let mut sample_max = 0.0f32;
+    for row in rows.iter().take(32) {
+        if let Some(cell) = row.get(data_col) {
+            let w = match cell {
+                CellValue::Null | CellValue::Bool(_) => 48.0,
+                other => {
+                    let txt = other.as_display_string();
+                    let first_line = txt.lines().next().unwrap_or("");
+                    (visual_text_width_px(first_line, 36) + SPACE_MD * 2.0 + 8.0).min(260.0)
+                }
+            };
+            if w > sample_max {
+                sample_max = w;
+            }
+        }
+    }
+    header_px.max(sample_max).clamp(112.0, 320.0)
+}
+
+/// 生成查询结果集列头悬停 Tooltip（包含字段名、真实数据类型、可空约束、物理来源表列与字段备注）。
+pub fn format_result_column_tooltip(col: &ResultColumn, result_editable: bool) -> String {
+    let mut meta_parts = vec![col.label.clone()];
+    if let Some(ty) = col.type_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta_parts.push(format!("类型: {ty}"));
+    } else {
+        meta_parts.push("类型: 未声明".to_string());
+    }
+    meta_parts.push(if col.nullable {
+        "可空 (NULL)".to_string()
+    } else {
+        "非空 (NOT NULL)".to_string()
+    });
+    if let Some(tbl) = col.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let src_col = col
+            .source_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&col.label);
+        meta_parts.push(format!("来源: {tbl}.{src_col}"));
+    }
+    if result_editable && !col.editable {
+        meta_parts.push("只读/主键".to_string());
+    }
+    let header_line = meta_parts.join(" · ");
+    if let Some(rem) = col.remarks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{header_line}\n备注: {rem}")
+    } else {
+        header_line
+    }
+}
 
 /// Format one or more result rows using a column delimiter (`"\t"` for TSV, `"|"` for pipe-delimited).
 pub fn format_rows_delimited(rows: &[Vec<CellValue>], sep: &str) -> String {
@@ -100,7 +336,8 @@ pub fn filter_operator_takes_value(op: FilterOperator) -> bool {
 }
 
 /// Abbreviate verbose SQL type names (`CHARACTER VARYING(255)` -> `varchar`,
-/// `TIMESTAMP WITH TIME ZONE` -> `timestamptz`) so result headers stay compact at `ROW_GRID = 28px`.
+/// `TIMESTAMP WITH TIME ZONE` -> `timestamptz`) for compact diagnostics/tests.
+#[allow(dead_code)]
 fn compact_column_type_tag(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -396,6 +633,7 @@ pub struct ScriptLogEntry {
 /// pushdown/local filter & sort support, pending inline edits, and cell-aware right-click menus.
 pub struct SqlResultTableDelegate {
     pub columns: Vec<ResultColumn>,
+    pub col_initial_widths: Vec<f32>,
     pub backing: Option<Arc<SqlResult>>,
     pub visible_indices: Vec<usize>,
     pub edit_table: Option<String>,
@@ -412,6 +650,8 @@ pub struct SqlResultTableDelegate {
     pub sort_col: Option<(usize, SortDirection)>,
     /// Last interacted cell in table coordinates `(visible_row_ix, table_col_ix)` where `table_col_ix >= 1` is a data column.
     pub active_cell: Option<(usize, usize)>,
+    /// 2D rectangular cell range selection in `(visible_row_ix, data_col_ix)`.
+    pub cell_range: Option<CellRangeSelection>,
     /// Multi-row selection keyed by raw row index (`0..rows().len()`), plus anchor raw row index for Shift-click range selection.
     pub selected_raw_rows: HashSet<usize>,
     pub selection_anchor: Option<usize>,
@@ -420,6 +660,7 @@ pub struct SqlResultTableDelegate {
     pub on_pushdown_change: Option<PushdownChangeCallback>,
     pub on_toggle_row: Option<ToggleRowCallback>,
     pub on_toggle_all_rows: Option<ToggleAllRowsCallback>,
+    pub on_cell_mouse_down: Option<CellMouseDownCallback>,
     pub tokens: ThemeTokens,
 }
 
@@ -444,6 +685,7 @@ impl SqlResultTableDelegate {
     pub fn empty(tokens: ThemeTokens) -> Self {
         Self {
             columns: Vec::new(),
+            col_initial_widths: Vec::new(),
             backing: None,
             visible_indices: Vec::new(),
             edit_table: None,
@@ -458,6 +700,7 @@ impl SqlResultTableDelegate {
             column_filter_logic: FilterLogic::And,
             sort_col: None,
             active_cell: None,
+            cell_range: None,
             selected_raw_rows: HashSet::new(),
             selection_anchor: None,
             on_request_edit_cell: None,
@@ -465,6 +708,7 @@ impl SqlResultTableDelegate {
             on_pushdown_change: None,
             on_toggle_row: None,
             on_toggle_all_rows: None,
+            on_cell_mouse_down: None,
             tokens,
         }
     }
@@ -513,6 +757,15 @@ impl SqlResultTableDelegate {
         self.edit_table = result.edit_table.clone();
         self.pageable = result.pageable;
         self.editable = result.editable && result.edit_table.is_some();
+        self.col_initial_widths = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let show_lock = self.editable && !col.editable;
+                estimate_result_column_width(col, &result.rows, idx, show_lock)
+            })
+            .collect();
         let row_len = result.rows.len();
         self.backing = Some(result);
         self.pending_edits.clear();
@@ -521,11 +774,14 @@ impl SqlResultTableDelegate {
         self.row_edit_inputs.clear();
         self.selected_raw_rows.clear();
         self.selection_anchor = None;
+        self.cell_range = None;
         self.tokens = tokens;
         if !preserve_query {
             self.filter_text.clear();
             self.column_filters.clear();
             self.sort_col = None;
+            self.active_cell = None;
+        } else {
             self.active_cell = None;
         }
         if preserve_query && self.can_pushdown() {
@@ -668,6 +924,17 @@ impl SqlResultTableDelegate {
     }
 
     pub fn prune_hidden_selected_rows(&mut self) {
+        if self.visible_indices.is_empty() {
+            self.cell_range = None;
+            self.active_cell = None;
+        } else if let Some(range) = self.cell_range {
+            let max_r = self.visible_indices.len() - 1;
+            let max_c = self.columns.len().saturating_sub(1);
+            self.cell_range = Some(CellRangeSelection {
+                anchor: (range.anchor.0.min(max_r), range.anchor.1.min(max_c)),
+                focus: (range.focus.0.min(max_r), range.focus.1.min(max_c)),
+            });
+        }
         if self.selected_raw_rows.is_empty() && self.selection_anchor.is_none() {
             return;
         }
@@ -704,6 +971,7 @@ impl SqlResultTableDelegate {
         let Some(&clicked_raw) = self.visible_indices.get(visible_row_ix) else {
             return;
         };
+        self.cell_range = None;
         if range_extend
             && let Some(anchor_raw) = self.selection_anchor
             && let Some(anchor_vis) = self.visible_indices.iter().position(|&r| r == anchor_raw)
@@ -727,12 +995,14 @@ impl SqlResultTableDelegate {
         let Some(&raw) = self.visible_indices.get(visible_row_ix) else {
             return;
         };
+        self.cell_range = None;
         self.selected_raw_rows.clear();
         self.selected_raw_rows.insert(raw);
         self.selection_anchor = Some(raw);
     }
 
     pub fn select_all_visible(&mut self) {
+        self.cell_range = None;
         self.selected_raw_rows = self.visible_indices.iter().copied().collect();
         self.selection_anchor = self.visible_indices.first().copied();
     }
@@ -740,6 +1010,68 @@ impl SqlResultTableDelegate {
     pub fn clear_row_selection(&mut self) {
         self.selected_raw_rows.clear();
         self.selection_anchor = None;
+    }
+
+    pub fn clear_all_selections(&mut self) {
+        self.clear_row_selection();
+        self.cell_range = None;
+    }
+
+    /// 提取当前激活的选择区域（优先整行复选框，其次二维单元格框选，最后回退到当前单格），返回 `(选中列元数据, 选中子矩阵数据)`。
+    pub fn extract_copy_selection(&self) -> Option<(Vec<ResultColumn>, Vec<Vec<CellValue>>)> {
+        if self.columns.is_empty() || self.visible_indices.is_empty() {
+            return None;
+        }
+        if !self.selected_raw_rows.is_empty() {
+            let ordered = self.ordered_selected_raw_rows();
+            if !ordered.is_empty() {
+                let rows = ordered
+                    .into_iter()
+                    .map(|raw_row| {
+                        (0..self.columns.len())
+                            .map(|ci| self.effective_cell(raw_row, ci))
+                            .collect()
+                    })
+                    .collect();
+                return Some((self.columns.clone(), rows));
+            }
+        }
+        if let Some(range) = self.cell_range {
+            let ((r0, r1), (c0, c1)) = range.normalized();
+            let max_r = self.visible_indices.len() - 1;
+            let max_c = self.columns.len() - 1;
+            let r0 = r0.min(max_r);
+            let r1 = r1.min(max_r);
+            let c0 = c0.min(max_c);
+            let c1 = c1.min(max_c);
+            let cols = self.columns[c0..=c1].to_vec();
+            let mut rows = Vec::with_capacity(r1 - r0 + 1);
+            for vis_r in r0..=r1 {
+                if let Some(&raw_r) = self.visible_indices.get(vis_r) {
+                    let row_slice = (c0..=c1)
+                        .map(|ci| self.effective_cell(raw_r, ci))
+                        .collect();
+                    rows.push(row_slice);
+                }
+            }
+            if !rows.is_empty() {
+                return Some((cols, rows));
+            }
+        }
+        if let Some((vis_r, tbl_c)) = self.active_cell
+            && tbl_c >= 1
+        {
+            let data_c = tbl_c - 1;
+            if let (Some(&raw_r), Some(col)) =
+                (self.visible_indices.get(vis_r), self.columns.get(data_c))
+            {
+                return Some((
+                    vec![col.clone()],
+                    vec![vec![self.effective_cell(raw_r, data_c)]],
+                ));
+            }
+        }
+        None
     }
 
     pub fn toggle_select_all_visible(&mut self) {
@@ -805,7 +1137,7 @@ impl TableDelegate for SqlResultTableDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if col_ix == 0 {
             return Column::new("__row_num__", "#")
-                .width(px(52.0))
+                .width(px(RESULT_LEAD_COL_WIDTH))
                 .min_width(px(46.0))
                 .max_width(px(84.0))
                 .p_0()
@@ -814,16 +1146,29 @@ impl TableDelegate for SqlResultTableDelegate {
                 .movable(false)
                 .selectable(false);
         }
-        let col = &self.columns[col_ix - 1];
+        let data_idx = col_ix - 1;
+        let col = &self.columns[data_idx];
+        let init_w = self
+            .col_initial_widths
+            .get(data_idx)
+            .copied()
+            .unwrap_or_else(|| {
+                estimate_result_column_width(
+                    col,
+                    self.rows(),
+                    data_idx,
+                    self.editable && !col.editable,
+                )
+            });
         let mut c = Column::new(col.key.clone(), col.label.clone())
-            .width(px(148.0))
-            .min_width(px(72.0))
-            .max_width(px(600.0))
+            .width(px(init_w))
+            .min_width(px(84.0))
+            .max_width(px(640.0))
             .p_0()
             .sortable()
             .resizable(true);
         if let Some((sc, dir)) = self.sort_col
-            && sc == col_ix - 1
+            && sc == data_idx
         {
             c = match dir {
                 SortDirection::Asc => c.ascending(),
@@ -831,6 +1176,41 @@ impl TableDelegate for SqlResultTableDelegate {
             };
         }
         c
+    }
+
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        if col_ix == 0 {
+            return None;
+        }
+        let data_idx = col_ix - 1;
+        let col = self.columns.get(data_idx)?;
+        let lock_px = if self.editable && !col.editable {
+            14.0
+        } else {
+            0.0
+        };
+        let mut max_w =
+            visual_text_width_px(&col.label, 128) + SPACE_MD * 2.0 + 30.0 + lock_px;
+        for &raw_row in self.visible_indices.iter().take(200) {
+            let cell = self.effective_cell(raw_row, data_idx);
+            let w = match cell {
+                CellValue::Null | CellValue::Bool(_) => 52.0,
+                other => {
+                    let s = other.as_display_string();
+                    let line = s.lines().next().unwrap_or("");
+                    visual_text_width_px(line, 120) + SPACE_MD * 2.0 + 12.0
+                }
+            };
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        Some(px(max_w.clamp(84.0, 640.0)))
     }
 
     fn perform_sort(
@@ -897,15 +1277,15 @@ impl TableDelegate for SqlResultTableDelegate {
             let tokens = self.tokens.clone();
             let on_toggle_all = self.on_toggle_all_rows.clone();
             let th_group = SharedString::from("sql-res-th-0");
-            return div()
+            let root = div()
                 .id("res-select-all-th")
                 .group(th_group.clone())
                 .relative()
-                .w_full()
+                .w(px(RESULT_LEAD_COL_WIDTH))
                 .h_full()
+                .mr(px(-8.0))
+                .flex_shrink_0()
                 .px(px(SPACE_SM))
-                .border_r_1()
-                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -915,82 +1295,80 @@ impl TableDelegate for SqlResultTableDelegate {
                     if let Some(ref cb) = on_toggle_all {
                         cb(window, cx);
                     }
-                })
-                .child(if active_box {
+                });
+            if active_box {
+                return root
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(ICON_SM))
+                                    .h(px(ICON_SM))
+                                    .flex_shrink_0()
+                                    .rounded(ThemeTokens::radius_xs())
+                                    .bg(ThemeTokens::color(tokens.primary))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(if all_sel {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Minus
+                                        })
+                                        .size(px(ICON_XS))
+                                        .text_color(ThemeTokens::color(
+                                            tokens.primary_foreground(),
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return root
+                .child(
                     div()
-                        .w_full()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .group_hover(th_group.clone(), |s| s.opacity(0.0))
+                        .child("#"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .opacity(0.0)
+                        .group_hover(th_group, |s| s.opacity(1.0))
                         .child(
                             div()
                                 .w(px(ICON_SM))
                                 .h(px(ICON_SM))
-                                .flex_shrink_0()
                                 .rounded(ThemeTokens::radius_xs())
-                                .bg(ThemeTokens::color(tokens.primary))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(if all_sel {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Minus
-                                    })
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .relative()
-                        .w_full()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_disabled))
-                                .group_hover(th_group.clone(), |s| s.opacity(0.0))
-                                .child("#"),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(th_group, |s| s.opacity(1.0))
-                                .child(
-                                    div()
-                                        .w(px(ICON_SM))
-                                        .h(px(ICON_SM))
-                                        .rounded(ThemeTokens::radius_xs())
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_strong))
-                                        .bg(ThemeTokens::color(tokens.surface_raised)),
-                                ),
-                        )
-                        .into_any_element()
-                })
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_strong))
+                                .bg(ThemeTokens::color(tokens.surface_raised)),
+                        ),
+                )
                 .into_any_element();
         }
         let col_meta = self.columns.get(col_ix - 1);
         let label = col_meta.map(|c| c.label.clone()).unwrap_or_default();
-        let type_tag = col_meta
-            .and_then(|c| c.type_name.as_deref())
-            .map(compact_column_type_tag)
-            .filter(|short| !short.is_empty());
         let is_readonly_col = self.editable && col_meta.is_some_and(|c| !c.editable);
+        let tip_text = col_meta
+            .map(|c| format_result_column_tooltip(c, self.editable))
+            .unwrap_or_else(|| label.clone());
 
         let mut th = div()
+            .id(("sql-res-th", col_ix))
             .w_full()
             .h_full()
             .min_w_0()
@@ -1001,6 +1379,7 @@ impl TableDelegate for SqlResultTableDelegate {
             .items_center()
             .justify_between()
             .gap(px(SPACE_XS))
+            .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
             .child(
                 div()
                     .min_w_0()
@@ -1011,25 +1390,13 @@ impl TableDelegate for SqlResultTableDelegate {
                     .text_color(ThemeTokens::color(self.tokens.text))
                     .child(label),
             );
-        if is_readonly_col || type_tag.is_some() {
-            let mut trail = div().flex().items_center().gap(px(SPACE_2XS)).flex_shrink_0();
-            if is_readonly_col {
-                trail = trail.child(
-                    Icon::new(IconName::Lock)
-                        .size(px(10.0))
-                        .text_color(ThemeTokens::color(self.tokens.readonly_accent)),
-                );
-            }
-            if let Some(short) = type_tag {
-                trail = trail.child(
-                    div()
-                        .font_family(active_mono_font())
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(self.tokens.text_muted))
-                        .child(short),
-                );
-            }
-            th = th.child(trail);
+        if is_readonly_col {
+            th = th.child(
+                Icon::new(IconName::Lock)
+                    .size(px(10.0))
+                    .flex_shrink_0()
+                    .text_color(ThemeTokens::color(self.tokens.readonly_accent)),
+            );
         }
         th.into_any_element()
     }
@@ -1070,7 +1437,6 @@ impl TableDelegate for SqlResultTableDelegate {
                 });
             if selected {
                 return lead
-                    .justify_center()
                     .child(
                         div()
                             .absolute()
@@ -1082,18 +1448,28 @@ impl TableDelegate for SqlResultTableDelegate {
                     )
                     .child(
                         div()
-                            .w(px(ICON_SM))
-                            .h(px(ICON_SM))
-                            .flex_shrink_0()
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color(tokens.primary))
+                            .absolute()
+                            .inset_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
-                                Icon::new(IconName::Check)
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                                div()
+                                    .w(px(ICON_SM))
+                                    .h(px(ICON_SM))
+                                    .flex_shrink_0()
+                                    .rounded(ThemeTokens::radius_xs())
+                                    .bg(ThemeTokens::color(tokens.primary))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(ICON_XS))
+                                            .text_color(ThemeTokens::color(
+                                                tokens.primary_foreground(),
+                                            )),
+                                    ),
                             ),
                     )
                     .into_any_element();
@@ -1180,6 +1556,16 @@ impl TableDelegate for SqlResultTableDelegate {
             .columns
             .get(data_col)
             .and_then(|c| c.type_name.as_deref());
+        let range_edges = self.cell_range.and_then(|range| {
+            let ((r0, r1), (c0, c1)) = range.normalized();
+            (row_ix >= r0 && row_ix <= r1 && data_col >= c0 && data_col <= c1).then_some((
+                row_ix == r0,
+                row_ix == r1,
+                data_col == c0,
+                data_col == c1,
+            ))
+        });
+        let on_cell_down = self.on_cell_mouse_down.clone();
 
         let mut cell_wrap = div()
             .id(("sql-res-cell", raw_row * 1024 + data_col))
@@ -1190,7 +1576,21 @@ impl TableDelegate for SqlResultTableDelegate {
             .border_r_1()
             .border_color(ThemeTokens::color(self.tokens.border_subtle))
             .flex()
-            .items_center();
+            .items_center()
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if let Some(ref cb) = on_cell_down {
+                    cb(
+                        row_ix,
+                        data_col,
+                        ev.modifiers.shift,
+                        ev.click_count,
+                        ev.position,
+                        window,
+                        cx,
+                    );
+                }
+            });
 
         if is_edited {
             cell_wrap = cell_wrap
@@ -1204,6 +1604,61 @@ impl TableDelegate for SqlResultTableDelegate {
                         .rounded(px(1.0))
                         .bg(ThemeTokens::color(self.tokens.cell_dirty_corner)),
                 );
+        } else if range_edges.is_some() {
+            let sel_alpha = if self.tokens.mode.is_dark() {
+                0.22
+            } else {
+                0.12
+            };
+            cell_wrap = cell_wrap.bg(ThemeTokens::color_alpha(self.tokens.primary, sel_alpha));
+        }
+
+        if let Some((top_edge, bottom_edge, left_edge, right_edge)) = range_edges {
+            let border_c = ThemeTokens::color(self.tokens.primary);
+            if top_edge {
+                cell_wrap = cell_wrap.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top_0()
+                        .h(px(1.5))
+                        .bg(border_c),
+                );
+            }
+            if bottom_edge {
+                cell_wrap = cell_wrap.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(1.5))
+                        .bg(border_c),
+                );
+            }
+            if left_edge {
+                cell_wrap = cell_wrap.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(1.5))
+                        .bg(border_c),
+                );
+            }
+            if right_edge {
+                cell_wrap = cell_wrap.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(1.5))
+                        .bg(border_c),
+                );
+            }
         }
 
         let cell_content = if val.is_null() {
@@ -1258,8 +1713,16 @@ impl TableDelegate for SqlResultTableDelegate {
         let table_ent = cx.entity().clone();
         cell_content
             .context_menu(move |menu: PopupMenu, _window, cx| {
-                table_ent.update(cx, |st, _| {
-                    st.delegate_mut().active_cell = Some((row_ix, col_ix));
+                table_ent.update(cx, |st, cx| {
+                    let del = st.delegate_mut();
+                    del.active_cell = Some((row_ix, col_ix));
+                    let in_existing_range = del
+                        .cell_range
+                        .is_some_and(|r| r.contains(row_ix, data_col));
+                    if del.selected_raw_rows.is_empty() && !in_existing_range {
+                        del.cell_range = Some(CellRangeSelection::single(row_ix, data_col));
+                    }
+                    cx.notify();
                 });
                 let del = table_ent.read(cx).delegate();
                 let col_label = del
@@ -1282,16 +1745,21 @@ impl TableDelegate for SqlResultTableDelegate {
                     .unwrap_or_default();
                 let selected_raw = del.ordered_selected_raw_rows();
                 let selected_count = selected_raw.len();
+                let range_selection = del.extract_copy_selection();
+                let range_dims = del
+                    .cell_range
+                    .map(|r| r.dimensions())
+                    .filter(|&(rc, cc)| rc > 1 || cc > 1);
                 let on_view = del.on_request_view_cell.clone();
                 let on_edit = del.on_request_edit_cell.clone();
                 let can_edit_row = del.can_edit_row(raw_row);
                 let can_edit_cell = del.can_edit_cell(raw_row, data_col);
                 let has_pending_cell = del.pending_edits.contains_key(&(raw_row, data_col));
                 let row_in_selection = del.selected_raw_rows.contains(&raw_row);
-                let edit_tbl_name = del
-                    .edit_table
-                    .clone()
-                    .unwrap_or_else(|| "query_result".to_string());
+                let edit_tbl_name = resolve_copy_insert_table(
+                    del.edit_table.as_deref(),
+                    &del.columns,
+                );
                 let cols_for_menu = del.columns.clone();
 
                 let t_row_tsv = row_vals.clone();
@@ -1312,14 +1780,102 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new(format!("复制单元格 ({col_label})"))
+                        PopupMenuItem::new(format!("复制单元格原值 ({col_label})"))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     active_cell_text.clone(),
                                 ));
                             }),
-                    )
+                    );
+
+                if let (Some((r_cnt, c_cnt)), Some((sel_cols, sel_rows))) =
+                    (range_dims, range_selection)
+                {
+                    let sel_tbl =
+                        resolve_copy_insert_table(del.edit_table.as_deref(), &sel_cols);
+                    let c1 = sel_cols.clone();
+                    let r1 = sel_rows.clone();
+                    let c2 = sel_cols.clone();
+                    let r2 = sel_rows.clone();
+                    let c3 = sel_cols.clone();
+                    let r3 = sel_rows.clone();
+                    let c4 = sel_cols;
+                    let r4 = sel_rows;
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(format!(
+                                "复制框选 {r_cnt}×{c_cnt} 格 (TSV)"
+                            ))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_selection_for_copy(
+                                        ResultCopyFormat::Tsv,
+                                        None,
+                                        "query_result",
+                                        &c1,
+                                        &r1,
+                                    ),
+                                ));
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!(
+                                "复制框选 {r_cnt}×{c_cnt} 格 (管道分隔 |)"
+                            ))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_selection_for_copy(
+                                        ResultCopyFormat::Pipe,
+                                        None,
+                                        "query_result",
+                                        &c2,
+                                        &r2,
+                                    ),
+                                ));
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!(
+                                "复制框选 {r_cnt}×{c_cnt} 格 (管道表格 MD)"
+                            ))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_selection_for_copy(
+                                        ResultCopyFormat::Markdown,
+                                        None,
+                                        "query_result",
+                                        &c3,
+                                        &r3,
+                                    ),
+                                ));
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!(
+                                "复制框选 {r_cnt}×{c_cnt} 格为 INSERT"
+                            ))
+                            .icon(IconName::FileCode)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_selection_for_copy(
+                                        ResultCopyFormat::InsertSql,
+                                        None,
+                                        &sel_tbl,
+                                        &c4,
+                                        &r4,
+                                    ),
+                                ));
+                            }),
+                        )
+                        .separator();
+                }
+
+                menu = menu
                     .item(
                         PopupMenuItem::new("复制整行 (TSV)")
                             .icon(IconName::Copy)
@@ -1339,7 +1895,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("复制为 INSERT")
+                        PopupMenuItem::new("复制整行为 INSERT")
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
                                 let sql = format_sql_inserts(
@@ -1589,8 +2145,15 @@ pub struct ResultGridView {
     pub loading: bool,
     pub connection_id: i64,
     pub schema_name: Option<String>,
+    pub configured_page_size: usize,
+    editing_custom_page_size: bool,
+    custom_page_size_input: Entity<InputState>,
+    is_dragging_cells: bool,
+    autoscroll_loop_running: bool,
+    last_drag_pos: Option<Point<Pixels>>,
     pub on_retry: Option<RetryCallback>,
     pub on_page: Option<PageCallback>,
+    pub on_page_size_change: Option<PageSizeCallback>,
     pub on_export: Option<ExportCallback>,
     pub pane_mode: ResultsPaneMode,
     pub on_pane_mode: Option<PaneModeCallback>,
@@ -1646,12 +2209,32 @@ impl ResultGridView {
                     });
                 });
             }));
+            let w_cell_down = this_weak.clone();
+            delegate.on_cell_mouse_down = Some(Rc::new(
+                move |vis_row, data_col, shift, clicks, pos, window, cx| {
+                    let grid = w_cell_down.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = grid.update(cx, |this, cx| {
+                            this.handle_cell_mouse_down(
+                                vis_row, data_col, shift, clicks, pos, window, cx,
+                            );
+                        });
+                    });
+                },
+            ));
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
                 .sortable(true)
-                .row_selectable(true)
-                .cell_selectable(true)
+                .row_selectable(false)
+                .cell_selectable(false)
                 .row_header(false)
+        });
+        let initial_page_size = app_state.read(cx).sql_page_size.clamp(1, 10_000);
+        let custom_page_size_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1~10000")
+                .default_value(initial_page_size.to_string())
+                .clean_on_escape()
         });
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1744,11 +2327,29 @@ impl ResultGridView {
                 }
             },
         );
+        let custom_psz_sub = cx.subscribe_in(
+            &custom_page_size_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_custom_page_size(window, cx);
+                }
+                InputEvent::Blur if this.editing_custom_page_size => {
+                    this.editing_custom_page_size = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let app_obs = cx.observe(&app_state, |this, state, cx| {
-            let tokens = state.read(cx).tokens();
+            let (tokens, pref_psz) = {
+                let s = state.read(cx);
+                (s.tokens(), s.sql_page_size)
+            };
+            this.configured_page_size = pref_psz;
             this.table_state.update(cx, |st, cx| {
                 st.delegate_mut().tokens = tokens;
-                st.refresh(cx);
+                cx.notify();
             });
             cx.notify();
         });
@@ -1785,12 +2386,25 @@ impl ResultGridView {
             loading: false,
             connection_id: 0,
             schema_name: None,
+            configured_page_size: initial_page_size,
+            editing_custom_page_size: false,
+            custom_page_size_input,
+            is_dragging_cells: false,
+            autoscroll_loop_running: false,
+            last_drag_pos: None,
             on_retry: None,
             on_page: None,
+            on_page_size_change: None,
             on_export: None,
             pane_mode: ResultsPaneMode::Normal,
             on_pane_mode: None,
-            _subscriptions: vec![filter_sub, table_sub, draft_filter_sub, app_obs],
+            _subscriptions: vec![
+                filter_sub,
+                table_sub,
+                draft_filter_sub,
+                custom_psz_sub,
+                app_obs,
+            ],
         }
     }
 
@@ -1881,12 +2495,418 @@ impl ResultGridView {
     }
 
     pub fn clear_selected_rows(&mut self, cx: &mut Context<Self>) {
+        self.is_dragging_cells = false;
+        self.last_drag_pos = None;
         self.table_state.update(cx, |st, cx| {
-            st.delegate_mut().clear_row_selection();
+            st.delegate_mut().clear_all_selections();
             st.clear_selection(cx);
-            st.refresh(cx);
+            cx.notify();
         });
         cx.notify();
+    }
+
+    pub fn active_copy_format(&self, cx: &App) -> ResultCopyFormat {
+        ResultCopyFormat::from_code(&self.app_state.read(cx).result_copy_format)
+    }
+
+    pub fn set_active_copy_format(&mut self, fmt: ResultCopyFormat, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |s, cx| s.set_result_copy_format(fmt.code(), cx));
+        cx.notify();
+    }
+
+    fn connection_db_type(&self, cx: &App) -> Option<DbType> {
+        self.app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+    }
+
+    /// 按指定复制格式复制当前激活选区（整行选择 / 二维单元格框选 / 单格选择）。
+    pub fn copy_selection_with_format(
+        &mut self,
+        fmt: ResultCopyFormat,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let extracted = self.table_state.read(cx).delegate().extract_copy_selection();
+        let Some((cols, rows)) = extracted else {
+            return false;
+        };
+        let row_cnt = rows.len();
+        let col_cnt = cols.len();
+        let db_type = self.connection_db_type(cx);
+        let target_table = {
+            let del = self.table_state.read(cx).delegate();
+            resolve_copy_insert_table(del.edit_table.as_deref(), &cols)
+        };
+        let text = format_selection_for_copy(fmt, db_type, &target_table, &cols, &rows);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: format!(
+                        "已按 {} 复制 {} 行 × {} 列",
+                        fmt.short_label(),
+                        row_cnt,
+                        col_cnt
+                    ),
+                    detail: None,
+                },
+                cx,
+            );
+        });
+        true
+    }
+
+    /// 按当前选定的默认复制格式执行复制（供 `⌘C` / `Ctrl+C` 与快捷复制按钮调用）。
+    pub fn copy_current_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let fmt = self.active_copy_format(cx);
+        self.copy_selection_with_format(fmt, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_cell_mouse_down(
+        &mut self,
+        vis_row: usize,
+        data_col: usize,
+        shift_held: bool,
+        click_count: usize,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table_focus = self.table_state.read(cx).focus_handle(cx);
+        window.focus(&table_focus, cx);
+
+        if click_count >= 2 {
+            self.is_dragging_cells = false;
+            self.last_drag_pos = None;
+            let raw_row = self
+                .table_state
+                .read(cx)
+                .delegate()
+                .visible_indices
+                .get(vis_row)
+                .copied();
+            if let Some(rr) = raw_row {
+                self.begin_row_edit(rr, data_col, window, cx);
+            }
+            return;
+        }
+
+        self.table_state.update(cx, |st, cx| {
+            let del = st.delegate_mut();
+            del.clear_row_selection();
+            let next_range = if shift_held {
+                if let Some(existing) = del.cell_range {
+                    CellRangeSelection {
+                        anchor: existing.anchor,
+                        focus: (vis_row, data_col),
+                    }
+                } else if let Some((ar, ac)) = del.active_cell
+                    && ac >= 1
+                {
+                    CellRangeSelection {
+                        anchor: (ar, ac - 1),
+                        focus: (vis_row, data_col),
+                    }
+                } else {
+                    CellRangeSelection::single(vis_row, data_col)
+                }
+            } else {
+                CellRangeSelection::single(vis_row, data_col)
+            };
+            del.cell_range = Some(next_range);
+            del.active_cell = Some((vis_row, data_col + 1));
+            cx.notify();
+        });
+
+        self.is_dragging_cells = true;
+        self.last_drag_pos = Some(pos);
+        self.ensure_drag_autoscroll_loop(cx);
+        cx.notify();
+    }
+
+    fn update_drag_focus_from_point(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.is_dragging_cells {
+            return;
+        }
+        let resolved = {
+            let st = self.table_state.read(cx);
+            let del = st.delegate();
+            let vis_len = del.visible_indices.len();
+            let col_len = del.columns.len();
+            if vis_len == 0 || col_len == 0 {
+                None
+            } else {
+                let v_ref = st.vertical_scroll_handle.0.borrow();
+                let body_bounds = v_ref.base_handle.bounds();
+                let v_off_y = v_ref.base_handle.offset().y;
+                let target_row = if body_bounds.size.height > px(0.0) {
+                    let clamped_y = pos
+                        .y
+                        .max(body_bounds.top())
+                        .min((body_bounds.bottom() - px(1.0)).max(body_bounds.top()));
+                    let content_y = f32::from((clamped_y - body_bounds.top()) - v_off_y).max(0.0);
+                    ((content_y / ROW_GRID).floor() as usize).min(vis_len - 1)
+                } else {
+                    del.cell_range.map(|r| r.focus.0).unwrap_or(0)
+                };
+                drop(v_ref);
+
+                let head_bounds = st.horizontal_scroll_handle.bounds();
+                let h_off_x = st.horizontal_scroll_handle.offset().x;
+                let target_col = if head_bounds.size.width > px(0.0) {
+                    let clamped_x = pos
+                        .x
+                        .max(head_bounds.left())
+                        .min((head_bounds.right() - px(1.0)).max(head_bounds.left()));
+                    let content_x = (clamped_x - head_bounds.left()) - h_off_x;
+                    let mut acc = px(0.0);
+                    let mut found = col_len - 1;
+                    for dc in 0..col_len {
+                        let w = st.col_width(dc + 1).unwrap_or(px(148.0));
+                        if acc + w > content_x {
+                            found = dc;
+                            break;
+                        }
+                        acc += w;
+                    }
+                    found
+                } else {
+                    del.cell_range.map(|r| r.focus.1).unwrap_or(0)
+                };
+                Some((target_row, target_col))
+            }
+        };
+
+        if let Some((target_row, target_col)) = resolved {
+            let changed = self.table_state.update(cx, |st, cx| {
+                let del = st.delegate_mut();
+                if let Some(mut range) = del.cell_range
+                    && range.focus != (target_row, target_col)
+                {
+                    range.focus = (target_row, target_col);
+                    del.cell_range = Some(range);
+                    del.active_cell = Some((target_row, target_col + 1));
+                    cx.notify();
+                    return true;
+                }
+                false
+            });
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    fn step_drag_autoscroll(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_dragging_cells {
+            return false;
+        }
+        let Some(pos) = self.last_drag_pos else {
+            return true;
+        };
+
+        let mut scrolled = false;
+        self.table_state.update(cx, |st, cx| {
+            let head_bounds = st.horizontal_scroll_handle.bounds();
+            if head_bounds.size.width > px(0.0) {
+                let edge_zone = px(36.0);
+                let mut dx = 0.0f32;
+                if pos.x > head_bounds.right() - edge_zone {
+                    let over = f32::from(pos.x - (head_bounds.right() - edge_zone)).clamp(2.0, 96.0);
+                    dx = -(over * 0.55).max(6.0);
+                } else if pos.x < head_bounds.left() + edge_zone {
+                    let over = f32::from((head_bounds.left() + edge_zone) - pos.x).clamp(2.0, 96.0);
+                    dx = (over * 0.55).max(6.0);
+                }
+                if dx != 0.0 {
+                    let col_len = st.delegate().columns.len();
+                    let mut total_scroll_w = px(0.0);
+                    for dc in 0..col_len {
+                        total_scroll_w += st.col_width(dc + 1).unwrap_or(px(148.0));
+                    }
+                    let max_x = st
+                        .horizontal_scroll_handle
+                        .max_offset()
+                        .x
+                        .max((total_scroll_w - head_bounds.size.width).max(px(0.0)));
+                    let mut off = st.horizontal_scroll_handle.offset();
+                    let next_x = (off.x + px(dx)).clamp(-max_x, px(0.0));
+                    if next_x != off.x {
+                        off.x = next_x;
+                        st.horizontal_scroll_handle.set_offset(off);
+                        scrolled = true;
+                    }
+                }
+            }
+
+            let v_ref = st.vertical_scroll_handle.0.borrow();
+            let body_bounds = v_ref.base_handle.bounds();
+            if body_bounds.size.height > px(0.0) {
+                let v_zone = px(28.0);
+                let mut dy = 0.0f32;
+                if pos.y > body_bounds.bottom() - v_zone {
+                    let over = f32::from(pos.y - (body_bounds.bottom() - v_zone)).clamp(2.0, 80.0);
+                    dy = -(over * 0.45).max(5.0);
+                } else if pos.y < body_bounds.top() + v_zone {
+                    let over = f32::from((body_bounds.top() + v_zone) - pos.y).clamp(2.0, 80.0);
+                    dy = (over * 0.45).max(5.0);
+                }
+                if dy != 0.0 {
+                    let total_h = px(st.delegate().visible_indices.len() as f32 * ROW_GRID);
+                    let max_y = v_ref
+                        .base_handle
+                        .max_offset()
+                        .y
+                        .max((total_h - body_bounds.size.height).max(px(0.0)));
+                    let mut off = v_ref.base_handle.offset();
+                    let next_y = (off.y + px(dy)).clamp(-max_y, px(0.0));
+                    if next_y != off.y {
+                        off.y = next_y;
+                        v_ref.base_handle.set_offset(off);
+                        scrolled = true;
+                    }
+                }
+            }
+            drop(v_ref);
+
+            if scrolled {
+                cx.notify();
+            }
+        });
+
+        if scrolled {
+            self.update_drag_focus_from_point(pos, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    fn ensure_drag_autoscroll_loop(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll_loop_running {
+            return;
+        }
+        self.autoscroll_loop_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(24))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let alive = this.step_drag_autoscroll(cx);
+                        if !alive {
+                            this.autoscroll_loop_running = false;
+                        }
+                        alive
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn move_cell_selection_by_key(
+        &mut self,
+        dr: isize,
+        dc: isize,
+        extend_range: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut target_to_scroll = None;
+        self.table_state.update(cx, |st, cx| {
+            let del = st.delegate_mut();
+            let vis_len = del.visible_indices.len();
+            let col_len = del.columns.len();
+            if vis_len == 0 || col_len == 0 {
+                return;
+            }
+            let base = del
+                .cell_range
+                .unwrap_or_else(|| {
+                    if let Some((r, tc)) = del.active_cell
+                        && tc >= 1
+                    {
+                        CellRangeSelection::single(r.min(vis_len - 1), (tc - 1).min(col_len - 1))
+                    } else {
+                        CellRangeSelection::single(0, 0)
+                    }
+                });
+            let next_r = (base.focus.0 as isize + dr).clamp(0, vis_len as isize - 1) as usize;
+            let next_c = (base.focus.1 as isize + dc).clamp(0, col_len as isize - 1) as usize;
+            del.clear_row_selection();
+            del.cell_range = Some(if extend_range {
+                CellRangeSelection {
+                    anchor: base.anchor,
+                    focus: (next_r, next_c),
+                }
+            } else {
+                CellRangeSelection::single(next_r, next_c)
+            });
+            del.active_cell = Some((next_r, next_c + 1));
+            target_to_scroll = Some((next_r, next_c + 1));
+            cx.notify();
+        });
+        if let Some((r, tbl_c)) = target_to_scroll {
+            self.table_state.update(cx, |st, cx| {
+                st.scroll_to_row(r, cx);
+                st.scroll_to_col(tbl_c, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn apply_page_size(&mut self, next_size: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = next_size.clamp(1, 10_000);
+        self.configured_page_size = clamped;
+        self.editing_custom_page_size = false;
+        self.custom_page_size_input
+            .update(cx, |i, cx| i.set_value(clamped.to_string(), window, cx));
+        if let Some(ref cb) = self.on_page_size_change {
+            cb(clamped, window, cx);
+        } else {
+            self.app_state
+                .update(cx, |s, cx| s.set_sql_page_size(clamped, cx));
+        }
+        cx.notify();
+    }
+
+    fn begin_custom_page_size_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_custom_page_size = true;
+        let cur = self.configured_page_size.to_string();
+        self.custom_page_size_input.update(cx, |i, cx| {
+            i.set_value(cur, window, cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_custom_page_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.custom_page_size_input.read(cx).value().trim().to_string();
+        if let Ok(parsed) = raw.parse::<usize>()
+            && parsed >= 1
+        {
+            self.apply_page_size(parsed.min(10_000), window, cx);
+        } else {
+            self.editing_custom_page_size = false;
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Error,
+                        text: "请输入 1 ~ 10000 之间的有效每页行数".into(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            cx.notify();
+        }
     }
 
     pub fn copy_selected_rows_tsv(&mut self, cx: &mut Context<Self>) {
@@ -2840,6 +3860,8 @@ impl Render for ResultGridView {
             selected_editable_cell,
             selected_any_cell,
             selected_row_count,
+            selected_cell_range_dims,
+            has_any_copy_target,
             col_filters,
             col_filter_logic,
             col_labels,
@@ -2854,12 +3876,18 @@ impl Render for ResultGridView {
                 (data_col < del.columns.len()).then_some((raw_row, data_col))
             });
             let sel_edit = sel_any.filter(|&(rr, dc)| del.can_edit_cell(rr, dc));
+            let range_dims = del.cell_range.map(|r| r.dimensions());
+            let has_copy = !del.selected_raw_rows.is_empty()
+                || del.cell_range.is_some()
+                || sel_any.is_some();
             (
                 del.can_pushdown(),
                 del.pending_edits.len(),
                 sel_edit,
                 sel_any,
                 del.selected_raw_rows.len(),
+                range_dims,
+                has_copy,
                 del.column_filters.clone(),
                 del.column_filter_logic,
                 if self.show_filter_builder && self.sub_tab == ResultSubTab::Grid {
@@ -2872,6 +3900,7 @@ impl Render for ResultGridView {
                 },
             )
         };
+        let active_copy_fmt = self.active_copy_format(cx);
         let is_local_fallback = active_res.is_some() && !can_pushdown;
         let is_empty_idle = !self.has_output(cx) && self.sub_tab == ResultSubTab::Grid;
 
@@ -3192,66 +4221,90 @@ impl Render for ResultGridView {
                     })),
             );
 
-            if selected_row_count > 0 {
-                let grid_ent = cx.entity().clone();
-                right_tools = right_tools.child(
-                    Button::new("res-copy-selected-rows")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .h(px(CONTROL_SM))
-                        .bg(ThemeTokens::color(tokens.primary_soft))
-                        .text_color(ThemeTokens::color(tokens.primary))
-                        .icon(IconName::Copy)
-                        .dropdown_caret(true)
-                        .tooltip(format!(
-                            "已选 {selected_row_count} 行：复制或清空 (⌘C 复制 / Esc 清空)"
-                        ))
-                        .dropdown_menu(move |menu: PopupMenu, _, _| {
-                            let g1 = grid_ent.clone();
-                            let g_pipe = grid_ent.clone();
-                            let g2 = grid_ent.clone();
-                            let g3 = grid_ent.clone();
-                            menu.min_w(px(216.0))
+            let grid_ent = cx.entity().clone();
+            let copy_btn_label = format!("复制: {}", active_copy_fmt.short_label());
+            let copy_tip = if selected_row_count > 0 {
+                format!(
+                    "默认复制格式：{}（当前已勾选 {} 行，按 ⌘C 立即复制）",
+                    active_copy_fmt.menu_label(),
+                    selected_row_count
+                )
+            } else if let Some((rc, cc)) = selected_cell_range_dims {
+                format!(
+                    "默认复制格式：{}（当前已选 {} 行 × {} 列，按 ⌘C 立即复制）",
+                    active_copy_fmt.menu_label(),
+                    rc,
+                    cc
+                )
+            } else {
+                format!(
+                    "切换 ⌘C 默认复制格式（当前：{}）",
+                    active_copy_fmt.menu_label()
+                )
+            };
+            right_tools = right_tools.child(
+                Button::new("res-copy-format-menu")
+                    .ghost()
+                    .small()
+                    .h(px(CONTROL_SM))
+                    .bg(if has_any_copy_target {
+                        ThemeTokens::color(tokens.primary_soft)
+                    } else {
+                        ThemeTokens::transparent()
+                    })
+                    .text_color(ThemeTokens::color(if has_any_copy_target {
+                        tokens.primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .icon(IconName::Copy)
+                    .label(copy_btn_label)
+                    .dropdown_caret(true)
+                    .tooltip(copy_tip)
+                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        menu = menu.min_w(px(232.0));
+                        if has_any_copy_target {
+                            let g_now = grid_ent.clone();
+                            menu = menu
                                 .item(
                                     PopupMenuItem::new(format!(
-                                        "复制已选 {selected_row_count} 行 (TSV)"
+                                        "立即复制当前选区 ({})  ⌘C",
+                                        active_copy_fmt.short_label()
                                     ))
                                     .icon(IconName::Copy)
                                     .on_click(move |_, _, cx| {
-                                        g1.update(cx, |this, cx| this.copy_selected_rows_tsv(cx));
+                                        g_now.update(cx, |this, cx| {
+                                            this.copy_current_selection(cx);
+                                        });
                                     }),
                                 )
-                                .item(
-                                    PopupMenuItem::new(format!(
-                                        "复制已选 {selected_row_count} 行 (管道分隔 |)"
-                                    ))
-                                    .icon(IconName::Copy)
+                                .separator();
+                        }
+                        for &fmt in ResultCopyFormat::ALL {
+                            let g_fmt = grid_ent.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("默认格式：{}", fmt.menu_label()))
+                                    .checked(active_copy_fmt == fmt)
                                     .on_click(move |_, _, cx| {
-                                        g_pipe
-                                            .update(cx, |this, cx| this.copy_selected_rows_pipe(cx));
+                                        g_fmt.update(cx, |this, cx| {
+                                            this.set_active_copy_format(fmt, cx);
+                                        });
                                     }),
-                                )
-                                .item(
-                                    PopupMenuItem::new(format!(
-                                        "复制已选 {selected_row_count} 行为 INSERT"
-                                    ))
-                                    .icon(IconName::FileCode)
+                            );
+                        }
+                        if selected_row_count > 0 || selected_cell_range_dims.is_some() {
+                            let g_clear = grid_ent.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("清空当前选区 (Esc)")
+                                    .icon(ComponentIconName::Close)
                                     .on_click(move |_, _, cx| {
-                                        g2.update(cx, |this, cx| this.copy_selected_rows_sql(cx));
+                                        g_clear.update(cx, |this, cx| this.clear_selected_rows(cx));
                                     }),
-                                )
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("清空行选择")
-                                        .icon(ComponentIconName::Close)
-                                        .on_click(move |_, _, cx| {
-                                            g3.update(cx, |this, cx| this.clear_selected_rows(cx));
-                                        }),
-                                )
-                        }),
-                );
-            }
+                            );
+                        }
+                        menu
+                    }),
+            );
 
             if self.editing_row.is_none()
                 && let Some((raw_row, data_col)) = selected_editable_cell
@@ -3306,6 +4359,57 @@ impl Render for ResultGridView {
                         }
                     }),
             );
+        } else if is_empty_idle {
+            let grid_ent_idle = cx.entity().clone();
+            let cur_psz = self.configured_page_size;
+            if self.editing_custom_page_size {
+                right_tools = right_tools
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("每页行数:"),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .child(Input::new(&self.custom_page_size_input).small()),
+                    );
+            } else {
+                right_tools = right_tools.child(
+                    Button::new("res-idle-page-size")
+                        .ghost()
+                        .small()
+                        .label(format!("每页 {cur_psz} 行"))
+                        .dropdown_caret(true)
+                        .tooltip("设置查询每页返回的最大行数（1 ~ 10000）")
+                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                            menu = menu.min_w(px(164.0));
+                            for &sz in SQL_PAGE_SIZE_PRESETS {
+                                let g = grid_ent_idle.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("每页 {sz} 行"))
+                                        .checked(cur_psz == sz)
+                                        .on_click(move |_, window, cx| {
+                                            g.update(cx, |this, cx| {
+                                                this.apply_page_size(sz, window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            let g_custom = grid_ent_idle.clone();
+                            menu.separator().item(
+                                PopupMenuItem::new("自定义每页行数…")
+                                    .icon(IconName::Pencil)
+                                    .on_click(move |_, window, cx| {
+                                        g_custom.update(cx, |this, cx| {
+                                            this.begin_custom_page_size_edit(window, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                );
+            }
         }
 
         right_tools = right_tools.child(pane_mode_controls);
@@ -3381,6 +4485,14 @@ impl Render for ResultGridView {
                     tokens.primary,
                     &tokens,
                 ));
+            } else if let Some((r_cnt, c_cnt)) = selected_cell_range_dims
+                && (r_cnt > 1 || c_cnt > 1)
+            {
+                left_meta = left_meta.child(tinted_badge(
+                    format!("已选 {r_cnt} 行 × {c_cnt} 列"),
+                    tokens.primary,
+                    &tokens,
+                ));
             }
             // Live selected cell / column quick numeric stats in footer
             if let Some((raw_row, data_col)) = selected_any_cell
@@ -3434,11 +4546,73 @@ impl Render for ResultGridView {
                 left_meta = left_meta.child(stat_pill);
             }
 
+            let grid_ent_pager = cx.entity().clone();
+            let cur_psz = self.configured_page_size;
+            let page_size_ctrl = if self.editing_custom_page_size {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2XS))
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("每页"),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .child(Input::new(&self.custom_page_size_input).small()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child("行"),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new("res-footer-page-size")
+                    .ghost()
+                    .small()
+                    .label(format!("每页 {cur_psz} 行"))
+                    .dropdown_caret(true)
+                    .tooltip("切换或自定义查询每页行数（1 ~ 10000）")
+                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        menu = menu.min_w(px(164.0));
+                        for &sz in SQL_PAGE_SIZE_PRESETS {
+                            let g = grid_ent_pager.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("每页 {sz} 行"))
+                                    .checked(cur_psz == sz)
+                                    .on_click(move |_, window, cx| {
+                                        g.update(cx, |this, cx| {
+                                            this.apply_page_size(sz, window, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        let g_custom = grid_ent_pager.clone();
+                        menu.separator().item(
+                            PopupMenuItem::new("自定义每页行数…")
+                                .icon(IconName::Pencil)
+                                .on_click(move |_, window, cx| {
+                                    g_custom.update(cx, |this, cx| {
+                                        this.begin_custom_page_size_edit(window, cx);
+                                    });
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            };
+
             let right_pager = div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_XS))
                 .flex_shrink_0()
+                .child(page_size_ctrl)
+                .child(hairline_v(12.0, &tokens))
                 .child(
                     Button::new("res-page-prev")
                         .ghost()
@@ -3769,10 +4943,40 @@ impl Render for ResultGridView {
                                 .into_any_element()
                         } else {
                             let grid_pane = div()
+                                .id("res-data-table-pane")
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
                                 .overflow_hidden()
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    if !ev.modifiers.shift {
+                                        return;
+                                    }
+                                    let delta = ev.delta.pixel_delta(px(ROW_GRID));
+                                    if delta.x == px(0.0) && delta.y != px(0.0) {
+                                        cx.stop_propagation();
+                                        this.table_state.update(cx, |st, cx| {
+                                            let head_bounds = st.horizontal_scroll_handle.bounds();
+                                            let col_len = st.delegate().columns.len();
+                                            let mut total_w = px(0.0);
+                                            for dc in 0..col_len {
+                                                total_w += st.col_width(dc + 1).unwrap_or(px(148.0));
+                                            }
+                                            let max_x = st
+                                                .horizontal_scroll_handle
+                                                .max_offset()
+                                                .x
+                                                .max((total_w - head_bounds.size.width).max(px(0.0)));
+                                            let mut off = st.horizontal_scroll_handle.offset();
+                                            let next_x = (off.x + delta.y).clamp(-max_x, px(0.0));
+                                            if next_x != off.x {
+                                                off.x = next_x;
+                                                st.horizontal_scroll_handle.set_offset(off);
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                }))
                                 .child(
                                     DataTable::new(&self.table_state)
                                         .with_size(px(ROW_GRID))
@@ -4326,7 +5530,40 @@ impl Render for ResultGridView {
             .bg(ThemeTokens::color(tokens.surface))
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.is_dragging_cells {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.is_dragging_cells = false;
+                    this.last_drag_pos = None;
+                    return;
+                }
+                this.last_drag_pos = Some(ev.position);
+                this.update_drag_focus_from_point(ev.position, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.is_dragging_cells = false;
+                    this.last_drag_pos = None;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.is_dragging_cells = false;
+                    this.last_drag_pos = None;
+                }),
+            )
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.editing_custom_page_size && ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.editing_custom_page_size = false;
+                    cx.notify();
+                    return;
+                }
                 if this.editing_row.is_none()
                     || this.app_state.read(cx).cell_viewer.is_some()
                     || this.conflict_modal.is_some()
@@ -4347,6 +5584,12 @@ impl Render for ResultGridView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let text_entry_focused = this.filter_input.read(cx).focus_handle(cx).is_focused(window)
                     || this.editing_row.is_some()
+                    || this.editing_custom_page_size
+                    || this
+                        .custom_page_size_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
                     || this
                         .draft_filter_val_input
                         .read(cx)
@@ -4363,62 +5606,43 @@ impl Render for ResultGridView {
                     cx.stop_propagation();
                     window.prevent_default();
                     this.table_state.update(cx, |st, cx| {
-                        st.delegate_mut().select_all_visible();
-                        st.refresh(cx);
+                        let del = st.delegate_mut();
+                        if !del.visible_indices.is_empty() && !del.columns.is_empty() {
+                            del.clear_row_selection();
+                            del.cell_range = Some(CellRangeSelection {
+                                anchor: (0, 0),
+                                focus: (del.visible_indices.len() - 1, del.columns.len() - 1),
+                            });
+                            del.active_cell = Some((0, 1));
+                        }
+                        cx.notify();
                     });
                     cx.notify();
                 } else if modifier && key.eq_ignore_ascii_case("c") && !ev.keystroke.modifiers.shift {
-                    let has_rows = !this
-                        .table_state
-                        .read(cx)
-                        .delegate()
-                        .selected_raw_rows
-                        .is_empty();
-                    if has_rows {
+                    if this.copy_current_selection(cx) {
                         cx.stop_propagation();
                         window.prevent_default();
-                        this.copy_selected_rows_tsv(cx);
-                    } else if let Some((vis_r, tbl_c)) =
-                        this.table_state.read(cx).delegate().active_cell
-                        && tbl_c >= 1
-                    {
-                        let cell_txt = {
-                            let del = this.table_state.read(cx).delegate();
-                            del.visible_indices.get(vis_r).map(|&rr| {
-                                let v = del.effective_cell(rr, tbl_c - 1);
-                                if v.is_null() {
-                                    "NULL".to_string()
-                                } else {
-                                    v.as_display_string()
-                                }
-                            })
-                        };
-                        if let Some(txt) = cell_txt {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                            this.app_state.update(cx, |s, cx| {
-                                s.set_status(
-                                    WorkspaceStatus {
-                                        kind: StatusKind::Info,
-                                        text: "已复制当前选中单元格".into(),
-                                        detail: None,
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
                     }
-                } else if key == "escape"
-                    && !this
-                        .table_state
-                        .read(cx)
-                        .delegate()
-                        .selected_raw_rows
-                        .is_empty()
-                {
+                } else if !modifier && matches!(key, "up" | "down" | "left" | "right") {
                     cx.stop_propagation();
-                    this.clear_selected_rows(cx);
+                    window.prevent_default();
+                    let (dr, dc) = match key {
+                        "up" => (-1, 0),
+                        "down" => (1, 0),
+                        "left" => (0, -1),
+                        "right" => (0, 1),
+                        _ => (0, 0),
+                    };
+                    this.move_cell_selection_by_key(dr, dc, ev.keystroke.modifiers.shift, cx);
+                } else if key == "escape" {
+                    let has_sel = {
+                        let del = this.table_state.read(cx).delegate();
+                        !del.selected_raw_rows.is_empty() || del.cell_range.is_some()
+                    };
+                    if has_sel {
+                        cx.stop_propagation();
+                        this.clear_selected_rows(cx);
+                    }
                 }
             }))
             .child(tab_row)
@@ -4496,6 +5720,7 @@ mod multi_result_tests {
                 source_table: None,
                 source_column: None,
                 editable: false,
+                remarks: None,
             }],
             rows: vec![vec![CellValue::Int(1)]],
             row_locators: Vec::new(),
@@ -4523,6 +5748,7 @@ mod multi_result_tests {
                     source_table: None,
                     source_column: None,
                     editable: false,
+                    remarks: None,
                 }],
                 rows: vec![vec![CellValue::Float(99.5)], vec![CellValue::Float(12.0)]],
                 affected_rows: 0,
@@ -4606,6 +5832,7 @@ mod multi_result_tests {
             source_table: None,
             source_column: None,
             editable: false,
+            remarks: None,
         };
         del.columns = vec![column("code"), column("CODE")];
         del.backing = test_backing(vec![
@@ -4640,6 +5867,7 @@ mod multi_result_tests {
                 source_table: None,
                 source_column: None,
                 editable: false,
+                remarks: None,
             }],
             rows: vec![
                 vec![CellValue::String("QS01-XLSX".into())],
@@ -4713,5 +5941,143 @@ mod multi_result_tests {
             classify_string_cell_accent("plain business label", Some("VARCHAR"), &tokens),
             tokens.text
         );
+    }
+
+    #[test]
+    fn cell_range_selection_extracts_submatrix_and_formats_insert_pipe_and_single_cell() {
+        let cols = vec![
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("bigint unsigned".into()),
+                nullable: false,
+                source_table: Some("bill_record".into()),
+                source_column: Some("id".into()),
+                editable: false,
+                remarks: Some("主键 ID".into()),
+            },
+            ResultColumn {
+                key: "customer_name".into(),
+                label: "customer_name".into(),
+                type_name: Some("varchar(64)".into()),
+                nullable: false,
+                source_table: Some("bill_record".into()),
+                source_column: Some("customer_name".into()),
+                editable: true,
+                remarks: Some("客户名称".into()),
+            },
+            ResultColumn {
+                key: "pay_amount".into(),
+                label: "pay_amount".into(),
+                type_name: Some("decimal(10,2)".into()),
+                nullable: true,
+                source_table: Some("bill_record".into()),
+                source_column: Some("pay_amount".into()),
+                editable: true,
+                remarks: Some("实付金额（元）".into()),
+            },
+        ];
+        let res = SqlResult {
+            columns: cols,
+            rows: vec![
+                vec![
+                    CellValue::Int(101),
+                    CellValue::String("张三".into()),
+                    CellValue::Float(88.5),
+                ],
+                vec![
+                    CellValue::Int(102),
+                    CellValue::String("李四".into()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::Int(103),
+                    CellValue::String("王五".into()),
+                    CellValue::Float(120.0),
+                ],
+            ],
+            row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 8,
+            has_more: false,
+            offset: 0,
+            page_size: 200,
+            pageable: true,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        };
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        del.load(&res, ThemeTokens::light());
+
+        // 自适应初始列宽保证长列名不被 148px 截断，且 Tooltip 包含真实类型与备注
+        assert!(del.col_initial_widths[1] >= 150.0);
+        let tip = format_result_column_tooltip(&del.columns[2], false);
+        assert!(tip.contains("pay_amount"));
+        assert!(tip.contains("类型: decimal(10,2)"));
+        assert!(tip.contains("来源: bill_record.pay_amount"));
+        assert!(tip.contains("备注: 实付金额（元）"));
+
+        // 反向框选（从右下角第 1 行第 2 列 拖到 左上角第 0 行第 1 列 -> 2 行 × 2 列子矩阵）
+        del.cell_range = Some(CellRangeSelection {
+            anchor: (1, 2),
+            focus: (0, 1),
+        });
+        let (sel_cols, sel_rows) = del.extract_copy_selection().expect("2x2 selection");
+        assert_eq!(sel_cols.len(), 2);
+        assert_eq!(sel_cols[0].label, "customer_name");
+        assert_eq!(sel_cols[1].label, "pay_amount");
+        assert_eq!(sel_rows.len(), 2);
+
+        let target_tbl = resolve_copy_insert_table(del.edit_table.as_deref(), &sel_cols);
+        assert_eq!(target_tbl, "bill_record");
+
+        let insert_out = format_selection_for_copy(
+            ResultCopyFormat::InsertSql,
+            Some(DbType::MySql),
+            &target_tbl,
+            &sel_cols,
+            &sel_rows,
+        );
+        assert_eq!(
+            insert_out,
+            "INSERT INTO bill_record (`customer_name`, `pay_amount`) VALUES ('张三', 88.5);\n\
+             INSERT INTO bill_record (`customer_name`, `pay_amount`) VALUES ('李四', NULL);"
+        );
+
+        let pipe_out = format_selection_for_copy(
+            ResultCopyFormat::Pipe,
+            Some(DbType::MySql),
+            &target_tbl,
+            &sel_cols,
+            &sel_rows,
+        );
+        assert_eq!(pipe_out, "张三|88.5\n李四|NULL");
+
+        // 即使只选中 1×1 单个单元格，也严格按当前选定格式（如 INSERT 或 Markdown 管道表格）输出
+        del.cell_range = Some(CellRangeSelection::single(2, 1));
+        let (single_cols, single_rows) = del.extract_copy_selection().expect("1x1 selection");
+        let single_insert = format_selection_for_copy(
+            ResultCopyFormat::InsertSql,
+            Some(DbType::MySql),
+            &target_tbl,
+            &single_cols,
+            &single_rows,
+        );
+        assert_eq!(
+            single_insert,
+            "INSERT INTO bill_record (`customer_name`) VALUES ('王五');"
+        );
+        let single_md = format_selection_for_copy(
+            ResultCopyFormat::Markdown,
+            Some(DbType::MySql),
+            &target_tbl,
+            &single_cols,
+            &single_rows,
+        );
+        assert_eq!(single_md, "| customer_name |\n| --- |\n| 王五 |");
     }
 }

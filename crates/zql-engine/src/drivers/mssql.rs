@@ -545,6 +545,44 @@ impl DbSession for MsSqlSession {
             let mut sets_rows: HashMap<usize, Vec<Vec<CellValue>>> = HashMap::new();
             let mut sets_more: HashMap<usize, bool> = HashMap::new();
 
+            let format_tds_type = |ty: tiberius::ColumnType| -> Option<String> {
+                use tiberius::ColumnType;
+                let name = match ty {
+                    ColumnType::Null => return None,
+                    ColumnType::Bit | ColumnType::Bitn => "bit",
+                    ColumnType::Int1 => "tinyint",
+                    ColumnType::Int2 => "smallint",
+                    ColumnType::Int4 | ColumnType::Intn => "int",
+                    ColumnType::Int8 => "bigint",
+                    ColumnType::Float4 => "real",
+                    ColumnType::Float8 | ColumnType::Floatn => "float",
+                    ColumnType::Money => "money",
+                    ColumnType::Money4 => "smallmoney",
+                    ColumnType::Decimaln => "decimal",
+                    ColumnType::Numericn => "numeric",
+                    ColumnType::Guid => "uniqueidentifier",
+                    ColumnType::Datetime4 => "smalldatetime",
+                    ColumnType::Datetime | ColumnType::Datetimen => "datetime",
+                    ColumnType::Datetime2 => "datetime2",
+                    ColumnType::DatetimeOffsetn => "datetimeoffset",
+                    ColumnType::Daten => "date",
+                    ColumnType::Timen => "time",
+                    ColumnType::BigVarBin => "varbinary",
+                    ColumnType::BigBinary => "binary",
+                    ColumnType::BigVarChar => "varchar",
+                    ColumnType::BigChar => "char",
+                    ColumnType::NVarchar => "nvarchar",
+                    ColumnType::NChar => "nchar",
+                    ColumnType::Xml => "xml",
+                    ColumnType::Udt => "udt",
+                    ColumnType::Text => "text",
+                    ColumnType::Image => "image",
+                    ColumnType::NText => "ntext",
+                    ColumnType::SSVariant => "sql_variant",
+                };
+                Some(name.to_string())
+            };
+
             let build_cols = |tds_cols: &[tiberius::Column]| -> Vec<ResultColumn> {
                 let mut cols = Vec::with_capacity(tds_cols.len());
                 let mut seen: HashMap<String, usize> = HashMap::new();
@@ -560,11 +598,12 @@ impl DbSession for MsSqlSession {
                     cols.push(ResultColumn {
                         key,
                         label,
-                        type_name: Some(format!("{:?}", col.column_type())),
+                        type_name: format_tds_type(col.column_type()),
                         nullable: true,
                         source_table: None,
                         source_column: None,
                         editable: false,
+                        remarks: None,
                     });
                 }
                 cols

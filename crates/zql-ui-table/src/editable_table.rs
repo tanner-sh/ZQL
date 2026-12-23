@@ -1861,86 +1861,84 @@ impl TableDelegate for EditableTableDelegate {
             let active_box = all_sel || partial_sel;
             let parent = self.parent.clone();
             let th_group = gpui_kit::SharedString::from("et-th-0");
-            return div()
+            let root = div()
                 .id("et-select-all-th")
                 .group(th_group.clone())
                 .relative()
-                .w_full()
+                .w(px(54.0))
                 .h_full()
+                .mr(px(-8.0))
+                .flex_shrink_0()
                 .px(px(SPACE_SM))
-                .border_r_1()
-                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .justify_end()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = parent.update(cx, |view, cx| view.toggle_select_all(cx));
-                })
-                .child(if active_box {
+                });
+            if active_box {
+                return root
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(ICON_SM))
+                                    .h(px(ICON_SM))
+                                    .flex_shrink_0()
+                                    .rounded(ThemeTokens::radius_xs())
+                                    .bg(ThemeTokens::color(tokens.primary))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(if all_sel {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Minus
+                                        })
+                                        .size(px(ICON_XS))
+                                        .text_color(ThemeTokens::color(
+                                            tokens.primary_foreground(),
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return root
+                .child(
                     div()
-                        .w_full()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .group_hover(th_group.clone(), |s| s.opacity(0.0))
+                        .child("#"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .opacity(0.0)
+                        .group_hover(th_group, |s| s.opacity(1.0))
                         .child(
                             div()
                                 .w(px(ICON_SM))
                                 .h(px(ICON_SM))
-                                .flex_shrink_0()
                                 .rounded(ThemeTokens::radius_xs())
-                                .bg(ThemeTokens::color(tokens.primary))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(if all_sel {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Minus
-                                    })
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .relative()
-                        .w_full()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text_disabled))
-                                .group_hover(th_group.clone(), |s| s.opacity(0.0))
-                                .child("#"),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(th_group, |s| s.opacity(1.0))
-                                .child(
-                                    div()
-                                        .w(px(ICON_SM))
-                                        .h(px(ICON_SM))
-                                        .rounded(ThemeTokens::radius_xs())
-                                        .border_1()
-                                        .border_color(ThemeTokens::color(tokens.border_strong))
-                                        .bg(ThemeTokens::color(tokens.surface_raised)),
-                                ),
-                        )
-                        .into_any_element()
-                })
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_strong))
+                                .bg(ThemeTokens::color(tokens.surface_raised)),
+                        ),
+                )
                 .into_any_element();
         }
         let Some(data_idx) = Self::data_col_idx(col_ix) else {
@@ -1952,7 +1950,6 @@ impl TableDelegate for EditableTableDelegate {
         let fk_info = find_foreign_key_for_column(&self.store.foreign_keys, &col.name);
         let is_fk = fk_info.is_some();
         let tip_text = format_column_header_tooltip(col, fk_info);
-        let short_ty = compact_grid_type_tag(&col.type_name);
 
         let mut name_group = div()
             .flex_1()
@@ -2002,16 +1999,6 @@ impl TableDelegate for EditableTableDelegate {
             header = header.child(key_badge("FK", &tokens));
         }
         header = header.child(name_group);
-        if !short_ty.is_empty() {
-            header = header.child(
-                div()
-                    .font_family(active_mono_font())
-                    .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .flex_shrink_0()
-                    .child(short_ty),
-            );
-        }
         header.into_any_element()
     }
 
@@ -2110,21 +2097,30 @@ impl TableDelegate for EditableTableDelegate {
             }
             if selected {
                 return row_lead
-                    .justify_center()
                     .child(
                         div()
-                            .w(px(ICON_SM))
-                            .h(px(ICON_SM))
-                            .flex_shrink_0()
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(ThemeTokens::color(tokens.primary))
+                            .absolute()
+                            .inset_0()
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
-                                Icon::new(IconName::Check)
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(tokens.primary_foreground())),
+                                div()
+                                    .w(px(ICON_SM))
+                                    .h(px(ICON_SM))
+                                    .flex_shrink_0()
+                                    .rounded(ThemeTokens::radius_xs())
+                                    .bg(ThemeTokens::color(tokens.primary))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(ICON_XS))
+                                            .text_color(ThemeTokens::color(
+                                                tokens.primary_foreground(),
+                                            )),
+                                    ),
                             ),
                     )
                     .into_any_element();

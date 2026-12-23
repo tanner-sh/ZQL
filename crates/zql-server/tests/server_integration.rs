@@ -3066,6 +3066,7 @@ async fn sql_upload_import_start_once_and_command_log() {
             source_table: None,
             source_column: None,
             editable: false,
+            remarks: None,
         }],
         &[vec![zql_core::CellValue::Int(3)]],
     )

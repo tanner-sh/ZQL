@@ -828,6 +828,8 @@ pub struct AppState {
     pub editor_font_family: Option<String>,
     pub editor_font_size: f32,
     pub auto_check_updates: bool,
+    pub sql_page_size: usize,
+    pub result_copy_format: String,
     pub custom_shortcuts: BTreeMap<String, String>,
     /// Per-tool active sub-section when a `DocumentTabId::Tool` hosts multiple merged sub-tabs.
     pub tool_sections: HashMap<WorkspaceToolKind, ManagementSection>,
@@ -953,6 +955,15 @@ impl AppState {
             editor_font_family: prefs.editor_font_family,
             editor_font_size: prefs.editor_font_size.clamp(12.0, 20.0),
             auto_check_updates: prefs.auto_check_updates,
+            sql_page_size: if prefs.sql_page_size == 0 {
+                zql_store::preferences::default_sql_page_size()
+            } else {
+                prefs.sql_page_size.clamp(1, 10_000)
+            },
+            result_copy_format: zql_store::preferences::normalize_result_copy_format(
+                &prefs.result_copy_format,
+            )
+            .to_string(),
             custom_shortcuts: prefs.custom_shortcuts,
             tool_sections: HashMap::new(),
             management_sidebar_restore: None,
@@ -1365,6 +1376,25 @@ impl AppState {
     pub fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.auto_check_updates != enabled {
             self.auto_check_updates = enabled;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_sql_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let clamped = page_size.clamp(1, 10_000);
+        if self.sql_page_size != clamped {
+            self.sql_page_size = clamped;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_result_copy_format(&mut self, format: impl Into<String>, cx: &mut Context<Self>) {
+        let raw = format.into();
+        let normalized = zql_store::preferences::normalize_result_copy_format(&raw);
+        if self.result_copy_format != normalized {
+            self.result_copy_format = normalized.to_string();
             self.persist_preferences();
             cx.notify();
         }
@@ -1924,26 +1954,9 @@ impl AppState {
         cx.notify();
     }
 
+    /// 更新底部状态栏的瞬态操作提示，不自动写入右下角通知中心或累加未读角标。
+    /// 后台长任务、导出文件回执与错误统一经 `push_notification` / `push_error` 显式投递。
     pub fn set_status(&mut self, status: WorkspaceStatus, cx: &mut Context<Self>) {
-        let text_trimmed = status.text.trim();
-        if status.kind == StatusKind::Success
-            && !text_trimmed.is_empty()
-            && text_trimmed != "就绪"
-        {
-            let should_record = self
-                .notifications
-                .first()
-                .is_none_or(|last| last.message != status.text || last.kind != NotificationKind::Success);
-            if should_record {
-                self.record_notification_internal(
-                    NotificationKind::Success,
-                    "工作台",
-                    None,
-                    status.text.clone(),
-                    None,
-                );
-            }
-        }
         self.status = status.clone();
         cx.emit(WorkbenchEvent::NotifyStatus(status));
         cx.notify();
@@ -2330,6 +2343,8 @@ impl AppState {
         prefs.editor_font_family = self.editor_font_family.clone();
         prefs.editor_font_size = self.editor_font_size;
         prefs.auto_check_updates = self.auto_check_updates;
+        prefs.sql_page_size = self.sql_page_size;
+        prefs.result_copy_format = self.result_copy_format.clone();
         prefs.custom_shortcuts = self.custom_shortcuts.clone();
         prefs.sql_session_tabs = self
             .tabs
@@ -2415,6 +2430,35 @@ mod session_tests {
         assert_eq!(reloaded.active_tab_id, Some(id));
         assert_eq!(reloaded.tabs[0].initial_sql.as_deref(), Some("SELECT '你好';\n-- 未保存"));
         assert!(store.load().unwrap().sql_session_tabs[0].pinned);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_notifications_increment_unread_while_default_prefs_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("zql-prefs-{}", uuid::Uuid::new_v4()));
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(store.clone()));
+        assert_eq!(state.sql_page_size, 500);
+        assert_eq!(state.result_copy_format, "tsv");
+        assert_eq!(state.unread_notifications, 0);
+
+        state.sql_page_size = 200;
+        state.result_copy_format = "insert".into();
+        state.persist_preferences();
+
+        state.record_notification_internal(
+            NotificationKind::Success,
+            "导出",
+            None,
+            "已导出 200 行".into(),
+            None,
+        );
+        assert_eq!(state.notifications.len(), 1);
+        assert_eq!(state.unread_notifications, 1);
+
+        let reloaded = AppState::new(Some(store));
+        assert_eq!(reloaded.sql_page_size, 200);
+        assert_eq!(reloaded.result_copy_format, "insert");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

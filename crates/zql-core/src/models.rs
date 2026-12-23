@@ -199,7 +199,7 @@ impl fmt::Display for CellValue {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultColumn {
     pub key: String,
@@ -209,6 +209,8 @@ pub struct ResultColumn {
     pub source_table: Option<String>,
     pub source_column: Option<String>,
     pub editable: bool,
+    #[serde(default)]
+    pub remarks: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -725,6 +727,7 @@ mod tests {
                 source_table: None,
                 source_column: None,
                 editable: false,
+                remarks: None,
             }],
             rows: vec![vec![CellValue::Int(1)]],
             row_locators: vec![None],

@@ -373,6 +373,7 @@ fn run_query(
             source_table: None,
             source_column: None,
             editable: false,
+            remarks: None,
         });
     }
 

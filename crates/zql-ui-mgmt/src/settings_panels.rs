@@ -131,13 +131,14 @@ impl GeneralSettingsPanelView {
 
 impl Render for GeneralSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, language, export_dir, has_custom_export) = {
+        let (tokens, language, export_dir, has_custom_export, sql_page_size) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.language.clone(),
                 st.default_export_dir(),
                 st.last_export_dir.is_some(),
+                st.sql_page_size,
             )
         };
         let data_dir = self.services.store.home().root().display().to_string();
@@ -292,6 +293,27 @@ impl Render for GeneralSettingsPanelView {
             }))
             .into_any_element();
 
+        let app_for_page_sz = self.app_state.clone();
+        let sql_page_size_control = Button::new("set-sql-page-size")
+            .outline()
+            .small()
+            .label(format!("每页 {sql_page_size} 行"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                for &sz in &[100usize, 200, 500, 1000, 2000, 5000] {
+                    let st = app_for_page_sz.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("每页 {sz} 行"))
+                            .checked(sql_page_size == sz)
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| s.set_sql_page_size(sz, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element();
+
         div()
             .id("settings-general-scroll")
             .size_full()
@@ -302,11 +324,18 @@ impl Render for GeneralSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
-                            .child(group_header("语言", None, None, &tokens))
+                            .child(group_header("语言与查询", None, None, &tokens))
                             .child(setting_row(
                                 "界面语言",
                                 Some("偏好已保存；多语言界面文本将在后续版本接入。".into()),
                                 lang_control,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                "默认查询每页行数",
+                                Some("新建 SQL 标签页默认每页拉取行数（也可在结果集底栏随时自定义 1~10000 行）".into()),
+                                sql_page_size_control,
                                 true,
                                 &tokens,
                             )),

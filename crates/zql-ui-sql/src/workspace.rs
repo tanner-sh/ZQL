@@ -134,6 +134,7 @@ pub struct SqlWorkspaceView {
     on_submit_file: Option<SqlFileSubmitHook>,
 
     pub results_mode: ResultsPaneMode,
+    pub page_size: usize,
     pub editor_split_ratio: f32,
     resizing_split: bool,
     user_resized_empty: bool,
@@ -159,6 +160,7 @@ impl SqlWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_page_size = app_state.read(cx).sql_page_size.clamp(1, 10_000);
         let editor = cx.new(|cx| {
             SqlEditorView::new(
                 connection_id,
@@ -173,9 +175,10 @@ impl SqlWorkspaceView {
         let results =
             cx.new(|cx| ResultGridView::new(engine.clone(), app_state.clone(), window, cx));
 
-        // Wire ResultGrid Retry / Page (with pushdown TableQuery) / Export callbacks
+        // Wire ResultGrid Retry / Page (with pushdown TableQuery) / PageSize / Export callbacks
         let this_weak = cx.weak_entity();
         results.update(cx, |r, _| {
+            r.configured_page_size = initial_page_size;
             let w1 = this_weak.clone();
             r.on_retry = Some(Arc::new(move |window, cx| {
                 let workspace = w1.clone();
@@ -188,6 +191,13 @@ impl SqlWorkspaceView {
                 let workspace = w2.clone();
                 cx.defer(move |cx| {
                     let _ = workspace.update(cx, |this, cx| this.load_page(offset, query, cx));
+                });
+            }));
+            let w_psz = this_weak.clone();
+            r.on_page_size_change = Some(Arc::new(move |new_size, _window, cx| {
+                let workspace = w_psz.clone();
+                cx.defer(move |cx| {
+                    let _ = workspace.update(cx, |this, cx| this.set_page_size(new_size, cx));
                 });
             }));
             let w3 = this_weak.clone();
@@ -381,6 +391,7 @@ impl SqlWorkspaceView {
             file_drawer: None,
             on_submit_file: None,
             results_mode: ResultsPaneMode::Normal,
+            page_size: initial_page_size,
             editor_split_ratio: 0.46,
             resizing_split: false,
             user_resized_empty: false,
@@ -403,6 +414,39 @@ impl SqlWorkspaceView {
             r.pane_mode = mode;
             cx.notify();
         });
+        cx.notify();
+    }
+
+    pub fn set_page_size(&mut self, new_size: usize, cx: &mut Context<Self>) {
+        let clamped = new_size.clamp(1, 10_000);
+        self.page_size = clamped;
+        self.results.update(cx, |r, cx| {
+            r.configured_page_size = clamped;
+            cx.notify();
+        });
+        self.app_state
+            .update(cx, |s, cx| s.set_sql_page_size(clamped, cx));
+        let (is_pageable, push_query) = {
+            let r = self.results.read(cx);
+            (
+                r.active_result().is_some_and(|res| res.pageable),
+                r.current_pushdown_query(cx),
+            )
+        };
+        if is_pageable && !self.running {
+            self.load_page(0, push_query, cx);
+        } else {
+            self.app_state.update(cx, |s, cx| {
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: format!("已将每页查询行数设为 {clamped} 行"),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+        }
         cx.notify();
     }
 
@@ -799,13 +843,22 @@ impl SqlWorkspaceView {
             let params_clone = params.clone();
             let schema_clone = schema.clone();
             let prod_for_req = prod_confirm.clone();
+            let page_size = this
+                .read_with(cx, |ws, _| ws.page_size)
+                .unwrap_or(500)
+                .clamp(1, 10_000);
             let outcome = tokio::runtime::Handle::current()
                 .spawn(async move {
                     if let Some(tx_id) = active_tx_id {
                         match engine
                             .sql
-                            .execute_in_transaction_cancellable(
-                                &tx_id, &sql_clone, "desktop", unscoped_confirm, Some(&exec_id),
+                            .execute_in_transaction_with_limit(
+                                &tx_id,
+                                &sql_clone,
+                                "desktop",
+                                unscoped_confirm,
+                                Some(&exec_id),
+                                Some(page_size),
                             )
                             .await
                         {
@@ -819,7 +872,7 @@ impl SqlWorkspaceView {
                             script: sql_clone,
                             delimiter,
                             execution_id: Some(exec_id),
-                            max_rows: Some(500),
+                            max_rows: Some(page_size),
                             timeout_secs: Some(60),
                             transaction_mode: ScriptTransactionMode::Autocommit,
                             end_of_file_action: ScriptEofAction::Rollback,
@@ -837,7 +890,7 @@ impl SqlWorkspaceView {
                             schema_name: schema_clone,
                             sql: sql_clone,
                             execution_id: Some(exec_id),
-                            max_rows: Some(500),
+                            max_rows: Some(page_size),
                             timeout_secs: Some(60),
                             params: params_clone,
                             production_confirmation: prod_for_req,
@@ -1166,7 +1219,7 @@ impl SqlWorkspaceView {
             schema_name: schema.clone(),
             sql: target_sql.clone(),
             offset,
-            page_size: 500,
+            page_size: self.page_size.clamp(1, 10_000),
             query: query.clone(),
             params: (!self.last_params.is_empty()).then(|| self.last_params.clone()),
             execution_id: Some(request_id.clone()),

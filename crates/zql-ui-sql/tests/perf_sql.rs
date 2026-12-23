@@ -69,6 +69,7 @@ fn result(rows: usize) -> SqlResult {
                 source_table: None,
                 source_column: None,
                 editable: false,
+                remarks: None,
             })
             .collect(),
         rows: (0..rows)

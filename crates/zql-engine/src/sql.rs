@@ -742,6 +742,15 @@ impl SqlService {
                         };
                         (false, None, None, empty_locs, Vec::new())
                     };
+                if classified.detailed_kind == DetailedStatementKind::Query && !raw.columns.is_empty() {
+                    self.enrich_result_columns_metadata(
+                        &profile,
+                        req.schema_name.as_deref(),
+                        &exec_sql,
+                        &mut raw.columns,
+                    )
+                    .await;
+                }
 
                 let primary = SqlResult {
                     columns: raw.columns,
@@ -949,13 +958,13 @@ impl SqlService {
             self.metadata.invalidate_connection(profile.id).await;
         }
 
-        if !profile.readonly && profile.db_type != DbType::ClickHouse {
-            for stmt in &mut results {
-                if stmt.status == "SUCCESS"
-                    && let Some(ref mut res) = stmt.result
-                    && res.pageable
-                    && !res.columns.is_empty()
-                {
+        for stmt in &mut results {
+            if stmt.status == "SUCCESS"
+                && let Some(ref mut res) = stmt.result
+                && res.pageable
+                && !res.columns.is_empty()
+            {
+                if !profile.readonly && profile.db_type != DbType::ClickHouse {
                     let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) = self
                         .resolve_result_editability(
                             &profile,
@@ -972,6 +981,13 @@ impl SqlService {
                     res.row_locators = row_locators;
                     res.edit_pk_columns = edit_pk_columns;
                 }
+                self.enrich_result_columns_metadata(
+                    &profile,
+                    req.schema_name.as_deref(),
+                    &stmt.sql,
+                    &mut res.columns,
+                )
+                .await;
             }
         }
 
@@ -1113,6 +1129,15 @@ impl SqlService {
                 };
                 (false, None, None, empty_locs, Vec::new())
             };
+        if !raw.columns.is_empty() {
+            self.enrich_result_columns_metadata(
+                &profile,
+                req.schema_name.as_deref(),
+                base_sql,
+                &mut raw.columns,
+            )
+            .await;
+        }
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -1458,6 +1483,26 @@ impl SqlService {
         unscoped_mutation_confirmed: bool,
         execution_id: Option<&str>,
     ) -> ZqlResult<SqlTransactionScriptResponse> {
+        self.execute_in_transaction_with_limit(
+            tx_id,
+            sql,
+            actor,
+            unscoped_mutation_confirmed,
+            execution_id,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_in_transaction_with_limit(
+        &self,
+        tx_id: &str,
+        sql: &str,
+        actor: &str,
+        unscoped_mutation_confirmed: bool,
+        execution_id: Option<&str>,
+        max_rows: Option<usize>,
+    ) -> ZqlResult<SqlTransactionScriptResponse> {
         self.reap_idle_transactions().await;
         let tx_arc = self
             .transactions
@@ -1511,6 +1556,9 @@ impl SqlService {
         let lease = self.executions.acquire(&exec_key)?;
         let cancel = lease.token.clone();
 
+        let max_rows = max_rows
+            .unwrap_or(DEFAULT_SQL_MAX_ROWS)
+            .clamp(1, HARD_SQL_MAX_ROWS);
         let started = Instant::now();
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let mut results = Vec::new();
@@ -1522,13 +1570,13 @@ impl SqlService {
             let s_start = Instant::now();
             let r = if c.detailed_kind == DetailedStatementKind::Query {
                 let query_sql =
-                    apply_auto_row_limit(&span.sql, dialect.as_ref(), DEFAULT_SQL_MAX_ROWS)
+                    apply_auto_row_limit(&span.sql, dialect.as_ref(), max_rows)
                         .unwrap_or_else(|| span.sql.clone());
                 tx.session
                     .execute_query(
                         &query_sql,
                         &[],
-                        DEFAULT_SQL_MAX_ROWS,
+                        max_rows,
                         DEFAULT_SQL_TIMEOUT_SECS,
                         cancel.clone(),
                     )
@@ -1575,7 +1623,7 @@ impl SqlService {
                             elapsed_ms: s_ms,
                             has_more: raw.has_more,
                             offset: 0,
-                            page_size: DEFAULT_SQL_MAX_ROWS,
+                            page_size: max_rows,
                             pageable: false,
                             editable: false,
                             edit_schema: None,
@@ -1836,6 +1884,319 @@ impl SqlService {
             pk_indices,
         )
     }
+
+    /// 结合驱动物理列来源与 SQL `SELECT` 投影 AST，从 `MetadataCacheService` 补齐查询结果列的完整定义数据类型与字段备注（`remarks`）。
+    /// 在 `resolve_result_editability` 之后运行，不影响行内编辑与 `AS` 别名的安全门禁。
+    async fn enrich_result_columns_metadata(
+        &self,
+        profile: &zql_core::ConnectionProfile,
+        default_schema: Option<&str>,
+        sql: &str,
+        columns: &mut [zql_core::ResultColumn],
+    ) {
+        if columns.is_empty() {
+            return;
+        }
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let parsed = parse_query_column_sources(sql, dialect.as_ref());
+
+        // 汇总需要读取元数据的物理表（最多 8 张去重表，避免超大 JOIN 冷缓存阻塞查询）
+        let mut tables_to_fetch: Vec<(Option<String>, String)> = Vec::new();
+        let mut push_table = |sc: Option<String>, tbl: String| {
+            let eff_sc = sc.or_else(|| default_schema.map(str::to_string));
+            let exists = tables_to_fetch.iter().any(|(s, t)| {
+                t.eq_ignore_ascii_case(&tbl)
+                    && match (s.as_deref(), eff_sc.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !exists && tables_to_fetch.len() < 8 {
+                tables_to_fetch.push((eff_sc, tbl));
+            }
+        };
+
+        for col in columns.iter() {
+            if let Some(ref tbl) = col.source_table
+                && !tbl.trim().is_empty()
+            {
+                push_table(None, tbl.clone());
+            }
+        }
+        if let Some(ref plan) = parsed {
+            for (sc, tbl) in &plan.tables {
+                push_table(sc.clone(), tbl.clone());
+            }
+        }
+        if tables_to_fetch.is_empty() {
+            return;
+        }
+
+        let mut loaded_details = Vec::with_capacity(tables_to_fetch.len());
+        for (sc, tbl) in &tables_to_fetch {
+            let fut = self.metadata.object_detail(profile.id, sc.as_deref(), tbl);
+            if let Ok(Ok(detail)) = tokio::time::timeout(Duration::from_millis(800), fut).await {
+                loaded_details.push((sc.clone(), detail));
+            }
+        }
+        if loaded_details.is_empty() {
+            return;
+        }
+
+        let find_in_table = |sc_hint: Option<&str>,
+                             tbl_name: &str,
+                             col_name: &str|
+         -> Option<(&zql_core::ObjectDetail, &zql_core::ColumnInfo)> {
+            let (_, detail) = loaded_details.iter().find(|(sc, d)| {
+                d.name.eq_ignore_ascii_case(tbl_name)
+                    && sc_hint.is_none_or(|want| {
+                        sc.as_deref()
+                            .is_some_and(|have| have.eq_ignore_ascii_case(want))
+                    })
+            })?;
+            let col_meta = detail
+                .columns
+                .iter()
+                .find(|c| c.name == col_name)
+                .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))?;
+            Some((detail, col_meta))
+        };
+
+        let find_unqualified_unique =
+            |col_name: &str| -> Option<(&zql_core::ObjectDetail, &zql_core::ColumnInfo)> {
+                let mut matched = None;
+                for (_, detail) in &loaded_details {
+                    if let Some(c) = detail
+                        .columns
+                        .iter()
+                        .find(|c| c.name == col_name)
+                        .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))
+                    {
+                        if matched.is_some() {
+                            return None; // 多表存在同名未限定字段，避免误贴备注
+                        }
+                        matched = Some((detail, c));
+                    }
+                }
+                matched
+            };
+
+        for (idx, col) in columns.iter_mut().enumerate() {
+            let resolved = if let (Some(src_tbl), Some(src_col)) =
+                (col.source_table.as_deref(), col.source_column.as_deref())
+            {
+                find_in_table(None, src_tbl, src_col)
+            } else if let Some(ref plan) = parsed {
+                match plan.column_hints.as_ref().and_then(|h| h.get(idx)) {
+                    Some(QueryColHint::Computed) => None,
+                    Some(QueryColHint::Unqualified(name)) => find_unqualified_unique(name),
+                    Some(QueryColHint::Qualified(qual, name)) => plan
+                        .resolve_qualifier(qual)
+                        .and_then(|(sc, tbl)| find_in_table(sc, tbl, name))
+                        .or_else(|| find_in_table(None, qual, name)),
+                    Some(QueryColHint::SchemaQualified(sc, tbl, name)) => {
+                        find_in_table(Some(sc.as_str()), tbl, name)
+                    }
+                    None if plan.has_wildcard => find_unqualified_unique(&col.label),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some((detail, meta)) = resolved {
+                let formatted_ty = format_column_info_full_type(meta);
+                if !formatted_ty.is_empty() {
+                    col.type_name = Some(formatted_ty);
+                }
+                if col.remarks.is_none() {
+                    col.remarks = meta
+                        .remarks
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if col.source_table.is_none() {
+                    col.source_table = Some(detail.name.clone());
+                }
+                if col.source_column.is_none() {
+                    col.source_column = Some(meta.name.clone());
+                }
+            }
+        }
+    }
+}
+
+fn format_column_info_full_type(meta: &zql_core::ColumnInfo) -> String {
+    let raw = meta.type_name.trim();
+    if raw.is_empty() || raw.contains('(') {
+        return raw.to_string();
+    }
+    let up = raw.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER"
+    ) && let Some(prec) = meta.column_size.filter(|&n| n > 0 && n <= 128)
+    {
+        if let Some(scale) = meta.decimal_digits.filter(|&d| d > 0) {
+            return format!("{raw}({prec},{scale})");
+        }
+        return format!("{raw}({prec})");
+    }
+    if matches!(
+        up.as_str(),
+        "VARCHAR"
+            | "NVARCHAR"
+            | "VARCHAR2"
+            | "NVARCHAR2"
+            | "CHAR"
+            | "NCHAR"
+            | "CHARACTER VARYING"
+            | "CHARACTER"
+            | "VARBINARY"
+            | "BINARY"
+            | "BIT"
+    ) && let Some(sz) = meta.column_size.filter(|&n| n > 0 && n < 1_000_000)
+    {
+        return format!("{raw}({sz})");
+    }
+    raw.to_string()
+}
+
+#[derive(Debug)]
+enum QueryColHint {
+    Unqualified(String),
+    Qualified(String, String),
+    SchemaQualified(String, String, String),
+    Computed,
+}
+
+#[derive(Debug)]
+struct ParsedQuerySources {
+    tables: Vec<(Option<String>, String)>,
+    alias_to_table: HashMap<String, usize>,
+    has_wildcard: bool,
+    column_hints: Option<Vec<QueryColHint>>,
+}
+
+impl ParsedQuerySources {
+    fn resolve_qualifier(&self, qualifier: &str) -> Option<(Option<&str>, &str)> {
+        let idx = *self
+            .alias_to_table
+            .get(&qualifier.to_ascii_lowercase())?;
+        let (sc, tbl) = self.tables.get(idx)?;
+        Some((sc.as_deref(), tbl.as_str()))
+    }
+}
+
+fn parse_query_column_sources(
+    sql: &str,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> Option<ParsedQuerySources> {
+    use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::dialect::{
+        GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    };
+    use sqlparser::parser::Parser;
+
+    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
+        DbType::Sqlite => &SQLiteDialect {},
+        DbType::SqlServer => &MsSqlDialect {},
+        DbType::PostgreSql => &PostgreSqlDialect {},
+        db if db.is_mysql_compatible() => &MySqlDialect {},
+        _ => &GenericDialect {},
+    };
+    let statements = Parser::parse_sql(parser_dialect, sql.trim().trim_end_matches(';')).ok()?;
+    let [Statement::Query(query)] = statements.as_slice() else {
+        return None;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+
+    let fold = |id: &Ident| match id.quote_style {
+        Some(_) => id.value.clone(),
+        None => dialect.fold_unquoted_identifier(&id.value),
+    };
+
+    let mut tables: Vec<(Option<String>, String)> = Vec::new();
+    let mut alias_to_table: HashMap<String, usize> = HashMap::new();
+    let mut register_factor = |factor: &TableFactor| {
+        if let TableFactor::Table { name, alias, .. } = factor {
+            let parsed_name = match name.0.as_slice() {
+                [tbl] => tbl.as_ident().map(|t| (None, fold(t))),
+                [sc, tbl] => sc
+                    .as_ident()
+                    .zip(tbl.as_ident())
+                    .map(|(s, t)| (Some(fold(s)), fold(t))),
+                [_, sc, tbl] => sc
+                    .as_ident()
+                    .zip(tbl.as_ident())
+                    .map(|(s, t)| (Some(fold(s)), fold(t))),
+                _ => None,
+            };
+            if let Some((sc, tbl)) = parsed_name {
+                let idx = tables
+                    .iter()
+                    .position(|(s, t)| s == &sc && t.eq_ignore_ascii_case(&tbl))
+                    .unwrap_or_else(|| {
+                        tables.push((sc, tbl.clone()));
+                        tables.len() - 1
+                    });
+                alias_to_table
+                    .entry(tbl.to_ascii_lowercase())
+                    .or_insert(idx);
+                if let Some(al) = alias {
+                    alias_to_table.insert(fold(&al.name).to_ascii_lowercase(), idx);
+                }
+            }
+        }
+    };
+
+    for twj in &select.from {
+        register_factor(&twj.relation);
+        for join in &twj.joins {
+            register_factor(&join.relation);
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+
+    let mut has_wildcard = false;
+    let mut hints = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let expr = match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                has_wildcard = true;
+                break;
+            }
+            _ => {
+                hints.push(QueryColHint::Computed);
+                continue;
+            }
+        };
+        let hint = match expr {
+            Expr::Identifier(id) => QueryColHint::Unqualified(fold(id)),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [qual, col] => QueryColHint::Qualified(fold(qual), fold(col)),
+                [sc, tbl, col] => QueryColHint::SchemaQualified(fold(sc), fold(tbl), fold(col)),
+                _ => QueryColHint::Computed,
+            },
+            _ => QueryColHint::Computed,
+        };
+        hints.push(hint);
+    }
+
+    Some(ParsedQuerySources {
+        tables,
+        alias_to_table,
+        has_wildcard,
+        column_hints: (!has_wildcard).then_some(hints),
+    })
 }
 
 /// Redact bound parameter values from error messages before persisting to `sql_history`.
@@ -2210,5 +2571,42 @@ mod tests {
         assert!(apply_auto_row_limit("SELECT TOP 20 * FROM t", mssql.as_ref(), 500).is_none());
         // Oracle keeps helper-based pagination / driver maxRows without rewriting
         assert!(apply_auto_row_limit("SELECT * FROM t", oracle.as_ref(), 500).is_none());
+    }
+
+    #[test]
+    fn parses_query_column_sources_for_aliases_joins_and_marks_aggregates_computed() {
+        let registry = DialectRegistry::new();
+        let mysql = registry.dialect_for(DbType::MySql, "");
+        let parsed = parse_query_column_sources(
+            "SELECT u.customer_name AS 客户名, o.pay_amount, COUNT(*) AS id \
+             FROM customer_profile u JOIN bill_record o ON o.customer_id = u.id",
+            mysql.as_ref(),
+        )
+        .expect("should parse join projection");
+
+        assert_eq!(parsed.tables.len(), 2);
+        assert_eq!(
+            parsed.resolve_qualifier("u"),
+            Some((None, "customer_profile"))
+        );
+        assert_eq!(parsed.resolve_qualifier("o"), Some((None, "bill_record")));
+        let hints = parsed.column_hints.as_ref().expect("explicit hints");
+        assert!(matches!(&hints[0], QueryColHint::Qualified(q, c) if q == "u" && c == "customer_name"));
+        assert!(matches!(&hints[1], QueryColHint::Qualified(q, c) if q == "o" && c == "pay_amount"));
+        assert!(matches!(&hints[2], QueryColHint::Computed));
+
+        let dec_col = zql_core::ColumnInfo {
+            name: "pay_amount".into(),
+            type_name: "DECIMAL".into(),
+            column_size: Some(12),
+            decimal_digits: Some(2),
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: Some("实付金额".into()),
+            extra: None,
+        };
+        assert_eq!(format_column_info_full_type(&dec_col), "DECIMAL(12,2)");
     }
 }

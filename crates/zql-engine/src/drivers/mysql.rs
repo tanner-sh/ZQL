@@ -6,7 +6,7 @@ use zql_core::{
     CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
     ResultColumn, ZqlError, ZqlResult,
 };
-use mysql_async::consts::ColumnType;
+use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, OptsBuilder, Params, Row, SslOpts, Value as MysqlValue};
 use std::collections::HashMap;
@@ -316,6 +316,87 @@ fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
     }
 }
 
+pub(crate) fn format_mysql_wire_type(
+    col_type: ColumnType,
+    flags: ColumnFlags,
+    charset: u16,
+    col_len: u32,
+) -> Option<String> {
+    let is_unsigned = flags.contains(ColumnFlags::UNSIGNED_FLAG);
+    let is_binary_charset = charset == 63;
+    let base = match col_type {
+        ColumnType::MYSQL_TYPE_NULL => return None,
+        ColumnType::MYSQL_TYPE_TINY => {
+            if col_len == 1 && !is_unsigned {
+                return Some("tinyint(1)".into());
+            }
+            "tinyint"
+        }
+        ColumnType::MYSQL_TYPE_SHORT => "smallint",
+        ColumnType::MYSQL_TYPE_INT24 => "mediumint",
+        ColumnType::MYSQL_TYPE_LONG => "int",
+        ColumnType::MYSQL_TYPE_LONGLONG => "bigint",
+        ColumnType::MYSQL_TYPE_FLOAT => "float",
+        ColumnType::MYSQL_TYPE_DOUBLE => "double",
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => "decimal",
+        ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2 => "timestamp",
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => "date",
+        ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => "time",
+        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_DATETIME2 => "datetime",
+        ColumnType::MYSQL_TYPE_YEAR => "year",
+        ColumnType::MYSQL_TYPE_BIT => "bit",
+        ColumnType::MYSQL_TYPE_JSON => "json",
+        ColumnType::MYSQL_TYPE_ENUM => "enum",
+        ColumnType::MYSQL_TYPE_SET => "set",
+        ColumnType::MYSQL_TYPE_GEOMETRY => "geometry",
+        ColumnType::MYSQL_TYPE_VECTOR => "vector",
+        ColumnType::MYSQL_TYPE_TINY_BLOB => {
+            if is_binary_charset { "tinyblob" } else { "tinytext" }
+        }
+        ColumnType::MYSQL_TYPE_MEDIUM_BLOB => {
+            if is_binary_charset { "mediumblob" } else { "mediumtext" }
+        }
+        ColumnType::MYSQL_TYPE_LONG_BLOB => {
+            if is_binary_charset { "longblob" } else { "longtext" }
+        }
+        ColumnType::MYSQL_TYPE_BLOB => {
+            if is_binary_charset { "blob" } else { "text" }
+        }
+        ColumnType::MYSQL_TYPE_VARCHAR | ColumnType::MYSQL_TYPE_VAR_STRING => {
+            if is_binary_charset { "varbinary" } else { "varchar" }
+        }
+        ColumnType::MYSQL_TYPE_STRING => {
+            if flags.contains(ColumnFlags::ENUM_FLAG) {
+                "enum"
+            } else if flags.contains(ColumnFlags::SET_FLAG) {
+                "set"
+            } else if is_binary_charset {
+                "binary"
+            } else {
+                "char"
+            }
+        }
+        ColumnType::MYSQL_TYPE_TYPED_ARRAY | ColumnType::MYSQL_TYPE_UNKNOWN => return None,
+    };
+    let supports_unsigned = matches!(
+        col_type,
+        ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_INT24
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG
+            | ColumnType::MYSQL_TYPE_FLOAT
+            | ColumnType::MYSQL_TYPE_DOUBLE
+            | ColumnType::MYSQL_TYPE_DECIMAL
+            | ColumnType::MYSQL_TYPE_NEWDECIMAL
+    );
+    if is_unsigned && supports_unsigned {
+        Some(format!("{base} unsigned"))
+    } else {
+        Some(base.into())
+    }
+}
+
 fn build_mysql_columns(cols: &[Column]) -> Vec<ResultColumn> {
     let mut columns = Vec::with_capacity(cols.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -328,14 +409,23 @@ fn build_mysql_columns(cols: &[Column]) -> Vec<ResultColumn> {
         } else {
             format!("{label}_{}", *entry)
         };
+        let flags = col.flags();
+        let org_table = col.org_table_str();
+        let org_col = col.org_name_str();
         columns.push(ResultColumn {
             key,
             label,
-            type_name: Some(format!("{:?}", col.column_type())),
-            nullable: true,
-            source_table: None,
-            source_column: None,
+            type_name: format_mysql_wire_type(
+                col.column_type(),
+                flags,
+                col.character_set(),
+                col.column_length(),
+            ),
+            nullable: !flags.contains(ColumnFlags::NOT_NULL_FLAG),
+            source_table: (!org_table.is_empty()).then(|| org_table.into_owned()),
+            source_column: (!org_col.is_empty()).then(|| org_col.into_owned()),
             editable: false,
+            remarks: None,
         });
     }
     columns
@@ -775,5 +865,49 @@ mod tests {
         assert!(should_skip_show_warnings("  show warnings;"));
         assert!(should_skip_show_warnings("SHOW ERRORS"));
         assert!(!should_skip_show_warnings("SELECT 1"));
+    }
+
+    #[test]
+    fn formats_mysql_wire_column_types_instead_of_debug_enum_prefix() {
+        assert_eq!(
+            format_mysql_wire_type(ColumnType::MYSQL_TYPE_VAR_STRING, ColumnFlags::empty(), 45, 255)
+                .as_deref(),
+            Some("varchar")
+        );
+        assert_eq!(
+            format_mysql_wire_type(
+                ColumnType::MYSQL_TYPE_LONGLONG,
+                ColumnFlags::UNSIGNED_FLAG,
+                63,
+                20
+            )
+            .as_deref(),
+            Some("bigint unsigned")
+        );
+        assert_eq!(
+            format_mysql_wire_type(ColumnType::MYSQL_TYPE_TINY, ColumnFlags::empty(), 63, 1)
+                .as_deref(),
+            Some("tinyint(1)")
+        );
+        assert_eq!(
+            format_mysql_wire_type(ColumnType::MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG, 45, 65535)
+                .as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            format_mysql_wire_type(ColumnType::MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG, 63, 65535)
+                .as_deref(),
+            Some("blob")
+        );
+        assert_eq!(
+            format_mysql_wire_type(
+                ColumnType::MYSQL_TYPE_STRING,
+                ColumnFlags::ENUM_FLAG,
+                45,
+                16
+            )
+            .as_deref(),
+            Some("enum")
+        );
     }
 }

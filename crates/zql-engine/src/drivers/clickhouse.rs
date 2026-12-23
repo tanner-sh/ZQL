@@ -428,6 +428,7 @@ impl DbSession for ClickHouseSession {
                 source_table: None,
                 source_column: None,
                 editable: false,
+                remarks: None,
             })
             .collect();
         let has_more = max_rows > 0 && parsed.data.len() > max_rows;

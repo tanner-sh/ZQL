@@ -1121,6 +1121,7 @@ fn build_result_columns(pg_cols: &[Column]) -> Vec<ResultColumn> {
             source_table: None,
             source_column: None,
             editable: false,
+            remarks: None,
         });
     }
     columns

@@ -73,6 +73,12 @@ pub struct UserPreferences {
     /// Reserved auto-update check preference.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// Default SQL query page size / max rows per page (`1..=10_000`, default `500`).
+    #[serde(default = "default_sql_page_size")]
+    pub sql_page_size: usize,
+    /// Default result-grid clipboard copy format (`"tsv"` | `"pipe"` | `"markdown"` | `"insert"` | `"csv"` | `"json"`).
+    #[serde(default = "default_result_copy_format")]
+    pub result_copy_format: String,
     /// User-overridden keyboard shortcuts keyed by stable descriptor id (e.g. `"sql.execute"` -> `"cmd-enter"`).
     #[serde(default)]
     pub custom_shortcuts: BTreeMap<String, String>,
@@ -99,6 +105,22 @@ fn default_editor_font_size() -> f32 {
 fn default_auto_check_updates() -> bool {
     true
 }
+pub fn default_sql_page_size() -> usize {
+    500
+}
+pub fn default_result_copy_format() -> String {
+    "tsv".to_string()
+}
+pub fn normalize_result_copy_format(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pipe" => "pipe",
+        "markdown" => "markdown",
+        "insert" => "insert",
+        "csv" => "csv",
+        "json" => "json",
+        _ => "tsv",
+    }
+}
 
 impl Default for UserPreferences {
     fn default() -> Self {
@@ -121,6 +143,8 @@ impl Default for UserPreferences {
             editor_font_family: None,
             editor_font_size: default_editor_font_size(),
             auto_check_updates: default_auto_check_updates(),
+            sql_page_size: default_sql_page_size(),
+            result_copy_format: default_result_copy_format(),
             custom_shortcuts: BTreeMap::new(),
         }
     }
@@ -140,6 +164,12 @@ impl UserPreferences {
         if !matches!(self.language.as_str(), "system" | "zh-CN" | "en") {
             self.language = default_language();
         }
+        self.sql_page_size = if self.sql_page_size == 0 {
+            default_sql_page_size()
+        } else {
+            self.sql_page_size.clamp(1, 10_000)
+        };
+        self.result_copy_format = normalize_result_copy_format(&self.result_copy_format).to_string();
         if let Some(ref f) = self.editor_font_family
             && f.trim().is_empty()
         {

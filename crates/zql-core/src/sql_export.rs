@@ -719,8 +719,8 @@ mod tests {
 
     fn sample_cols() -> Vec<ResultColumn> {
         vec![
-            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false },
-            ResultColumn { key: "name".into(), label: "name".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false },
+            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn { key: "name".into(), label: "name".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
         ]
     }
 
@@ -755,9 +755,9 @@ mod tests {
     #[test]
     fn dialect_sql_inserts_markdown_backslash_and_json_duplicate_columns() {
         let cols = vec![
-            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false },
-            ResultColumn { key: "id_dup".into(), label: "id".into(), type_name: None, nullable: true, source_table: None, source_column: None, editable: false },
-            ResultColumn { key: "id_2".into(), label: "id_2".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false },
+            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn { key: "id_dup".into(), label: "id".into(), type_name: None, nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn { key: "id_2".into(), label: "id_2".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
         ];
         let rows = vec![vec![
             CellValue::Int(10),
