@@ -1,34 +1,34 @@
 use crate::{
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
-    style::{
-        DiffLineKind, action_bar, callout_box, constraint_toggle_pill, diff_line_row, form_row,
-        group_header, labeled_field, modal_header, readonly_field_box, segmented_sm_tinted_item,
-        table_head_strip,
-    },
+    style::constraint_toggle_pill,
     table_designer::{TableDesignDraft, supports_column_comments},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
+use std::rc::Rc;
+use std::sync::Arc;
 use zql_core::{DbType, StatusKind, WorkspaceStatus};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_MD, FONT_SM, ICON_MD,
-    OVERLAY_WORKSPACE_PRIORITY, ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, WorkbenchEvent, animate_drawer_panel, inline_feedback_banner,
-    segmented_text_item, segmented_trough, shortcuts::CloseModal, window_overlay,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DiffLineKind, DrawerShell, FONT_MD, FONT_SM,
+    ICON_MD, ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, callout_box, diff_line_row,
+    form_row, group_header, inline_feedback_banner, labeled_field, readonly_field_box,
+    table_head_strip, zql_icon_button, zql_tool_button,
 };
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableLifecycleMode {
@@ -516,36 +516,41 @@ impl Render for TableLifecyclePanel {
         let is_drop = self.mode == TableLifecycleMode::Drop;
 
         let mode_tabs = (!self.table_name.is_empty()).then(|| {
-            segmented_trough(&tokens)
-                .child(
-                    segmented_text_item("lc-tab-create", "新建表", is_create, false, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+            let w_create = cx.weak_entity();
+            let w_rename = cx.weak_entity();
+            let w_drop = cx.weak_entity();
+            SegmentedControl::new("lc-mode-seg")
+                .md()
+                .item(
+                    SegmentedOption::new("lc-tab-create", "新建表")
+                        .selected(is_create)
+                        .on_select(move |window, cx| {
+                            let _ = w_create.update(cx, |this, cx| {
                                 let name = this.table_name.clone();
                                 this.open_mode(TableLifecycleMode::Create, name, window, cx);
-                            }),
-                        ),
+                            });
+                        }),
                 )
-                .child(
-                    segmented_text_item("lc-tab-rename", "重命名", is_rename, false, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                .item(
+                    SegmentedOption::new("lc-tab-rename", "重命名")
+                        .selected(is_rename)
+                        .on_select(move |window, cx| {
+                            let _ = w_rename.update(cx, |this, cx| {
                                 let name = this.table_name.clone();
                                 this.open_mode(TableLifecycleMode::Rename, name, window, cx);
-                            }),
-                        ),
+                            });
+                        }),
                 )
-                .child(
-                    segmented_text_item("lc-tab-drop", "删除表", is_drop, true, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                .item(
+                    SegmentedOption::new("lc-tab-drop", "删除表")
+                        .selected(is_drop)
+                        .tone(SegmentedTone::Danger)
+                        .on_select(move |window, cx| {
+                            let _ = w_drop.update(cx, |this, cx| {
                                 let name = this.table_name.clone();
                                 this.open_mode(TableLifecycleMode::Drop, name, window, cx);
-                            }),
-                        ),
+                            });
+                        }),
                 )
         });
 
@@ -612,21 +617,18 @@ impl Render for TableLifecyclePanel {
                                         tokens.warning,
                                         &tokens,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.sync_create_inputs(cx);
-                                            if let Some(c) =
-                                                this.draft.columns.iter_mut().find(|c| c.id == id)
-                                            {
-                                                c.primary_key = !c.primary_key;
-                                                if c.primary_key {
-                                                    c.nullable = false;
-                                                }
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sync_create_inputs(cx);
+                                        if let Some(c) =
+                                            this.draft.columns.iter_mut().find(|c| c.id == id)
+                                        {
+                                            c.primary_key = !c.primary_key;
+                                            if c.primary_key {
+                                                c.nullable = false;
                                             }
-                                            cx.notify();
-                                        }),
-                                    ),
+                                        }
+                                        cx.notify();
+                                    })),
                                 ),
                             )
                             .child(
@@ -640,21 +642,18 @@ impl Render for TableLifecyclePanel {
                                         tokens.danger,
                                         &tokens,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if is_pk {
-                                                return;
-                                            }
-                                            this.sync_create_inputs(cx);
-                                            if let Some(c) =
-                                                this.draft.columns.iter_mut().find(|c| c.id == id)
-                                            {
-                                                c.nullable = !c.nullable;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_pk {
+                                            return;
+                                        }
+                                        this.sync_create_inputs(cx);
+                                        if let Some(c) =
+                                            this.draft.columns.iter_mut().find(|c| c.id == id)
+                                        {
+                                            c.nullable = !c.nullable;
+                                        }
+                                        cx.notify();
+                                    })),
                                 ),
                             )
                             .child(
@@ -675,10 +674,8 @@ impl Render for TableLifecyclePanel {
                         }
                         r.child(
                             div().w(px(28.0)).flex_shrink_0().child(
-                                Button::new(("lc-del-col", id))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Trash)
+                                zql_icon_button(("lc-del-col", id), IconName::Trash)
+                                    .tooltip("移除列")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.sync_create_inputs(cx);
                                         this.draft.drop_column(id);
@@ -697,6 +694,8 @@ impl Render for TableLifecyclePanel {
                     .map(|(idx, inp)| {
                         let id = idx.id;
                         let is_u = idx.unique;
+                        let w_norm = cx.weak_entity();
+                        let w_uniq = cx.weak_entity();
                         div()
                             .w_full()
                             .min_h(px(ROW_LIST))
@@ -714,54 +713,44 @@ impl Render for TableLifecyclePanel {
                                     .child(Input::new(&inp.name).small()),
                             )
                             .child(
-                                segmented_trough(&tokens)
-                                    .child(
-                                        segmented_sm_tinted_item(
-                                            ("lc-idx-norm", id),
-                                            "普通",
-                                            !is_u,
-                                            None,
-                                            &tokens,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.sync_create_inputs(cx);
-                                                if let Some(i) = this
-                                                    .draft
-                                                    .indexes
-                                                    .iter_mut()
-                                                    .find(|i| i.id == id)
-                                                {
-                                                    i.unique = false;
-                                                }
-                                                cx.notify();
+                                SegmentedControl::new(("lc-idx-type-seg", id))
+                                    .sm()
+                                    .item(
+                                        SegmentedOption::new(("lc-idx-norm", id), "普通")
+                                            .selected(!is_u)
+                                            .on_select(move |_, cx| {
+                                                let _ = w_norm.update(cx, |this, cx| {
+                                                    this.sync_create_inputs(cx);
+                                                    if let Some(i) = this
+                                                        .draft
+                                                        .indexes
+                                                        .iter_mut()
+                                                        .find(|i| i.id == id)
+                                                    {
+                                                        i.unique = false;
+                                                    }
+                                                    cx.notify();
+                                                });
                                             }),
-                                        ),
                                     )
-                                    .child(
-                                        segmented_sm_tinted_item(
-                                            ("lc-idx-uniq", id),
-                                            "UQ 唯一",
-                                            is_u,
-                                            Some(tokens.object_routine),
-                                            &tokens,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.sync_create_inputs(cx);
-                                                if let Some(i) = this
-                                                    .draft
-                                                    .indexes
-                                                    .iter_mut()
-                                                    .find(|i| i.id == id)
-                                                {
-                                                    i.unique = true;
-                                                }
-                                                cx.notify();
+                                    .item(
+                                        SegmentedOption::new(("lc-idx-uniq", id), "UQ 唯一")
+                                            .selected(is_u)
+                                            .tone(SegmentedTone::Tinted(tokens.object_routine))
+                                            .on_select(move |_, cx| {
+                                                let _ = w_uniq.update(cx, |this, cx| {
+                                                    this.sync_create_inputs(cx);
+                                                    if let Some(i) = this
+                                                        .draft
+                                                        .indexes
+                                                        .iter_mut()
+                                                        .find(|i| i.id == id)
+                                                    {
+                                                        i.unique = true;
+                                                    }
+                                                    cx.notify();
+                                                });
                                             }),
-                                        ),
                                     ),
                             )
                             .child(
@@ -771,10 +760,8 @@ impl Render for TableLifecyclePanel {
                                     .child(Input::new(&inp.columns_csv).small()),
                             )
                             .child(
-                                Button::new(("lc-del-idx", id))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Trash)
+                                zql_icon_button(("lc-del-idx", id), IconName::Trash)
+                                    .tooltip("移除索引")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.sync_create_inputs(cx);
                                         this.draft.drop_index(id);
@@ -819,18 +806,18 @@ impl Render for TableLifecyclePanel {
                                 format!("列定义 ({})", self.draft.columns.len()),
                                 None,
                                 Some(
-                                    Button::new("lc-add-col")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加列")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.sync_create_inputs(cx);
-                                            this.draft.add_column();
-                                            this.rebuild_create_inputs(window, cx);
-                                            cx.notify();
-                                        }))
-                                        .into_any_element(),
+                                    zql_tool_button(
+                                        "lc-add-col",
+                                        IconName::Plus,
+                                        Some("添加列".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sync_create_inputs(cx);
+                                        this.draft.add_column();
+                                        this.rebuild_create_inputs(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
                                 ),
                                 &tokens,
                             ))
@@ -845,18 +832,18 @@ impl Render for TableLifecyclePanel {
                                 format!("索引定义 ({})", self.draft.indexes.len()),
                                 None,
                                 Some(
-                                    Button::new("lc-add-idx")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加索引")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.sync_create_inputs(cx);
-                                            this.draft.add_index();
-                                            this.rebuild_create_inputs(window, cx);
-                                            cx.notify();
-                                        }))
-                                        .into_any_element(),
+                                    zql_tool_button(
+                                        "lc-add-idx",
+                                        IconName::Plus,
+                                        Some("添加索引".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sync_create_inputs(cx);
+                                        this.draft.add_index();
+                                        this.rebuild_create_inputs(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
                                 ),
                                 &tokens,
                             ))
@@ -938,219 +925,165 @@ impl Render for TableLifecyclePanel {
                 .into_any_element(),
         };
 
-        let backdrop = div()
-            .id("table-lifecycle-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.app_state.read(cx).pending_confirmation.is_some() {
-                    cx.propagate();
-                } else {
-                    this.close(cx);
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && this.app_state.read(cx).pending_confirmation.is_none()
-                {
-                    cx.stop_propagation();
-                    this.close(cx);
-                }
-            }))
-            .bg(tokens.overlay_scrim())
+        let dismissible = !self.busy && self.app_state.read(cx).pending_confirmation.is_none();
+        let body = div()
+            .flex_1()
+            .min_h_0()
             .flex()
-            .justify_end()
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_drawer_panel(
-                "table-lifecycle-anim",
+            .flex_col()
+            .when_some(mode_tabs, |d, tabs| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_MD))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .items_center()
+                        .child(tabs),
+                )
+            })
+            .child(
                 div()
-                    .id("table-lifecycle-drawer")
-                    .w(px(DRAWER_BROWSE_WIDTH))
-                    .h_full()
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_l_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(modal_header(
-                        IconName::Table,
-                        title,
-                        Button::new("lc-close-x")
-                            .ghost()
-                            .small()
-                            .icon(ComponentIconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .into_any_element(),
-                        &tokens,
-                    ))
-                    .when_some(mode_tabs, |d, tabs| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_MD))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .items_center()
-                                .child(tabs),
-                        )
-                    })
+                    .id("lc-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p(px(SPACE_XL))
                     .child(
                         div()
-                            .id("lc-scroll-body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .p(px(SPACE_XL))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XL))
-                                    .child(body_content)
-                                    .when_some(self.error_message.clone(), |d, err| {
-                                        d.child(inline_feedback_banner(false, err, &tokens))
-                                    })
-                                    .when_some(self.preview_editor.clone(), |d, ed| {
-                                        let diff_kind = if self.mode == TableLifecycleMode::Drop {
-                                            DiffLineKind::Remove
-                                        } else {
-                                            DiffLineKind::Add
-                                        };
-                                        d.child(
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XL))
+                            .child(body_content)
+                            .when_some(self.error_message.clone(), |d, err| {
+                                d.child(inline_feedback_banner(false, err, &tokens))
+                            })
+                            .when_some(self.preview_editor.clone(), |d, ed| {
+                                let diff_kind = if self.mode == TableLifecycleMode::Drop {
+                                    DiffLineKind::Remove
+                                } else {
+                                    DiffLineKind::Add
+                                };
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_SM))
+                                        .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(SPACE_SM))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_SM))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
-                                                        ))
-                                                        .child(format!(
-                                                            "DDL 预览（{} 条语句）",
-                                                            self.preview_statements.len()
-                                                        )),
-                                                )
-                                                .when(!self.preview_statements.is_empty(), |d2| {
-                                                    d2.child(
-                                                        div()
-                                                            .rounded(ThemeTokens::radius_md())
-                                                            .border_1()
-                                                            .border_color(ThemeTokens::color(
-                                                                tokens.border_subtle,
-                                                            ))
-                                                            .overflow_hidden()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .children(
-                                                                self.preview_statements.iter().map(
-                                                                    |s| {
-                                                                        diff_line_row(
-                                                                            diff_kind,
-                                                                            format!("{s};"),
-                                                                            &tokens,
-                                                                        )
-                                                                    },
-                                                                ),
-                                                            ),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .h(px(160.0))
-                                                        .rounded(ThemeTokens::radius_md())
-                                                        .bg(ThemeTokens::color(tokens.surface))
-                                                        .border_1()
-                                                        .border_color(ThemeTokens::color(
-                                                            tokens.border_subtle,
-                                                        ))
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            Editor::new(&ed)
-                                                                .h_full()
-                                                                .appearance(false)
-                                                                .bordered(false)
-                                                                .readonly(true),
-                                                        ),
-                                                ),
+                                                .text_size(px(FONT_SM))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
+                                                ))
+                                                .child(format!(
+                                                    "DDL 预览（{} 条语句）",
+                                                    self.preview_statements.len()
+                                                )),
                                         )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        action_bar(&tokens)
-                            .child(
-                                Button::new("lc-preview-btn")
-                                    .outline()
-                                    .icon(IconName::Eye)
-                                    .label("预览 DDL")
-                                    .loading(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.preview_ddl(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Button::new("lc-cancel-btn")
-                                            .ghost()
-                                            .label("取消")
-                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                                    )
-                                    .child(
-                                        Button::new("lc-exec-btn")
-                                            .when(self.mode == TableLifecycleMode::Drop, |b| {
-                                                b.danger()
-                                            })
-                                            .when(self.mode != TableLifecycleMode::Drop, |b| {
-                                                b.primary()
-                                            })
-                                            .icon(if self.mode == TableLifecycleMode::Drop {
-                                                IconName::Trash
-                                            } else {
-                                                IconName::Check
-                                            })
-                                            .label(match self.mode {
-                                                TableLifecycleMode::Create => "执行建表",
-                                                TableLifecycleMode::Rename => "执行重命名",
-                                                TableLifecycleMode::Drop => "确认删除表",
-                                            })
-                                            .loading(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.execute(window, cx);
-                                            })),
-                                    ),
-                            ),
+                                        .when(!self.preview_statements.is_empty(), |d2| {
+                                            d2.child(
+                                                div()
+                                                    .rounded(ThemeTokens::radius_md())
+                                                    .border_1()
+                                                    .border_color(ThemeTokens::color(
+                                                        tokens.border_subtle,
+                                                    ))
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .children(
+                                                        self.preview_statements.iter().map(|s| {
+                                                            diff_line_row(
+                                                                diff_kind,
+                                                                format!("{s};"),
+                                                                &tokens,
+                                                            )
+                                                        }),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .h(px(160.0))
+                                                .rounded(ThemeTokens::radius_md())
+                                                .bg(ThemeTokens::color(tokens.surface))
+                                                .border_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .overflow_hidden()
+                                                .child(
+                                                    Editor::new(&ed)
+                                                        .h_full()
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .readonly(true),
+                                                ),
+                                        ),
+                                )
+                            }),
                     ),
-            ));
+            );
 
-        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
+        let footer_left = Button::new("lc-preview-btn")
+            .outline()
+            .icon(IconName::Eye)
+            .label("预览 DDL")
+            .loading(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.preview_ddl(window, cx);
+            }))
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("lc-cancel-btn")
+                    .ghost()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            )
+            .child(
+                Button::new("lc-exec-btn")
+                    .when(self.mode == TableLifecycleMode::Drop, |b| b.danger())
+                    .when(self.mode != TableLifecycleMode::Drop, |b| b.primary())
+                    .icon(if self.mode == TableLifecycleMode::Drop {
+                        IconName::Trash
+                    } else {
+                        IconName::Check
+                    })
+                    .label(match self.mode {
+                        TableLifecycleMode::Create => "执行建表",
+                        TableLifecycleMode::Rename => "执行重命名",
+                        TableLifecycleMode::Drop => "确认删除表",
+                    })
+                    .loading(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let weak_close = cx.weak_entity();
+        DrawerShell::new("table-lifecycle", IconName::Table, title)
+            .width(DRAWER_BROWSE_WIDTH)
+            .focus_handle(self.focus_handle.clone())
+            .dismissible(dismissible)
+            .body(body)
+            .footer(Some(footer_left), Some(footer_right))
+            .on_close(Rc::new(move |_, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    if !this.busy && this.app_state.read(cx).pending_confirmation.is_none() {
+                        this.close(cx);
+                    }
+                });
+            }))
+            .render(window, &tokens)
+            .into_any_element()
     }
 }
-
-trait LifecycleWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl LifecycleWhenExt for gpui_kit::Div {}
-impl LifecycleWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl LifecycleWhenExt for Button {}

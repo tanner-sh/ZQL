@@ -1,25 +1,25 @@
 use crate::{
     routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
-    style::{
-        accent_sub_tab_pill, action_bar, metadata_row, modal_header, segmented_sm_item,
-        segmented_sm_tinted_item, sub_toolbar, workspace_toolbar,
-    },
+    style::accent_sub_tab_pill,
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
+use std::rc::Rc;
+use std::sync::Arc;
 use zql_core::{
     CompilationError, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
     SchemaObjectOperation, StatusKind, WorkspaceStatus,
@@ -28,15 +28,14 @@ use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, OVERLAY_WORKSPACE_PRIORITY,
-    PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
-    animate_modal_card, db_type_badge, hairline_v, inline_feedback_banner, key_badge, matched_text,
-    object_type_badge, segmented_trough, shortcuts::CloseModal, status_dot, tinted_badge,
-    type_chip, window_overlay,
+    AppState, CONTROL_SM, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, ModalShell, PanelEmpty,
+    PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, active_mono_font, db_type_badge, hairline_v, inline_feedback_banner, key_badge,
+    matched_text, metadata_row, object_type_badge, status_dot, sub_toolbar, tinted_badge,
+    type_chip, workspace_toolbar, zql_icon_button, zql_tool_button,
 };
-use std::sync::Arc;
 
 pub const ALL_SCHEMA_OBJECT_KINDS: &[SchemaObjectKind] = &[
     SchemaObjectKind::View,
@@ -787,7 +786,7 @@ impl SchemaObjectManagerView {
         window: &Window,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<impl IntoElement + use<>> {
         let modal = self.preview_modal.as_ref()?;
         let editor = modal.editor.clone();
         let title = modal.title.clone();
@@ -795,131 +794,85 @@ impl SchemaObjectManagerView {
         let executing = modal.executing;
         let err = modal.error.clone();
         let is_drop = modal.operation == SchemaObjectOperation::Drop;
+        let dismissible = !executing && self.app_state.read(cx).pending_confirmation.is_none();
 
-        let backdrop = div()
-            .id("so-preview-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.preview_focus)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.app_state.read(cx).pending_confirmation.is_some() {
-                    cx.propagate();
-                } else if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
-                    this.preview_modal = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && this.app_state.read(cx).pending_confirmation.is_none()
-                    && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
-                {
-                    cx.stop_propagation();
-                    this.preview_modal = None;
-                    cx.notify();
-                }
-            }))
-            .bg(tokens.overlay_scrim())
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .bg(ThemeTokens::color(tokens.surface))
+            .overflow_hidden()
+            .child(
+                Editor::new(&editor)
+                    .h_full()
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(true),
+            );
+
+        let footer_right = div()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.preview_modal.as_ref().is_some_and(|m| !m.executing) {
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("so-prev-cancel")
+                    .ghost()
+                    .label("取消")
+                    .disabled(executing)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preview_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("so-prev-exec")
+                    .when(is_drop, |b| b.danger())
+                    .when(!is_drop, |b| b.primary())
+                    .icon(if is_drop {
+                        IconName::Trash
+                    } else {
+                        IconName::Check
+                    })
+                    .label("确认执行")
+                    .loading(executing)
+                    .disabled(executing)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_previewed_operation(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let weak_close = cx.weak_entity();
+        let mut shell = ModalShell::new(
+            "so-preview",
+            IconName::FileCode,
+            format!("SQL 预览 — {title}（{stmt_cnt} 条）"),
+        )
+        .width(MODAL_FORM_WIDTH)
+        .height(440.0)
+        .focus_handle(self.preview_focus.clone())
+        .dismissible(dismissible)
+        .body(body)
+        .footer(None, Some(footer_right))
+        .on_close(Rc::new(move |_, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                if this.app_state.read(cx).pending_confirmation.is_none()
+                    && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
+                {
                     this.preview_modal = None;
                     cx.notify();
                 }
-            }))
-            .child(animate_modal_card(
-                "so-preview-anim",
+            });
+        }));
+        if let Some(msg) = err {
+            shell = shell.banner(
                 div()
-                    .id("so-preview-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .h(px(440.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(modal_header(
-                            IconName::FileCode,
-                            format!("SQL 预览 — {title}（{stmt_cnt} 条）"),
-                            Button::new("so-prev-close")
-                                .ghost()
-                                .small()
-                                .icon(ComponentIconName::Close)
-                                .disabled(executing)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_modal = None;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            tokens,
-                        ))
-                        .when_some(err, |d, msg| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .mx(px(SPACE_XL))
-                                    .mt(px(SPACE_MD))
-                                    .child(inline_feedback_banner(false, msg, tokens)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .bg(ThemeTokens::color(tokens.surface))
-                                .overflow_hidden()
-                                .child(
-                                    Editor::new(&editor)
-                                        .h_full()
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .readonly(true),
-                                ),
-                        )
-                        .child(
-                            action_bar(tokens)
-                                .child(div())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Button::new("so-prev-cancel")
-                                                .ghost()
-                                                .label("取消")
-                                                .disabled(executing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.preview_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("so-prev-exec")
-                                                .when(is_drop, |b| b.danger())
-                                                .when(!is_drop, |b| b.primary())
-                                                .icon(if is_drop {
-                                                    IconName::Trash
-                                                } else {
-                                                    IconName::Check
-                                                })
-                                                .label("确认执行")
-                                                .loading(executing)
-                                                .disabled(executing)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.execute_previewed_operation(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-            ));
-        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+                    .flex_shrink_0()
+                    .mx(px(SPACE_XL))
+                    .mt(px(SPACE_MD))
+                    .child(inline_feedback_banner(false, msg, tokens)),
+            );
+        }
+        Some(shell.render(window, tokens))
     }
 }
 
@@ -967,17 +920,14 @@ impl Render for SchemaObjectManagerView {
                     k_color,
                     &tokens,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.active_kind = k;
-                        this.selected_name.clear();
-                        this.introspected_params.clear();
-                        this.compilation_errors.clear();
-                        this.dependencies.clear();
-                        this.load_list(window, cx);
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.active_kind = k;
+                    this.selected_name.clear();
+                    this.introspected_params.clear();
+                    this.compilation_errors.clear();
+                    this.dependencies.clear();
+                    this.load_list(window, cx);
+                }))
             }))
             .into_any_element();
 
@@ -1025,7 +975,7 @@ impl Render for SchemaObjectManagerView {
                             .justify_between()
                             .gap(px(SPACE_XS))
                             .child(
-                                segmented_trough(&tokens).children(
+                                SegmentedControl::new("so-status-seg").sm().items(
                                     [
                                         ObjectStatusFilter::All,
                                         ObjectStatusFilter::Valid,
@@ -1035,33 +985,30 @@ impl Render for SchemaObjectManagerView {
                                     .enumerate()
                                     .map(|(i, sf)| {
                                         let active = self.status_filter == sf;
-                                        let sf_accent = match sf {
-                                            ObjectStatusFilter::All => None,
-                                            ObjectStatusFilter::Valid => Some(tokens.success),
-                                            ObjectStatusFilter::Invalid => Some(tokens.danger),
+                                        let tone = match sf {
+                                            ObjectStatusFilter::All => SegmentedTone::Normal,
+                                            ObjectStatusFilter::Valid => {
+                                                SegmentedTone::Tinted(tokens.success)
+                                            }
+                                            ObjectStatusFilter::Invalid => {
+                                                SegmentedTone::Tinted(tokens.danger)
+                                            }
                                         };
-                                        segmented_sm_tinted_item(
-                                            ("so-sf", i),
-                                            sf.short_label(),
-                                            active,
-                                            sf_accent,
-                                            &tokens,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.status_filter = sf;
-                                                this.load_list(window, cx);
-                                            }),
-                                        )
+                                        let weak = cx.weak_entity();
+                                        SegmentedOption::new(("so-sf", i), sf.short_label())
+                                            .selected(active)
+                                            .tone(tone)
+                                            .on_select(move |window, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.status_filter = sf;
+                                                    this.load_list(window, cx);
+                                                });
+                                            })
                                     }),
                                 ),
                             )
                             .child(
-                                Button::new("so-refresh-list")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
+                                zql_icon_button("so-refresh-list", IconName::RefreshCw)
                                     .tooltip("刷新列表")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_list(window, cx);
@@ -1118,12 +1065,9 @@ impl Render for SchemaObjectManagerView {
                                     .hover(move |s| {
                                         s.bg(if is_sel { sel_item_bg } else { hover_bg })
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.load_detail(name_click.clone(), window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.load_detail(name_click.clone(), window, cx);
+                                    }))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1204,18 +1148,20 @@ impl Render for SchemaObjectManagerView {
                 format!("依赖关系 ({})", self.dependencies.len()),
             ),
         ];
-        let sub_tab_bar = segmented_trough(&tokens).children(sub_tabs.into_iter().enumerate().map(
-            |(ix, (tab, label))| {
+        let sub_tab_bar = SegmentedControl::new("so-sub-tab-seg").sm().items(
+            sub_tabs.into_iter().enumerate().map(|(ix, (tab, label))| {
                 let active = self.sub_tab == tab;
-                segmented_sm_item(("so-sub-tab", ix), label, active, false, &tokens).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.sub_tab = tab;
-                        cx.notify();
-                    }),
-                )
-            },
-        ));
+                let weak = cx.weak_entity();
+                SegmentedOption::new(("so-sub-tab", ix), label)
+                    .selected(active)
+                    .on_select(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.sub_tab = tab;
+                            cx.notify();
+                        });
+                    })
+            }),
+        );
 
         let inspector_body = match self.sub_tab {
             InspectorSubTab::Source => div()
@@ -1510,7 +1456,7 @@ impl Render for SchemaObjectManagerView {
                             .gap(px(SPACE_SM))
                             .child(
                                 div()
-                                    .size(px(22.0))
+                                    .size(px(CONTROL_SM))
                                     .rounded(ThemeTokens::radius_sm())
                                     .bg(hdr_bg)
                                     .border_1()
@@ -1549,14 +1495,14 @@ impl Render for SchemaObjectManagerView {
                             .when_some(status_pill_opt, |d, pill| d.child(pill))
                             .when(!is_docked && can_create, |d| {
                                 d.child(
-                                    Button::new("so-load-template")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FileCode)
-                                        .label("载入模板")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.load_starter_template(window, cx);
-                                        })),
+                                    zql_tool_button(
+                                        "so-load-template",
+                                        IconName::FileCode,
+                                        Some("载入模板".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_starter_template(window, cx);
+                                    })),
                                 )
                             }),
                     )
@@ -1581,19 +1527,19 @@ impl Render for SchemaObjectManagerView {
                                 })
                                 .when(can_refresh, |d| {
                                     d.child(
-                                        Button::new("so-refresh-mv")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label("刷新物化视图")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_lifecycle_preview(
-                                                    SchemaObjectOperation::Refresh,
-                                                    "刷新物化视图",
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
+                                        zql_tool_button(
+                                            "so-refresh-mv",
+                                            IconName::RefreshCw,
+                                            Some("刷新物化视图".into()),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_lifecycle_preview(
+                                                SchemaObjectOperation::Refresh,
+                                                "刷新物化视图",
+                                                window,
+                                                cx,
+                                            );
+                                        })),
                                     )
                                 })
                                 .when(can_toggle, |d| {
@@ -1654,10 +1600,7 @@ impl Render for SchemaObjectManagerView {
                             .when(can_create || can_drop, |d| {
                                 let ent = entity_for_menu.clone();
                                 d.child(
-                                    Button::new("so-more-menu")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Ellipsis)
+                                    zql_icon_button("so-more-menu", IconName::Ellipsis)
                                         .tooltip("更多对象操作")
                                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                             menu = menu.min_w(px(176.0));
@@ -1770,22 +1713,6 @@ impl Render for SchemaObjectManagerView {
             .child(self.invoke_modal.clone())
     }
 }
-
-trait SchemaWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl SchemaWhenExt for gpui_kit::Div {}
-impl SchemaWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl SchemaWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {

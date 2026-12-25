@@ -1,13 +1,10 @@
 use crate::{
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
-    style::{
-        DiffLineKind, constraint_toggle_pill, diff_line_row, group_header, metadata_row,
-        segmented_sm_tinted_item, sub_toolbar, table_head_strip,
-    },
+    style::constraint_toggle_pill,
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -15,19 +12,23 @@ use gpui_kit::{
         input::{Editor, EditorState, Input, InputState},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
+use std::sync::Arc;
 use zql_core::{
     ColumnDesign, DbType, ErrorCode, ForeignKeyInfo, IndexDesign, ObjectDetail, StatusKind,
     TableDesignRequest, WorkspaceStatus,
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, hairline_v,
-    inline_feedback_banner, key_badge, segmented_trough, tinted_badge,
+    AppState, DiffLineKind, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone,
+    ThemeTokens, active_mono_font, diff_line_row, group_header, hairline_v, inline_feedback_banner,
+    key_badge, metadata_row, sub_toolbar, table_head_strip, tinted_badge, zql_icon_button,
+    zql_tool_button,
 };
-use std::sync::Arc;
 
 /// SQLite and SQL Server do not support writable inline column comments in ZQL.
 pub fn supports_column_comments(db_type: DbType) -> bool {
@@ -878,83 +879,71 @@ impl Render for TableDefinitionEditor {
         let active_sub = self.active_sub_tab;
 
         // Compact single-row sub-view navigation + contextual actions (eliminates 3-toolbar stacking)
-        let sub_nav = segmented_trough(&tokens)
-            .child(
-                segmented_sm_tinted_item(
-                    "td-sub-cols",
-                    format!("列 ({col_count})"),
-                    active_sub == DesignerSubTab::Columns,
-                    Some(tokens.object_table),
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.sync_from_inputs(cx);
-                        this.active_sub_tab = DesignerSubTab::Columns;
-                        cx.notify();
+        let w_cols = cx.weak_entity();
+        let w_idxs = cx.weak_entity();
+        let w_fks = cx.weak_entity();
+        let w_diff = cx.weak_entity();
+        let sub_nav = SegmentedControl::new("td-sub-nav-seg")
+            .sm()
+            .item(
+                SegmentedOption::new("td-sub-cols", format!("列 ({col_count})"))
+                    .selected(active_sub == DesignerSubTab::Columns)
+                    .tone(SegmentedTone::Tinted(tokens.object_table))
+                    .on_select(move |_, cx| {
+                        let _ = w_cols.update(cx, |this, cx| {
+                            this.sync_from_inputs(cx);
+                            this.active_sub_tab = DesignerSubTab::Columns;
+                            cx.notify();
+                        });
                     }),
-                ),
             )
-            .child(
-                segmented_sm_tinted_item(
-                    "td-sub-idxs",
-                    format!("索引 ({idx_count})"),
-                    active_sub == DesignerSubTab::Indexes,
-                    Some(tokens.object_routine),
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.sync_from_inputs(cx);
-                        this.active_sub_tab = DesignerSubTab::Indexes;
-                        cx.notify();
+            .item(
+                SegmentedOption::new("td-sub-idxs", format!("索引 ({idx_count})"))
+                    .selected(active_sub == DesignerSubTab::Indexes)
+                    .tone(SegmentedTone::Tinted(tokens.object_routine))
+                    .on_select(move |_, cx| {
+                        let _ = w_idxs.update(cx, |this, cx| {
+                            this.sync_from_inputs(cx);
+                            this.active_sub_tab = DesignerSubTab::Indexes;
+                            cx.notify();
+                        });
                     }),
-                ),
             )
-            .child(
-                segmented_sm_tinted_item(
-                    "td-sub-fks",
-                    format!("外键与约束 ({})", fk_count + pk_count),
-                    active_sub == DesignerSubTab::Constraints,
-                    Some(tokens.primary),
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.sync_from_inputs(cx);
-                        this.active_sub_tab = DesignerSubTab::Constraints;
-                        cx.notify();
+            .item(
+                SegmentedOption::new("td-sub-fks", format!("外键与约束 ({})", fk_count + pk_count))
+                    .selected(active_sub == DesignerSubTab::Constraints)
+                    .tone(SegmentedTone::Tinted(tokens.primary))
+                    .on_select(move |_, cx| {
+                        let _ = w_fks.update(cx, |this, cx| {
+                            this.sync_from_inputs(cx);
+                            this.active_sub_tab = DesignerSubTab::Constraints;
+                            cx.notify();
+                        });
                     }),
-                ),
             )
-            .child(
-                segmented_sm_tinted_item(
+            .item(
+                SegmentedOption::new(
                     "td-sub-diff",
                     if diff_count > 0 {
                         format!("变更 Diff ({diff_count})")
                     } else {
                         "DDL 预览".to_string()
                     },
-                    active_sub == DesignerSubTab::DiffDdl,
-                    Some(if diff_count > 0 {
-                        tokens.warning
-                    } else {
-                        tokens.code_keyword
-                    }),
-                    &tokens,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                .selected(active_sub == DesignerSubTab::DiffDdl)
+                .tone(SegmentedTone::Tinted(if diff_count > 0 {
+                    tokens.warning
+                } else {
+                    tokens.code_keyword
+                }))
+                .on_select(move |_, cx| {
+                    let _ = w_diff.update(cx, |this, cx| {
                         this.sync_from_inputs(cx);
                         this.emit_dirty(cx);
                         this.active_sub_tab = DesignerSubTab::DiffDdl;
                         cx.notify();
-                    }),
-                ),
+                    });
+                }),
             );
 
         let col_rows = self
@@ -1020,20 +1009,16 @@ impl Render for TableDefinitionEditor {
                             .items_center()
                             .gap(px(SPACE_2XS))
                             .child(
-                                Button::new(("td-up", col_id))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ChevronUp)
+                                zql_icon_button(("td-up", col_id), IconName::ChevronUp)
+                                    .tooltip("上移列")
                                     .disabled(idx == 0)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_column(idx, -1, cx);
                                     })),
                             )
                             .child(
-                                Button::new(("td-dn", col_id))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ChevronDown)
+                                zql_icon_button(("td-dn", col_id), IconName::ChevronDown)
+                                    .tooltip("下移列")
                                     .disabled(idx + 1 >= col_count)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.move_column(idx, 1, cx);
@@ -1067,22 +1052,19 @@ impl Render for TableDefinitionEditor {
                                 tokens.warning,
                                 &tokens,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sync_from_inputs(cx);
-                                    if let Some(c) =
-                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                    {
-                                        c.primary_key = !c.primary_key;
-                                        if c.primary_key {
-                                            c.nullable = false;
-                                        }
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sync_from_inputs(cx);
+                                if let Some(c) =
+                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                {
+                                    c.primary_key = !c.primary_key;
+                                    if c.primary_key {
+                                        c.nullable = false;
                                     }
-                                    this.emit_dirty(cx);
-                                    cx.notify();
-                                }),
-                            ),
+                                }
+                                this.emit_dirty(cx);
+                                cx.notify();
+                            })),
                         ),
                     )
                     .child(
@@ -1096,22 +1078,19 @@ impl Render for TableDefinitionEditor {
                                 tokens.danger,
                                 &tokens,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if is_pk {
-                                        return;
-                                    }
-                                    this.sync_from_inputs(cx);
-                                    if let Some(c) =
-                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                    {
-                                        c.nullable = !c.nullable;
-                                    }
-                                    this.emit_dirty(cx);
-                                    cx.notify();
-                                }),
-                            ),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_pk {
+                                    return;
+                                }
+                                this.sync_from_inputs(cx);
+                                if let Some(c) =
+                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                {
+                                    c.nullable = !c.nullable;
+                                }
+                                this.emit_dirty(cx);
+                                cx.notify();
+                            })),
                         ),
                     )
                     .child(
@@ -1125,19 +1104,16 @@ impl Render for TableDefinitionEditor {
                                 tokens.object_matview,
                                 &tokens,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.sync_from_inputs(cx);
-                                    if let Some(c) =
-                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                    {
-                                        c.auto_increment = !c.auto_increment;
-                                    }
-                                    this.emit_dirty(cx);
-                                    cx.notify();
-                                }),
-                            ),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sync_from_inputs(cx);
+                                if let Some(c) =
+                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                {
+                                    c.auto_increment = !c.auto_increment;
+                                }
+                                this.emit_dirty(cx);
+                                cx.notify();
+                            })),
                         ),
                     )
                     .child(
@@ -1160,10 +1136,8 @@ impl Render for TableDefinitionEditor {
 
                 row.child(
                     div().w(px(32.0)).flex_shrink_0().child(
-                        Button::new(("td-drop-col", col_id))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
+                        zql_icon_button(("td-drop-col", col_id), IconName::Trash)
+                            .tooltip("删除列")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.drop_column(col_id, cx);
                             })),
@@ -1239,53 +1213,51 @@ impl Render for TableDefinitionEditor {
                         .child(Input::new(&inp.name).small()),
                 )
                 .child(
-                    div().w(px(136.0)).flex_shrink_0().child(
-                        segmented_trough(&tokens)
-                            .child(
-                                segmented_sm_tinted_item(
-                                    ("td-idx-norm", idx_id),
-                                    "普通",
-                                    !is_unique,
-                                    None,
-                                    &tokens,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.sync_from_inputs(cx);
-                                        if let Some(i) =
-                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
-                                        {
-                                            i.unique = false;
-                                        }
-                                        this.emit_dirty(cx);
-                                        cx.notify();
+                    div().w(px(136.0)).flex_shrink_0().child({
+                        let w_norm = cx.weak_entity();
+                        let w_uniq = cx.weak_entity();
+                        SegmentedControl::new(("td-idx-type-seg", idx_id))
+                            .sm()
+                            .item(
+                                SegmentedOption::new(("td-idx-norm", idx_id), "普通")
+                                    .selected(!is_unique)
+                                    .on_select(move |_, cx| {
+                                        let _ = w_norm.update(cx, |this, cx| {
+                                            this.sync_from_inputs(cx);
+                                            if let Some(i) = this
+                                                .draft
+                                                .indexes
+                                                .iter_mut()
+                                                .find(|i| i.id == idx_id)
+                                            {
+                                                i.unique = false;
+                                            }
+                                            this.emit_dirty(cx);
+                                            cx.notify();
+                                        });
                                     }),
-                                ),
                             )
-                            .child(
-                                segmented_sm_tinted_item(
-                                    ("td-idx-uniq", idx_id),
-                                    "UQ 唯一",
-                                    is_unique,
-                                    Some(tokens.object_routine),
-                                    &tokens,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.sync_from_inputs(cx);
-                                        if let Some(i) =
-                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
-                                        {
-                                            i.unique = true;
-                                        }
-                                        this.emit_dirty(cx);
-                                        cx.notify();
+                            .item(
+                                SegmentedOption::new(("td-idx-uniq", idx_id), "UQ 唯一")
+                                    .selected(is_unique)
+                                    .tone(SegmentedTone::Tinted(tokens.object_routine))
+                                    .on_select(move |_, cx| {
+                                        let _ = w_uniq.update(cx, |this, cx| {
+                                            this.sync_from_inputs(cx);
+                                            if let Some(i) = this
+                                                .draft
+                                                .indexes
+                                                .iter_mut()
+                                                .find(|i| i.id == idx_id)
+                                            {
+                                                i.unique = true;
+                                            }
+                                            this.emit_dirty(cx);
+                                            cx.notify();
+                                        });
                                     }),
-                                ),
-                            ),
-                    ),
+                            )
+                    }),
                 )
                 .child(
                     div()
@@ -1295,10 +1267,8 @@ impl Render for TableDefinitionEditor {
                 )
                 .child(
                     div().w(px(32.0)).flex_shrink_0().child(
-                        Button::new(("td-drop-idx", idx_id))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
+                        zql_icon_button(("td-drop-idx", idx_id), IconName::Trash)
+                            .tooltip("删除索引")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.drop_index(idx_id, cx);
                             })),
@@ -1615,26 +1585,26 @@ impl Render for TableDefinitionEditor {
                             .child(sub_nav)
                             .when(active_sub == DesignerSubTab::Columns, |d| {
                                 d.child(
-                                    Button::new("td-add-col")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加列")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_column(window, cx);
-                                        })),
+                                    zql_tool_button(
+                                        "td-add-col",
+                                        IconName::Plus,
+                                        Some("添加列".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_column(window, cx);
+                                    })),
                                 )
                             })
                             .when(active_sub == DesignerSubTab::Indexes, |d| {
                                 d.child(
-                                    Button::new("td-add-idx")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加索引")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_index(window, cx);
-                                        })),
+                                    zql_tool_button(
+                                        "td-add-idx",
+                                        IconName::Plus,
+                                        Some("添加索引".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_index(window, cx);
+                                    })),
                                 )
                             })
                             .when(!show_comments, |d| {
@@ -1770,21 +1740,6 @@ impl Render for TableDefinitionEditor {
             )
     }
 }
-
-trait DesignerWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl DesignerWhenExt for gpui_kit::Div {}
-impl DesignerWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {

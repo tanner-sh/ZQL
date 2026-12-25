@@ -1,29 +1,34 @@
 use crate::{
     editable_table::{
         ConflictModalState, EditableTableEvent, EditableTableView, SMALL_IMPORT_STAGE_LIMIT_BYTES,
-        StagedSnapshot,
-        parse_small_csv_for_staging, parse_small_json_for_staging,
+        StagedSnapshot, parse_small_csv_for_staging, parse_small_json_for_staging,
         render_conflict_resolution_modal,
     },
     query_builder::TableQueryBuilderDrawer,
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
-    style::{action_bar, form_row, labeled_field, modal_header, workspace_toolbar},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::{SearchableListItem, SearchableVec},
+        select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 use zql_core::{
     CellValue, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterOperator,
     ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus,
@@ -33,18 +38,16 @@ use zql_engine::{
     TableExportRequest,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId, ErrorBanner, FONT_SM,
-    FONT_XS, HeaderDockAction, HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
-    OVERLAY_WORKSPACE_PRIORITY, PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
-    animate_modal_card, hairline_v, inline_feedback_banner, kbd_chip, segmented_text_item,
-    segmented_trough,
+    AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId,
+    ErrorBanner, ExportModalSpec, FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_XS,
+    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row, hairline_v,
+    inline_feedback_banner, kbd_chip, labeled_field, render_export_modal,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
-    status_dot, tinted_badge, window_overlay, workspace_footer_bar,
+    status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar, zql_icon_button,
+    zql_tool_button,
 };
-use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
 
@@ -176,13 +179,49 @@ struct CommitPreviewModalState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExportFormatSelectItem {
+    format: ExportFormat,
+    label: &'static str,
+}
+
+impl ExportFormatSelectItem {
+    fn all() -> Vec<Self> {
+        ALL_EXPORT_FORMATS
+            .iter()
+            .map(|&(format, label)| Self { format, label })
+            .collect()
+    }
+
+    fn index_of(format: ExportFormat) -> usize {
+        ALL_EXPORT_FORMATS
+            .iter()
+            .position(|&(f, _)| f == format)
+            .unwrap_or(0)
+    }
+}
+
+impl SearchableListItem for ExportFormatSelectItem {
+    type Value = ExportFormat;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.label)
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.format
+    }
+}
+
 struct ExportModalState {
     format: ExportFormat,
+    format_select: Entity<SelectState<SearchableVec<ExportFormatSelectItem>>>,
     csv_bom: bool,
     max_rows_input: Entity<InputState>,
     exporting: bool,
     status_message: Option<String>,
     error: Option<String>,
+    _format_sub: Subscription,
 }
 
 fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(String, bool)>) {
@@ -269,6 +308,7 @@ pub struct TableWorkspaceView {
     schema_name: Option<String>,
     table_name: String,
     focus_handle: FocusHandle,
+    modal_focus: FocusHandle,
 
     editable_table: Entity<EditableTableView>,
     query_builder: Entity<TableQueryBuilderDrawer>,
@@ -335,6 +375,7 @@ impl TableWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let modal_focus = cx.focus_handle();
         let editable_table = cx.new(|cx| EditableTableView::new(app_state.clone(), window, cx));
         let query_builder = cx.new(|cx| {
             let mut drawer = TableQueryBuilderDrawer::new(app_state.clone());
@@ -465,6 +506,7 @@ impl TableWorkspaceView {
             schema_name,
             table_name,
             focus_handle,
+            modal_focus,
             editable_table,
             query_builder,
             page_size: 100,
@@ -1011,6 +1053,7 @@ impl TableWorkspaceView {
                         committing: false,
                         error: None,
                     });
+                    window.focus(&this.modal_focus, cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -1226,7 +1269,7 @@ impl TableWorkspaceView {
                         fallback
                     })
                     .await;
-                    update_weak(&weak, cx, |this, _, cx| {
+                    update_weak(&weak, cx, |this, window, cx| {
                         this.commit_modal = None;
                         if let Some((cand, latest_row)) = probed {
                             this.conflict_modal = Some(ConflictModalState {
@@ -1238,6 +1281,7 @@ impl TableWorkspaceView {
                                 mine: cand.mine,
                                 latest: latest_row,
                             });
+                            window.focus(&this.modal_focus, cx);
                         } else {
                             this.load_error = Some(err.message);
                         }
@@ -1293,19 +1337,42 @@ impl TableWorkspaceView {
     // ------------------------------------------------------------------------
 
     fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial_format = ExportFormat::Csv;
+        let format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ExportFormatSelectItem::all()),
+                Some(IndexPath::new(ExportFormatSelectItem::index_of(
+                    initial_format,
+                ))),
+                window,
+                cx,
+            )
+        });
+        let format_sub = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ExportFormatSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = ev {
+                    this.set_export_format(*fmt, cx);
+                }
+            },
+        );
         let max_rows_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("最大行数 (默认 10000)")
                 .default_value("10000")
         });
         self.export_modal = Some(ExportModalState {
-            format: ExportFormat::Csv,
+            format: initial_format,
+            format_select,
             csv_bom: true,
             max_rows_input,
             exporting: false,
             status_message: None,
             error: None,
+            _format_sub: format_sub,
         });
+        window.focus(&self.modal_focus, cx);
         cx.notify();
     }
 
@@ -1483,6 +1550,7 @@ impl TableWorkspaceView {
             status_message: None,
             error: None,
         });
+        window.focus(&self.modal_focus, cx);
         cx.notify();
     }
 
@@ -1733,156 +1801,105 @@ impl TableWorkspaceView {
         let editor = modal.editor.clone();
         let committing = modal.committing;
         let err = modal.error.clone();
+        let dismissible = !committing && self.app_state.read(cx).pending_confirmation.is_none();
 
-        let backdrop = div()
-            .id("table-commit-preview-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
-                    this.commit_modal = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
-                {
-                    cx.stop_propagation();
-                    this.commit_modal = None;
-                    cx.notify();
-                }
-            }))
-            .bg(tokens.overlay_scrim())
+        let banner = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(SPACE_XL))
+                    .py(px(SPACE_SM))
+                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(tinted_badge(format!("+{ins_c} 新增"), tokens.success, tokens))
+                    .child(tinted_badge(format!("~{upd_c} 更新"), tokens.warning, tokens))
+                    .child(tinted_badge(format!("-{del_c} 删除"), tokens.danger, tokens))
+                    .child(tinted_badge(
+                        format!("共 {stmt_c} 条 SQL"),
+                        tokens.primary,
+                        tokens,
+                    )),
+            )
+            .when_some(err, |d, msg| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .mx(px(SPACE_XL))
+                        .mt(px(SPACE_SM))
+                        .child(inline_feedback_banner(false, msg, tokens)),
+                )
+            });
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .bg(ThemeTokens::color(tokens.surface))
+            .overflow_hidden()
+            .child(
+                Editor::new(&editor)
+                    .h_full()
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(true),
+            );
+
+        let footer_right = div()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
-                    this.commit_modal = None;
-                    cx.notify();
-                }
-            }))
-            .child(animate_modal_card(
-                "table-commit-preview-anim",
-                div()
-                    .id("table-commit-preview-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .h(px(480.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(modal_header(
-                            IconName::Save,
-                            "SQL 变更预览与提交",
-                            Button::new("commit-modal-close")
-                                .ghost()
-                                .small()
-                                .icon(ComponentIconName::Close)
-                                .disabled(committing)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.commit_modal = None;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            tokens,
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_SM))
-                                .bg(ThemeTokens::color(tokens.surface_subtle))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(tinted_badge(
-                                    format!("+{ins_c} 新增"),
-                                    tokens.success,
-                                    tokens,
-                                ))
-                                .child(tinted_badge(
-                                    format!("~{upd_c} 更新"),
-                                    tokens.warning,
-                                    tokens,
-                                ))
-                                .child(tinted_badge(
-                                    format!("-{del_c} 删除"),
-                                    tokens.danger,
-                                    tokens,
-                                ))
-                                .child(tinted_badge(
-                                    format!("共 {stmt_c} 条 SQL"),
-                                    tokens.primary,
-                                    tokens,
-                                )),
-                        )
-                        .when_some(err, |d, msg| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .mx(px(SPACE_XL))
-                                    .mt(px(SPACE_SM))
-                                    .child(inline_feedback_banner(false, msg, tokens)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .bg(ThemeTokens::color(tokens.surface))
-                                .overflow_hidden()
-                                .child(
-                                    Editor::new(&editor)
-                                        .h_full()
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .readonly(true),
-                                ),
-                        )
-                        .child(
-                            action_bar(tokens)
-                                .child(div())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Button::new("commit-cancel-btn")
-                                                .ghost()
-                                                .label("取消")
-                                                .disabled(committing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.commit_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("commit-exec-btn")
-                                                .primary()
-                                                .icon(IconName::Check)
-                                                .label("确认提交事务")
-                                                .loading(committing)
-                                                .disabled(committing)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.execute_commit(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-            ));
-        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("commit-cancel-btn")
+                    .ghost()
+                    .label("取消")
+                    .disabled(committing)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.commit_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("commit-exec-btn")
+                    .primary()
+                    .icon(IconName::Check)
+                    .label("确认提交事务")
+                    .loading(committing)
+                    .disabled(committing)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_commit(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let weak_close = cx.weak_entity();
+        Some(
+            ModalShell::new("table-commit-preview", IconName::Save, "SQL 变更预览与提交")
+                .width(MODAL_FORM_WIDTH)
+                .height(480.0)
+                .focus_handle(self.modal_focus.clone())
+                .dismissible(dismissible)
+                .banner(banner)
+                .body(body)
+                .footer(None, Some(footer_right))
+                .on_close(Rc::new(move |_, cx| {
+                    let _ = weak_close.update(cx, |this, cx| {
+                        if this.app_state.read(cx).pending_confirmation.is_none()
+                            && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
+                        {
+                            this.commit_modal = None;
+                            cx.notify();
+                        }
+                    });
+                }))
+                .render(window, tokens),
+        )
     }
 
     fn render_export_modal(
@@ -1893,222 +1910,70 @@ impl TableWorkspaceView {
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.export_modal.as_ref()?;
         let format = modal.format;
-        let format_label = ALL_EXPORT_FORMATS
-            .iter()
-            .find(|(f, _)| *f == format)
-            .map(|(_, lbl)| *lbl)
-            .unwrap_or("CSV (.csv)");
-        let entity = cx.entity().clone();
-        let entity_bom = cx.entity().clone();
         let csv_bom = modal.csv_bom;
-        let bom_label = if csv_bom {
-            "UTF-8 + BOM（Excel 兼容）"
-        } else {
-            "纯 UTF-8（无 BOM）"
-        };
         let exporting = modal.exporting;
-        let status_msg = modal.status_message.clone();
-        let err = modal.error.clone();
+        let status_msg = modal.status_message.clone().map(SharedString::from);
+        let err = modal.error.clone().map(SharedString::from);
         let max_rows_inp = modal.max_rows_input.clone();
 
-        let backdrop = div()
-            .id("table-export-backdrop")
-            .absolute()
-            .inset_0()
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
-                    this.export_modal = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
-                {
-                    cx.stop_propagation();
-                    this.export_modal = None;
-                    cx.notify();
-                }
-            }))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
-                    this.export_modal = None;
-                    cx.notify();
-                }
-            }))
-            .child(animate_modal_card(
-                "table-export-anim",
-                div()
-                    .id("table-export-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(modal_header(
-                            IconName::Download,
-                            format!("导出表数据 — {}", self.table_name),
-                            Button::new("export-close")
-                                .ghost()
-                                .small()
-                                .icon(ComponentIconName::Close)
-                                .disabled(exporting)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_modal = None;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            tokens,
-                        ))
-                        .child(
-                            div()
-                                .p(px(SPACE_XL))
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_LG))
-                                .child(
-                                    form_row()
-                                        .child(labeled_field(
-                                            "导出格式",
-                                            Button::new("exp-format-select")
-                                                .outline()
-                                                .w_full()
-                                                .label(format_label)
-                                                .dropdown_caret(true)
-                                                .disabled(exporting)
-                                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                                    menu = menu.min_w(px(220.0));
-                                                    for &(fmt, lbl) in ALL_EXPORT_FORMATS {
-                                                        let e = entity.clone();
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(lbl)
-                                                                .checked(format == fmt)
-                                                                .on_click(move |_, _, cx| {
-                                                                    e.update(cx, |this, cx| {
-                                                                        this.set_export_format(
-                                                                            fmt, cx,
-                                                                        );
-                                                                    });
-                                                                }),
-                                                        );
-                                                    }
-                                                    menu
-                                                })
-                                                .into_any_element(),
-                                            None,
-                                            tokens,
-                                        ))
-                                        .child(labeled_field(
-                                            "最大导出行数",
-                                            Input::new(&max_rows_inp).into_any_element(),
-                                            None,
-                                            tokens,
-                                        )),
-                                )
-                                .when(format == ExportFormat::Csv, |d| {
-                                    d.child(labeled_field(
-                                        "字符编码",
-                                        Button::new("exp-csv-bom-select")
-                                            .outline()
-                                            .w_full()
-                                            .label(bom_label)
-                                            .dropdown_caret(true)
-                                            .disabled(exporting)
-                                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                                let e_on = entity_bom.clone();
-                                                let e_off = entity_bom.clone();
-                                                menu.min_w(px(260.0))
-                                                    .item(
-                                                        PopupMenuItem::new(
-                                                            "UTF-8 + BOM（Excel 兼容）",
-                                                        )
-                                                        .checked(csv_bom)
-                                                        .on_click(move |_, _, cx| {
-                                                            e_on.update(cx, |this, cx| {
-                                                                if let Some(ref mut m) =
-                                                                    this.export_modal
-                                                                {
-                                                                    m.csv_bom = true;
-                                                                    cx.notify();
-                                                                }
-                                                            });
-                                                        }),
-                                                    )
-                                                    .item(
-                                                        PopupMenuItem::new("纯 UTF-8（无 BOM）")
-                                                            .checked(!csv_bom)
-                                                            .on_click(move |_, _, cx| {
-                                                                e_off.update(cx, |this, cx| {
-                                                                    if let Some(ref mut m) =
-                                                                        this.export_modal
-                                                                    {
-                                                                        m.csv_bom = false;
-                                                                        cx.notify();
-                                                                    }
-                                                                });
-                                                            }),
-                                                    )
-                                            })
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    ))
-                                })
-                                .when_some(status_msg, |d, msg| {
-                                    d.child(inline_feedback_banner(true, msg, tokens))
-                                })
-                                .when_some(err, |d, msg| {
-                                    d.child(inline_feedback_banner(false, msg, tokens))
-                                }),
-                        )
-                        .child(
-                            action_bar(tokens)
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("按当前筛选与排序条件重新查询导出"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Button::new("exp-cancel")
-                                                .ghost()
-                                                .label("取消")
-                                                .disabled(exporting)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.export_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("exp-go")
-                                                .primary()
-                                                .icon(IconName::Download)
-                                                .label("选择路径并导出…")
-                                                .loading(exporting)
-                                                .disabled(exporting)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.run_export(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-            ));
-        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+        let format_control = Select::new(&modal.format_select)
+            .id("exp-format-select")
+            .disabled(exporting)
+            .menu_width(px(278.0))
+            .into_any_element();
+
+        let weak_bom = cx.weak_entity();
+        let weak_close = cx.weak_entity();
+        let weak_go = cx.weak_entity();
+
+        Some(render_export_modal(
+            ExportModalSpec {
+                id: SharedString::from("table-export"),
+                title: SharedString::from(format!("导出表数据 — {}", self.table_name)),
+                format_label: SharedString::from("导出格式"),
+                format_control,
+                secondary_field: Some((
+                    SharedString::from("最大导出行数"),
+                    Input::new(&max_rows_inp).disabled(exporting).into_any_element(),
+                    None,
+                )),
+                show_csv_bom: format == ExportFormat::Csv,
+                csv_bom,
+                on_toggle_csv_bom: Some(Rc::new(move |checked, _, cx| {
+                    let _ = weak_bom.update(cx, |this, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.csv_bom = checked;
+                            cx.notify();
+                        }
+                    });
+                })),
+                extra_fields: Vec::new(),
+                status_message: status_msg,
+                error_message: err,
+                footer_hint: Some(SharedString::from("按当前筛选与排序条件重新查询导出")),
+                confirm_label: SharedString::from("选择路径并导出…"),
+                exporting,
+                can_export: !exporting,
+                focus_handle: Some(self.modal_focus.clone()),
+                on_close: Rc::new(move |_, cx| {
+                    let _ = weak_close.update(cx, |this, cx| {
+                        if this.app_state.read(cx).pending_confirmation.is_none()
+                            && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
+                        {
+                            this.export_modal = None;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_confirm: Rc::new(move |_, window, cx| {
+                    let _ = weak_go.update(cx, |this, cx| {
+                        this.run_export(window, cx);
+                    });
+                }),
+            },
+            window,
+            tokens,
+        ))
     }
 
     fn render_import_modal(
@@ -2127,55 +1992,62 @@ impl TableWorkspaceView {
         let previews = modal.preview_statements.clone();
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
+        let dismissible = !importing && self.app_state.read(cx).pending_confirmation.is_none();
 
-        let format_seg = segmented_trough(tokens).children(
-            [
-                (ImportFormat::Csv, "CSV"),
-                (ImportFormat::Xlsx, "Excel"),
-                (ImportFormat::Json, "JSON"),
-                (ImportFormat::Sql, "SQL"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (fmt, lbl))| {
-                let active = format == fmt;
-                segmented_text_item(("imp-fmt", i), lbl, active, false, tokens)
-                    .flex_1()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(ref mut m) = this.import_modal {
-                                m.format = fmt;
-                                cx.notify();
-                            }
-                        }),
-                    )
-            }),
-        );
+        let format_seg = SegmentedControl::new("imp-fmt-seg")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (ImportFormat::Csv, "CSV"),
+                    (ImportFormat::Xlsx, "Excel"),
+                    (ImportFormat::Json, "JSON"),
+                    (ImportFormat::Sql, "SQL"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (fmt, lbl))| {
+                    let weak = cx.weak_entity();
+                    SegmentedOption::new(("imp-fmt", i), lbl)
+                        .selected(format == fmt)
+                        .disabled(importing)
+                        .on_select(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(ref mut m) = this.import_modal {
+                                    m.format = fmt;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                }),
+            );
 
-        let conflict_seg = segmented_trough(tokens).children(
-            [
-                (ImportConflictMode::Insert, "INSERT"),
-                (ImportConflictMode::Skip, "SKIP"),
-                (ImportConflictMode::Upsert, "UPSERT"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (cm, lbl))| {
-                let active = conflict == cm;
-                segmented_text_item(("imp-cm", i), lbl, active, false, tokens)
-                    .flex_1()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(ref mut m) = this.import_modal {
-                                m.conflict_mode = cm;
-                                cx.notify();
-                            }
-                        }),
-                    )
-            }),
-        );
+        let conflict_seg = SegmentedControl::new("imp-cm-seg")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (ImportConflictMode::Insert, "INSERT"),
+                    (ImportConflictMode::Skip, "SKIP"),
+                    (ImportConflictMode::Upsert, "UPSERT"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (cm, lbl))| {
+                    let weak = cx.weak_entity();
+                    SegmentedOption::new(("imp-cm", i), lbl)
+                        .selected(conflict == cm)
+                        .disabled(importing)
+                        .on_select(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(ref mut m) = this.import_modal {
+                                    m.conflict_mode = cm;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                }),
+            );
 
         let file_picker_row = div()
             .w_full()
@@ -2230,231 +2102,176 @@ impl TableWorkspaceView {
                     })),
             );
 
-        let backdrop = div()
-            .id("table-import-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
-                    this.import_modal = None;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && this.import_modal.as_ref().is_some_and(|m| !m.importing)
-                {
-                    cx.stop_propagation();
-                    this.import_modal = None;
-                    cx.notify();
-                }
-            }))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
-                    this.import_modal = None;
-                    cx.notify();
-                }
-            }))
-            .child(animate_modal_card(
-                "table-import-anim",
+        let body = div()
+            .id("imp-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(SPACE_XL))
+            .child(
                 div()
-                    .id("table-import-card")
-                    .w(px(MODAL_WIDE_WIDTH))
-                    .max_h(px(640.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(modal_header(
-                            IconName::Upload,
-                            format!("导入数据 — {}", self.table_name),
-                            Button::new("imp-close")
-                                .ghost()
-                                .small()
-                                .icon(ComponentIconName::Close)
-                                .disabled(importing)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.import_modal = None;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            tokens,
-                        ))
-                        .child(
+                    .gap(px(SPACE_LG))
+                    .child(
+                        form_row()
+                            .child(labeled_field(
+                                "导入格式",
+                                format_seg.into_any_element(),
+                                None,
+                                tokens,
+                            ))
+                            .child(labeled_field(
+                                "主键 / 唯一键冲突策略",
+                                conflict_seg.into_any_element(),
+                                None,
+                                tokens,
+                            )),
+                    )
+                    .child(labeled_field(
+                        "本地数据文件（留空则读取下方文本区）",
+                        file_picker_row.into_any_element(),
+                        None,
+                        tokens,
+                    ))
+                    .when(conflict != ImportConflictMode::Insert, |d| {
+                        d.child(
                             div()
-                                .id("imp-body-scroll")
-                                .flex_1()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.warning))
+                                .child("SKIP 和 UPSERT 将直接导入数据库，不经过本地暂存。"),
+                        )
+                    })
+                    .when(can_stage_import(format, conflict), |d| {
+                        d.child(
+                            Switch::new("imp-stage-toggle")
+                                .checked(stage_small)
+                                .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(ref mut m) = this.import_modal {
+                                        m.stage_small_locally = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .child(labeled_field(
+                        "或直接粘贴 CSV / JSON / SQL 内容",
+                        div()
+                            .h(px(136.0))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&text_ed)
+                                    .h_full()
+                                    .appearance(false)
+                                    .bordered(false),
+                            )
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    ))
+                    .when(!previews.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("imp-sql-preview")
                                 .min_h_0()
+                                .max_h(px(110.0))
+                                .p(px(SPACE_MD))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(ThemeTokens::color(tokens.surface_inset))
+                                .border_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .overflow_y_scrollbar()
-                                .p(px(SPACE_XL))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(SPACE_LG))
-                                        .child(
-                                            form_row()
-                                                .child(labeled_field(
-                                                    "导入格式",
-                                                    format_seg.into_any_element(),
-                                                    None,
-                                                    tokens,
-                                                ))
-                                                .child(labeled_field(
-                                                    "主键 / 唯一键冲突策略",
-                                                    conflict_seg.into_any_element(),
-                                                    None,
-                                                    tokens,
-                                                )),
-                                        )
-                                        .child(labeled_field(
-                                            "本地数据文件（留空则读取下方文本区）",
-                                            file_picker_row.into_any_element(),
-                                            None,
-                                            tokens,
-                                        ))
-                                        .when(conflict != ImportConflictMode::Insert, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.warning))
-                                                    .child("SKIP 和 UPSERT 将直接导入数据库，不经过本地暂存。"),
-                                            )
-                                        })
-                                        .when(can_stage_import(format, conflict), |d| {
-                                            d.child(
-                                                Switch::new("imp-stage-toggle")
-                                                    .checked(stage_small)
-                                                    .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
-                                                    .on_change(cx.listener(
-                                                        |this, checked: &bool, _, cx| {
-                                                            if let Some(ref mut m) =
-                                                                this.import_modal
-                                                            {
-                                                                m.stage_small_locally = *checked;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        .child(labeled_field(
-                                            "或直接粘贴 CSV / JSON / SQL 内容",
+                                        .gap(px(SPACE_XS))
+                                        .children(previews.into_iter().map(|s| {
                                             div()
-                                                .h(px(136.0))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(ThemeTokens::color(tokens.surface))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(
-                                                    tokens.border_subtle,
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(
+                                                    tokens.text_secondary,
                                                 ))
-                                                .overflow_hidden()
-                                                .child(
-                                                    Editor::new(&text_ed)
-                                                        .h_full()
-                                                        .appearance(false)
-                                                        .bordered(false),
-                                                )
-                                                .into_any_element(),
-                                            None,
-                                            tokens,
-                                        ))
-                                        .when(!previews.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .id("imp-sql-preview")
-                                                    .min_h_0()
-                                                    .max_h(px(110.0))
-                                                    .p(px(SPACE_MD))
-                                                    .rounded(ThemeTokens::radius_md())
-                                                    .bg(ThemeTokens::color(tokens.surface_inset))
-                                                    .border_1()
-                                                    .border_color(ThemeTokens::color(
-                                                        tokens.border_subtle,
-                                                    ))
-                                                    .overflow_y_scrollbar()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(SPACE_XS))
-                                                            .children(previews.into_iter().map(
-                                                                |s| {
-                                                                    div()
-                                                                        .text_size(px(FONT_SM))
-                                                                        .text_color(
-                                                                            ThemeTokens::color(
-                                                                                tokens
-                                                                                    .text_secondary,
-                                                                            ),
-                                                                        )
-                                                                        .child(s)
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                        })
-                                        .when_some(status_msg, |d, msg| {
-                                            d.child(inline_feedback_banner(true, msg, tokens))
-                                        })
-                                        .when_some(err, |d, msg| {
-                                            d.child(inline_feedback_banner(false, msg, tokens))
-                                        }),
+                                                .child(s)
+                                        })),
                                 ),
                         )
-                        .child(
-                            action_bar(tokens)
-                                .child(
-                                    Button::new("imp-preview-btn")
-                                        .outline()
-                                        .icon(IconName::Eye)
-                                        .label("预览生成 SQL")
-                                        .disabled(importing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.preview_import(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Button::new("imp-cancel")
-                                                .ghost()
-                                                .label("取消")
-                                                .disabled(importing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.import_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("imp-go")
-                                                .primary()
-                                                .icon(IconName::Upload)
-                                                .label("执行导入")
-                                                .loading(importing)
-                                                .disabled(importing)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.run_import(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-            ));
-        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+                    })
+                    .when_some(status_msg, |d, msg| {
+                        d.child(inline_feedback_banner(true, msg, tokens))
+                    })
+                    .when_some(err, |d, msg| {
+                        d.child(inline_feedback_banner(false, msg, tokens))
+                    }),
+            );
+
+        let footer_left = Button::new("imp-preview-btn")
+            .outline()
+            .icon(IconName::Eye)
+            .label("预览生成 SQL")
+            .disabled(importing)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.preview_import(window, cx);
+            }))
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("imp-cancel")
+                    .ghost()
+                    .label("取消")
+                    .disabled(importing)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.import_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("imp-go")
+                    .primary()
+                    .icon(IconName::Upload)
+                    .label("执行导入")
+                    .loading(importing)
+                    .disabled(importing)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_import(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let weak_close = cx.weak_entity();
+        Some(
+            ModalShell::new(
+                "table-import",
+                IconName::Upload,
+                format!("导入数据 — {}", self.table_name),
+            )
+            .width(MODAL_WIDE_WIDTH)
+            .max_height(640.0)
+            .focus_handle(self.modal_focus.clone())
+            .dismissible(dismissible)
+            .body(body)
+            .footer(Some(footer_left), Some(footer_right))
+            .on_close(Rc::new(move |_, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    if this.app_state.read(cx).pending_confirmation.is_none()
+                        && this.import_modal.as_ref().is_some_and(|m| !m.importing)
+                    {
+                        this.import_modal = None;
+                        cx.notify();
+                    }
+                });
+            }))
+            .render(window, tokens),
+        )
     }
 }
 
@@ -2497,76 +2314,75 @@ impl Render for TableWorkspaceView {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            Button::new("tw-query-builder")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ListFilter)
-                                .label(if query_rules > 0 {
-                                    format!("筛选与排序 ({query_rules})")
-                                } else {
-                                    "筛选与排序".to_string()
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_query_builder(window, cx);
-                                })),
+                            zql_tool_button(
+                                "tw-query-builder",
+                                IconName::ListFilter,
+                                Some(
+                                    if query_rules > 0 {
+                                        format!("筛选与排序 ({query_rules})")
+                                    } else {
+                                        "筛选与排序".to_string()
+                                    }
+                                    .into(),
+                                ),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_query_builder(window, cx);
+                            })),
                         )
                         .child(
-                            Button::new("tw-export")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Download)
-                                .label("导出")
+                            zql_tool_button("tw-export", IconName::Download, Some("导出".into()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_export_modal(window, cx);
                                 })),
                         )
                         .child(
-                            Button::new("tw-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新数据")
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let cur = this.current_cursor.clone();
-                                    let idx = this.page_index;
-                                    this.load_page(cur, idx, window, cx);
-                                })),
+                            zql_tool_button(
+                                "tw-refresh",
+                                IconName::RefreshCw,
+                                Some("刷新数据".into()),
+                            )
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cur = this.current_cursor.clone();
+                                let idx = this.page_index;
+                                this.load_page(cur, idx, window, cx);
+                            })),
                         )
                         .when(editable, |d| {
                             d.child(hairline_v(14.0, &tokens))
                                 .child(
-                                    Button::new("tw-add-row")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("新增行")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.editable_table
-                                                .update(cx, |et, cx| et.insert_blank_row(cx));
-                                        })),
+                                    zql_tool_button(
+                                        "tw-add-row",
+                                        IconName::Plus,
+                                        Some("新增行".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editable_table
+                                            .update(cx, |et, cx| et.insert_blank_row(cx));
+                                    })),
                                 )
                                 .child(
-                                    Button::new("tw-import")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Upload)
-                                        .label("导入")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_import_modal(window, cx);
-                                        })),
+                                    zql_tool_button(
+                                        "tw-import",
+                                        IconName::Upload,
+                                        Some("导入".into()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import_modal(window, cx);
+                                    })),
                                 )
                         })
                         .child(hairline_v(14.0, &tokens))
                         .child(
-                            Button::new("tw-structure")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Settings)
-                                .label("表结构")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_object_detail_tab(cx);
-                                })),
+                            zql_tool_button(
+                                "tw-structure",
+                                IconName::Settings,
+                                Some("表结构".into()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_object_detail_tab(cx);
+                            })),
                         )
                         .when(!editable && !self.loading, |d| {
                             d.child(tinted_badge(
@@ -2587,10 +2403,7 @@ impl Render for TableWorkspaceView {
                         .gap(px(SPACE_XS))
                         .when(can_undo || can_redo, |d| {
                             d.child(
-                                Button::new("tw-undo")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Undo)
+                                zql_icon_button("tw-undo", IconName::Undo)
                                     .tooltip("撤销")
                                     .disabled(!can_undo)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2598,10 +2411,7 @@ impl Render for TableWorkspaceView {
                                     })),
                             )
                             .child(
-                                Button::new("tw-redo")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Redo)
+                                zql_icon_button("tw-redo", IconName::Redo)
                                     .tooltip("重做")
                                     .disabled(!can_redo)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2697,8 +2507,8 @@ impl Render for TableWorkspaceView {
                         ))
                         .child(
                             div()
+                                .h(px(BADGE_HEIGHT))
                                 .px(px(SPACE_SM))
-                                .py(px(1.0))
                                 .rounded(ThemeTokens::radius_xs())
                                 .bg(ThemeTokens::color(tokens.surface_inset))
                                 .flex()
@@ -2756,30 +2566,39 @@ impl Render for TableWorkspaceView {
                         .small()
                         .label(format!("每页 {} 行", self.page_size))
                         .dropdown_caret(true)
-                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                            for &sz in PAGE_SIZE_OPTIONS {
-                                let e = entity.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("每页 {sz} 行")).on_click(
-                                        move |_, window, cx| {
-                                            e.update(cx, |this, cx| {
-                                                this.request_page(PageRequest {
-                                                    query: this.query.clone(), page_size: sz,
-                                                    cursor: None, page_index: 1,
-                                                }, window, cx);
-                                            });
-                                        },
-                                    ),
-                                );
+                        .dropdown_menu({
+                            let current_size = self.page_size;
+                            move |mut menu: PopupMenu, _, _| {
+                                for &sz in PAGE_SIZE_OPTIONS {
+                                    let e = entity.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("每页 {sz} 行"))
+                                            .checked(current_size == sz)
+                                            .on_click(move |_, window, cx| {
+                                                e.update(cx, |this, cx| {
+                                                    this.request_page(
+                                                        PageRequest {
+                                                            query: this.query.clone(),
+                                                            page_size: sz,
+                                                            cursor: None,
+                                                            page_index: 1,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
                             }
-                            menu
                         }),
                 )
                 .into_any_element(),
             &tokens,
         );
 
-        // 28px status-only Staging Strip (no duplicate primary button — honors wide HeaderDock contract)
+        // ROW_GRID (28px) status-only Staging Strip (no duplicate primary button — honors wide HeaderDock contract)
         let staging_strip = has_changes.then(|| {
             let rail_accent = if del_cnt > 0 {
                 tokens.danger
@@ -2793,7 +2612,7 @@ impl Render for TableWorkspaceView {
                 .relative()
                 .w_full()
                 .min_w_0()
-                .h(px(28.0))
+                .h(px(ROW_GRID))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .px(px(SPACE_LG))
@@ -2858,15 +2677,15 @@ impl Render for TableWorkspaceView {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            Button::new("tw-staging-preview-link")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Eye)
-                                .label("SQL 变更预览")
-                                .disabled(!editable)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_commit_preview(window, cx);
-                                })),
+                            zql_tool_button(
+                                "tw-staging-preview-link",
+                                IconName::Eye,
+                                Some("SQL 变更预览".into()),
+                            )
+                            .disabled(!editable)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_commit_preview(window, cx);
+                            })),
                         )
                         .child(kbd_chip("⌘S", &tokens)),
                 )
@@ -2967,7 +2786,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 div()
                                     .id(("tw-rm-filter", ix))
-                                    .size(px(18.0))
+                                    .size(px(BADGE_HEIGHT))
                                     .rounded(ThemeTokens::radius_sm())
                                     .flex()
                                     .items_center()
@@ -2978,16 +2797,13 @@ impl Render for TableWorkspaceView {
                                         s.bg(hover_bg)
                                             .text_color(ThemeTokens::color(tokens.text))
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            if ix < this.query.filters.len() {
-                                                let mut query = this.query.clone();
-                                                query.filters.remove(ix);
-                                                this.apply_query(query, window, cx);
-                                            }
-                                        }),
-                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if ix < this.query.filters.len() {
+                                            let mut query = this.query.clone();
+                                            query.filters.remove(ix);
+                                            this.apply_query(query, window, cx);
+                                        }
+                                    }))
                                     .child(
                                         Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
                                     ),
@@ -3048,7 +2864,7 @@ impl Render for TableWorkspaceView {
                             .child(
                                 div()
                                     .id(("tw-rm-sort", ix))
-                                    .size(px(18.0))
+                                    .size(px(BADGE_HEIGHT))
                                     .rounded(ThemeTokens::radius_sm())
                                     .flex()
                                     .items_center()
@@ -3059,16 +2875,13 @@ impl Render for TableWorkspaceView {
                                         s.bg(hover_bg)
                                             .text_color(ThemeTokens::color(tokens.text))
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            if ix < this.query.sorts.len() {
-                                                let mut query = this.query.clone();
-                                                query.sorts.remove(ix);
-                                                this.apply_query(query, window, cx);
-                                            }
-                                        }),
-                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if ix < this.query.sorts.len() {
+                                            let mut query = this.query.clone();
+                                            query.sorts.remove(ix);
+                                            this.apply_query(query, window, cx);
+                                        }
+                                    }))
                                     .child(
                                         Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
                                     ),
@@ -3136,22 +2949,19 @@ impl Render for TableWorkspaceView {
         let import_modal = self.render_import_modal(window, &tokens, cx);
         let conflict_modal = self.conflict_modal.as_ref().map(|c| {
             let weak_cancel = cx.weak_entity();
-            window_overlay(
+            render_conflict_resolution_modal(
+                c,
+                &self.modal_focus,
                 window,
-                OVERLAY_WORKSPACE_PRIORITY,
-                render_conflict_resolution_modal(
-                    c,
-                    &self.focus_handle,
-                    &tokens,
-                    cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
-                    cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
-                    Rc::new(move |_, cx| {
-                        let _ = weak_cancel.update(cx, |this, cx| {
-                            this.conflict_modal = None;
-                            cx.notify();
-                        });
-                    }),
-                ),
+                &tokens,
+                cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
+                cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
+                Rc::new(move |_, cx| {
+                    let _ = weak_cancel.update(cx, |this, cx| {
+                        this.conflict_modal = None;
+                        cx.notify();
+                    });
+                }),
             )
         });
 
@@ -3178,7 +2988,9 @@ impl Render for TableWorkspaceView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                if this.app_state.read(cx).pending_confirmation.is_some() {
+                    cx.propagate();
+                } else if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
                     this.import_modal = None;
                     cx.notify();
                 } else if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
@@ -3209,22 +3021,6 @@ impl Render for TableWorkspaceView {
             .when_some(import_modal, |d, m| d.child(m))
     }
 }
-
-trait UiWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl UiWhenExt for gpui_kit::Div {}
-impl UiWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl UiWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {
@@ -3264,6 +3060,14 @@ mod tests {
         assert_eq!(PAGE_SIZE_OPTIONS, &[50, 100, 200, 500]);
         assert_eq!(ALL_EXPORT_FORMATS.len(), 6);
         assert_eq!(ALL_IMPORT_FORMATS.len(), 4);
+
+        let items = ExportFormatSelectItem::all();
+        assert_eq!(items.len(), ALL_EXPORT_FORMATS.len());
+        for (i, &(fmt, lbl)) in ALL_EXPORT_FORMATS.iter().enumerate() {
+            assert_eq!(ExportFormatSelectItem::index_of(fmt), i);
+            assert_eq!(items[i].value(), &fmt);
+            assert_eq!(items[i].title().as_ref(), lbl);
+        }
     }
 
     #[test]

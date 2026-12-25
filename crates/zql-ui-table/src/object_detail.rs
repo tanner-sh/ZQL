@@ -1,15 +1,12 @@
 use crate::{
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
-    style::{
-        accent_sub_tab_pill, action_bar, form_row, group_header, labeled_field, metadata_row,
-        sub_toolbar, table_head_strip, workspace_toolbar,
-    },
+    style::accent_sub_tab_pill,
     table_designer::{TableDefinitionEditor, TableDesignerEvent},
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -18,22 +15,24 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
-use zql_core::{
-    DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus,
-};
+use std::sync::Arc;
+use zql_core::{DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus};
 use zql_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use zql_ui_shell::{
-    AppState, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
-    HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
-    db_type_badge, hairline_v, inline_feedback_banner, key_badge, object_type_badge, pill_badge,
-    tinted_badge, type_chip,
+    AppState, CONTROL_SM, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
+    HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, ROW_GRID, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    action_bar, active_mono_font, db_type_badge, form_row, group_header, hairline_v,
+    inline_feedback_banner, key_badge, labeled_field, metadata_row, object_type_badge, pill_badge,
+    sub_toolbar, table_head_strip, tinted_badge, type_chip, workspace_toolbar, zql_icon_button,
+    zql_tool_button,
 };
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectDetailTab {
@@ -1031,7 +1030,7 @@ impl ObjectDetailWorkspaceView {
         let partition_rows = st.partitions.iter().enumerate().map(|(i, p)| {
             div()
                 .w_full()
-                .min_h(px(26.0))
+                .min_h(px(ROW_GRID))
                 .px(px(SPACE_LG))
                 .py(px(SPACE_SM))
                 .bg(ThemeTokens::color(tokens.surface))
@@ -1681,11 +1680,7 @@ impl ObjectDetailWorkspaceView {
                             .items_center()
                             .gap(px(SPACE_SM))
                             .child(
-                                Button::new("od-copy-ddl")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .label("复制 DDL")
+                                zql_tool_button("od-copy-ddl", IconName::Copy, Some("复制 DDL".into()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             this.ddl_text.clone(),
@@ -1797,10 +1792,7 @@ impl Render for ObjectDetailWorkspaceView {
                 .map(ToString::to_string);
 
             let ent_more = entity_menu.clone();
-            let more_menu_btn = Button::new("od-more-actions")
-                .ghost()
-                .small()
-                .icon(IconName::Ellipsis)
+            let more_menu_btn = zql_icon_button("od-more-actions", IconName::Ellipsis)
                 .tooltip("表生命周期操作")
                 .dropdown_menu(move |menu: PopupMenu, _, _| {
                     let e_create = ent_more.clone();
@@ -1850,7 +1842,7 @@ impl Render for ObjectDetailWorkspaceView {
                         .gap(px(SPACE_SM))
                         .child(
                             div()
-                                .size(px(22.0))
+                                .size(px(CONTROL_SM))
                                 .rounded(ThemeTokens::radius_sm())
                                 .bg(tbl_bg)
                                 .border_1()
@@ -1932,21 +1924,18 @@ impl Render for ObjectDetailWorkspaceView {
                             d.child(hairline_v(14.0, &tokens))
                                 .child(open_btn)
                                 .child(
-                                    Button::new("od-open-ddl-inline")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FileCode)
-                                        .label("SQL 打开 DDL")
-                                        .disabled(self.ddl_text.is_empty())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_ddl_in_sql(cx);
-                                        })),
+                                    zql_tool_button(
+                                        "od-open-ddl-inline",
+                                        IconName::FileCode,
+                                        Some("SQL 打开 DDL".into()),
+                                    )
+                                    .disabled(self.ddl_text.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_ddl_in_sql(cx);
+                                    })),
                                 )
                                 .child(
-                                    Button::new("od-refresh")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
+                                    zql_icon_button("od-refresh", IconName::RefreshCw)
                                         .tooltip("刷新结构")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reload(window, cx);
@@ -2017,14 +2006,11 @@ impl Render for ObjectDetailWorkspaceView {
                     tab_accent,
                     &tokens,
                 )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.active_tab = t;
-                        this.sync_header_dock(cx);
-                        cx.notify();
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = t;
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }))
             }));
 
         let content = if self.loading {
@@ -2113,20 +2099,6 @@ pub fn format_oracle_bytes(bytes: i64) -> String {
         format!("{bytes} B")
     }
 }
-
-trait DetailWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl DetailWhenExt for gpui_kit::Div {}
 
 #[cfg(test)]
 mod tests {

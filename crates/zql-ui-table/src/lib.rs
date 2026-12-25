@@ -53,3 +53,81 @@ pub use gpui_kit;
 pub use zql_core;
 pub use zql_engine;
 pub use zql_ui_shell;
+
+#[cfg(test)]
+mod tests {
+    /// 源码回归守卫：确保 `zql-ui-table` 坚守单轨 `window_overlay`、零链式双 `.border_color()` 覆盖、
+    /// 零重复本地条件构建扩展与已淘汰分段原语，并保持 `DataTable::bordered(false)`。
+    #[test]
+    fn table_ui_source_guards_enforce_unified_shell_primitives() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut double_border = Vec::new();
+        let mut forbidden = Vec::new();
+        let forbidden_needles = [
+            ["open_", "dialog"].concat(),
+            ["open_sheet_", "at"].concat(),
+            ["segmented_sm_", "item"].concat(),
+            ["segmented_sm_tinted_", "item"].concat(),
+            ["When", "Ext"].concat(),
+        ];
+
+        for entry in std::fs::read_dir(&src_dir).expect("read src dir").flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read source");
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let trimmed_line = line.trim();
+                if !trimmed_line.starts_with("//") {
+                    for needle in &forbidden_needles {
+                        if line.contains(needle) {
+                            forbidden.push(format!("{}:{} ({needle})", path.display(), i + 1));
+                        }
+                    }
+                }
+                if !line.contains(".border_color(") {
+                    continue;
+                }
+                for next in lines.iter().skip(i + 1).take(4) {
+                    let trimmed = next.trim();
+                    if trimmed.contains(".child(")
+                        || trimmed.contains(".children(")
+                        || trimmed.contains(".hover(")
+                        || trimmed.contains(".active(")
+                        || trimmed.contains(".group_hover(")
+                        || trimmed.contains(".when(")
+                        || trimmed.contains("div()")
+                        || trimmed.starts_with('}')
+                        || trimmed.starts_with("//")
+                    {
+                        break;
+                    }
+                    if trimmed.contains(".border_color(") {
+                        double_border.push(format!("{}:{}", path.display(), i + 1));
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            double_border.is_empty(),
+            "chained duplicate .border_color() found:\n{}",
+            double_border.join("\n")
+        );
+        assert!(
+            forbidden.is_empty(),
+            "forbidden legacy UI patterns found:\n{}",
+            forbidden.join("\n")
+        );
+
+        let editable_src = include_str!("editable_table.rs");
+        assert!(
+            editable_src.contains("DataTable::new(&self.table_state)")
+                && !editable_src.contains(".stripe(true)\n                    .bordered(true)"),
+            "EditableTableView DataTable must use .bordered(false) to match ResultGridView"
+        );
+    }
+}

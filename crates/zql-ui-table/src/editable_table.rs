@@ -1,36 +1,37 @@
-use crate::style::{action_bar, modal_header};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollEvent,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _, Size,
+        Disableable as _, Icon, Sizable as _, Size,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-        scroll::ScrollableElement as _,
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
         tooltip::Tooltip,
     },
-    div, px,
-};
-use zql_core::{
-    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, ZqlError,
-    ZqlResult, SortDirection, TableFilterRule, TablePage, TableQuery, TableSortRule,
-};
-use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
-use zql_ui_shell::{
-    AppState, FONT_GRID, FONT_SM, FONT_XS, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
-    OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font, animate_modal_card,
-    hairline_v, key_badge, null_pill, pill_badge,
-    shortcuts::{CloseModal, TableRedo, TableUndo},
-    tinted_badge, window_overlay,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
+use zql_core::{
+    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, SortDirection,
+    TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
+};
+use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
+use zql_ui_shell::{
+    AppState, BADGE_HEIGHT, ConflictCellDisplay, ConflictColumnRow, ConflictModalSpec, FONT_GRID,
+    FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, ModalShell,
+    OverlayCloseCallback, PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font, classify_conflict_column, hairline_v,
+    key_badge, null_pill, pill_badge, render_conflict_modal,
+    shortcuts::{TableRedo, TableUndo},
+    tinted_badge, zql_tool_button,
+};
 
 /// Maximum local file size (10 MiB) staged directly as pending inserts for CSV/JSON import.
 pub const SMALL_IMPORT_STAGE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
@@ -1583,40 +1584,6 @@ fn classify_cell_semantic_style(
     (tokens.text, false, false)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConflictColumnKind {
-    Unchanged,
-    MineOnly,
-    RemoteOnly,
-    TrueConflict,
-}
-
-fn classify_conflict_column(
-    orig: &CellValue,
-    mine: &CellValue,
-    latest: Option<&CellValue>,
-) -> ConflictColumnKind {
-    let Some(lat) = latest else {
-        return if mine != orig {
-            ConflictColumnKind::TrueConflict
-        } else {
-            ConflictColumnKind::RemoteOnly
-        };
-    };
-    match (mine != orig, lat != orig) {
-        (false, false) => ConflictColumnKind::Unchanged,
-        (true, false) => ConflictColumnKind::MineOnly,
-        (false, true) => ConflictColumnKind::RemoteOnly,
-        (true, true) => {
-            if mine == lat {
-                ConflictColumnKind::MineOnly
-            } else {
-                ConflictColumnKind::TrueConflict
-            }
-        }
-    }
-}
-
 impl EditableTableDelegate {
     fn data_col_idx(col_ix: usize) -> Option<usize> {
         col_ix.checked_sub(1)
@@ -2129,7 +2096,7 @@ impl TableDelegate for EditableTableDelegate {
             let resting_mark = if !badge.0.is_empty() {
                 let (bfg, bbg, bborder) = tokens.badge_tint(badge.1);
                 div()
-                    .size(px(16.0))
+                    .size(px(ICON_MD))
                     .rounded(ThemeTokens::radius_xs())
                     .bg(bbg)
                     .border_1()
@@ -2139,7 +2106,7 @@ impl TableDelegate for EditableTableDelegate {
                     .justify_center()
                     .font_family(active_mono_font())
                     .text_size(px(FONT_XS))
-                    .line_height(px(16.0))
+                    .line_height(px(ICON_MD))
                     .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_color(bfg)
                     .group_hover(tr_group.clone(), |s| s.opacity(0.0))
@@ -2365,7 +2332,7 @@ impl TableDelegate for EditableTableDelegate {
             cell = cell.child(
                 div()
                     .id(("et-fk-btn", row_ix * 1024 + data_idx))
-                    .h(px(18.0))
+                    .h(px(BADGE_HEIGHT))
                     .px(px(SPACE_XS))
                     .rounded(ThemeTokens::radius_xs())
                     .bg(ThemeTokens::color(tokens.primary_soft))
@@ -2390,7 +2357,7 @@ impl TableDelegate for EditableTableDelegate {
                     })
                     .child(
                         Icon::new(IconName::ExternalLink)
-                            .size(px(11.0))
+                            .size(px(ICON_XS))
                             .text_color(ThemeTokens::color(tokens.primary)),
                     ),
             );
@@ -3038,21 +3005,27 @@ impl EditableTableView {
                                 })
                                 .dropdown_caret(true)
                                 .disabled(!editable)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu = menu.min_w(px(160.0)).max_h(px(260.0)).scrollable(true);
-                                    for c in &cols_menu {
-                                        let cv = c.clone();
-                                        let e = entity.clone();
-                                        menu = menu.item(PopupMenuItem::new(c.clone()).on_click(
-                                            move |_, _, cx| {
-                                                e.update(cx, |this, cx| {
-                                                    this.batch_col = Some(cv.clone());
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ));
+                                .dropdown_menu({
+                                    let current_col = target_col.clone();
+                                    move |mut menu: PopupMenu, _, _| {
+                                        menu =
+                                            menu.min_w(px(160.0)).max_h(px(260.0)).scrollable(true);
+                                        for c in &cols_menu {
+                                            let cv = c.clone();
+                                            let e = entity.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(c.clone())
+                                                    .checked(current_col == *c)
+                                                    .on_click(move |_, _, cx| {
+                                                        e.update(cx, |this, cx| {
+                                                            this.batch_col = Some(cv.clone());
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
                                     }
-                                    menu
                                 }),
                         )
                         .child(
@@ -3124,17 +3097,17 @@ impl EditableTableView {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            Button::new("batch-duplicate")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .label("批量复制")
-                                .disabled(!editable)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_store(cx, |s| {
-                                        s.batch_duplicate_selected();
-                                    });
-                                })),
+                            zql_tool_button(
+                                "batch-duplicate",
+                                IconName::Copy,
+                                Some("批量复制".into()),
+                            )
+                            .disabled(!editable)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_store(cx, |s| {
+                                    s.batch_duplicate_selected();
+                                });
+                            })),
                         )
                         .child(
                             Button::new("batch-delete")
@@ -3184,215 +3157,160 @@ impl EditableTableView {
         let json_error = modal.json_error.clone();
         let editor = modal.editor.clone();
 
-        let backdrop = div()
-            .id("cell-editor-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.cell_modal_focus)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
-                this.cell_modal = None;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.cell_modal = None;
-                    cx.notify();
+        let fmt_json_btn = zql_tool_button(
+            "cell-modal-fmt-json",
+            IconName::Sparkles,
+            Some("格式化 JSON".into()),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            if let Some(ref mut m) = this.cell_modal {
+                let raw = m.editor.read(cx).value().to_string();
+                match serde_json::from_str::<serde_json::Value>(&raw)
+                    .and_then(|v| serde_json::to_string_pretty(&v))
+                {
+                    Ok(pretty) => {
+                        m.json_mode = true;
+                        m.json_error = None;
+                        m.editor.update(cx, |st, cx| {
+                            st.set_value(pretty, window, cx);
+                        });
+                    }
+                    Err(e) => {
+                        m.json_error = Some(format!("JSON 格式错误：{e}"));
+                    }
                 }
-            }))
-            .bg(tokens.overlay_scrim())
+                cx.notify();
+            }
+        }));
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(oracle_hint, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_SM))
+                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child("提示：Oracle / 达梦方言中空字符串 \"\" 与 NULL 等价。"),
+                )
+            })
+            .when_some(json_error, |d, err| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(SPACE_XL))
+                        .py(px(SPACE_SM))
+                        .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(ThemeTokens::color(tokens.surface))
+                    .overflow_hidden()
+                    .child(
+                        Editor::new(&editor)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false)
+                            .readonly(!editable),
+                    ),
+            );
+
+        let footer_left = div()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cell_modal = None;
-                cx.notify();
+            .gap(px(SPACE_SM))
+            .child(
+                Button::new("cell-modal-set-null")
+                    .ghost()
+                    .label("设为 NULL")
+                    .disabled(!editable || !nullable)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_cell_value(row_ix, col_idx, CellValue::Null, cx);
+                        this.cell_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cell-modal-set-empty")
+                    .ghost()
+                    .label("设为空字符串 \"\"")
+                    .disabled(!editable)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_cell_value(row_ix, col_idx, CellValue::String(String::new()), cx);
+                        this.cell_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .when(json_mode, |d| {
+                d.child(pill_badge(
+                    "JSON 模式",
+                    tokens.text_secondary,
+                    tokens.surface_inset,
+                ))
+            })
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("cell-modal-cancel")
+                    .ghost()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cell_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cell-modal-save")
+                    .primary()
+                    .icon(IconName::Check)
+                    .label("应用修改")
+                    .disabled(!editable)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(m) = this.cell_modal.take() {
+                            let text = m.editor.read(cx).value().to_string();
+                            this.set_cell_value(row_ix, col_idx, CellValue::String(text), cx);
+                        }
+                    })),
+            )
+            .into_any_element();
+
+        let weak_close = cx.weak_entity();
+        Some(
+            ModalShell::new(
+                "cell-editor-modal",
+                IconName::Braces,
+                format!("单元格编辑 — {col_name} (第 {} 行)", row_ix + 1),
+            )
+            .width(MODAL_FORM_WIDTH)
+            .height(480.0)
+            .focus_handle(self.cell_modal_focus.clone())
+            .header_trailing(fmt_json_btn)
+            .body(body)
+            .footer(Some(footer_left), Some(footer_right))
+            .on_close(Rc::new(move |_, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    this.cell_modal = None;
+                    cx.notify();
+                });
             }))
-            .child(animate_modal_card(
-                "cell-editor-modal-anim",
-                div()
-                    .id("cell-editor-modal-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .h(px(480.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(modal_header(
-                            IconName::Braces,
-                            format!("单元格编辑 — {col_name} (第 {} 行)", row_ix + 1),
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(
-                                    Button::new("cell-modal-fmt-json")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Sparkles)
-                                        .label("格式化 JSON")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(ref mut m) = this.cell_modal {
-                                                let raw = m.editor.read(cx).value().to_string();
-                                                match serde_json::from_str::<serde_json::Value>(&raw)
-                                                    .and_then(|v| serde_json::to_string_pretty(&v))
-                                                {
-                                                    Ok(pretty) => {
-                                                        m.json_mode = true;
-                                                        m.json_error = None;
-                                                        m.editor.update(cx, |st, cx| {
-                                                            st.set_value(pretty, window, cx);
-                                                        });
-                                                    }
-                                                    Err(e) => {
-                                                        m.json_error =
-                                                            Some(format!("JSON 格式错误：{e}"));
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cell-modal-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(ComponentIconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cell_modal = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .into_any_element(),
-                            tokens,
-                        ))
-                        .when(oracle_hint, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(SPACE_XL))
-                                    .py(px(SPACE_SM))
-                                    .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.warning))
-                                    .child("提示：Oracle / 达梦方言中空字符串 \"\" 与 NULL 等价。"),
-                            )
-                        })
-                        .when_some(json_error, |d, err| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(SPACE_XL))
-                                    .py(px(SPACE_SM))
-                                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(err),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .bg(ThemeTokens::color(tokens.surface))
-                                .overflow_hidden()
-                                .child(
-                                    Editor::new(&editor)
-                                        .h_full()
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .readonly(!editable),
-                                ),
-                        )
-                        .child(
-                            action_bar(tokens)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .child(
-                                            Button::new("cell-modal-set-null")
-                                                .ghost()
-                                                .label("设为 NULL")
-                                                .disabled(!editable || !nullable)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_cell_value(
-                                                        row_ix,
-                                                        col_idx,
-                                                        CellValue::Null,
-                                                        cx,
-                                                    );
-                                                    this.cell_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cell-modal-set-empty")
-                                                .ghost()
-                                                .label("设为空字符串 \"\"")
-                                                .disabled(!editable)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_cell_value(
-                                                        row_ix,
-                                                        col_idx,
-                                                        CellValue::String(String::new()),
-                                                        cx,
-                                                    );
-                                                    this.cell_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .when(json_mode, |d| {
-                                            d.child(pill_badge(
-                                                "JSON 模式",
-                                                tokens.text_secondary,
-                                                tokens.surface_inset,
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .child(
-                                            Button::new("cell-modal-cancel")
-                                                .ghost()
-                                                .label("取消")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cell_modal = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cell-modal-save")
-                                                .primary()
-                                                .icon(IconName::Check)
-                                                .label("应用修改")
-                                                .disabled(!editable)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(m) = this.cell_modal.take() {
-                                                        let text =
-                                                            m.editor.read(cx).value().to_string();
-                                                        this.set_cell_value(
-                                                            row_ix,
-                                                            col_idx,
-                                                            CellValue::String(text),
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
-                                        ),
-                                ),
-                        ),
-            ));
-        Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+            .render(window, tokens),
+        )
     }
 }
 
@@ -3464,6 +3382,50 @@ impl Render for EditableTableView {
                 )
         });
 
+        let grid_pane = div()
+            .id("et-data-table-pane")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if !ev.modifiers.shift {
+                    return;
+                }
+                let delta = ev.delta.pixel_delta(px(ROW_GRID));
+                if delta.x == px(0.0) && delta.y != px(0.0) {
+                    cx.stop_propagation();
+                    this.table_state.update(cx, |st, cx| {
+                        let head_bounds = st.horizontal_scroll_handle.bounds();
+                        let col_len = st.delegate().store.columns.len();
+                        let mut total_w = px(0.0);
+                        for dc in 0..col_len {
+                            total_w += st.col_width(dc + 1).unwrap_or(px(148.0));
+                        }
+                        let max_x = st
+                            .horizontal_scroll_handle
+                            .max_offset()
+                            .x
+                            .max((total_w - head_bounds.size.width).max(px(0.0)));
+                        let mut off = st.horizontal_scroll_handle.offset();
+                        let next_x = (off.x + delta.y).clamp(-max_x, px(0.0));
+                        if next_x != off.x {
+                            off.x = next_x;
+                            st.horizontal_scroll_handle.set_offset(off);
+                            cx.notify();
+                        }
+                    });
+                }
+            }))
+            .child(
+                DataTable::new(&self.table_state)
+                    .with_size(Size::Size(px(ROW_GRID)))
+                    .header_row_height(px(ROW_GRID))
+                    .stripe(true)
+                    .bordered(false)
+                    .scrollbar_visible(true, true),
+            );
+
         div()
             .id("editable-table-view-root")
             .key_context("EditableTable")
@@ -3482,386 +3444,89 @@ impl Render for EditableTableView {
             }))
             .when_some(validation_banner, |d, banner| d.child(banner))
             .when_some(batch_bar, |d, bar| d.child(bar))
-            .child(
-                div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
-                    DataTable::new(&self.table_state)
-                        .with_size(Size::Size(px(ROW_GRID)))
-                        .header_row_height(px(ROW_GRID))
-                        .stripe(true)
-                        .bordered(true)
-                        .scrollbar_visible(true, true),
-                ),
-            )
+            .child(grid_pane)
             .when_some(cell_modal, |d, modal| d.child(modal))
     }
 }
 
 /// Callback invoked when cancelling or dismissing a modal overlay.
-pub type ModalCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type ModalCancelCallback = OverlayCloseCallback;
 
-/// Render the side-by-side optimistic concurrency Conflict Resolution Modal.
+/// Render the side-by-side optimistic concurrency Conflict Resolution Modal via `zql-ui-shell`'s
+/// unified `render_conflict_modal` foundation.
+#[allow(clippy::too_many_arguments)]
 pub fn render_conflict_resolution_modal(
     conflict: &ConflictModalState,
     focus_handle: &FocusHandle,
+    window: &Window,
     tokens: &ThemeTokens,
     on_keep_mine: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_take_latest: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_cancel: ModalCancelCallback,
 ) -> impl IntoElement {
     let deleted_remotely = conflict.latest.is_none();
-    let render_conflict_cell_val = |v: &CellValue, fg: u32| {
-        if v.is_null() {
-            null_pill(false, tokens).into_any_element()
-        } else {
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(active_mono_font())
-                .text_color(ThemeTokens::color(fg))
-                .child(format_cell_copy(v))
-                .into_any_element()
-        }
-    };
-
-    let rows = conflict.columns.iter().map(|col| {
-        let orig = conflict
-            .original
-            .get(col)
-            .cloned()
-            .unwrap_or(CellValue::Null);
-        let mine = conflict
-            .mine
-            .get(col)
-            .cloned()
-            .unwrap_or_else(|| orig.clone());
-        let latest_opt = conflict.latest.as_ref().and_then(|m| m.get(col));
-        let kind = classify_conflict_column(&orig, &mine, latest_opt);
-        let is_true_conflict = kind == ConflictColumnKind::TrueConflict;
-
-        let mine_box = {
-            let mut b = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(SPACE_SM))
-                .py(px(SPACE_2XS))
-                .rounded(ThemeTokens::radius_xs())
-                .overflow_hidden()
-                .flex()
-                .items_center();
-            match kind {
-                ConflictColumnKind::TrueConflict => {
-                    b = b
-                        .bg(ThemeTokens::color(tokens.primary_soft))
-                        .border_1()
-                        .border_color(ThemeTokens::color_alpha(tokens.primary, 0.36))
-                        .child(render_conflict_cell_val(&mine, tokens.primary));
-                }
-                ConflictColumnKind::MineOnly => {
-                    b = b
-                        .bg(ThemeTokens::color(tokens.diff_add_bg))
-                        .child(render_conflict_cell_val(&mine, tokens.success));
-                }
-                _ => {
-                    b = b.child(render_conflict_cell_val(&mine, tokens.text_secondary));
-                }
-            }
-            b
-        };
-
-        let latest_box = {
-            let mut b = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(SPACE_SM))
-                .py(px(SPACE_2XS))
-                .rounded(ThemeTokens::radius_xs())
-                .overflow_hidden()
-                .flex()
-                .items_center();
-            if deleted_remotely {
-                b = b
-                    .bg(ThemeTokens::color(tokens.diff_del_bg))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child("（已被其他会话删除）"),
-                    );
-            } else {
-                let latest = latest_opt.cloned().unwrap_or(CellValue::Null);
-                match kind {
-                    ConflictColumnKind::TrueConflict => {
-                        b = b
-                            .bg(ThemeTokens::color(tokens.diff_del_bg))
-                            .border_1()
-                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.36))
-                            .child(render_conflict_cell_val(&latest, tokens.danger));
-                    }
-                    ConflictColumnKind::RemoteOnly => {
-                        b = b
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                            .child(render_conflict_cell_val(&latest, tokens.warning));
-                    }
-                    _ => {
-                        b = b.child(render_conflict_cell_val(&latest, tokens.text_secondary));
-                    }
-                }
-            }
-            b
-        };
-
-        let mut row = div()
-            .relative()
-            .w_full()
-            .px(px(SPACE_LG))
-            .py(px(SPACE_SM))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .when(is_true_conflict, |d| {
-                d.bg(ThemeTokens::color_alpha(tokens.danger, 0.05))
-            })
-            .flex()
-            .items_center()
-            .gap(px(SPACE_MD))
-            .text_size(px(FONT_SM));
-
-        if is_true_conflict {
-            row = row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(3.0))
-                    .bg(ThemeTokens::color(tokens.danger)),
-            );
-        }
-
-        row.child(
-            div()
-                .w(px(140.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .truncate()
-                        .child(col.clone()),
-                )
-                .when(is_true_conflict, |d| {
-                    d.child(tinted_badge("冲突", tokens.danger, tokens))
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(SPACE_SM))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .child(render_conflict_cell_val(&orig, tokens.text_secondary)),
-        )
-        .child(mine_box)
-        .child(latest_box)
-    });
-
-    let cancel_backdrop = on_cancel.clone();
-    let cancel_action = on_cancel.clone();
-    let cancel_key = on_cancel.clone();
-    let cancel_btn = on_cancel;
-
-    div()
-        .id("conflict-resolution-backdrop")
-        .absolute()
-        .inset_0()
-        .track_focus(focus_handle)
-        .on_action(move |_: &CloseModal, window, cx| cancel_action(window, cx))
-        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            if ev.keystroke.key == "escape" {
-                cx.stop_propagation();
-                cancel_key(window, cx);
+    let rows = conflict
+        .columns
+        .iter()
+        .map(|col| {
+            let orig = conflict
+                .original
+                .get(col)
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            let mine = conflict
+                .mine
+                .get(col)
+                .cloned()
+                .unwrap_or_else(|| orig.clone());
+            let latest_val_opt = conflict
+                .latest
+                .as_ref()
+                .map(|m| m.get(col).unwrap_or(&CellValue::Null));
+            let kind = classify_conflict_column(&orig, &mine, latest_val_opt);
+            ConflictColumnRow {
+                column: SharedString::from(col.clone()),
+                kind,
+                original: ConflictCellDisplay::from_cell_value(&orig, format_cell_copy),
+                mine: ConflictCellDisplay::from_cell_value(&mine, format_cell_copy),
+                latest: latest_val_opt
+                    .map(|v| ConflictCellDisplay::from_cell_value(v, format_cell_copy)),
             }
         })
-        .bg(tokens.overlay_scrim())
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_click(move |_, window, cx| {
-            cancel_backdrop(window, cx);
-        })
-        .child(animate_modal_card(
-            "conflict-resolution-anim",
-            div()
-                .id("conflict-resolution-card")
-                .w(px(MODAL_WIDE_WIDTH))
-                .max_h(px(620.0))
-                .rounded(ThemeTokens::radius_lg())
-                .overflow_hidden()
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .shadow(tokens.popover_shadow())
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                // Top 3px optimistic-concurrency warning rail
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(3.0))
-                        .flex_shrink_0()
-                        .bg(ThemeTokens::color(if deleted_remotely {
-                            tokens.danger
-                        } else {
-                            tokens.warning
-                        })),
-                )
-                .child(modal_header(
-                    IconName::TriangleAlert,
-                    "数据并发冲突解决（Optimistic Concurrency）",
-                    div().into_any_element(),
-                    tokens,
-                ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(SPACE_XL))
-                        .py(px(SPACE_MD))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(conflict.message.clone()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .mx(px(SPACE_XL))
-                        .h(px(30.0))
-                        .px(px(SPACE_LG))
-                        .rounded_t(ThemeTokens::radius_md())
-                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                        .border_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_MD))
-                        .text_size(px(FONT_SM))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .overflow_hidden()
-                                .child(pill_badge("BASE", tokens.text_secondary, tokens.surface_inset))
-                                .child("原始值"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .overflow_hidden()
-                                .child(tinted_badge("MINE", tokens.primary, tokens))
-                                .child("我的修改"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .overflow_hidden()
-                                .child(tinted_badge(
-                                    if deleted_remotely { "DELETED" } else { "LATEST" },
-                                    if deleted_remotely {
-                                        tokens.danger
-                                    } else {
-                                        tokens.warning
-                                    },
-                                    tokens,
-                                ))
-                                .child("数据库最新值"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("conflict-diff-scroll")
-                        .mx(px(SPACE_XL))
-                        .mb(px(SPACE_LG))
-                        .flex_1()
-                        .min_h_0()
-                        .max_h(px(340.0))
-                        .border_x_1()
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .rounded_b(ThemeTokens::radius_md())
-                        .overflow_y_scrollbar()
-                        .child(div().flex().flex_col().children(rows)),
-                )
-                .child(
-                    action_bar(tokens)
-                        .child(
-                            Button::new("conflict-cancel")
-                                .ghost()
-                                .label("取消")
-                                .on_click(move |_, window, cx| cancel_btn(window, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    Button::new("conflict-take-latest")
-                                        .outline()
-                                        .icon(IconName::RefreshCw)
-                                        .label("采用最新值")
-                                        .on_click(on_take_latest),
-                                )
-                                .child(
-                                    Button::new("conflict-keep-mine")
-                                        .primary()
-                                        .icon(IconName::Save)
-                                        .label(if deleted_remotely {
-                                            "保留我的修改（将转为新增行）"
-                                        } else {
-                                            "保留我的修改"
-                                        })
-                                        .on_click(on_keep_mine),
-                                ),
-                        ),
-                ),
-        ))
-}
+        .collect();
 
-trait DivWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
+    render_conflict_modal(
+        ConflictModalSpec {
+            id: SharedString::from("conflict-resolution"),
+            title: SharedString::from("数据并发冲突解决（Optimistic Concurrency）"),
+            message: SharedString::from(conflict.message.clone()),
+            deleted_remotely,
+            rows,
+            focus_handle: focus_handle.clone(),
+            on_cancel,
+            footer_actions: vec![
+                Button::new("conflict-take-latest")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label("采用最新值")
+                    .on_click(on_take_latest)
+                    .into_any_element(),
+                Button::new("conflict-keep-mine")
+                    .primary()
+                    .icon(IconName::Save)
+                    .label(if deleted_remotely {
+                        "保留我的修改（将转为新增行）"
+                    } else {
+                        "保留我的修改"
+                    })
+                    .on_click(on_keep_mine)
+                    .into_any_element(),
+            ],
+        },
+        window,
+        tokens,
+    )
 }
-
-impl DivWhenExt for gpui_kit::Div {}
-impl DivWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
 
 #[cfg(test)]
 mod tests {
