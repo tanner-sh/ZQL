@@ -5,10 +5,11 @@
 //! - With `--features oci`, dynamically loads Oracle Instant Client (`libclntsh`) via `libloading`
 //!   inside this isolated child process (zero compile-time C/OCI linkage, never enters ZQL core).
 
+use crate::i18n::{self, Locale};
 use crate::protocol::{OpenSessionRequest, RpcError, RpcResult};
 use crate::server::{AgentBackend, AgentSessionHandle};
-use crate::tns::{TnsHandshakeOutcome, probe_tns_endpoint};
-use crate::url::parse_oracle_url;
+use crate::tns::{TnsHandshakeOutcome, probe_tns_endpoint_for};
+use crate::url::parse_oracle_url_for;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -120,12 +121,14 @@ impl AgentBackend for OracleAgentBackend {
     }
 
     async fn open_session(&self, req: OpenSessionRequest) -> RpcResult<Arc<dyn AgentSessionHandle>> {
-        let target = parse_oracle_url(&req.jdbc_url).map_err(RpcError::bad_request)?;
+        let locale = Locale::parse_optional(req.locale.as_deref())
+            .unwrap_or_else(i18n::current_locale);
+        let target = parse_oracle_url_for(&req.jdbc_url, locale).map_err(RpcError::bad_request)?;
         let oci_lib = find_oci_library();
 
         #[cfg(feature = "oci")]
         if let Some(ref lib_path) = oci_lib {
-            let sess = oci_dyn::OciSession::connect(lib_path, &req, &target).await?;
+            let sess = oci_dyn::OciSession::connect(lib_path, &req, &target, locale).await?;
             return Ok(Arc::new(sess));
         }
 
@@ -133,40 +136,33 @@ impl AgentBackend for OracleAgentBackend {
         let tns_summary = if let Some((host, port)) = target.host_port() {
             let desc = target.to_tns_descriptor();
             let timeout = Duration::from_secs(req.connect_timeout_secs.clamp(2, 10));
-            match probe_tns_endpoint(host, port, &desc, timeout).await {
+            match probe_tns_endpoint_for(host, port, &desc, timeout, locale).await {
                 Ok(TnsHandshakeOutcome::Accepted {
                     protocol_version,
                     sdu_size,
-                }) => format!(
-                    "TNS 握手成功（{host}:{port}，协议版本 {protocol_version}，SDU={sdu_size}）"
-                ),
+                }) => i18n::tns_accepted(locale, host, port, protocol_version, sdu_size),
                 Ok(TnsHandshakeOutcome::Refused { reason }) => {
-                    format!("TNS 监听器拒绝连接（{host}:{port}）：{reason}")
+                    i18n::tns_refused(locale, host, port, &reason)
                 }
                 Ok(TnsHandshakeOutcome::Redirected { target: redir }) => {
-                    format!("TNS 监听器返回重定向（{host}:{port} -> {redir}）")
+                    i18n::tns_redirected(locale, host, port, &redir)
                 }
-                Ok(other) => format!("TNS 握手收到响应（{host}:{port}）：{other:?}"),
-                Err(err) => format!("TNS 探测未连通：{err}"),
+                Ok(other) => i18n::tns_other_response(locale, host, port, &other),
+                Err(err) => i18n::tns_probe_failed(locale, &err),
             }
         } else {
-            "未从 TNS 描述符中提取到主机端口，跳过 TNS 预探测".to_string()
+            i18n::tns_probe_skipped_no_host(locale).to_string()
         };
 
-        let db_label = if req.db_type.eq_ignore_ascii_case("oceanbase-oracle") {
-            "OceanBase（Oracle 模式）"
-        } else {
-            "Oracle"
-        };
+        let db_label = i18n::oracle_db_label(
+            locale,
+            req.db_type.eq_ignore_ascii_case("oceanbase-oracle"),
+        );
 
         let reason = if !cfg!(feature = "oci") {
-            format!(
-                "{db_label} 原生代理当前以纯 Rust 模式编译（未启用 `--features oci`）。{tns_summary}。如需零 JVM 原生执行，请安装 Oracle Instant Client 并使用 `cargo build --release --bin zql-agent-oracle --features oci` 重新编译，或在 ZQL 中使用通用 JDBC Agent（放入 ojdbc11.jar / oceanbase-client-*.jar）。"
-            )
+            i18n::oracle_diagnostic_no_oci_feature(locale, db_label, &tns_summary)
         } else {
-            format!(
-                "{db_label} 原生代理已启用 OCI 支持，但未在系统路径中找到 Oracle Instant Client（libclntsh）。{tns_summary}。请安装 Oracle Instant Client 并设置 `OCI_LIB_DIR` / `ORACLE_HOME`（或 `ZQL_OCI_LIB_PATH`），或切换通用 JDBC Agent。"
-            )
+            i18n::oracle_diagnostic_missing_libclntsh(locale, db_label, &tns_summary)
         };
 
         Err(RpcError::not_implemented_with_details(
@@ -396,22 +392,17 @@ mod oci_dyn {
     }
 
     impl OciSymbols {
-        fn load(path: &Path) -> RpcResult<Self> {
+        fn load(path: &Path, locale: Locale) -> RpcResult<Self> {
             unsafe {
                 let lib = Library::new(path).map_err(|e| {
-                    RpcError::bad_gateway(format!(
-                        "加载 Oracle Instant Client ({}) 失败：{e}",
-                        path.display()
-                    ))
+                    RpcError::bad_gateway(i18n::oci_load_lib_failed(locale, &path.display(), &e))
                 })?;
 
                 macro_rules! sym {
                     ($name:literal, $ty:ty) => {{
                         *lib.get::<$ty>($name).map_err(|e| {
-                            RpcError::bad_gateway(format!(
-                                "Oracle OCI 动态库缺少符号 {}: {e}",
-                                String::from_utf8_lossy($name)
-                            ))
+                            let sym_name = String::from_utf8_lossy($name);
+                            RpcError::bad_gateway(i18n::oci_missing_symbol(locale, &sym_name, &e))
                         })?
                     }};
                 }
@@ -474,7 +465,7 @@ mod oci_dyn {
     unsafe impl Send for OciHandleState {}
 
     impl OciHandleState {
-        fn last_error(&self) -> String {
+        fn last_error(&self, locale: Locale) -> String {
             let mut err_code: i32 = 0;
             let mut buf = [0u8; 1024];
             unsafe {
@@ -497,14 +488,18 @@ mod oci_dyn {
                     }
                 }
             }
-            format!("OCI 错误码 {err_code}")
+            i18n::oci_error_code(locale, err_code)
         }
 
-        fn check(&self, rc: i32, ctx: &str) -> RpcResult<()> {
+        fn check(&self, rc: i32, ctx: &str, locale: Locale) -> RpcResult<()> {
             if rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO {
                 Ok(())
             } else {
-                Err(RpcError::sql_error(format!("{ctx}：{}", self.last_error())))
+                Err(RpcError::sql_error(i18n::oci_with_context(
+                    locale,
+                    ctx,
+                    &self.last_error(locale),
+                )))
             }
         }
 
@@ -513,6 +508,7 @@ mod oci_dyn {
             sql: &str,
             params: &[CellValue],
             max_rows: usize,
+            locale: Locale,
         ) -> RpcResult<QueryResponsePayload> {
             let rewritten = rewrite_qmark_to_oci_binds(sql);
             let mut stmthp: *mut c_void = ptr::null_mut();
@@ -529,7 +525,7 @@ mod oci_dyn {
                     OCI_DEFAULT,
                 )
             };
-            self.check(rc, "OCI 准备语句失败")?;
+            self.check(rc, i18n::oci_prepare_failed(locale), locale)?;
 
             // Keep CString buffers alive across execute
             let mut bound_cstrings: Vec<CString> = Vec::with_capacity(params.len());
@@ -574,9 +570,10 @@ mod oci_dyn {
                     unsafe {
                         (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
                     }
-                    return Err(RpcError::sql_error(format!(
-                        "OCI 参数绑定失败（位置 {pos}）：{}",
-                        self.last_error()
+                    return Err(RpcError::sql_error(i18n::oci_bind_failed(
+                        locale,
+                        pos,
+                        &self.last_error(locale),
                     )));
                 }
             }
@@ -615,7 +612,7 @@ mod oci_dyn {
                 )
             };
             if exec_rc != OCI_SUCCESS && exec_rc != OCI_SUCCESS_WITH_INFO {
-                let err_msg = self.last_error();
+                let err_msg = self.last_error(locale);
                 unsafe {
                     (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
                 }
@@ -757,9 +754,9 @@ mod oci_dyn {
                     unsafe {
                         (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
                     }
-                    return Err(RpcError::sql_error(format!(
-                        "OCI 定义输出列失败：{}",
-                        self.last_error()
+                    return Err(RpcError::sql_error(i18n::oci_define_column_failed(
+                        locale,
+                        &self.last_error(locale),
                     )));
                 }
             }
@@ -774,7 +771,7 @@ mod oci_dyn {
                     break;
                 }
                 if frc != OCI_SUCCESS && frc != OCI_SUCCESS_WITH_INFO {
-                    let err_msg = self.last_error();
+                    let err_msg = self.last_error(locale);
                     unsafe {
                         (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
                     }
@@ -851,6 +848,7 @@ mod oci_dyn {
             lib_path: &Path,
             req: &OpenSessionRequest,
             target: &OracleConnectTarget,
+            locale: Locale,
         ) -> RpcResult<Self> {
             let lib_path = lib_path.to_path_buf();
             let username = req.username.clone();
@@ -864,7 +862,7 @@ mod oci_dyn {
             };
 
             let state = tokio::task::spawn_blocking(move || -> RpcResult<OciHandleState> {
-                let syms = OciSymbols::load(&lib_path)?;
+                let syms = OciSymbols::load(&lib_path, locale)?;
                 let mut envhp: *mut c_void = ptr::null_mut();
                 let rc = unsafe {
                     (syms.env_create)(
@@ -879,7 +877,7 @@ mod oci_dyn {
                     )
                 };
                 if rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO {
-                    return Err(RpcError::bad_gateway(format!("OCIEnvCreate 失败（rc={rc}）")));
+                    return Err(RpcError::bad_gateway(i18n::oci_env_create_failed(locale, rc)));
                 }
 
                 let mut errhp: *mut c_void = ptr::null_mut();
@@ -890,7 +888,9 @@ mod oci_dyn {
                     unsafe {
                         (syms.handle_free)(envhp, OCI_HTYPE_ENV);
                     }
-                    return Err(RpcError::bad_gateway("OCI 分配错误句柄失败"));
+                    return Err(RpcError::bad_gateway(i18n::oci_alloc_error_handle_failed(
+                        locale,
+                    )));
                 }
 
                 let mut svchp: *mut c_void = ptr::null_mut();
@@ -917,9 +917,9 @@ mod oci_dyn {
                     closed: false,
                 };
                 if rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO {
-                    return Err(RpcError::bad_gateway(format!(
-                        "Oracle OCI 登录失败：{}",
-                        state.last_error()
+                    return Err(RpcError::bad_gateway(i18n::oci_login_failed(
+                        locale,
+                        &state.last_error(locale),
                     )));
                 }
                 if let Some(ns) = default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -928,12 +928,13 @@ mod oci_dyn {
                         &format!("ALTER SESSION SET CURRENT_SCHEMA = \"{esc}\""),
                         &[],
                         0,
+                        locale,
                     );
                 }
                 Ok(state)
             })
             .await
-            .map_err(|e| RpcError::bad_gateway(format!("OCI 连接任务异常：{e}")))??;
+            .map_err(|e| RpcError::bad_gateway(i18n::oci_connect_task_failed(locale, &e)))??;
 
             Ok(Self {
                 db_type,
@@ -946,12 +947,14 @@ mod oci_dyn {
     #[async_trait]
     impl AgentSessionHandle for OciSession {
         async fn ping(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            guard.execute_sql("SELECT 1 FROM DUAL", &[], 1)?;
+            guard.execute_sql("SELECT 1 FROM DUAL", &[], 1, locale)?;
             Ok(())
         }
 
         async fn server_info(&self) -> RpcResult<DatabaseServerInfo> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let mut buf = [0u8; 512];
             let version = unsafe {
@@ -972,7 +975,12 @@ mod oci_dyn {
                 }
             };
             let current_ns = guard
-                .execute_sql("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL", &[], 1)
+                .execute_sql(
+                    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+                    &[],
+                    1,
+                    locale,
+                )
                 .ok()
                 .and_then(|r| r.rows.into_iter().next())
                 .and_then(|r| r.into_iter().next())
@@ -999,12 +1007,13 @@ mod oci_dyn {
             _timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<QueryResponsePayload> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("SQL 执行已被取消"));
+                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
             }
             let guard = self.state.lock().await;
             let _ = &guard.syms.oci_break;
-            guard.execute_sql(sql, params, max_rows)
+            guard.execute_sql(sql, params, max_rows, locale)
         }
 
         async fn execute_update(
@@ -1014,11 +1023,12 @@ mod oci_dyn {
             _timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<UpdateResponsePayload> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("SQL 执行已被取消"));
+                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
             }
             let guard = self.state.lock().await;
-            let res = guard.execute_sql(sql, params, 0)?;
+            let res = guard.execute_sql(sql, params, 0, locale)?;
             Ok(UpdateResponsePayload {
                 affected_rows: res.affected_rows,
                 warnings: res.warnings,
@@ -1026,8 +1036,9 @@ mod oci_dyn {
         }
 
         async fn execute_batch(&self, sql: &str) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            guard.execute_sql(sql, &[], 0)?;
+            guard.execute_sql(sql, &[], 0, locale)?;
             Ok(())
         }
 
@@ -1038,25 +1049,29 @@ mod oci_dyn {
         }
 
         async fn commit_transaction(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let mut guard = self.state.lock().await;
             let rc = unsafe { (guard.syms.trans_commit)(guard.svchp, guard.errhp, OCI_DEFAULT) };
             guard.in_tx = false;
-            guard.check(rc, "OCI 提交事务失败")
+            guard.check(rc, i18n::oci_commit_failed(locale), locale)
         }
 
         async fn rollback_transaction(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let mut guard = self.state.lock().await;
             let rc = unsafe { (guard.syms.trans_rollback)(guard.svchp, guard.errhp, OCI_DEFAULT) };
             guard.in_tx = false;
-            guard.check(rc, "OCI 回滚事务失败")
+            guard.check(rc, i18n::oci_rollback_failed(locale), locale)
         }
 
         async fn current_namespace(&self) -> RpcResult<Option<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let res = guard.execute_sql(
                 "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
                 &[],
                 1,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1067,22 +1082,26 @@ mod oci_dyn {
         }
 
         async fn activate_namespace(&self, namespace: &str) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let esc = namespace.replace('"', "\"\"");
             guard.execute_sql(
                 &format!("ALTER SESSION SET CURRENT_SCHEMA = \"{esc}\""),
                 &[],
                 0,
+                locale,
             )?;
             Ok(())
         }
 
         async fn list_namespaces(&self) -> RpcResult<Vec<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let res = guard.execute_sql(
                 "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME",
                 &[],
                 2000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1092,6 +1111,7 @@ mod oci_dyn {
         }
 
         async fn list_objects(&self, namespace: Option<&str>) -> RpcResult<Vec<RawObjectSummary>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = match namespace {
                 Some(ns) => ns.to_ascii_uppercase(),
@@ -1101,6 +1121,7 @@ mod oci_dyn {
                 "SELECT t.OWNER, t.TABLE_NAME, 'TABLE', c.COMMENTS FROM ALL_TABLES t LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME WHERE t.OWNER = ? UNION ALL SELECT v.OWNER, v.VIEW_NAME, 'VIEW', c.COMMENTS FROM ALL_VIEWS v LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = v.OWNER AND c.TABLE_NAME = v.VIEW_NAME WHERE v.OWNER = ? ORDER BY 2",
                 &[CellValue::String(owner.clone()), CellValue::String(owner)],
                 5000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1125,6 +1146,7 @@ mod oci_dyn {
             namespace: Option<&str>,
             table: &str,
         ) -> RpcResult<Vec<ColumnInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(|s| s.to_ascii_uppercase())
@@ -1135,6 +1157,7 @@ mod oci_dyn {
                 "SELECT cc.COLUMN_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME WHERE c.CONSTRAINT_TYPE = 'P' AND c.OWNER = ? AND c.TABLE_NAME = ?",
                 &[CellValue::String(owner.clone()), CellValue::String(tbl.clone())],
                 500,
+                locale,
             )?;
             let pks: std::collections::HashSet<String> = pk_res
                 .rows
@@ -1146,6 +1169,7 @@ mod oci_dyn {
                 "SELECT col.COLUMN_NAME, col.DATA_TYPE, col.DATA_LENGTH, col.DATA_SCALE, col.NULLABLE, col.DATA_DEFAULT, com.COMMENTS FROM ALL_TAB_COLUMNS col LEFT JOIN ALL_COL_COMMENTS com ON com.OWNER = col.OWNER AND com.TABLE_NAME = col.TABLE_NAME AND com.COLUMN_NAME = col.COLUMN_NAME WHERE col.OWNER = ? AND col.TABLE_NAME = ? ORDER BY col.COLUMN_ID",
                 &[CellValue::String(owner), CellValue::String(tbl)],
                 2000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1177,6 +1201,7 @@ mod oci_dyn {
             namespace: Option<&str>,
             table: &str,
         ) -> RpcResult<Vec<IndexInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(|s| s.to_ascii_uppercase())
@@ -1186,6 +1211,7 @@ mod oci_dyn {
                 "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.OWNER = ic.INDEX_OWNER AND i.INDEX_NAME = ic.INDEX_NAME WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
                 &[CellValue::String(owner), CellValue::String(tbl)],
                 2000,
+                locale,
             )?;
             let mut map: Vec<IndexInfo> = Vec::new();
             for r in res.rows {
@@ -1217,6 +1243,7 @@ mod oci_dyn {
             namespace: Option<&str>,
             table: &str,
         ) -> RpcResult<Vec<ForeignKeyInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(|s| s.to_ascii_uppercase())
@@ -1226,6 +1253,7 @@ mod oci_dyn {
                 "SELECT a.CONSTRAINT_NAME, a.COLUMN_NAME, c_pk.OWNER, c_pk.TABLE_NAME, b.COLUMN_NAME FROM ALL_CONS_COLUMNS a JOIN ALL_CONSTRAINTS c ON a.OWNER = c.OWNER AND a.CONSTRAINT_NAME = c.CONSTRAINT_NAME JOIN ALL_CONSTRAINTS c_pk ON c.R_OWNER = c_pk.OWNER AND c.R_CONSTRAINT_NAME = c_pk.CONSTRAINT_NAME JOIN ALL_CONS_COLUMNS b ON c_pk.OWNER = b.OWNER AND c_pk.CONSTRAINT_NAME = b.CONSTRAINT_NAME AND a.POSITION = b.POSITION WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = ? AND c.TABLE_NAME = ? ORDER BY a.CONSTRAINT_NAME, a.POSITION",
                 &[CellValue::String(owner), CellValue::String(tbl)],
                 1000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1248,6 +1276,7 @@ mod oci_dyn {
             object_name: &str,
             object_type: Option<&str>,
         ) -> RpcResult<Option<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(|s| s.to_ascii_uppercase())
@@ -1261,6 +1290,7 @@ mod oci_dyn {
                     CellValue::String(owner),
                 ],
                 1,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -1275,12 +1305,13 @@ mod oci_dyn {
             req: &RoutineInvokeParams,
             cancel: CancellationToken,
         ) -> RpcResult<RoutineInvokeResult> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("例程调用已被取消"));
+                return Err(RpcError::cancelled(i18n::routine_cancelled(locale)));
             }
             let started = std::time::Instant::now();
             let guard = self.state.lock().await;
-            let _ = guard.execute_sql("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[], 0);
+            let _ = guard.execute_sql("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[], 0, locale);
 
             let qualified = match req.schema_name.as_deref() {
                 Some(s) if !s.is_empty() => format!("\"{}\".{}", s.replace('"', "\"\""), req.name),
@@ -1298,12 +1329,12 @@ mod oci_dyn {
             let args = placeholders.join(", ");
             let (return_value, result_sets, affected_rows) = if is_fn {
                 let sql = format!("SELECT {qualified}({args}) AS RETURN_VALUE FROM DUAL");
-                let q = guard.execute_sql(&sql, &in_binds, req.max_rows)?;
+                let q = guard.execute_sql(&sql, &in_binds, req.max_rows, locale)?;
                 let ret = q.rows.first().and_then(|r| r.first()).cloned();
                 (ret, vec![], q.affected_rows)
             } else {
                 let sql = format!("BEGIN {qualified}({args}); END;");
-                let q = guard.execute_sql(&sql, &in_binds, 0)?;
+                let q = guard.execute_sql(&sql, &in_binds, 0, locale)?;
                 (None, vec![], q.affected_rows)
             };
 
@@ -1325,6 +1356,7 @@ mod oci_dyn {
             name: &str,
             specific_name: Option<&str>,
         ) -> RpcResult<Vec<RoutineParameterInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = schema_name
                 .map(|s| s.to_ascii_uppercase())
@@ -1338,12 +1370,14 @@ mod oci_dyn {
                     "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME = ? AND OBJECT_NAME = ? ORDER BY POSITION",
                     &[CellValue::String(owner), CellValue::String(pkg), CellValue::String(proc_name)],
                     500,
+                    locale,
                 )?
             } else {
                 guard.execute_sql(
                     "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME IS NULL AND OBJECT_NAME = ? ORDER BY POSITION",
                     &[CellValue::String(owner), CellValue::String(proc_name)],
                     500,
+                    locale,
                 )?
             };
 

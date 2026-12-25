@@ -4,6 +4,7 @@
 //! and an async live handshake probe so `zql-agent-oracle` can validate Oracle / OceanBase-Oracle
 //! listener reachability, version, redirects, and error messages even without OCI Instant Client.
 
+use crate::i18n::{self, Locale};
 use bytes::{BufMut, BytesMut};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -180,11 +181,22 @@ pub async fn probe_tns_endpoint(
     connect_descriptor: &str,
     timeout: Duration,
 ) -> Result<TnsHandshakeOutcome, String> {
+    probe_tns_endpoint_for(host, port, connect_descriptor, timeout, i18n::current_locale()).await
+}
+
+/// Perform a live pure-Rust TCP + Oracle TNS CONNECT handshake against `host:port` with explicit locale.
+pub async fn probe_tns_endpoint_for(
+    host: &str,
+    port: u16,
+    connect_descriptor: &str,
+    timeout: Duration,
+    locale: Locale,
+) -> Result<TnsHandshakeOutcome, String> {
     let addr = format!("{host}:{port}");
     let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
         .await
-        .map_err(|_| format!("连接 {addr} 超时（{} 秒）", timeout.as_secs().max(1)))?
-        .map_err(|e| format!("无法连接 TCP 端点 {addr}：{e}"))?;
+        .map_err(|_| i18n::tns_connect_timeout(locale, &addr, timeout.as_secs().max(1)))?
+        .map_err(|e| i18n::tns_tcp_connect_failed(locale, &addr, &e))?;
 
     let connect_pkt = encode_connect_packet(connect_descriptor);
     tokio::time::timeout(timeout, async {
@@ -202,8 +214,8 @@ pub async fn probe_tns_endpoint(
         }
     })
     .await
-    .map_err(|_| format!("Oracle TNS 握手等待 {addr} 响应超时"))?
-    .map_err(|e| format!("Oracle TNS 握手通信失败（{addr}）：{e}"))
+    .map_err(|_| i18n::tns_handshake_timeout(locale, &addr))?
+    .map_err(|e| i18n::tns_handshake_io_failed(locale, &addr, &e))
 }
 
 #[cfg(test)]

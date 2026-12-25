@@ -134,17 +134,32 @@ public final class DriverLoader {
         String password,
         int connectTimeoutSecs
     ) throws SQLException {
+        return openConnection(dbType, jdbcUrl, username, password, connectTimeoutSecs, I18n.fromEnv());
+    }
+
+    public Connection openConnection(
+        String dbType,
+        String jdbcUrl,
+        String username,
+        String password,
+        int connectTimeoutSecs,
+        I18n.Locale locale
+    ) throws SQLException {
+        I18n.Locale effectiveLocale = locale != null ? locale : I18n.Locale.EN;
         // Always check for newly added companion JARs (e.g. orai18n.jar added after ojdbc11.jar).
         reloadIfNeeded(false);
         Driver driver = findAcceptingDriver(jdbcUrl);
         if (driver == null) {
-            String dirHint = driversDir != null ? driversDir.toAbsolutePath().toString() : "<未配置>";
-            String loaded = scannedJarNames.isEmpty() ? "无" : String.join(", ", scannedJarNames);
-            String label = friendlyDbLabel(dbType);
-            String endpoint = extractEndpointSummary(jdbcUrl);
+            String dirHint = driversDir != null
+                ? driversDir.toAbsolutePath().toString()
+                : I18n.unconfiguredDir(effectiveLocale);
+            String loaded = scannedJarNames.isEmpty()
+                ? I18n.noneLoaded(effectiveLocale)
+                : String.join(", ", scannedJarNames);
+            String label = I18n.friendlyDbLabel(dbType, effectiveLocale);
+            String endpoint = extractEndpointSummary(jdbcUrl, effectiveLocale);
             throw new MissingDriverException(
-                "未找到可处理「" + label + "」" + endpoint + "的 JDBC 驱动（目录：" + dirHint
-                    + "，已扫描 JAR：" + loaded + "）。请将厂商 JDBC 驱动 JAR 放入该目录后重试。"
+                I18n.missingJdbcDriver(effectiveLocale, label, endpoint, dirHint, loaded)
             );
         }
 
@@ -157,7 +172,7 @@ public final class DriverLoader {
         }
         // Request column/table remarks reporting from vendor JDBC drivers (Oracle / OceanBase / MySQL / DM)
         if (dbType != null) {
-            switch (dbType.toLowerCase()) {
+            switch (dbType.toLowerCase(java.util.Locale.ROOT)) {
                 case "oracle", "oceanbase-oracle" -> props.setProperty("remarksReporting", "true");
                 case "mysql", "mariadb", "oceanbase-mysql" -> {
                     props.setProperty("remarks", "true");
@@ -178,7 +193,7 @@ public final class DriverLoader {
         try {
             Connection conn = driver.connect(jdbcUrl, props);
             if (conn == null) {
-                throw new SQLException("JDBC 驱动 " + driver.getClass().getName() + " 拒绝了该连接 URL");
+                throw new SQLException(I18n.driverRejectedUrl(effectiveLocale, driver.getClass().getName()));
             }
             return conn;
         } finally {
@@ -232,27 +247,7 @@ public final class DriverLoader {
         return paths;
     }
 
-    private static String friendlyDbLabel(String dbType) {
-        if (dbType == null) {
-            return "unknown";
-        }
-        return switch (dbType.toLowerCase()) {
-            case "oracle" -> "Oracle";
-            case "oceanbase-oracle" -> "OceanBase（Oracle 模式）";
-            case "dm" -> "达梦";
-            case "h2" -> "H2";
-            case "sqlserver" -> "SQL Server";
-            case "postgresql" -> "PostgreSQL";
-            case "mysql" -> "MySQL";
-            case "mariadb" -> "MariaDB";
-            case "oceanbase-mysql" -> "OceanBase（MySQL 模式）";
-            case "clickhouse" -> "ClickHouse";
-            case "sqlite" -> "SQLite";
-            default -> dbType;
-        };
-    }
-
-    private static String extractEndpointSummary(String jdbcUrl) {
+    private static String extractEndpointSummary(String jdbcUrl, I18n.Locale locale) {
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             return "";
         }
@@ -275,7 +270,7 @@ public final class DriverLoader {
                 sanitized = sanitized.substring(schemeIdx + 3);
             }
         }
-        return sanitized.isBlank() ? "" : "（目标：" + sanitized + "）";
+        return I18n.endpointSummary(locale, sanitized);
     }
 
     public static final class MissingDriverException extends SQLException {

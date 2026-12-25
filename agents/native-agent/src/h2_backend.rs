@@ -6,13 +6,14 @@
 //!   provides clear, structured HTTP 501 guidance to either enable H2 `-pg` server or route via
 //!   Tier 3 `zql-jdbc-agent` (`h2-*.jar`).
 
+use crate::i18n::{self, Locale};
 use crate::protocol::{
     CellValue, ColumnInfo, DatabaseServerInfo, ForeignKeyInfo, IndexInfo, OpenSessionRequest,
     QueryResponsePayload, RawObjectSummary, ResultColumn, ResultSetPayload, RoutineInvokeParams,
     RoutineInvokeResult, RoutineParameterInfo, RpcError, RpcResult, UpdateResponsePayload,
 };
 use crate::server::{AgentBackend, AgentSessionHandle};
-use crate::url::{H2Endpoint, parse_h2_url};
+use crate::url::{H2Endpoint, parse_h2_url_for};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -54,7 +55,9 @@ impl AgentBackend for H2AgentBackend {
     }
 
     async fn open_session(&self, req: OpenSessionRequest) -> RpcResult<Arc<dyn AgentSessionHandle>> {
-        let ep = parse_h2_url(&req.jdbc_url).map_err(RpcError::bad_request)?;
+        let locale = Locale::parse_optional(req.locale.as_deref())
+            .unwrap_or_else(i18n::current_locale);
+        let ep = parse_h2_url_for(&req.jdbc_url, locale).map_err(RpcError::bad_request)?;
         match ep {
             H2Endpoint::PgWire {
                 host,
@@ -62,7 +65,7 @@ impl AgentBackend for H2AgentBackend {
                 database,
                 ..
             } => {
-                let sess = H2PgSession::connect(&host, port, &database, &req).await?;
+                let sess = H2PgSession::connect(&host, port, &database, &req, locale).await?;
                 Ok(Arc::new(sess))
             }
             H2Endpoint::TcpServer { host, port, path } => {
@@ -73,14 +76,12 @@ impl AgentBackend for H2AgentBackend {
                 )
                 .await
                 {
-                    Ok(Ok(_)) => format!("H2 TCP 端口 {addr} 可达"),
-                    Ok(Err(e)) => format!("H2 TCP 端口 {addr} 不可达：{e}"),
-                    Err(_) => format!("H2 TCP 端口 {addr} 连接超时"),
+                    Ok(Ok(_)) => i18n::h2_tcp_reachable(locale, &addr),
+                    Ok(Err(e)) => i18n::h2_tcp_unreachable(locale, &addr, &e),
+                    Err(_) => i18n::h2_tcp_timeout(locale, &addr),
                 };
                 Err(RpcError::not_implemented_with_details(
-                    format!(
-                        "H2 原生 TCP 协议（{addr}/{path}）需通过 PG 兼容协议或 JDBC 驱动访问（{tcp_note}）。请在 H2 服务端开启 PostgreSQL 兼容端口（`java -cp h2.jar org.h2.tools.Server -pg`，默认 5435）并将连接串改为 `jdbc:postgresql://{host}:5435/{path}` 实现零 JVM 直连，或在 ZQL 中切换至 `jdbc-agent`（放入 `h2-*.jar`）。"
-                    ),
+                    i18n::h2_tcp_guidance(locale, &addr, &host, &path, &tcp_note),
                     json!({
                         "dbType": "h2",
                         "mode": "tcp",
@@ -91,9 +92,7 @@ impl AgentBackend for H2AgentBackend {
                 ))
             }
             H2Endpoint::Embedded { mode, target } => Err(RpcError::not_implemented_with_details(
-                format!(
-                    "检测到 H2 嵌入式 URL（`jdbc:h2:{target}`，模式：{mode}）。嵌入式 H2 引擎运行在 JVM 内，无独立网络端口；如需原生零 JVM 连接，请启动 H2 PostgreSQL 兼容服务端（`org.h2.tools.Server -pg`）并改用 `jdbc:postgresql://localhost:5435/<db>`；如需直开本地嵌入式 H2 文件/内存库，请将连接驱动模式设为 `auto` 或 `jdbc-agent` 并将 `h2-*.jar` 放入 `<ZQL_HOME>/drivers/jdbc/`。"
-                ),
+                i18n::h2_embedded_guidance(locale, &mode, &target),
                 json!({
                     "dbType": "h2",
                     "mode": mode,
@@ -119,6 +118,7 @@ impl H2PgSession {
         port: u16,
         database: &str,
         req: &OpenSessionRequest,
+        locale: Locale,
     ) -> RpcResult<Self> {
         let mut cfg = tokio_postgres::Config::new();
         cfg.host(host);
@@ -134,10 +134,9 @@ impl H2PgSession {
         }
         cfg.connect_timeout(Duration::from_secs(req.connect_timeout_secs.max(1)));
 
-        let (client, connection) = cfg
-            .connect(NoTls)
-            .await
-            .map_err(|e| RpcError::bad_gateway(format!("连接 H2 PostgreSQL Wire 服务失败（{host}:{port}）：{e}")))?;
+        let (client, connection) = cfg.connect(NoTls).await.map_err(|e| {
+            RpcError::bad_gateway(i18n::h2_pg_connect_failed(locale, host, port, &e))
+        })?;
 
         let cancel_token = client.cancel_token();
         tokio::spawn(async move {
@@ -166,16 +165,17 @@ impl H2PgSession {
     where
         F: std::future::Future<Output = Result<T, tokio_postgres::Error>>,
     {
+        let locale = i18n::current_locale();
         let timeout = Duration::from_secs(timeout_secs.max(1));
         tokio::select! {
             res = fut => res.map_err(|e| RpcError::sql_error(e.to_string())),
             _ = cancel.cancelled() => {
                 let _ = self.cancel_token.cancel_query(NoTls).await;
-                Err(RpcError::cancelled("SQL 执行已被取消"))
+                Err(RpcError::cancelled(i18n::sql_cancelled(locale)))
             }
             _ = tokio::time::sleep(timeout) => {
                 let _ = self.cancel_token.cancel_query(NoTls).await;
-                Err(RpcError::timeout(format!("SQL 执行超时（超过 {timeout_secs} 秒）")))
+                Err(RpcError::timeout(i18n::sql_timeout(locale, timeout_secs)))
             }
         }
     }
@@ -184,10 +184,11 @@ impl H2PgSession {
 #[async_trait]
 impl AgentSessionHandle for H2PgSession {
     async fn ping(&self) -> RpcResult<()> {
+        let locale = i18n::current_locale();
         self.client
             .simple_query("SELECT 1")
             .await
-            .map_err(|e| RpcError::bad_gateway(format!("H2 PG Ping 失败：{e}")))?;
+            .map_err(|e| RpcError::bad_gateway(i18n::h2_pg_ping_failed(locale, &e)))?;
         Ok(())
     }
 

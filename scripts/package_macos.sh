@@ -172,7 +172,12 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zql-macos-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 APP_BUNDLE="${STAGE_DIR}/ZQL.app"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p \
+  "${APP_BUNDLE}/Contents/MacOS" \
+  "${APP_BUNDLE}/Contents/Resources" \
+  "${APP_BUNDLE}/Contents/Resources/zh-Hans.lproj" \
+  "${APP_BUNDLE}/Contents/Resources/zh-Hant.lproj" \
+  "${APP_BUNDLE}/Contents/Resources/en.lproj"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -191,6 +196,12 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <string>dev.zql.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh_CN</string>
+    <string>zh_TW</string>
+    <string>en</string>
+  </array>
   <key>CFBundleName</key>
   <string>ZQL</string>
   <key>CFBundlePackageType</key>

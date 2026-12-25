@@ -7,6 +7,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zql_native_agent::dm_backend::DmAgentBackend;
 use zql_native_agent::h2_backend::H2AgentBackend;
+use zql_native_agent::i18n::{self, Locale};
 use zql_native_agent::oracle_backend::OracleAgentBackend;
 use zql_native_agent::protocol::{
     CellValue, ColumnInfo, DatabaseServerInfo, ForeignKeyInfo, IndexInfo, OpenSessionRequest,
@@ -70,7 +71,7 @@ impl AgentSessionHandle for MockSession {
     ) -> RpcResult<QueryResponsePayload> {
         if sql.contains("WAIT_CANCEL") {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(RpcError::cancelled("SQL 执行已被取消")),
+                _ = cancel.cancelled() => return Err(RpcError::cancelled(i18n::sql_cancelled(i18n::current_locale()))),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
@@ -513,11 +514,12 @@ async fn oracle_dm_and_h2_backends_return_structured_diagnostics() {
         sock.write_all(&resp).await.unwrap();
     });
 
-    let ora_disp = AgentDispatcher::new(Arc::new(OracleAgentBackend::new()));
+    let ora_disp = AgentDispatcher::with_default_locale(Arc::new(OracleAgentBackend::new()), Locale::En);
     let ping = ora_disp.dispatch("ping", json!({})).await.unwrap();
     assert_eq!(ping["agent"], "zql-agent-oracle");
     assert_eq!(ping["capabilities"]["tnsProbe"], true);
 
+    // Without locale -> falls back to English
     let ora_err = ora_disp
         .dispatch(
             "session.open",
@@ -533,14 +535,14 @@ async fn oracle_dm_and_h2_backends_return_structured_diagnostics() {
         .unwrap_err();
     assert_eq!(ora_err.http_status, 501);
     assert_eq!(ora_err.code, -32001);
-    assert!(ora_err.message.contains("TNS 握手成功"));
+    assert!(ora_err.message.contains("TNS handshake succeeded"));
     tns_srv.await.unwrap();
 
-    // DM8 backend returns structured 501 diagnostic
-    let dm_disp = AgentDispatcher::new(Arc::new(DmAgentBackend::new()));
+    // DM8 backend returns structured 501 diagnostic across all 3 locales
+    let dm_disp = AgentDispatcher::with_default_locale(Arc::new(DmAgentBackend::new()), Locale::En);
     let dm_ping = dm_disp.dispatch("ping", json!({})).await.unwrap();
     assert_eq!(dm_ping["agent"], "zql-agent-dm");
-    let dm_err = dm_disp
+    let dm_err_en = dm_disp
         .dispatch(
             "session.open",
             json!({
@@ -553,15 +555,50 @@ async fn oracle_dm_and_h2_backends_return_structured_diagnostics() {
         )
         .await
         .unwrap_err();
-    assert_eq!(dm_err.http_status, 501);
-    assert!(dm_err.message.contains("DmJdbcDriver18.jar"));
+    assert_eq!(dm_err_en.http_status, 501);
+    assert!(dm_err_en.message.contains("DmJdbcDriver18.jar"));
+    assert!(dm_err_en.message.contains("Dameng DM8"));
 
-    // H2 backend gives clear embedded guidance
-    let h2_disp = AgentDispatcher::new(Arc::new(H2AgentBackend::new()));
+    let dm_err_zh_cn = dm_disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "dm",
+                "jdbcUrl": "jdbc:dm://127.0.0.1:59999/SYSDBA",
+                "username": "SYSDBA",
+                "password": "dummy-value",
+                "connectTimeoutSecs": 1,
+                "locale": "zh-CN"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dm_err_zh_cn.http_status, 501);
+    assert!(dm_err_zh_cn.message.contains("达梦 DM8"));
+
+    let dm_err_zh_tw = dm_disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "dm",
+                "jdbcUrl": "jdbc:dm://127.0.0.1:59999/SYSDBA",
+                "username": "SYSDBA",
+                "password": "dummy-value",
+                "connectTimeoutSecs": 1,
+                "locale": "zh-Hant-TW"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dm_err_zh_tw.http_status, 501);
+    assert!(dm_err_zh_tw.message.contains("達夢 DM8"));
+
+    // H2 backend gives clear embedded guidance in all 3 locales
+    let h2_disp = AgentDispatcher::with_default_locale(Arc::new(H2AgentBackend::new()), Locale::En);
     let h2_ping = h2_disp.dispatch("ping", json!({})).await.unwrap();
     assert_eq!(h2_ping["agent"], "zql-agent-h2");
     assert_eq!(h2_ping["capabilities"]["pgWireLive"], true);
-    let h2_err = h2_disp
+    let h2_err_en = h2_disp
         .dispatch(
             "session.open",
             json!({
@@ -573,6 +610,184 @@ async fn oracle_dm_and_h2_backends_return_structured_diagnostics() {
         )
         .await
         .unwrap_err();
-    assert_eq!(h2_err.http_status, 501);
-    assert!(h2_err.message.contains("org.h2.tools.Server -pg"));
+    assert_eq!(h2_err_en.http_status, 501);
+    assert!(h2_err_en.message.contains("org.h2.tools.Server -pg"));
+    assert!(h2_err_en.message.contains("embedded H2 URL"));
+
+    let h2_err_zh_cn = h2_disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "h2",
+                "jdbcUrl": "jdbc:h2:mem:testdb",
+                "username": "sa",
+                "password": "",
+                "locale": "zh_CN.UTF-8"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(h2_err_zh_cn.http_status, 501);
+    assert!(h2_err_zh_cn.message.contains("嵌入式 URL"));
+
+    let h2_err_zh_tw = h2_disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "h2",
+                "jdbcUrl": "jdbc:h2:mem:testdb",
+                "username": "sa",
+                "password": "",
+                "locale": "zh-TW"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(h2_err_zh_tw.http_status, 501);
+    assert!(h2_err_zh_tw.message.contains("內嵌式 URL"));
+}
+
+#[tokio::test]
+async fn trilingual_session_locale_caching_and_per_request_override() {
+    let disp = AgentDispatcher::with_default_locale(Arc::new(MockBackend), Locale::En);
+
+    // 1. Default locale (en) when locale omitted
+    let err_default = disp.dispatch("unknown.op", json!({})).await.unwrap_err();
+    assert_eq!(err_default.code, -32601);
+    assert!(err_default.message.contains("Unknown driver agent method"));
+
+    // 2. Request-level locale in zh-CN, zh-TW, and unsupported tag fallback -> en
+    let err_cn = disp
+        .dispatch("unknown.op", json!({ "locale": "zh-CN" }))
+        .await
+        .unwrap_err();
+    assert!(err_cn.message.contains("未知的驱动代理方法"));
+
+    let err_tw = disp
+        .dispatch("unknown.op", json!({ "locale": "zh-HK" }))
+        .await
+        .unwrap_err();
+    assert!(err_tw.message.contains("未知的驅動程式代理方法"));
+
+    let err_ja_fallback = disp
+        .dispatch("unknown.op", json!({ "locale": "ja-JP" }))
+        .await
+        .unwrap_err();
+    assert!(err_ja_fallback.message.contains("Unknown driver agent method"));
+
+    // 3. Session-level locale cached during session.open (zh-TW)
+    let opened = disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "oracle",
+                "jdbcUrl": "jdbc:oracle:thin:@//localhost:1521/ORCL",
+                "locale": "zh-TW"
+            }),
+        )
+        .await
+        .unwrap();
+    let sid = opened["sessionId"].as_str().unwrap().to_string();
+
+    // Subsequent call without locale inherits cached zh-TW
+    let err_inherited = disp
+        .dispatch("session.inspect_routine_parameters", json!({ "sessionId": sid }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_inherited.code, -32602);
+    assert!(err_inherited.message.contains("常式名稱 name 不可為空"));
+
+    // Per-request locale override (zh-CN) does not mutate cached session locale
+    let err_override = disp
+        .dispatch(
+            "session.inspect_routine_parameters",
+            json!({ "sessionId": sid, "locale": "zh-CN" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_override.message.contains("例程名称 name 不能为空"));
+
+    // Next call without locale still uses cached zh-TW
+    let err_still_tw = disp
+        .dispatch("session.inspect_routine_parameters", json!({ "sessionId": sid }))
+        .await
+        .unwrap_err();
+    assert!(err_still_tw.message.contains("常式名稱 name 不可為空"));
+
+    // Non-string or null locale is gracefully ignored (100% backward compatible)
+    let err_null_locale = disp
+        .dispatch(
+            "session.inspect_routine_parameters",
+            json!({ "sessionId": sid, "locale": null }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_null_locale.message.contains("常式名稱 name 不可為空"));
+
+    // 4. Top-level locale and invalid JSON parse error via handle_line
+    let bad_json_tw = AgentDispatcher::with_default_locale(Arc::new(MockBackend), Locale::ZhTw)
+        .handle_line("{bad-json")
+        .await;
+    assert_eq!(bad_json_tw["error"]["code"], -32602);
+    assert!(
+        bad_json_tw["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("無法解析 JSON-RPC 2.0 請求")
+    );
+
+    let top_level_resp = disp
+        .handle_line(r#"{"jsonrpc":"2.0","id":99,"method":"unknown.op","locale":"zh-TW","params":{}}"#)
+        .await;
+    assert_eq!(top_level_resp["error"]["code"], -32601);
+    assert!(
+        top_level_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("未知的驅動程式代理方法")
+    );
+
+    // 5. Oracle TNS handshake diagnostics in zh-CN & zh-TW
+    for (tag, expected_fragment) in [
+        ("zh-CN", "TNS 握手成功"),
+        ("zh-TW", "TNS 交握成功"),
+        ("en", "TNS handshake succeeded"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_tns_packet(&mut sock).await.unwrap();
+            let accept_payload = [0x01, 0x3B, 0x00, 0x00, 0x20, 0x00];
+            let len = (TNS_HEADER_LEN + accept_payload.len()) as u16;
+            let mut resp = Vec::with_capacity(len as usize);
+            resp.extend_from_slice(&len.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.push(TnsPacketType::Accept as u8);
+            resp.push(0);
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&accept_payload);
+            sock.write_all(&resp).await.unwrap();
+        });
+        let ora = AgentDispatcher::with_default_locale(Arc::new(OracleAgentBackend::new()), Locale::En);
+        let err = ora
+            .dispatch(
+                "session.open",
+                json!({
+                    "dbType": "oceanbase-oracle",
+                    "jdbcUrl": format!("jdbc:oracle:thin:@//127.0.0.1:{port}/ORCL"),
+                    "locale": tag,
+                    "connectTimeoutSecs": 3
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status, 501);
+        assert!(
+            err.message.contains(expected_fragment),
+            "tag={tag}, msg={}",
+            err.message
+        );
+        srv.await.unwrap();
+    }
 }
