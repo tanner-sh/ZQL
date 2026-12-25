@@ -177,6 +177,28 @@ pub(crate) fn should_load_explorer_object_remarks(
         })
 }
 
+/// 查找可零查库直接复用的完整共享目录快照：
+/// - `force_reload == true`（显式失效/手动刷新）时**强制返回 `None`**，跳过前端缓存短路，
+///   防止并发 `SqlEditorView` 在失效窗口期内写回的旧目录阻断手动刷新；
+/// - `force_reload == false`（被动切连接/切 Schema）且存在显式非空 Schema 时，返回完整就绪的共享快照。
+pub(crate) fn find_reusable_cached_catalog(
+    state: &AppState,
+    connection_id: i64,
+    requested_schema: Option<&str>,
+    force_reload: bool,
+) -> Option<Arc<SchemaCatalog>> {
+    if force_reload {
+        return None;
+    }
+    let req_sc = requested_schema.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = (connection_id, normalize_schema_key(Some(req_sc)));
+    state
+        .schema_catalogs
+        .get(&key)
+        .filter(|c| c.objects_loaded && !c.loading && c.error.is_none())
+        .cloned()
+}
+
 /// 判断收到 `MetadataInvalidated { connection_id, schema }` 后是否应当刷新左侧对象树：
 /// 仅当连接与左侧当前浏览连接一致，且（失效 `schema == None` 或与左侧当前浏览 Schema 规范化后匹配）时返回 `true`。
 pub(crate) fn should_refresh_explorer_on_invalidation(
@@ -713,11 +735,23 @@ impl WorkbenchRootView {
         }
     }
 
-    /// 加载指定连接与 Schema 的无截断全量共享目录，并按需在开启注释开关时异步回填表/视图注释。
+    /// 加载指定连接与 Schema 的无截断全量共享目录（默认允许复用已就绪共享缓存），并按需异步回填表/视图注释。
     fn refresh_catalog(
         &mut self,
         connection_id: i64,
         requested_schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_catalog_with_options(connection_id, requested_schema, false, cx);
+    }
+
+    /// 加载指定连接与 Schema 的无截断全量共享目录：
+    /// `force_reload == true` 时强制跳过 `AppState::schema_catalogs` 缓存短路，确保显式失效后一定重新向引擎拉取。
+    fn refresh_catalog_with_options(
+        &mut self,
+        connection_id: i64,
+        requested_schema: Option<String>,
+        force_reload: bool,
         cx: &mut Context<Self>,
     ) {
         let req_seq = {
@@ -726,30 +760,24 @@ impl WorkbenchRootView {
             *entry
         };
 
-        // 若请求的明确 Schema 已在共享目录底座中完整加载且未失效，零查库即时复用并仅按需补注释。
-        if let Some(ref req_sc) = requested_schema {
-            let key = (connection_id, normalize_schema_key(Some(req_sc.as_str())));
-            let cached_arc = self
-                .app_state
-                .read(cx)
-                .schema_catalogs
-                .get(&key)
-                .filter(|c| c.objects_loaded && !c.loading && c.error.is_none())
-                .cloned();
-            if let Some(cached) = cached_arc {
-                let effective_sc = cached.active_schema.clone().or_else(|| Some(req_sc.clone()));
-                self.app_state.update(cx, |s, cx| {
-                    s.catalogs.insert(connection_id, (*cached).clone());
-                    if s.active_connection_id == Some(connection_id) && s.explorer_schema.is_none()
-                    {
-                        s.explorer_schema = effective_sc.clone();
-                    }
-                    cx.notify();
-                });
-                self.ensure_connection_namespaces(connection_id, cx);
-                self.maybe_load_explorer_object_remarks(connection_id, effective_sc, cx);
-                return;
-            }
+        // 仅在非强制刷新且请求的明确 Schema 已完整缓存在共享目录底座时，零查库即时复用并按需补注释。
+        if let Some(cached) = find_reusable_cached_catalog(
+            self.app_state.read(cx),
+            connection_id,
+            requested_schema.as_deref(),
+            force_reload,
+        ) {
+            let effective_sc = cached.active_schema.clone().or(requested_schema);
+            self.app_state.update(cx, |s, cx| {
+                s.catalogs.insert(connection_id, (*cached).clone());
+                if s.active_connection_id == Some(connection_id) && s.explorer_schema.is_none() {
+                    s.explorer_schema = effective_sc.clone();
+                }
+                cx.notify();
+            });
+            self.ensure_connection_namespaces(connection_id, cx);
+            self.maybe_load_explorer_object_remarks(connection_id, effective_sc, cx);
+            return;
         }
 
         let should_mark_ns_loading =
@@ -875,7 +903,9 @@ impl WorkbenchRootView {
                             Arc::new(cat),
                             cx,
                         );
-                        remarks_target = Some(effective_schema);
+                        if is_latest {
+                            remarks_target = Some(effective_schema);
+                        }
                     }
                     Ok((schemas, ns_err, active_schema, Err(err))) => {
                         if let Some(err_msg) = ns_err {
@@ -1272,11 +1302,7 @@ impl WorkbenchRootView {
         cx.spawn(async move |this, cx| {
             let _ = rt
                 .spawn(async move {
-                    if should_evict_pool {
-                        // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
-                        // 重试或全连接失效前淘汰连接池，确保下一次元数据请求建立新会话。
-                        services.engine.pools.evict(connection_id).await;
-                    }
+                    // 先微秒级失效引擎元数据缓存，最大限度压缩与并发 SqlEditorView 重载的竞态窗口。
                     if schema_for_backend.is_none() {
                         services
                             .engine
@@ -1289,6 +1315,11 @@ impl WorkbenchRootView {
                             .metadata
                             .invalidate_schema(connection_id, schema_for_backend.as_deref())
                             .await;
+                    }
+                    if should_evict_pool {
+                        // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
+                        // 重试或全连接失效时淘汰连接池，确保下一次元数据请求建立新会话。
+                        services.engine.pools.evict(connection_id).await;
                     }
                 })
                 .await;
@@ -1310,7 +1341,8 @@ impl WorkbenchRootView {
                     connection_id,
                     schema.as_deref(),
                 ) {
-                    this.refresh_catalog(connection_id, explorer_schema, cx);
+                    // 显式失效刷新必须 force_reload = true，绝不因并发编辑器写回旧缓存而短路跳过查库。
+                    this.refresh_catalog_with_options(connection_id, explorer_schema, true, cx);
                 }
             });
         })
@@ -1674,8 +1706,8 @@ impl WorkbenchRootView {
                 schema,
                 ..
             } => {
-                // 全量目录模式下不再退回 200 切片分页或服务端关键字截断，直接确保完整目录已加载。
-                self.refresh_catalog(*connection_id, schema.clone(), cx);
+                // 全量目录模式下不再退回 200 切片分页或服务端关键字截断，直接强制拉取完整目录。
+                self.refresh_catalog_with_options(*connection_id, schema.clone(), true, cx);
             }
             WorkbenchEvent::ExplorerShowCommentsChanged(show) => {
                 if *show {
@@ -3527,5 +3559,56 @@ mod close_guard_tests {
             app_src[..app_prod_end].contains("GlobalState::is_in_deferred_context(cx)"),
             "app.rs 全局 CloseModal 入口必须校验 GlobalState::is_in_deferred_context(cx)"
         );
+
+        let inv_fn_start = prod
+            .find("fn invalidate_and_refresh(")
+            .expect("invalidate_and_refresh exists");
+        let inv_fn_end = prod[inv_fn_start..]
+            .find("fn ensure_connection_namespaces(")
+            .map(|rel| inv_fn_start + rel)
+            .expect("ensure_connection_namespaces follows invalidate_and_refresh");
+        let inv_fn_body = &prod[inv_fn_start..inv_fn_end];
+        let inv_meta_pos = inv_fn_body
+            .find("invalidate_connection(connection_id)")
+            .expect("invalidate_connection call");
+        let evict_pos = inv_fn_body
+            .find("services.engine.pools.evict(connection_id)")
+            .expect("pools.evict call");
+        assert!(
+            inv_meta_pos < evict_pos,
+            "invalidate_and_refresh 必须先失效引擎元数据缓存再淘汰连接池"
+        );
+        assert!(
+            inv_fn_body.contains("refresh_catalog_with_options(connection_id, explorer_schema, true, cx)"),
+            "invalidate_and_refresh 必须以 force_reload=true 重新拉取，避免被并发编辑器旧缓存短路"
+        );
+    }
+
+    #[test]
+    fn force_reload_bypasses_cached_schema_catalog_even_after_concurrent_stale_writeback() {
+        let mut state = AppState::new(None);
+        let mut stale_cat = SchemaCatalog {
+            active_schema: Some("public".into()),
+            schemas: vec!["public".into()],
+            objects_loaded: true,
+            ..Default::default()
+        };
+        stale_cat.push_items_dedup(vec![CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: "old_table".into(),
+            object_type: "TABLE".into(),
+            kind: None,
+            comment: None,
+        }]);
+        state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(stale_cat));
+
+        // 被动切 Schema（force_reload = false）允许零查库复用
+        assert!(find_reusable_cached_catalog(&state, 1, Some("public"), false).is_some());
+        assert!(find_reusable_cached_catalog(&state, 1, Some("  PUBLIC "), false).is_some());
+        // 显式失效刷新（force_reload = true）即使已有完整缓存也必须跳过短路强制查库
+        assert!(find_reusable_cached_catalog(&state, 1, Some("public"), true).is_none());
+        // 未指定明确 Schema 时同样不走短路
+        assert!(find_reusable_cached_catalog(&state, 1, None, false).is_none());
     }
 }
