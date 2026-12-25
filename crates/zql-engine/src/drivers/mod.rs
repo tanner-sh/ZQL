@@ -1,8 +1,12 @@
 pub mod agent;
+#[cfg(feature = "driver-clickhouse")]
 pub mod clickhouse;
 pub mod components;
+#[cfg(feature = "driver-mssql")]
 pub mod mssql;
+#[cfg(feature = "driver-mysql")]
 pub mod mysql;
+#[cfg(feature = "driver-postgres")]
 pub mod postgres;
 pub mod registry;
 pub mod sqlite;
@@ -11,7 +15,7 @@ pub mod unsupported;
 
 use async_trait::async_trait;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, DriverComponentState, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    CellRows, CellValue, ColumnInfo, DbType, DriverComponentState, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
     ResultColumn, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, ZqlError,
     ZqlResult,
 };
@@ -45,7 +49,7 @@ pub struct RawObjectSummary {
 #[derive(Clone, Debug, Default)]
 pub struct RawQueryResult {
     pub columns: Vec<ResultColumn>,
-    pub rows: Vec<Vec<CellValue>>,
+    pub rows: CellRows,
     pub affected_rows: i64,
     pub has_more: bool,
     pub warnings: Vec<String>,
@@ -257,6 +261,22 @@ fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
     (hp.trim_matches(['[', ']']).to_string(), default_port)
 }
 
+/// Batch payload streamed from [`DbSession::query_batches`].
+#[derive(Clone, Debug)]
+pub struct QueryBatch {
+    pub columns: Arc<Vec<ResultColumn>>,
+    pub rows: Vec<Vec<CellValue>>,
+}
+
+/// Summary returned when [`DbSession::query_batches`] completes.
+#[derive(Clone, Debug, Default)]
+pub struct QueryBatchSummary {
+    pub columns: Vec<ResultColumn>,
+    pub total_rows: u64,
+    pub has_more: bool,
+    pub warnings: Vec<String>,
+}
+
 /// Live database session trait implemented by every driver.
 pub type SchemaColumnsAndFks = (
     HashMap<String, Vec<ColumnInfo>>,
@@ -276,6 +296,57 @@ pub trait DbSession: Send + Sync {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult>;
+
+    /// Returns `true` when [`Self::query_batches`] streams rows directly from a server/wire
+    /// cursor in O(batch_size) RAM instead of falling back to full-result [`Self::execute_query`].
+    fn supports_streaming_batches(&self) -> bool {
+        false
+    }
+
+    /// Stream query rows in bounded batches through `tx` so logical backups, file exports,
+    /// data transfers, and migrations run in O(batch_size) memory instead of materializing
+    /// entire tables. `max_rows == 0` streams all rows; dropping `rx` stops iteration cleanly.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_batches(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        batch_size: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<QueryBatch>,
+    ) -> ZqlResult<QueryBatchSummary> {
+        let raw = self
+            .execute_query(sql, params, max_rows, timeout_secs, cancel)
+            .await?;
+        let cols_arc = Arc::new(raw.columns.clone());
+        let total_rows = raw.rows.len() as u64;
+        let step = batch_size.max(1);
+        let mut iter = raw.rows.into_iter();
+        loop {
+            let chunk: Vec<Vec<CellValue>> = iter.by_ref().take(step).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if tx
+                .send(QueryBatch {
+                    columns: cols_arc.clone(),
+                    rows: chunk,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok(QueryBatchSummary {
+            columns: raw.columns,
+            total_rows,
+            has_more: raw.has_more,
+            warnings: raw.warnings,
+        })
+    }
 
     /// Execute a query/procedure call that may return multiple result sets.
     /// Defaults to `execute_query` (which may also populate `extra_result_sets`).
@@ -546,15 +617,76 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     let session: Arc<dyn DbSession> = match route {
         registry::DriverRoute::NativeBuiltin => match params.db_type {
             DbType::Sqlite => Arc::new(sqlite::SqliteSession::connect(params).await?),
-            DbType::PostgreSql => Arc::new(postgres::PostgresSession::connect(params).await?),
-            DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
-                Arc::new(mysql::MySqlSession::connect(params).await?)
+            DbType::PostgreSql => {
+                #[cfg(feature = "driver-postgres")]
+                {
+                    Arc::new(postgres::PostgresSession::connect(params).await?)
+                }
+                #[cfg(not(feature = "driver-postgres"))]
+                {
+                    return Err(unsupported::feature_disabled_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                        "driver-postgres",
+                    ));
+                }
             }
-            DbType::SqlServer => Arc::new(mssql::MsSqlSession::connect(params).await?),
-            DbType::ClickHouse => Arc::new(clickhouse::ClickHouseSession::connect(params).await?),
+            DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+                #[cfg(feature = "driver-mysql")]
+                {
+                    Arc::new(mysql::MySqlSession::connect(params).await?)
+                }
+                #[cfg(not(feature = "driver-mysql"))]
+                {
+                    return Err(unsupported::feature_disabled_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                        "driver-mysql",
+                    ));
+                }
+            }
+            DbType::SqlServer => {
+                #[cfg(feature = "driver-mssql")]
+                {
+                    Arc::new(mssql::MsSqlSession::connect(params).await?)
+                }
+                #[cfg(not(feature = "driver-mssql"))]
+                {
+                    return Err(unsupported::feature_disabled_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                        "driver-mssql",
+                    ));
+                }
+            }
+            DbType::ClickHouse => {
+                #[cfg(feature = "driver-clickhouse")]
+                {
+                    Arc::new(clickhouse::ClickHouseSession::connect(params).await?)
+                }
+                #[cfg(not(feature = "driver-clickhouse"))]
+                {
+                    return Err(unsupported::feature_disabled_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                        "driver-clickhouse",
+                    ));
+                }
+            }
             DbType::H2 => {
                 if uses_postgres_wire_protocol(params.db_type, &params.jdbc_url) {
-                    Arc::new(postgres::PostgresSession::connect(params).await?)
+                    #[cfg(feature = "driver-postgres")]
+                    {
+                        Arc::new(postgres::PostgresSession::connect(params).await?)
+                    }
+                    #[cfg(not(feature = "driver-postgres"))]
+                    {
+                        return Err(unsupported::feature_disabled_driver_diagnostic(
+                            params.db_type,
+                            &params.jdbc_url,
+                            "driver-postgres",
+                        ));
+                    }
                 } else {
                     return Err(unsupported::h2_embedded_diagnostic(&params.jdbc_url));
                 }
@@ -640,9 +772,9 @@ mod tests {
                 DbType::H2,
                 "jdbc:postgresql://localhost/test",
                 DriverMode::Auto,
-                false,
+                !cfg!(feature = "driver-postgres"),
             ),
-            (DbType::SqlServer, "", DriverMode::Auto, false),
+            (DbType::SqlServer, "", DriverMode::Auto, !cfg!(feature = "driver-mssql")),
             (DbType::SqlServer, "", DriverMode::JdbcAgent, true),
             (DbType::Oracle, "", DriverMode::ExternalAgent, false),
             (DbType::Dameng, "", DriverMode::Native, false),
@@ -684,5 +816,92 @@ mod tests {
         let mut buf = String::from("p:");
         encode_hex_into(&mut buf, &[0x01, 0xfe]);
         assert_eq!(buf, "p:01fe");
+    }
+
+    #[cfg(not(all(
+        feature = "driver-postgres",
+        feature = "driver-mysql",
+        feature = "driver-mssql",
+        feature = "driver-clickhouse"
+    )))]
+    #[tokio::test]
+    async fn minimal_feature_build_keeps_sqlite_and_returns_501_for_disabled_drivers() {
+        let sqlite_params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+        };
+        let sess = open_session(&sqlite_params).await.unwrap();
+        let res = sess
+            .execute_query("SELECT 1", &[], 10, 5, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+
+        let checks: &[(bool, DbType, &str, &str)] = &[
+            (
+                cfg!(feature = "driver-postgres"),
+                DbType::PostgreSql,
+                "jdbc:postgresql://127.0.0.1:5432/demo",
+                "driver-postgres",
+            ),
+            (
+                cfg!(feature = "driver-mysql"),
+                DbType::MySql,
+                "jdbc:mysql://127.0.0.1:3306/demo",
+                "driver-mysql",
+            ),
+            (
+                cfg!(feature = "driver-mssql"),
+                DbType::SqlServer,
+                "jdbc:sqlserver://127.0.0.1:1433;databaseName=demo",
+                "driver-mssql",
+            ),
+            (
+                cfg!(feature = "driver-clickhouse"),
+                DbType::ClickHouse,
+                "jdbc:clickhouse://127.0.0.1:8123/default",
+                "driver-clickhouse",
+            ),
+        ];
+        for &(enabled, db_type, url, expected_feature) in checks {
+            if enabled {
+                continue;
+            }
+            let params = ConnectParams {
+                db_type,
+                jdbc_url: url.into(),
+                username: "sa".into(),
+                password: String::new(),
+                default_schema: None,
+                init_sql: None,
+                connect_timeout_secs: 5,
+                driver_mode: DriverMode::Native,
+                drivers_dir: None,
+            };
+            let err = match open_session(&params).await {
+                Ok(_) => panic!("expected 501 for disabled {db_type:?}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.status, 501, "{db_type:?}");
+            assert!(
+                err.message.contains(expected_feature),
+                "{db_type:?}: {}",
+                err.message
+            );
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("missingFeature"))
+                    .and_then(|v| v.as_str()),
+                Some(expected_feature)
+            );
+        }
     }
 }

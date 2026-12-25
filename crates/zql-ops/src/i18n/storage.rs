@@ -1,4 +1,13 @@
 //! Trilingual messages and formatters for backup storage adapters (Local, SFTP, FTP/FTPS, SMB, NFSv3).
+#![cfg_attr(
+    not(all(
+        feature = "storage-sftp",
+        feature = "storage-ftp",
+        feature = "storage-smb",
+        feature = "storage-nfs"
+    )),
+    allow(dead_code)
+)]
 
 use std::fmt::{Debug, Display};
 use zql_core::i18n::{Locale, current_locale};

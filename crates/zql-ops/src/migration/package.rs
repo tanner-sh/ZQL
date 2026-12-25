@@ -36,10 +36,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const PACKAGE_IO_BUF_BYTES: usize = 256 * 1024;
+const PART_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 pub const ZQLB_MAGIC: &[u8; 4] = b"ZQLB";
 pub const ZQLB_FORMAT_VERSION: u8 = 1;
@@ -175,19 +178,19 @@ impl ZqlbCell {
                         Self::Bytes(bytes)
                     }
                 } else if type_lower.contains("json") {
-                    Self::Json(s.clone())
+                    Self::Json(s.to_string())
                 } else if type_lower == "date" {
-                    Self::Date(s.clone())
+                    Self::Date(s.to_string())
                 } else if type_lower == "time" || type_lower.starts_with("time ") {
-                    Self::Time(s.clone())
+                    Self::Time(s.to_string())
                 } else if type_lower.contains("timestamp") || type_lower.contains("datetime") {
-                    Self::DateTime(s.clone())
+                    Self::DateTime(s.to_string())
                 } else if type_lower.contains("dec") || type_lower.contains("numeric") {
-                    Self::Decimal(s.clone())
+                    Self::Decimal(s.to_string())
                 } else if s.len() > INLINE_LOB_CAP_BYTES {
-                    Self::StreamClob(s.clone())
+                    Self::StreamClob(s.to_string())
                 } else {
-                    Self::String(s.clone())
+                    Self::String(s.to_string())
                 }
             }
         }
@@ -205,10 +208,10 @@ impl ZqlbCell {
             | Self::Time(s)
             | Self::DateTime(s)
             | Self::Json(s)
-            | Self::StreamClob(s) => CellValue::String(s.clone()),
+            | Self::StreamClob(s) => CellValue::from(s.as_str()),
             Self::Bool(b) => CellValue::Bool(*b),
             Self::Bytes(b) | Self::StreamBlob(b) => {
-                CellValue::String(format!(
+                CellValue::from(format!(
                     "base64:{}",
                     base64::engine::general_purpose::STANDARD.encode(b)
                 ))
@@ -709,7 +712,7 @@ pub struct PackageChecksums {
 
 /// Complete builder for creating a `.zqlpkg` ZIP package.
 pub struct ZqlPackageWriter {
-    zip: ZipWriter<File>,
+    zip: ZipWriter<BufWriter<File>>,
     checksums: BTreeMap<String, String>,
     tables: Vec<PackageTableMeta>,
     parts: Vec<PackagePartMeta>,
@@ -731,7 +734,7 @@ impl ZqlPackageWriter {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
         let file = File::create(path).map_err(io_err)?;
-        let zip = ZipWriter::new(file);
+        let zip = ZipWriter::new(BufWriter::with_capacity(PACKAGE_IO_BUF_BYTES, file));
         Ok(Self {
             zip,
             checksums: BTreeMap::new(),
@@ -846,7 +849,8 @@ impl ZqlPackageWriter {
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(json_err)?;
         self.write_entry("manifest.json", &manifest_bytes, CompressionMethod::Deflated)?;
-        self.zip.finish().map_err(zip_err)?;
+        let mut inner = self.zip.finish().map_err(zip_err)?;
+        inner.flush().map_err(io_err)?;
         Ok(manifest)
     }
 
@@ -951,9 +955,77 @@ impl<'a> ZqlTableStream<'a> {
     }
 }
 
+/// Streaming reader wrapper that computes SHA-256 and enforces an entry expansion cap on the fly.
+struct HashingEntryReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+    limit: u64,
+    entry_name: String,
+    overflowed: bool,
+}
+
+impl<R: Read> HashingEntryReader<R> {
+    fn new(inner: R, entry_name: &str, limit: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+            limit,
+            entry_name: entry_name.to_string(),
+            overflowed: false,
+        }
+    }
+
+    /// Drain any trailing unread bytes through the SHA-256 hasher and return the hex digest.
+    fn finish_hex(mut self) -> ZqlResult<String> {
+        if self.overflowed {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_entry_expanded_too_large(&self.entry_name, self.limit),
+            ));
+        }
+        let mut sink = [0u8; 8192];
+        loop {
+            let n = self.read(&mut sink).map_err(io_err)?;
+            if n == 0 {
+                break;
+            }
+        }
+        if self.overflowed {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_entry_expanded_too_large(&self.entry_name, self.limit),
+            ));
+        }
+        Ok(self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
+impl<R: Read> Read for HashingEntryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+            if self.bytes_read > self.limit {
+                self.overflowed = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    i18n::format_zqlpkg_entry_expanded_too_large(&self.entry_name, self.limit),
+                ));
+            }
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// Reader & integrity verifier for `.zqlpkg` archives.
 pub struct ZqlPackageReader {
-    archive: ZipArchive<File>,
+    archive: ZipArchive<BufReader<File>>,
     pub manifest: PackageManifest,
     pub schema: PackageSchema,
     pub checksums: PackageChecksums,
@@ -962,7 +1034,8 @@ pub struct ZqlPackageReader {
 impl ZqlPackageReader {
     pub fn open(path: &Path) -> ZqlResult<Self> {
         let file = File::open(path).map_err(io_err)?;
-        let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+        let mut archive =
+            ZipArchive::new(BufReader::with_capacity(PACKAGE_IO_BUF_BYTES, file)).map_err(zip_err)?;
         let manifest: PackageManifest =
             serde_json::from_slice(&read_zip_entry(&mut archive, "manifest.json")?)
                 .map_err(json_err)?;
@@ -985,33 +1058,58 @@ impl ZqlPackageReader {
         })
     }
 
-    /// Verify every entry listed in `verify/checksums.json` matches its SHA-256 digest.
-    pub fn verify_checksums(&mut self) -> ZqlResult<()> {
+    /// Fast O(1) verification of manifest/checksum metadata consistency and `schema.json` SHA-256.
+    /// Pair with [`Self::stream_part_rows`] to verify every `.zqlb` data part in a single pass
+    /// without decompressing or hashing the archive twice.
+    pub fn verify_metadata_and_schema(&mut self) -> ZqlResult<u64> {
         if self.checksums.algorithm != "SHA-256"
             || !self.checksums.files.contains_key("schema.json")
-            || self.manifest.parts.iter().any(|p|self.checksums.files.get(&p.path)!=Some(&p.sha256))
-            || self.manifest.table_count!=self.manifest.tables.len()
-            || self.manifest.source_db_type!=self.schema.source_db_type {
+            || self
+                .manifest
+                .parts
+                .iter()
+                .any(|p| self.checksums.files.get(&p.path) != Some(&p.sha256))
+            || self.manifest.table_count != self.manifest.tables.len()
+            || self.manifest.source_db_type != self.schema.source_db_type
+        {
             return Err(ZqlError::bad_request(
                 MigrationMsg::ZqlpkgManifestMismatch.text(),
             ));
         }
-        let mut expanded = 0u64;
+        let expected = self
+            .checksums
+            .files
+            .get("schema.json")
+            .cloned()
+            .unwrap_or_default();
+        let (actual, schema_bytes) = stream_hash_zip_entry(&mut self.archive, "schema.json")?;
+        if actual != expected {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_checksum_mismatch("schema.json", &expected, &actual),
+            ));
+        }
+        Ok(schema_bytes)
+    }
+
+    /// Verify every entry listed in `verify/checksums.json` matches its SHA-256 digest using
+    /// a fixed 64 KiB streaming buffer (O(1) RAM while enforcing per-entry and 16 GiB total caps).
+    pub fn verify_checksums(&mut self) -> ZqlResult<()> {
+        let mut expanded = self.verify_metadata_and_schema()?;
         let entries: Vec<(String, String)> = self
             .checksums
             .files
             .iter()
+            .filter(|(k, _)| k.as_str() != "schema.json")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (path, expected) in entries {
-            let bytes = read_zip_entry(&mut self.archive, &path)?;
-            expanded = expanded.saturating_add(bytes.len() as u64);
+            let (actual, entry_bytes) = stream_hash_zip_entry(&mut self.archive, &path)?;
+            expanded = expanded.saturating_add(entry_bytes);
             if expanded > 16 * 1024 * 1024 * 1024 {
                 return Err(ZqlError::bad_request(
                     MigrationMsg::ZqlpkgExpandedTooLarge.text(),
                 ));
             }
-            let actual = hex_sha256(&bytes);
             if actual != expected {
                 return Err(ZqlError::bad_request(
                     i18n::format_zqlpkg_checksum_mismatch(&path, &expected, &actual),
@@ -1021,34 +1119,87 @@ impl ZqlPackageReader {
         Ok(())
     }
 
-    /// Read all rows for a single part path inside the archive.
-    pub fn read_part_rows(&mut self, part_path: &str) -> ZqlResult<Vec<Vec<ZqlbCell>>> {
-        let bytes = read_zip_entry(&mut self.archive, part_path)?;
-        {
-            let expected = self.checksums.files.get(part_path).ok_or_else(|| {
-                ZqlError::bad_request(MigrationMsg::ZqlpkgPartMissingChecksum.text())
-            })?;
-            let actual = hex_sha256(&bytes);
-            if actual != *expected {
-                return Err(ZqlError::bad_request(
-                    i18n::format_zqlpkg_part_checksum_failed(part_path),
-                ));
-            }
+    /// Single-pass streaming `.zqlb` part reader: simultaneously decompresses the ZIP entry,
+    /// updates SHA-256 on the exact part bytes, decodes rows into bounded `batch_size` chunks,
+    /// invokes `on_batch` per chunk, and validates the final SHA-256 digest before returning.
+    pub fn stream_part_rows<F>(
+        &mut self,
+        part_path: &str,
+        batch_size: usize,
+        mut on_batch: F,
+    ) -> ZqlResult<u64>
+    where
+        F: FnMut(Vec<Vec<ZqlbCell>>) -> ZqlResult<()>,
+    {
+        let expected = self
+            .checksums
+            .files
+            .get(part_path)
+            .cloned()
+            .ok_or_else(|| ZqlError::bad_request(MigrationMsg::ZqlpkgPartMissingChecksum.text()))?;
+
+        let entry = self
+            .archive
+            .by_name(part_path)
+            .map_err(|e| ZqlError::bad_request(i18n::format_zqlpkg_missing_entry(part_path, e)))?;
+        let limit = if part_path.starts_with("data/") {
+            MAX_ZIP_ENTRY_BYTES
+        } else {
+            32 * 1024 * 1024
+        };
+        if entry.size() > limit {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_entry_declared_too_large(part_path, limit),
+            ));
         }
-        let mut reader = ZqlbPartReader::new(Cursor::new(bytes))?;
-        let mut rows = Vec::new();
-        let mut decoded=0usize;
-        while let Some(row) = reader.next_row()? {
+
+        let hashing_reader = HashingEntryReader::new(entry, part_path, limit);
+        let buffered = BufReader::with_capacity(PART_STREAM_BUF_BYTES, hashing_reader);
+        let mut part_reader = ZqlbPartReader::new(buffered)?;
+        let step = batch_size.max(1);
+        let mut batch: Vec<Vec<ZqlbCell>> = Vec::with_capacity(step.min(4096));
+        let mut total_rows = 0u64;
+        let mut decoded_bytes = 0usize;
+
+        while let Some(row) = part_reader.next_row()? {
             for cell in &row {
-                decoded=decoded.saturating_add(cell.approx_bytes().max(std::mem::size_of::<ZqlbCell>()));
+                decoded_bytes = decoded_bytes
+                    .saturating_add(cell.approx_bytes().max(std::mem::size_of::<ZqlbCell>()));
             }
-            if decoded > 512 * 1024 * 1024 {
+            if decoded_bytes > 512 * 1024 * 1024 {
                 return Err(ZqlError::bad_request(
                     MigrationMsg::ZqlpkgPartDecodedTooLarge.text(),
                 ));
             }
-            rows.push(row);
+            batch.push(row);
+            total_rows += 1;
+            if batch.len() >= step {
+                let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                on_batch(out)?;
+            }
         }
+        if !batch.is_empty() {
+            on_batch(batch)?;
+        }
+
+        // Verify the exact SHA-256 digest of the entire raw part stream (including any trailing bytes).
+        let hashing_reader = part_reader.reader.into_inner();
+        let actual = hashing_reader.finish_hex()?;
+        if actual != expected {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_part_checksum_failed(part_path),
+            ));
+        }
+        Ok(total_rows)
+    }
+
+    /// Read all rows for a single part path inside the archive (backed by single-pass `stream_part_rows`).
+    pub fn read_part_rows(&mut self, part_path: &str) -> ZqlResult<Vec<Vec<ZqlbCell>>> {
+        let mut rows = Vec::new();
+        self.stream_part_rows(part_path, 2_000, |batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -1079,7 +1230,48 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> ZqlResult<Vec<u8>> {
+fn stream_hash_zip_entry(
+    archive: &mut ZipArchive<BufReader<File>>,
+    name: &str,
+) -> ZqlResult<(String, u64)> {
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|e| ZqlError::bad_request(i18n::format_zqlpkg_missing_entry(name, e)))?;
+    let limit = if name.starts_with("data/") {
+        MAX_ZIP_ENTRY_BYTES
+    } else {
+        32 * 1024 * 1024
+    };
+    if entry.size() > limit {
+        return Err(ZqlError::bad_request(
+            i18n::format_zqlpkg_entry_declared_too_large(name, limit),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; PART_STREAM_BUF_BYTES];
+    loop {
+        let n = entry.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlpkg_entry_expanded_too_large(name, limit),
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, total))
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> ZqlResult<Vec<u8>> {
     let entry = archive
         .by_name(name)
         .map_err(|e| ZqlError::bad_request(i18n::format_zqlpkg_missing_entry(name, e)))?;

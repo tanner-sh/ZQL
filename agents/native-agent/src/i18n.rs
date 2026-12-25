@@ -421,13 +421,13 @@ pub fn oracle_db_label(locale: Locale, is_oceanbase: bool) -> &'static str {
 pub fn oracle_diagnostic_no_oci_feature(locale: Locale, db_label: &str, tns_summary: &str) -> String {
     match locale {
         Locale::ZhCn => format!(
-            "{db_label} 原生代理当前以纯 Rust 模式编译（未启用 `--features oci`）。{tns_summary}。如需零 JVM 原生执行，请安装 Oracle Instant Client 并使用 `cargo build --release --bin zql-agent-oracle --features oci` 重新编译，或在 ZQL 中使用通用 JDBC Agent（放入 ojdbc11.jar / oceanbase-client-*.jar）。"
+            "{db_label} 原生代理当前以纯 Rust 模式编译（未启用 `--features oci`）。{tns_summary}。如需零 JVM 原生执行，请安装 Oracle Instant Client 并使用 `cargo build --release --features oci`（或 `--no-default-features --features oci`）重新编译，或在 ZQL 中使用通用 JDBC Agent（放入 ojdbc11.jar / oceanbase-client-*.jar）。"
         ),
         Locale::ZhTw => format!(
-            "{db_label} 原生代理程式目前以純 Rust 模式編譯（未啟用 `--features oci`）。{tns_summary}。如需零 JVM 原生執行，請安裝 Oracle Instant Client 並使用 `cargo build --release --bin zql-agent-oracle --features oci` 重新編譯，或在 ZQL 中使用通用 JDBC Agent（放入 ojdbc11.jar / oceanbase-client-*.jar）。"
+            "{db_label} 原生代理程式目前以純 Rust 模式編譯（未啟用 `--features oci`）。{tns_summary}。如需零 JVM 原生執行，請安裝 Oracle Instant Client 並使用 `cargo build --release --features oci`（或 `--no-default-features --features oci`）重新編譯，或在 ZQL 中使用通用 JDBC Agent（放入 ojdbc11.jar / oceanbase-client-*.jar）。"
         ),
         Locale::En => format!(
-            "{db_label} native agent is currently compiled in pure-Rust mode (without `--features oci`). {tns_summary}. For zero-JVM native execution, install Oracle Instant Client and rebuild with `cargo build --release --bin zql-agent-oracle --features oci`, or use the generic JDBC agent in ZQL (place ojdbc11.jar / oceanbase-client-*.jar)."
+            "{db_label} native agent is currently compiled in pure-Rust mode (without `--features oci`). {tns_summary}. For zero-JVM native execution, install Oracle Instant Client and rebuild with `cargo build --release --features oci` (or `--no-default-features --features oci`), or use the generic JDBC agent in ZQL (place ojdbc11.jar / oceanbase-client-*.jar)."
         ),
     }
 }
@@ -578,13 +578,13 @@ pub fn tcp_probe_timeout(locale: Locale, addr: &str) -> String {
 pub fn dm_diagnostic_no_dpi_feature(locale: Locale, tcp_status: &str) -> String {
     match locale {
         Locale::ZhCn => format!(
-            "达梦 DM8 独立原生 Agent 当前以纯 Rust 诊断模式编译（未启用 `--features dpi`）。{tcp_status}。如需原生 DPI 进程外直连，请安装达梦客户端并运行 `cargo build --release --bin zql-agent-dm --features dpi` 且设置 `DM_HOME` / `ZQL_DM_LIB_DIR`；或直接将 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/` 并切换至 `jdbc-agent` 模式。"
+            "达梦 DM8 独立原生 Agent 当前以纯 Rust 诊断模式编译（未启用 `--features dpi`）。{tcp_status}。如需原生 DPI 进程外直连，请安装达梦客户端并运行 `cargo build --release --features dpi`（或 `--no-default-features --features dpi`）且设置 `DM_HOME` / `ZQL_DM_LIB_DIR`；或直接将 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/` 并切换至 `jdbc-agent` 模式。"
         ),
         Locale::ZhTw => format!(
-            "達夢 DM8 獨立原生代理程式目前以純 Rust 診斷模式編譯（未啟用 `--features dpi`）。{tcp_status}。如需原生 DPI 跨行程直連，請安裝達夢用戶端並執行 `cargo build --release --bin zql-agent-dm --features dpi` 且設定 `DM_HOME` / `ZQL_DM_LIB_DIR`；或直接將 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/` 並切換至 `jdbc-agent` 模式。"
+            "達夢 DM8 獨立原生代理程式目前以純 Rust 診斷模式編譯（未啟用 `--features dpi`）。{tcp_status}。如需原生 DPI 跨行程直連，請安裝達夢用戶端並執行 `cargo build --release --features dpi`（或 `--no-default-features --features dpi`）且設定 `DM_HOME` / `ZQL_DM_LIB_DIR`；或直接將 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/` 並切換至 `jdbc-agent` 模式。"
         ),
         Locale::En => format!(
-            "Dameng DM8 standalone native agent is currently compiled in pure-Rust diagnostic mode (without `--features dpi`). {tcp_status}. For out-of-process native DPI connections, install the Dameng client, rebuild with `cargo build --release --bin zql-agent-dm --features dpi`, and set `DM_HOME` / `ZQL_DM_LIB_DIR`; or place `DmJdbcDriver18.jar` in `<ZQL_HOME>/drivers/jdbc/` and switch to `jdbc-agent` mode."
+            "Dameng DM8 standalone native agent is currently compiled in pure-Rust diagnostic mode (without `--features dpi`). {tcp_status}. For out-of-process native DPI connections, install the Dameng client, rebuild with `cargo build --release --features dpi` (or `--no-default-features --features dpi`), and set `DM_HOME` / `ZQL_DM_LIB_DIR`; or place `DmJdbcDriver18.jar` in `<ZQL_HOME>/drivers/jdbc/` and switch to `jdbc-agent` mode."
         ),
     }
 }
@@ -753,6 +753,20 @@ pub fn h2_embedded_guidance(locale: Locale, mode: &str, target: &str) -> String 
     }
 }
 
+pub fn h2_diagnostic_no_h2_feature(locale: Locale, host: &str, port: u16, database: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "H2 原生代理当前未启用 `h2`（PostgreSQL Wire）特性，无法直连 `{host}:{port}/{database}`。请使用默认特性或 `--features h2` 重新编译 `zql-native-agent`，或在 ZQL 中切换至 `jdbc-agent`（放入 `h2-*.jar`）。"
+        ),
+        Locale::ZhTw => format!(
+            "H2 原生代理程式目前未啟用 `h2`（PostgreSQL Wire）特性，無法直連 `{host}:{port}/{database}`。請使用預設特性或 `--features h2` 重新編譯 `zql-native-agent`，或在 ZQL 中切換至 `jdbc-agent`（放入 `h2-*.jar`）。"
+        ),
+        Locale::En => format!(
+            "H2 native agent was built without the `h2` (PostgreSQL Wire) feature and cannot connect directly to `{host}:{port}/{database}`. Rebuild `zql-native-agent` with default features or `--features h2`, or switch to `jdbc-agent` in ZQL (place `h2-*.jar`)."
+        ),
+    }
+}
+
 pub fn h2_pg_connect_failed(locale: Locale, host: &str, port: u16, err: &dyn std::fmt::Display) -> String {
     match locale {
         Locale::ZhCn => format!("连接 H2 PostgreSQL Wire 服务失败（{host}:{port}）：{err}"),
@@ -916,6 +930,7 @@ mod tests {
                 h2_tcp_timeout(loc, "127.0.0.1:9092"),
                 h2_tcp_guidance(loc, "127.0.0.1:9092", "127.0.0.1", "test", "ok"),
                 h2_embedded_guidance(loc, "mem", "mem:test"),
+                h2_diagnostic_no_h2_feature(loc, "127.0.0.1", 5435, "test"),
                 h2_pg_connect_failed(loc, "127.0.0.1", 5435, &"refused"),
                 h2_pg_ping_failed(loc, &"closed"),
             ];

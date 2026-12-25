@@ -211,6 +211,17 @@ mod tests {
                         DbType::Sqlite,
                         SchemaObjectKind::Function,
                     ),
+                    ops::format_export_create_dir_failed("io"),
+                    ops::format_export_create_tmp_failed("io"),
+                    ops::format_export_flush_failed("io"),
+                    ops::format_export_finalize_tmp_failed("io"),
+                    ops::format_export_rename_failed("io"),
+                    ops::format_export_write_data_failed("io"),
+                    ops::format_export_json_write_failed("io"),
+                    ops::format_export_json_key_failed("io"),
+                    ops::format_export_json_num_failed("io"),
+                    ops::format_export_json_float_failed("io"),
+                    ops::format_export_json_str_failed("io"),
                 ];
 
                 for s in samples {

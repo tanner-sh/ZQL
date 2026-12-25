@@ -187,7 +187,8 @@ mod tests {
             Cow::Borrowed("normal_value")
         ));
 
-        let clob = CellValue::String("{\"k\":\"".to_string() + &"v".repeat(20_000) + "\"}");
+        let clob =
+            CellValue::from_string("{\"k\":\"".to_string() + &"v".repeat(20_000) + "\"}");
         let display = format_cell_value_for_grid(&clob);
         assert!(display.len() < 1024);
         assert!(display.ends_with('…'));

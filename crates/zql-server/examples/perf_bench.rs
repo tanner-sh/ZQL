@@ -166,12 +166,12 @@ fn sample_export_dataset(rows: usize) -> (Vec<ResultColumn>, Vec<Vec<CellValue>>
         let remark = if i % 5 == 0 {
             CellValue::Null
         } else {
-            CellValue::String(format!("Order #{i}, note with \"quotes\" & <tag> | pipe"))
+            CellValue::from(format!("Order #{i}, note with \"quotes\" & <tag> | pipe"))
         };
         data.push(vec![
             CellValue::Int((i + 1) as i64),
-            CellValue::String(format!("ORD-2026-{i:08}")),
-            CellValue::String(format!("Customer_{}", i % 2000)),
+            CellValue::from(format!("ORD-2026-{i:08}")),
+            CellValue::from(format!("Customer_{}", i % 2000)),
             CellValue::Float((i % 10_000) as f64 * 0.37 + 9.99),
             CellValue::String(statuses[i % statuses.len()].into()),
             CellValue::String(regions[i % regions.len()].into()),

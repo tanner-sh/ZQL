@@ -46,7 +46,7 @@ pub use workspace::{ResultsPaneMode, SqlWorkspaceView};
 mod tests {
     use super::*;
     use zql_core::{
-        CellValue, ResultColumn, SqlResult,
+        CellRows, CellValue, ResultColumn, SqlResult,
         join_inference::JoinColumn,
     };
     use zql_ui_shell::{CatalogObjectItem, SchemaCatalog, ThemeTokens};
@@ -135,11 +135,11 @@ mod tests {
                     remarks: None,
                 },
             ],
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![CellValue::Int(2), CellValue::String("Bob".into())],
                 vec![CellValue::Int(1), CellValue::String("Alice".into())],
                 vec![CellValue::Int(3), CellValue::Null],
-            ],
+            ]),
             row_locators: vec![None, None, None],
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -234,7 +234,10 @@ mod tests {
                     remarks: None,
                 },
             ],
-            rows: vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]],
+            rows: CellRows::from(vec![vec![
+                CellValue::Int(1),
+                CellValue::String("Alice".into()),
+            ]]),
             row_locators: vec![Some("pk:1".into())],
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -306,11 +309,11 @@ mod tests {
                     remarks: None,
                 },
             ],
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![CellValue::Int(18), CellValue::String("a@example.com".into())],
                 vec![CellValue::Int(30), CellValue::Null],
                 vec![CellValue::Int(45), CellValue::String("boss@corp.io".into())],
-            ],
+            ]),
             row_locators: vec![None, None, None],
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -470,10 +473,10 @@ mod tests {
                     remarks: None,
                 },
             ],
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![CellValue::Int(1), CellValue::String("Alice".into())],
                 vec![CellValue::Int(2), CellValue::Null],
-            ],
+            ]),
             row_locators: vec![Some("pk:1".into()), Some("pk:2".into())],
             edit_pk_columns: Vec::new(),
             affected_rows: 0,

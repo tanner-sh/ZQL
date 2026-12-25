@@ -5,14 +5,13 @@ use crate::i18n::ops::{
     format_unknown_column_in_change, format_update_conflict,
 };
 use crate::i18n::sql::SqlMsg;
-use crate::drivers::uses_postgres_wire_protocol;
+use crate::drivers::{QueryBatch, uses_postgres_wire_protocol};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
 use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
-use zql_core::sql_export::{
-    export_result_to_file_with_dialect, export_result_with_dialect, ExportOptions,
-};
+use zql_core::sql_export::{export_result_with_dialect, ExportOptions};
+use zql_core::xlsx::XlsxStreamWriter;
 use zql_core::{
     CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExecutionGuard, ExportFormat,
     FilterLogic, FilterOperator, ResultColumn, SortDirection, StatementKind, TablePage, TableQuery,
@@ -21,10 +20,17 @@ use zql_core::{
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
+
+const EXPORT_STREAM_BATCH_SIZE: usize = 2_000;
+const EXPORT_WRITER_BUF_BYTES: usize = 256 * 1024;
+static STREAM_EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_DATA_COMMIT_CHANGES: usize = 1000;
 
@@ -340,11 +346,7 @@ impl DataEditService {
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
             {
                 raw.columns.remove(pos);
-                for row in &mut raw.rows {
-                    if pos < row.len() {
-                        row.remove(pos);
-                    }
-                }
+                raw.rows.remove_column(pos);
             }
 
         let extra = raw.rows.len() > page_size;
@@ -401,7 +403,7 @@ impl DataEditService {
 
         let keyset = by_pk && pk_indices.len() == detail.primary_keys.len()
             && raw.rows.iter().all(|row| pk_indices.iter().all(|(_,i)| row.get(*i).is_some_and(|v| !v.is_null())));
-        let make_cursor = |direction, row: Option<&Vec<CellValue>>, offset| {
+        let make_cursor = |direction, row: Option<&[CellValue]>, offset| {
             let boundary_values = row.filter(|_| keyset).map(|row| {
                 pk_indices.iter().map(|(name,i)| (name.clone(), row[*i].clone())).collect()
             }).unwrap_or_default();
@@ -896,38 +898,26 @@ impl DataEditService {
 
         let pooled = self.pools.borrow(profile.id).await?;
         self.pools.ensure_current(&profile)?;
-        let raw = pooled
-            .session()
-            .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
-            .await?;
 
-        let row_count = raw.rows.len();
-        let truncated = raw.has_more;
-        let dest_owned = destination.to_path_buf();
-        let format = req.format;
         let opts = ExportOptions {
             csv_bom: req.csv_bom,
             target_table: Some(qualified),
             sheet_name: Some(req.table_name.clone()),
         };
-        let db_type = profile.db_type;
-        let columns = raw.columns;
-        let rows = raw.rows;
-        let locale = zql_core::i18n::current_locale();
-        let byte_len = tokio::task::spawn_blocking(move || {
-            zql_core::i18n::with_locale(locale, || {
-                export_result_to_file_with_dialect(
-                    &dest_owned,
-                    format,
-                    &columns,
-                    &rows,
-                    &opts,
-                    Some(db_type),
-                )
-            })
-        })
-        .await
-        .map_err(|e| ZqlError::internal(format!("Export file task failed: {e}")))??;
+        let summary = stream_query_export_to_file(
+            pooled.session().as_ref(),
+            &pushed_sql,
+            &binds,
+            max_rows,
+            120,
+            CancellationToken::new(),
+            destination,
+            req.format,
+            opts,
+            Some(profile.db_type),
+            false,
+        )
+        .await?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -935,16 +925,11 @@ impl DataEditService {
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
+            detail: Some(format!("format={:?}, rows={}", req.format, summary.row_count)),
             ..Default::default()
         });
 
-        Ok(FileExportSummary {
-            row_count,
-            byte_len,
-            truncated,
-            row_limit: Some(max_rows),
-        })
+        Ok(summary)
     }
 
     /// Export a single read-only SQL query in any of the 6 formats.
@@ -1089,13 +1074,28 @@ impl DataEditService {
         let mut pooled = self.pools.borrow(profile.id).await?;
         self.pools.ensure_current(&profile)?;
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
-        let raw_res = pooled
-            .session()
-            .execute_query(sql_trimmed, &[], max_rows, 120, cancel.clone())
-            .await;
+        let opts = ExportOptions {
+            csv_bom: req.csv_bom,
+            target_table: req.target_table.clone(),
+            sheet_name: Some("QueryResult".into()),
+        };
+        let export_res = stream_query_export_to_file(
+            pooled.session().as_ref(),
+            sql_trimmed,
+            &[],
+            max_rows,
+            120,
+            cancel.clone(),
+            destination,
+            req.format,
+            opts,
+            Some(profile.db_type),
+            reject_if_truncated,
+        )
+        .await;
         pooled.restore_namespace(orig_ns.as_deref()).await;
-        let raw = match raw_res {
-            Ok(r) => r,
+        let summary = match export_res {
+            Ok(s) => s,
             Err(err) => {
                 let sanitized = sanitize_error_for_history(&err.message, None);
                 let _ = self.store.insert_sql_history(
@@ -1111,66 +1111,20 @@ impl DataEditService {
             }
         };
 
-        if cancel.is_cancelled() {
-            return Err(ZqlError::new(
-                409,
-                ErrorCode::SqlCancelled,
-                OpsMsg::ExportCancelled.text(),
-            ));
+        if reject_if_truncated && summary.truncated {
+            return Ok(summary);
         }
-
-        if reject_if_truncated && raw.has_more {
-            return Ok(FileExportSummary {
-                row_count: raw.rows.len(),
-                byte_len: 0,
-                truncated: true,
-                row_limit: Some(max_rows),
-            });
-        }
-
-        let row_count = raw.rows.len();
-        let truncated = raw.has_more;
-        let dest_owned = destination.to_path_buf();
-        let format = req.format;
-        let opts = ExportOptions {
-            csv_bom: req.csv_bom,
-            target_table: req.target_table.clone(),
-            sheet_name: Some("QueryResult".into()),
-        };
-        let db_type = profile.db_type;
-        let columns = raw.columns;
-        let rows = raw.rows;
-        let locale = zql_core::i18n::current_locale();
-        let byte_len = tokio::task::spawn_blocking(move || {
-            zql_core::i18n::with_locale(locale, || {
-                export_result_to_file_with_dialect(
-                    &dest_owned,
-                    format,
-                    &columns,
-                    &rows,
-                    &opts,
-                    Some(db_type),
-                )
-            })
-        })
-        .await
-        .map_err(|e| ZqlError::internal(format!("Export file task failed: {e}")))??;
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{}", profile.id)),
-            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
+            detail: Some(format!("format={:?}, rows={}", req.format, summary.row_count)),
             ..Default::default()
         });
 
-        Ok(FileExportSummary {
-            row_count,
-            byte_len,
-            truncated,
-            row_limit: Some(max_rows),
-        })
+        Ok(summary)
     }
 
     fn verify_locator(
@@ -1195,6 +1149,752 @@ impl DataEditService {
         }
         Ok(loc)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_query_export_to_file(
+    session: &dyn crate::drivers::DbSession,
+    sql: &str,
+    params: &[CellValue],
+    max_rows: usize,
+    timeout_secs: u64,
+    cancel: CancellationToken,
+    destination: &Path,
+    format: ExportFormat,
+    options: ExportOptions,
+    db_type: Option<DbType>,
+    reject_if_truncated: bool,
+) -> ZqlResult<FileExportSummary> {
+    if format == ExportFormat::Sql
+        && options
+            .target_table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(
+            ZqlError::bad_request(zql_core::i18n::CoreMsg::SqlExportTargetRequired.text())
+                .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired })),
+        );
+    }
+
+    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+    let (finish_tx, finish_rx) =
+        tokio::sync::oneshot::channel::<Result<Vec<ResultColumn>, ()>>();
+
+    let dest_owned = destination.to_path_buf();
+    let locale = zql_core::i18n::current_locale();
+    let writer_handle = tokio::task::spawn_blocking(move || -> ZqlResult<u64> {
+        zql_core::i18n::with_locale(locale, || {
+            let parent = dest_owned.parent().unwrap_or_else(|| Path::new("."));
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ZqlError::internal(crate::i18n::ops::format_export_create_dir_failed(e))
+                })?;
+            }
+            let stem = dest_owned
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export");
+            let seq = STREAM_EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let part_path = parent.join(format!(
+                ".{stem}.{}.{nanos}.{seq}.part",
+                std::process::id()
+            ));
+
+            let outcome = (|| -> ZqlResult<Option<u64>> {
+                let file = std::fs::File::create(&part_path).map_err(|e| {
+                    ZqlError::internal(crate::i18n::ops::format_export_create_tmp_failed(e))
+                })?;
+                let mut sink = StreamingExportSink::new(
+                    BufWriter::with_capacity(EXPORT_WRITER_BUF_BYTES, file),
+                    format,
+                    options,
+                    db_type,
+                );
+                while let Some(batch) = batch_rx.blocking_recv() {
+                    sink.write_batch(&batch.columns, &batch.rows)?;
+                }
+                let final_cols = match finish_rx.blocking_recv() {
+                    Ok(Ok(cols)) => cols,
+                    _ => return Ok(None),
+                };
+                let mut buf_writer = sink.finish(&final_cols)?;
+                buf_writer.flush().map_err(|e| {
+                    ZqlError::internal(crate::i18n::ops::format_export_flush_failed(e))
+                })?;
+                let file = buf_writer.into_inner().map_err(|e| {
+                    ZqlError::internal(
+                        crate::i18n::ops::format_export_finalize_tmp_failed(e),
+                    )
+                })?;
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                drop(file);
+                std::fs::rename(&part_path, &dest_owned).map_err(|e| {
+                    ZqlError::internal(crate::i18n::ops::format_export_rename_failed(e))
+                })?;
+                Ok(Some(len))
+            })();
+
+            match outcome {
+                Ok(Some(len)) => Ok(len),
+                Ok(None) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    Ok(0)
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    Err(err)
+                }
+            }
+        })
+    });
+
+    let query_res = session
+        .query_batches(
+            sql,
+            params,
+            max_rows,
+            EXPORT_STREAM_BATCH_SIZE,
+            timeout_secs,
+            cancel.clone(),
+            batch_tx,
+        )
+        .await;
+
+    let summary = match query_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = finish_tx.send(Err(()));
+            let _ = writer_handle.await;
+            return Err(err);
+        }
+    };
+
+    if cancel.is_cancelled() {
+        let _ = finish_tx.send(Err(()));
+        let _ = writer_handle.await;
+        return Err(ZqlError::new(
+            409,
+            ErrorCode::SqlCancelled,
+            OpsMsg::ExportCancelled.text(),
+        ));
+    }
+
+    if reject_if_truncated && summary.has_more {
+        let _ = finish_tx.send(Err(()));
+        let _ = writer_handle.await;
+        return Ok(FileExportSummary {
+            row_count: summary.total_rows as usize,
+            byte_len: 0,
+            truncated: true,
+            row_limit: Some(max_rows),
+        });
+    }
+
+    let _ = finish_tx.send(Ok(summary.columns));
+    let byte_len = writer_handle
+        .await
+        .map_err(|e| ZqlError::internal(format!("Export file task failed: {e}")))??;
+
+    Ok(FileExportSummary {
+        row_count: summary.total_rows as usize,
+        byte_len,
+        truncated: summary.has_more,
+        row_limit: Some(max_rows),
+    })
+}
+
+enum StreamingExportState {
+    Uninitialized {
+        writer: Option<BufWriter<std::fs::File>>,
+    },
+    Csv {
+        writer: BufWriter<std::fs::File>,
+        col_count: usize,
+        line: String,
+    },
+    Json {
+        writer: BufWriter<std::fs::File>,
+        key_literals: Vec<String>,
+        row_buf: Vec<u8>,
+        wrote_any_row: bool,
+    },
+    Sql {
+        writer: BufWriter<std::fs::File>,
+        table: String,
+        col_list: String,
+        col_count: usize,
+        line: String,
+    },
+    Xml {
+        writer: BufWriter<std::fs::File>,
+        tags: Vec<String>,
+        line: String,
+    },
+    Markdown {
+        writer: BufWriter<std::fs::File>,
+        col_count: usize,
+        line: String,
+    },
+    Xlsx {
+        xlsx: Box<XlsxStreamWriter<BufWriter<std::fs::File>>>,
+    },
+}
+
+struct StreamingExportSink {
+    format: ExportFormat,
+    options: ExportOptions,
+    db_type: Option<DbType>,
+    state: StreamingExportState,
+}
+
+impl StreamingExportSink {
+    fn new(
+        writer: BufWriter<std::fs::File>,
+        format: ExportFormat,
+        options: ExportOptions,
+        db_type: Option<DbType>,
+    ) -> Self {
+        Self {
+            format,
+            options,
+            db_type,
+            state: StreamingExportState::Uninitialized {
+                writer: Some(writer),
+            },
+        }
+    }
+
+    fn map_io(e: std::io::Error) -> ZqlError {
+        ZqlError::internal(crate::i18n::ops::format_export_write_data_failed(e))
+    }
+
+    fn ensure_init(
+        &mut self,
+        columns: &[ResultColumn],
+        sample_rows: &[Vec<CellValue>],
+    ) -> ZqlResult<()> {
+        if !matches!(self.state, StreamingExportState::Uninitialized { .. }) {
+            return Ok(());
+        }
+        let mut writer = match &mut self.state {
+            StreamingExportState::Uninitialized { writer } => writer.take().expect("writer"),
+            _ => unreachable!(),
+        };
+        self.state = match self.format {
+            ExportFormat::Csv => {
+                if self.options.csv_bom {
+                    writer.write_all(&[0xEF, 0xBB, 0xBF]).map_err(Self::map_io)?;
+                }
+                let mut line = String::with_capacity(256);
+                for (i, col) in columns.iter().enumerate() {
+                    if i > 0 {
+                        line.push(',');
+                    }
+                    push_stream_csv_cell(&mut line, &col.label);
+                }
+                line.push_str("\r\n");
+                writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                StreamingExportState::Csv {
+                    writer,
+                    col_count: columns.len(),
+                    line,
+                }
+            }
+            ExportFormat::Json => {
+                let keys = stream_unique_json_keys(columns);
+                let mut key_literals = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    let encoded = serde_json::to_string(key).map_err(|e| {
+                        ZqlError::internal(
+                            crate::i18n::ops::format_export_json_key_failed(e),
+                        )
+                    })?;
+                    key_literals.push(encoded);
+                }
+                StreamingExportState::Json {
+                    writer,
+                    key_literals,
+                    row_buf: Vec::with_capacity(256),
+                    wrote_any_row: false,
+                }
+            }
+            ExportFormat::Sql => {
+                let table = self
+                    .options
+                    .target_table
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ZqlError::bad_request(
+                            zql_core::i18n::CoreMsg::SqlExportTargetRequired.text(),
+                        )
+                        .with_details(
+                            serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }),
+                        )
+                    })?
+                    .to_string();
+                let col_list = columns
+                    .iter()
+                    .map(|c| stream_quote_ident(self.db_type, &c.label))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                StreamingExportState::Sql {
+                    writer,
+                    table,
+                    col_list,
+                    col_count: columns.len(),
+                    line: String::with_capacity(256),
+                }
+            }
+            ExportFormat::Xml => {
+                writer
+                    .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")
+                    .map_err(Self::map_io)?;
+                let tags = columns
+                    .iter()
+                    .map(|c| stream_sanitize_xml_tag(&c.label))
+                    .collect();
+                StreamingExportState::Xml {
+                    writer,
+                    tags,
+                    line: String::with_capacity(256),
+                }
+            }
+            ExportFormat::Markdown => {
+                let mut line = String::with_capacity(256);
+                if !columns.is_empty() {
+                    line.push('|');
+                    for c in columns {
+                        line.push(' ');
+                        line.push_str(&stream_escape_md(&c.label));
+                        line.push_str(" |");
+                    }
+                    line.push('\n');
+                    line.push('|');
+                    for (idx, col) in columns.iter().enumerate() {
+                        if stream_is_numeric_column(col, idx, sample_rows) {
+                            line.push_str(" ---: |");
+                        } else {
+                            line.push_str(" --- |");
+                        }
+                    }
+                    line.push('\n');
+                    writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                }
+                StreamingExportState::Markdown {
+                    writer,
+                    col_count: columns.len(),
+                    line,
+                }
+            }
+            ExportFormat::Xlsx => {
+                let sheet = self.options.sheet_name.as_deref().unwrap_or("Result");
+                let xlsx = Box::new(XlsxStreamWriter::new(writer, sheet, columns)?);
+                StreamingExportState::Xlsx { xlsx }
+            }
+        };
+        Ok(())
+    }
+
+    fn write_batch(&mut self, columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResult<()> {
+        self.ensure_init(columns, rows)?;
+        let db_type = self.db_type;
+        match &mut self.state {
+            StreamingExportState::Uninitialized { .. } => unreachable!(),
+            StreamingExportState::Csv {
+                writer,
+                col_count,
+                line,
+            } => {
+                for row in rows {
+                    line.clear();
+                    for i in 0..*col_count {
+                        if i > 0 {
+                            line.push(',');
+                        }
+                        if let Some(cell) = row.get(i)
+                            && !cell.is_null()
+                        {
+                            push_stream_csv_cell(line, &cell.as_display_string());
+                        }
+                    }
+                    line.push_str("\r\n");
+                    writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                }
+            }
+            StreamingExportState::Json {
+                writer,
+                key_literals,
+                row_buf,
+                wrote_any_row,
+            } => {
+                let map_json_io = |e: std::io::Error| {
+                    ZqlError::internal(
+                        crate::i18n::ops::format_export_json_write_failed(e),
+                    )
+                };
+                for row in rows {
+                    if !*wrote_any_row {
+                        writer.write_all(b"[\n").map_err(map_json_io)?;
+                    }
+                    row_buf.clear();
+                    if *wrote_any_row {
+                        row_buf.extend_from_slice(b",\n");
+                    }
+                    *wrote_any_row = true;
+                    if key_literals.is_empty() {
+                        row_buf.extend_from_slice(b"  {}");
+                    } else {
+                        row_buf.extend_from_slice(b"  {\n");
+                        for (col_idx, key_lit) in key_literals.iter().enumerate() {
+                            if col_idx > 0 {
+                                row_buf.extend_from_slice(b",\n");
+                            }
+                            row_buf.extend_from_slice(b"    ");
+                            row_buf.extend_from_slice(key_lit.as_bytes());
+                            row_buf.extend_from_slice(b": ");
+                            match row.get(col_idx).unwrap_or(&CellValue::Null) {
+                                CellValue::Null => row_buf.extend_from_slice(b"null"),
+                                CellValue::Bool(true) => row_buf.extend_from_slice(b"true"),
+                                CellValue::Bool(false) => row_buf.extend_from_slice(b"false"),
+                                CellValue::Int(n) => {
+                                    serde_json::to_writer(&mut *row_buf, n).map_err(|e| {
+                                        ZqlError::internal(
+                                            crate::i18n::ops::format_export_json_num_failed(
+                                                e,
+                                            ),
+                                        )
+                                    })?;
+                                }
+                                CellValue::Float(f) => {
+                                    if let Some(num) = serde_json::Number::from_f64(*f) {
+                                        serde_json::to_writer(&mut *row_buf, &num).map_err(
+                                            |e| {
+                                                ZqlError::internal(
+                                                    crate::i18n::ops::format_export_json_float_failed(e),
+                                                )
+                                            },
+                                        )?;
+                                    } else {
+                                        serde_json::to_writer(&mut *row_buf, &f.to_string())
+                                            .map_err(|e| {
+                                                ZqlError::internal(
+                                                    crate::i18n::ops::format_export_json_float_failed(e),
+                                                )
+                                            })?;
+                                    }
+                                }
+                                CellValue::String(s) => {
+                                    serde_json::to_writer(&mut *row_buf, s).map_err(|e| {
+                                        ZqlError::internal(
+                                            crate::i18n::ops::format_export_json_str_failed(
+                                                e,
+                                            ),
+                                        )
+                                    })?;
+                                }
+                            }
+                        }
+                        row_buf.extend_from_slice(b"\n  }");
+                    }
+                    writer.write_all(row_buf).map_err(map_json_io)?;
+                }
+            }
+            StreamingExportState::Sql {
+                writer,
+                table,
+                col_list,
+                col_count,
+                line,
+            } => {
+                for row in rows {
+                    line.clear();
+                    line.push_str("INSERT INTO ");
+                    line.push_str(table);
+                    line.push_str(" (");
+                    line.push_str(col_list);
+                    line.push_str(") VALUES (");
+                    for i in 0..*col_count {
+                        if i > 0 {
+                            line.push_str(", ");
+                        }
+                        let cell = row.get(i).unwrap_or(&CellValue::Null);
+                        line.push_str(&stream_sql_literal(db_type, cell));
+                    }
+                    line.push_str(");\n");
+                    writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                }
+            }
+            StreamingExportState::Xml { writer, tags, line } => {
+                for row in rows {
+                    line.clear();
+                    line.push_str("  <row>\n");
+                    for (i, tag) in tags.iter().enumerate() {
+                        match row.get(i).unwrap_or(&CellValue::Null) {
+                            CellValue::Null => {
+                                line.push_str("    <");
+                                line.push_str(tag);
+                                line.push_str(" nil=\"true\"/>\n");
+                            }
+                            val => {
+                                line.push_str("    <");
+                                line.push_str(tag);
+                                line.push('>');
+                                push_stream_xml_escaped(line, &val.as_display_string());
+                                line.push_str("</");
+                                line.push_str(tag);
+                                line.push_str(">\n");
+                            }
+                        }
+                    }
+                    line.push_str("  </row>\n");
+                    writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                }
+            }
+            StreamingExportState::Markdown {
+                writer,
+                col_count,
+                line,
+            } => {
+                if *col_count == 0 {
+                    return Ok(());
+                }
+                for row in rows {
+                    line.clear();
+                    line.push('|');
+                    for i in 0..*col_count {
+                        line.push(' ');
+                        match row.get(i).unwrap_or(&CellValue::Null) {
+                            CellValue::Null => line.push_str("NULL"),
+                            v => line.push_str(&stream_escape_md(&v.as_display_string())),
+                        }
+                        line.push_str(" |");
+                    }
+                    line.push('\n');
+                    writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
+                }
+            }
+            StreamingExportState::Xlsx { xlsx } => {
+                xlsx.write_batch(rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, final_columns: &[ResultColumn]) -> ZqlResult<BufWriter<std::fs::File>> {
+        self.ensure_init(final_columns, &[])?;
+        match self.state {
+            StreamingExportState::Uninitialized { .. } => unreachable!(),
+            StreamingExportState::Csv { writer, .. }
+            | StreamingExportState::Sql { writer, .. }
+            | StreamingExportState::Markdown { writer, .. } => Ok(writer),
+            StreamingExportState::Json {
+                mut writer,
+                wrote_any_row,
+                ..
+            } => {
+                let tail: &[u8] = if wrote_any_row { b"\n]" } else { b"[]" };
+                writer.write_all(tail).map_err(|e| {
+                    ZqlError::internal(
+                        crate::i18n::ops::format_export_json_write_failed(e),
+                    )
+                })?;
+                Ok(writer)
+            }
+            StreamingExportState::Xml { mut writer, .. } => {
+                writer.write_all(b"</rows>\n").map_err(Self::map_io)?;
+                Ok(writer)
+            }
+            StreamingExportState::Xlsx { xlsx } => xlsx.finish(),
+        }
+    }
+}
+
+fn push_stream_csv_cell(out: &mut String, text: &str) {
+    if text.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        for ch in text.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(text);
+    }
+}
+
+fn stream_unique_json_keys(columns: &[ResultColumn]) -> Vec<String> {
+    let raw_names: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let trimmed = col.label.trim();
+            if trimmed.is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                col.label.clone()
+            }
+        })
+        .collect();
+    let all_originals: HashSet<&str> = raw_names.iter().map(String::as_str).collect();
+    let mut used: HashSet<String> = HashSet::with_capacity(columns.len());
+    let mut keys = Vec::with_capacity(columns.len());
+    for base in &raw_names {
+        if used.insert(base.clone()) {
+            keys.push(base.clone());
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base}_{suffix}");
+                if !used.contains(&candidate) && !all_originals.contains(candidate.as_str()) {
+                    used.insert(candidate.clone());
+                    keys.push(candidate);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+    keys
+}
+
+fn stream_quote_ident(db_type: Option<DbType>, ident: &str) -> String {
+    match db_type {
+        Some(DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql | DbType::ClickHouse) => {
+            format!("`{}`", ident.replace('`', "``"))
+        }
+        Some(DbType::SqlServer) => format!("[{}]", ident.replace(']', "]]")),
+        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
+    }
+}
+
+fn stream_sql_literal(db_type: Option<DbType>, val: &CellValue) -> String {
+    match val {
+        CellValue::Null => "NULL".into(),
+        CellValue::Bool(b) => {
+            if db_type == Some(DbType::PostgreSql) {
+                if *b { "TRUE" } else { "FALSE" }.into()
+            } else if *b {
+                "1".into()
+            } else {
+                "0".into()
+            }
+        }
+        CellValue::Int(n) => n.to_string(),
+        CellValue::Float(f) if f.is_finite() => f.to_string(),
+        CellValue::Float(f) => format!("'{}'", f.to_string().replace('\'', "''")),
+        CellValue::String(s) => match db_type {
+            Some(db) if db.is_mysql_compatible() || db == DbType::ClickHouse => {
+                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            Some(DbType::SqlServer) if !s.is_ascii() => {
+                format!("N'{}'", s.replace('\'', "''"))
+            }
+            _ => format!("'{}'", s.replace('\'', "''")),
+        },
+    }
+}
+
+fn stream_sanitize_xml_tag(name: &str) -> String {
+    let mut out = String::new();
+    for (idx, ch) in name.chars().enumerate() {
+        let valid = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+        };
+        out.push(if valid { ch } else { '_' });
+    }
+    if out.is_empty() { "col".into() } else { out }
+}
+
+fn push_stream_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn stream_escape_md(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('\r', "")
+        .replace('\n', "<br/>")
+}
+
+fn stream_is_numeric_column(col: &ResultColumn, col_idx: usize, rows: &[Vec<CellValue>]) -> bool {
+    if let Some(type_name) = col.type_name.as_deref() {
+        let base = type_name
+            .trim()
+            .split(['(', ' '])
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            base.as_str(),
+            "INT"
+                | "INTEGER"
+                | "BIGINT"
+                | "SMALLINT"
+                | "TINYINT"
+                | "MEDIUMINT"
+                | "INT2"
+                | "INT4"
+                | "INT8"
+                | "INT16"
+                | "INT32"
+                | "INT64"
+                | "INT128"
+                | "UINT8"
+                | "UINT16"
+                | "UINT32"
+                | "UINT64"
+                | "SERIAL"
+                | "BIGSERIAL"
+                | "SMALLSERIAL"
+                | "FLOAT"
+                | "FLOAT4"
+                | "FLOAT8"
+                | "FLOAT32"
+                | "FLOAT64"
+                | "DOUBLE"
+                | "REAL"
+                | "DECIMAL"
+                | "NUMERIC"
+                | "NUMBER"
+                | "MONEY"
+                | "SMALLMONEY"
+                | "BINARY_FLOAT"
+                | "BINARY_DOUBLE"
+        ) {
+            return true;
+        }
+    }
+    let mut saw_value = false;
+    for row in rows {
+        match row.get(col_idx) {
+            None | Some(CellValue::Null) => {}
+            Some(CellValue::Int(_)) | Some(CellValue::Float(_)) => saw_value = true,
+            _ => return false,
+        }
+    }
+    saw_value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1347,7 +2047,7 @@ fn parse_typed_filter_value(
                 })?;
             if numbered_pg {
                 // PostgreSQL driver's `adapt_pg_param` encodes `CellValue::String` directly as exact `PgNumeric`
-                Ok(Some(CellValue::String(trimmed.to_string())))
+                Ok(Some(CellValue::from(trimmed)))
             } else if let Ok(n) = trimmed.parse::<i64>() {
                 Ok(Some(CellValue::Int(n)))
             } else {
@@ -1365,9 +2065,9 @@ fn parse_typed_filter_value(
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            Ok(Some(CellValue::String(trimmed.to_string())))
+            Ok(Some(CellValue::from(trimmed)))
         }
-        ColumnFilterKind::Text => Ok(Some(CellValue::String(raw.to_string()))),
+        ColumnFilterKind::Text => Ok(Some(CellValue::from(raw))),
         ColumnFilterKind::Unknown => Ok(None),
     }
 }
@@ -1390,7 +2090,7 @@ pub(crate) fn build_typed_table_pushdown(
             numbered_placeholders,
             param_offset,
         )?;
-        let binds = pushed.bind_values.into_iter().map(CellValue::String).collect();
+        let binds = pushed.bind_values.into_iter().map(CellValue::from).collect();
         return Ok((pushed.sql, binds));
     }
 
@@ -1461,7 +2161,7 @@ pub(crate) fn build_typed_table_pushdown(
                     "%{}%",
                     SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
                 );
-                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                let p = next_placeholder(&mut binds, CellValue::from(pat));
                 format!("{lower_expr} LIKE {p}{like_escape_clause}")
             }
             FilterOperator::NotContains => {
@@ -1469,7 +2169,7 @@ pub(crate) fn build_typed_table_pushdown(
                     "%{}%",
                     SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
                 );
-                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                let p = next_placeholder(&mut binds, CellValue::from(pat));
                 format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})")
             }
             FilterOperator::StartsWith => {
@@ -1477,7 +2177,7 @@ pub(crate) fn build_typed_table_pushdown(
                     "{}%",
                     SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
                 );
-                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                let p = next_placeholder(&mut binds, CellValue::from(pat));
                 format!("{lower_expr} LIKE {p}{like_escape_clause}")
             }
             FilterOperator::EndsWith => {
@@ -1485,7 +2185,7 @@ pub(crate) fn build_typed_table_pushdown(
                     "%{}",
                     SqlResultPushdown::escape_like_value_for(db_type, &val.to_lowercase())
                 );
-                let p = next_placeholder(&mut binds, CellValue::String(pat));
+                let p = next_placeholder(&mut binds, CellValue::from(pat));
                 format!("{lower_expr} LIKE {p}{like_escape_clause}")
             }
             FilterOperator::Eq => {
@@ -1493,7 +2193,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} = {p}")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("{text_expr} = {p}")
                 }
             }
@@ -1502,7 +2202,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("({col_q} IS NULL OR {col_q} <> {p})")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("({col_q} IS NULL OR {text_expr} <> {p})")
                 }
             }
@@ -1511,7 +2211,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} > {p}")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("{text_expr} > {p}")
                 }
             }
@@ -1520,7 +2220,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} >= {p}")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("{text_expr} >= {p}")
                 }
             }
@@ -1529,7 +2229,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} < {p}")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("{text_expr} < {p}")
                 }
             }
@@ -1538,7 +2238,7 @@ pub(crate) fn build_typed_table_pushdown(
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} <= {p}")
                 } else {
-                    let p = next_placeholder(&mut binds, CellValue::String(val.to_string()));
+                    let p = next_placeholder(&mut binds, CellValue::from(val));
                     format!("{text_expr} <= {p}")
                 }
             }
@@ -1555,8 +2255,8 @@ pub(crate) fn build_typed_table_pushdown(
                         format!("{col_q} BETWEEN {p1} AND {p2}")
                     }
                     _ => {
-                        let p1 = next_placeholder(&mut binds, CellValue::String(val.to_string()));
-                        let p2 = next_placeholder(&mut binds, CellValue::String(v2.to_string()));
+                        let p1 = next_placeholder(&mut binds, CellValue::from(val));
+                        let p2 = next_placeholder(&mut binds, CellValue::from(v2));
                         format!("{text_expr} BETWEEN {p1} AND {p2}")
                     }
                 }
@@ -1595,7 +2295,7 @@ pub(crate) fn build_typed_table_pushdown(
                 } else {
                     let mut ps = Vec::with_capacity(items.len());
                     for item in items {
-                        ps.push(next_placeholder(&mut binds, CellValue::String(item.to_string())));
+                        ps.push(next_placeholder(&mut binds, CellValue::from(item)));
                     }
                     format!("{text_expr} IN ({})", ps.join(", "))
                 }
@@ -1684,7 +2384,7 @@ mod tests {
         let mut binds = Vec::new();
         let mut where_parts = Vec::new();
         let mut orig = HashMap::new();
-        orig.insert("note".into(), CellValue::String(String::new()));
+        orig.insert("note".into(), CellValue::from(""));
         orig.insert("name".into(), CellValue::String("alice".into()));
 
         append_optimistic_where_clauses(

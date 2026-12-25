@@ -31,7 +31,7 @@ pub use drivers::{
     },
     rewrite_url_for_tunnel, uses_postgres_wire_protocol, AgentProbeInfo, AgentRoutineInvokeParams,
     AgentRoutineInvokeResult, AgentRoutineParam, ConnectParams, DatabaseServerInfo, DbSession,
-    ParsedEndpoint, RawObjectSummary, RawQueryResult,
+    ParsedEndpoint, QueryBatch, QueryBatchSummary, RawObjectSummary, RawQueryResult,
 };
 pub use import::{
     join_import_script, DataImportService, ImportFormat, ImportRequest, ImportResult,
@@ -779,13 +779,13 @@ mod tests {
         req.cursor = first.next_cursor;
         hub.sql.execute_script(&execute("DELETE FROM t WHERE a=1 AND b=1;")).await.unwrap();
         let second = hub.data_edit.browse_table(&req).await.unwrap();
-        assert_eq!(second.rows, vec![vec![CellValue::Int(1), CellValue::Int(3)],
-                                    vec![CellValue::Int(2), CellValue::Int(1)]]);
+        assert_eq!(second.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(1), CellValue::Int(3)],
+                                    vec![CellValue::Int(2), CellValue::Int(1)]]));
         hub.sql.execute_script(&execute("INSERT INTO t VALUES (0,1),(0,2);")).await.unwrap();
         req.cursor = second.prev_cursor;
         let previous = hub.data_edit.browse_table(&req).await.unwrap();
-        assert_eq!(previous.rows, vec![vec![CellValue::Int(0), CellValue::Int(2)],
-                                      vec![CellValue::Int(1), CellValue::Int(2)]]);
+        assert_eq!(previous.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(0), CellValue::Int(2)],
+                                      vec![CellValue::Int(1), CellValue::Int(2)]]));
         assert!(previous.prev_cursor.is_some());
         req.cursor = previous.next_cursor;
         assert_eq!(hub.data_edit.browse_table(&req).await.unwrap().rows, second.rows);
@@ -1176,11 +1176,20 @@ mod tests {
     #[tokio::test]
     async fn prepare_driver_components_is_idempotent_for_native_and_clear_when_agent_missing() {
         let hub = make_hub();
-        let native = hub
-            .prepare_driver_components(DbType::PostgreSql)
+        let native_sqlite = hub
+            .prepare_driver_components(DbType::Sqlite)
             .await
             .unwrap();
-        assert!(native.is_empty());
+        assert!(native_sqlite.is_empty());
+
+        #[cfg(feature = "driver-postgres")]
+        {
+            let native_pg = hub
+                .prepare_driver_components(DbType::PostgreSql)
+                .await
+                .unwrap();
+            assert!(native_pg.is_empty());
+        }
 
         let missing_agent = hub
             .prepare_driver_components(DbType::Dameng)

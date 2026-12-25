@@ -271,7 +271,7 @@ mod tests {
                 let mut store = StagedEditStore::default();
                 store.editable = true;
                 store.columns = vec![int_col.clone()];
-                store.rows = vec![vec![CellValue::Int(1)]];
+                store.rows = zql_core::CellRows::from(vec![vec![CellValue::Int(1)]]);
                 store.row_locators = vec![None];
                 store.set_cell(0, 0, CellValue::Int(2));
                 let err_loc = store.to_change_batch(1, None).unwrap_err();

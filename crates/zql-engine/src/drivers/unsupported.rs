@@ -32,3 +32,34 @@ pub fn h2_embedded_diagnostic(jdbc_url: &str) -> ZqlError {
         format_h2_embedded_diagnostic(jdbc_url),
     )
 }
+
+/// Structured 501 diagnostic when a built-in native driver was excluded at compile time
+/// via Cargo feature flags (for example `--no-default-features`).
+#[cfg(not(all(
+    feature = "driver-postgres",
+    feature = "driver-mysql",
+    feature = "driver-mssql",
+    feature = "driver-clickhouse"
+)))]
+pub fn feature_disabled_driver_diagnostic(
+    db_type: DbType,
+    jdbc_url: &str,
+    feature_name: &'static str,
+) -> ZqlError {
+    let endpoint_note = match parse_endpoint(db_type, jdbc_url) {
+        Some(ep) => format_endpoint_parsed(&ep.host, ep.port, &ep.database),
+        None => format_endpoint_unrecognized(jdbc_url),
+    };
+    ZqlError::new(
+        501,
+        ErrorCode::ConnectionTestFailed,
+        format!(
+            "{} built-in native driver is not enabled in this build (missing Cargo feature `{feature_name}`). {endpoint_note}",
+            db_type.label()
+        ),
+    )
+    .with_details(serde_json::json!({
+        "dbType": db_type.code(),
+        "missingFeature": feature_name,
+    }))
+}

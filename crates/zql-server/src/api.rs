@@ -3497,11 +3497,11 @@ mod perf_serializer_tests {
                     editable: true,
                     remarks: Some("pk".into()),
                 }],
-                rows: vec![
+                rows: zql_core::CellRows::from(vec![
                     vec![CellValue::Int(1)],
                     vec![CellValue::Null],
-                    vec![CellValue::String(String::new())],
-                ],
+                    vec![CellValue::from("")],
+                ]),
                 row_locators: vec![Some("loc1".into()), None, None],
                 edit_pk_columns,
                 affected_rows: 3,

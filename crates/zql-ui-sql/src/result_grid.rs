@@ -26,8 +26,8 @@ use gpui_kit::{
 };
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
-    CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult, ResultColumn,
-    SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
+    CellRows, CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult,
+    ResultColumn, SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
     WorkspaceStatus,
     sql_export::{
         format_csv, format_json, format_markdown, format_sql_inserts, format_sql_inserts_for_db,
@@ -241,7 +241,7 @@ fn visual_text_width_px(s: &str, max_chars: usize) -> f32 {
 /// 根据列名完整字符长度与前 32 行抽样值估算结果列自适应初始宽度（`112px..=320px`），避免列名默认被截断。
 pub fn estimate_result_column_width(
     col: &ResultColumn,
-    rows: &[Vec<CellValue>],
+    rows: &CellRows,
     data_col: usize,
     show_readonly_lock: bool,
 ) -> f32 {
@@ -641,18 +641,18 @@ pub fn parse_edited_cell_value(raw: &str, original: Option<&CellValue>) -> CellV
             .trim()
             .parse::<i64>()
             .map(CellValue::Int)
-            .unwrap_or_else(|_| CellValue::String(raw.to_string())),
+            .unwrap_or_else(|_| CellValue::from_string(raw)),
         Some(CellValue::Float(_)) => raw
             .trim()
             .parse::<f64>()
             .map(CellValue::Float)
-            .unwrap_or_else(|_| CellValue::String(raw.to_string())),
+            .unwrap_or_else(|_| CellValue::from_string(raw)),
         Some(CellValue::Bool(_)) => match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => CellValue::Bool(true),
             "false" | "0" | "no" | "off" => CellValue::Bool(false),
-            _ => CellValue::String(raw.to_string()),
+            _ => CellValue::from_string(raw),
         },
-        _ => CellValue::String(raw.to_string()),
+        _ => CellValue::from_string(raw),
     }
 }
 
@@ -670,19 +670,12 @@ pub struct ScriptLogEntry {
 }
 
 /// 估算单份 `SqlResult` 在堆内存中的驻留字节数（供跨标签页 LRU 内存预算决策，纯内存估算、零磁盘缓存）。
+/// 精确反映 24B `CellValue` 与连续扁平 `CellRows` 布局（含全部 `Box<str>` 堆字节）。
 pub fn estimate_sql_result_bytes(res: &SqlResult) -> usize {
     let mut bytes = std::mem::size_of::<SqlResult>()
         + res.columns.capacity() * std::mem::size_of::<ResultColumn>()
-        + res.rows.capacity() * std::mem::size_of::<Vec<CellValue>>()
+        + res.rows.heap_bytes()
         + res.row_locators.capacity() * std::mem::size_of::<Option<String>>();
-    for row in &res.rows {
-        bytes = bytes.saturating_add(row.capacity() * std::mem::size_of::<CellValue>());
-        for cell in row {
-            if let CellValue::String(s) = cell {
-                bytes = bytes.saturating_add(s.capacity());
-            }
-        }
-    }
     for loc in res.row_locators.iter().flatten() {
         bytes = bytes.saturating_add(loc.capacity());
     }
@@ -798,7 +791,7 @@ pub struct SqlResultTableDelegate {
 type InlineEdits = HashMap<(usize, usize), CellValue>;
 
 fn acknowledge_inline_rows(
-    baseline: &mut [Vec<CellValue>],
+    baseline: &mut CellRows,
     pending: &mut InlineEdits,
     submitted: InlineEdits,
 ) {
@@ -806,11 +799,14 @@ fn acknowledge_inline_rows(
         if pending.get(&(row, col)) == Some(&value) {
             pending.remove(&(row, col));
         }
-        if let Some(cell) = baseline.get_mut(row).and_then(|r| r.get_mut(col)) {
+        if let Some(cell) = baseline.get_cell_mut(row, col) {
             *cell = value;
         }
     }
 }
+
+static EMPTY_CELL_ROWS: std::sync::LazyLock<CellRows> =
+    std::sync::LazyLock::new(CellRows::new);
 
 impl SqlResultTableDelegate {
     pub fn empty(tokens: ThemeTokens) -> Self {
@@ -847,11 +843,11 @@ impl SqlResultTableDelegate {
     }
 
     #[inline]
-    pub fn rows(&self) -> &[Vec<CellValue>] {
+    pub fn rows(&self) -> &CellRows {
         self.backing
             .as_deref()
-            .map(|r| r.rows.as_slice())
-            .unwrap_or(&[])
+            .map(|r| &r.rows)
+            .unwrap_or(&EMPTY_CELL_ROWS)
     }
 
     fn row_has_locator(&self, raw_row: usize) -> bool {
@@ -1004,8 +1000,8 @@ impl SqlResultTableDelegate {
         let all_rows = self
             .backing
             .as_deref()
-            .map(|r| r.rows.as_slice())
-            .unwrap_or(&[]);
+            .map(|r| &r.rows)
+            .unwrap_or(&EMPTY_CELL_ROWS);
         let indices = &mut self.visible_indices;
         indices.clear();
         indices.extend(0..all_rows.len());
@@ -1017,7 +1013,10 @@ impl SqlResultTableDelegate {
                     && !row.iter().any(|cell| {
                         match cell {
                             CellValue::Null => return false,
-                            CellValue::String(value) => scratch.clone_from(value),
+                            CellValue::String(value) => {
+                                scratch.clear();
+                                scratch.push_str(value);
+                            }
                             _ => {
                                 scratch.clear();
                                 write!(scratch, "{cell}").expect("writing to String cannot fail");
@@ -2217,7 +2216,7 @@ impl TableDelegate for SqlResultTableDelegate {
                                 t_empty.update(cx, |st, cx| {
                                     st.delegate_mut().pending_edits.insert(
                                         (raw_row, data_col),
-                                        CellValue::String(String::new()),
+                                        CellValue::from_string(""),
                                     );
                                     st.refresh(cx);
                                 });
@@ -5019,7 +5018,7 @@ impl Render for ResultGridView {
                             this.stage_cell_value(
                                 raw_row,
                                 dc,
-                                CellValue::String(String::new()),
+                                CellValue::from_string(""),
                                 cx,
                             );
                         }))
@@ -5782,13 +5781,20 @@ mod multi_result_tests {
 
     #[test]
     fn successful_inline_commit_rebases_only_the_sent_cells() {
-        let mut baseline = vec![vec![CellValue::Int(1), CellValue::Null, CellValue::Null]];
+        let mut baseline = CellRows::from(vec![vec![
+            CellValue::Int(1),
+            CellValue::Null,
+            CellValue::Null,
+        ]]);
         let sent = HashMap::from([((0, 0), CellValue::Int(2)), ((0, 1), CellValue::Int(3))]);
         let mut pending = sent.clone();
         pending.insert((0, 0), CellValue::Int(4));
         pending.insert((0, 2), CellValue::Int(5));
         acknowledge_inline_rows(&mut baseline, &mut pending, sent);
-        assert_eq!(baseline[0], vec![CellValue::Int(2), CellValue::Int(3), CellValue::Null]);
+        assert_eq!(
+            &baseline[0],
+            &[CellValue::Int(2), CellValue::Int(3), CellValue::Null]
+        );
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[&(0, 0)], CellValue::Int(4));
         assert_eq!(pending[&(0, 2)], CellValue::Int(5));
@@ -5819,7 +5825,7 @@ mod multi_result_tests {
                 editable: false,
                 remarks: None,
             }],
-            rows: vec![vec![CellValue::Int(1)]],
+            rows: CellRows::from(vec![vec![CellValue::Int(1)]]),
             row_locators: Vec::new(),
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -5847,14 +5853,17 @@ mod multi_result_tests {
                     editable: false,
                     remarks: None,
                 }],
-                rows: vec![vec![CellValue::Float(99.5)], vec![CellValue::Float(12.0)]],
+                rows: CellRows::from(vec![
+                    vec![CellValue::Float(99.5)],
+                    vec![CellValue::Float(12.0)],
+                ]),
                 affected_rows: 0,
                 has_more: false,
             },
             ExtraResultSet {
                 name: None,
                 columns: Vec::new(),
-                rows: Vec::new(),
+                rows: CellRows::new(),
                 affected_rows: 3,
                 has_more: false,
             },
@@ -5875,7 +5884,7 @@ mod multi_result_tests {
     fn test_backing(rows: Vec<Vec<CellValue>>) -> Option<Arc<SqlResult>> {
         Some(Arc::new(SqlResult {
             columns: Vec::new(),
-            rows,
+            rows: CellRows::from(rows),
             row_locators: Vec::new(),
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -5967,12 +5976,12 @@ mod multi_result_tests {
                 editable: false,
                 remarks: None,
             }],
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![CellValue::String("QS01-XLSX".into())],
                 vec![CellValue::String("QS01-PDF".into())],
                 vec![CellValue::String("QS02-CSV".into())],
                 vec![CellValue::String("QS03-XML".into())],
-            ],
+            ]),
             row_locators: Vec::new(),
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -6077,7 +6086,7 @@ mod multi_result_tests {
         ];
         let res = SqlResult {
             columns: cols,
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![
                     CellValue::Int(101),
                     CellValue::String("张三".into()),
@@ -6093,7 +6102,7 @@ mod multi_result_tests {
                     CellValue::String("王五".into()),
                     CellValue::Float(120.0),
                 ],
-            ],
+            ]),
             row_locators: Vec::new(),
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -6232,11 +6241,11 @@ mod multi_result_tests {
                     remarks: None,
                 },
             ],
-            rows: vec![vec![
+            rows: CellRows::from(vec![vec![
                 CellValue::Int(42),
-                CellValue::String(long_json.clone()),
+                CellValue::from_string(long_json.clone()),
                 CellValue::String("2026-12-25 10:00:00".into()),
-            ]],
+            ]]),
             row_locators: Vec::new(),
             edit_pk_columns: Vec::new(),
             affected_rows: 0,
@@ -6290,7 +6299,8 @@ mod multi_result_tests {
             vec![CellValue::Int(10)],
         ];
         let backing = test_backing(rows).expect("test_backing produces Some");
-        assert!(estimate_sql_result_bytes(&backing) > 0);
+        assert!(estimate_sql_result_bytes(&backing) >= backing.rows.heap_bytes());
+        assert!(backing.rows.heap_bytes() > 0);
         del.backing = Some(backing);
         del.sort_col = Some((0, SortDirection::Asc));
         del.rebuild_visible();

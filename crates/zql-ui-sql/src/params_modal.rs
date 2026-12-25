@@ -66,17 +66,17 @@ impl ParamValueType {
             return CellValue::Null;
         }
         match self {
-            Self::String => CellValue::String(raw.to_string()),
+            Self::String => CellValue::from_string(raw),
             Self::Int => raw
                 .trim()
                 .parse::<i64>()
                 .map(CellValue::Int)
-                .unwrap_or_else(|_| CellValue::String(raw.to_string())),
+                .unwrap_or_else(|_| CellValue::from_string(raw)),
             Self::Float => raw
                 .trim()
                 .parse::<f64>()
                 .map(CellValue::Float)
-                .unwrap_or_else(|_| CellValue::String(raw.to_string())),
+                .unwrap_or_else(|_| CellValue::from_string(raw)),
             Self::Bool => {
                 let low = raw.trim().to_ascii_lowercase();
                 CellValue::Bool(matches!(low.as_str(), "1" | "true" | "yes" | "on"))

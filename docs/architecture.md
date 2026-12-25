@@ -8,22 +8,22 @@
 
 ## 1. 工作区拓扑与严格无环依赖
 
-全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.1.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
+全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.1.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；在 `crates/zql-app/src/assets.rs` 以 `Assets` + `icon_assets!` 按需组合替代全量 1,830 图标的 `AllAssets` 并内嵌 12 个静态 SVG；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。根 `Cargo.toml` 另提供 `[profile.dist]`（继承 `[profile.release]` 并启用 `lto = "fat"`）供正式打包使用，并经 `[patch.crates-io]` 将 `tiberius` 统一至 `patches/tiberius` 纯 Rust `rustls` + `ring` 后端。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
-| `zql-core` | *(无)* | 零 I/O 领域模型、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、6 格式导出 |
+| `zql-core` | *(无)* | 零 I/O 领域模型（含 24B `CellValue(Box<str>)` 与扁平连续 `CellRows`）、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、`CronSchedule`/`CronTimeZone` 纯算法抽象、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、6 格式流式导出 |
 | `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditAlertDispatcher`、`PreferencesStore`（含三语偏好归一化）、`AppHome` |
 | `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、JOIN 挖掘、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
-| `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
+| `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、`timezone`（基于 `jiff` 系统/平台时区库，取代静态 `chrono-tz`）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
 | `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、嵌入式三语 Web 控制台、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
 | `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：10 个顶层子命令、全局 `--lang` / `ZQL_LANG` 与 `X-Zql-Lang` 联动、交互式 REPL、Profile 配置与 HTTP 客户端 |
 | `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（含 `locale()` / `set_language_preference()` 与 `sys-locale` 系统语种探测）、`WorkbenchEvent`（含 `LanguageChanged`）、`DockBadgeTone`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
 | `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal` |
 | `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义、系统设置 32px 语言下拉）与 `AccessTokenModal` |
-| `zql-app` | 除 `zql-cli` 外全部内部 Crate | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
+| `zql-app` | 除 `zql-cli`、`zql-dialects` 外全部内部 Crate（`zql-server` 关闭 `web-cli` 默认特性） | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
 
 **依赖边界硬约束**：
 - `zql-core` 绝不引入 I/O、网络或异步运行时。
@@ -123,7 +123,7 @@
 | `dm`（达梦 DM8） | Tier 3（`jdbc-agent`） | 完整 | 经隔离进程 `zql-jdbc-agent.jar` 动态加载 `DmJdbcDriver18.jar`；未就绪时返回 `501` 诊断 |
 | `h2` | Tier 3（`jdbc-agent`） | 完整 | 传入 `postgresql://` 或 `jdbc:postgresql:` 时复用 Tier 1 PostgreSQL 驱动；嵌入式 URL（`jdbc:h2:mem:` / `file:`）自动路由至通用 JDBC Agent（加载 `h2-*.jar`），未就绪返回 `501` 诊断 |
 
-> 进程外代理统一通过 `stdin`/`stdout` 换行分隔 JSON-RPC 2.0 协议通信，凭据仅经 `stdin` 传递；`ExecutionGuard`、审计链与 `russh` SSH 隧道端口重写仍在 `zql-engine` 主进程统一强制执行。独立代理源码位于 `agents/jdbc-agent/`（Java 17）与 `agents/native-agent/`（独立 Rust crate，支持 `--features oci` / `--features dpi`，均未纳入主 Rust Workspace 构建）。
+> 进程外代理统一通过 `stdin`/`stdout` 换行分隔 JSON-RPC 2.0 协议通信，凭据仅经 `stdin` 传递；`ExecutionGuard`、审计链与 `russh` SSH 隧道端口重写仍在 `zql-engine` 主进程统一强制执行。独立代理源码位于 `agents/jdbc-agent/`（Java 17）与 `agents/native-agent/`（独立 Rust crate，单二进制 `zql-native-agent` 通过 `argv[0]` 软链或子命令分派 `oracle`/`dm`/`h2`，支持 `h2`/`oci`/`dpi`/`full` 特性，均未纳入主 Rust Workspace 构建）。`zql-engine` 另提供可选原生驱动 Cargo features（默认全开：`driver-postgres`、`driver-mysql`、`driver-mssql`、`driver-clickhouse`）；按需裁剪关闭某驱动特性后，该 `DbType` 路由返回结构化 `501` 诊断（SQLite 始终内置）。
 >
 > **外置 Agent 三语协议**：`jdbc-agent` 与 `native-agent` 均支持在任意 JSON-RPC 2.0 请求中附带可选 `params.locale`（兼容顶层 `locale`；解析优先级：`params.locale` → 顶层 `locale` → `session.open` 缓存的会话语种 → 进程启动环境变量 `ZQL_LANG` → 兜底 `en`），省略、`null` 或空值完全向后兼容，所有既有 JSON-RPC 错误码（`-32600`..`-32009`）及 `data.httpStatus`/`data.details` 保持不变。`crates/zql-engine/src/drivers/agent.rs` 在 `AgentProcess::request_raw` 自动注入 `params["locale"] = current_locale().code()`，启动子进程时附带 `ZQL_LANG` 且不纳入进程池指纹 `env_fingerprint`（切换语言无需重建子进程）；专用 SQLite 工作线程（`crates/zql-engine/src/drivers/sqlite.rs`）通过 `ScopedSqliteCmd` 同步透传调用方 `Locale`。
 
@@ -150,7 +150,7 @@
 
 ### 4.3 备份存储适配器矩阵
 
-适配器源码位于 `crates/zql-ops/src/storage.rs`：
+适配器源码位于 `crates/zql-ops/src/storage.rs`（默认全开可选远端存储协议 Cargo features：`storage-sftp`、`storage-ftp`、`storage-smb`、`storage-nfs`；裁剪关闭某协议特性时，本地与系统挂载目录模式仍可用，直连该协议返回结构化 `501` 诊断）：
 
 | 存储类型 | 实现类 | 真实行为 |
 | --- | --- | --- |

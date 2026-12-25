@@ -704,7 +704,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             value: if a.null_value {
                 CellValue::Null
             } else {
-                CellValue::String(a.value.unwrap_or_default())
+                CellValue::from(a.value.unwrap_or_default())
             },
         })
         .collect();

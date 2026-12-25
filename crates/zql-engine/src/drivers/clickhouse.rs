@@ -54,7 +54,79 @@ pub struct ClickHouseSession {
 #[derive(Deserialize)]
 struct ChJsonCompact {
     meta: Vec<ChMeta>,
-    data: Vec<Vec<serde_json::Value>>,
+    data: Vec<Vec<ChCell>>,
+}
+
+/// Direct-deserialized ClickHouse JSONCompact cell avoiding intermediate `serde_json::Value` DOM trees.
+struct ChCell(CellValue);
+
+impl<'de> Deserialize<'de> for ChCell {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ChCellVisitor;
+        impl<'de> serde::de::Visitor<'de> for ChCellVisitor {
+            type Value = ChCell;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a ClickHouse JSONCompact cell value")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::Null))
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::Int(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                if let Ok(i) = i64::try_from(v) {
+                    Ok(ChCell(CellValue::Int(i)))
+                } else {
+                    Ok(ChCell(CellValue::from(v.to_string())))
+                }
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::Float(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::from(v)))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ChCell(CellValue::from(v)))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let v = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(ChCell(CellValue::from(v.to_string())))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let v = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(ChCell(CellValue::from(v.to_string())))
+            }
+        }
+        deserializer.deserialize_any(ChCellVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -124,7 +196,12 @@ impl ClickHouseSession {
         });
     }
 
-    async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+    async fn post_sql_bytes(
+        &self,
+        sql: &str,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<Vec<u8>> {
         let query_id = format!("zql_{}", Uuid::new_v4().simple());
         let req = self.build_request(Some(&query_id), sql.to_string(), timeout_secs);
         let resp = tokio::select! {
@@ -151,7 +228,7 @@ impl ClickHouseSession {
         };
         let status = resp.status();
         let body = tokio::select! {
-            res = resp.text() => res.map_err(|e| {
+            res = resp.bytes() => res.map_err(|e| {
                 if e.is_timeout() {
                     self.spawn_kill_query(query_id.clone());
                     ZqlError::new(
@@ -173,27 +250,15 @@ impl ClickHouseSession {
             }
         };
         if !status.is_success() {
-            return Err(ZqlError::bad_request(format_clickhouse_http_status(status, &body)));
+            let text = String::from_utf8_lossy(&body);
+            return Err(ZqlError::bad_request(format_clickhouse_http_status(status, &text)));
         }
-        Ok(body)
+        Ok(body.to_vec())
     }
-}
 
-fn json_to_cell(v: serde_json::Value) -> CellValue {
-    match v {
-        serde_json::Value::Null => CellValue::Null,
-        serde_json::Value::Bool(b) => CellValue::Bool(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                CellValue::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                CellValue::Float(f)
-            } else {
-                CellValue::String(n.to_string())
-            }
-        }
-        serde_json::Value::String(s) => CellValue::String(s),
-        other => CellValue::String(other.to_string()),
+    async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+        let bytes = self.post_sql_bytes(sql, timeout_secs, cancel).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -466,8 +531,8 @@ impl DbSession for ClickHouseSession {
         } else {
             format!("{trimmed} FORMAT JSONCompact")
         };
-        let body = self.post_sql(&wrapped, timeout_secs, cancel).await?;
-        let parsed: ChJsonCompact = serde_json::from_str(&body)
+        let body = self.post_sql_bytes(&wrapped, timeout_secs, cancel).await?;
+        let parsed: ChJsonCompact = serde_json::from_slice(&body)
             .map_err(|e| ZqlError::bad_request(format_clickhouse_parse_json_failed(e)))?;
         let columns: Vec<ResultColumn> = parsed
             .meta
@@ -485,12 +550,10 @@ impl DbSession for ClickHouseSession {
             .collect();
         let has_more = max_rows > 0 && parsed.data.len() > max_rows;
         let limit = if max_rows > 0 { parsed.data.len().min(max_rows) } else { parsed.data.len() };
-        let rows: Vec<Vec<CellValue>> = parsed
-            .data
-            .into_iter()
-            .take(limit)
-            .map(|r| r.into_iter().map(json_to_cell).collect())
-            .collect();
+        let mut rows = zql_core::CellRows::with_capacity(limit, columns.len());
+        for r in parsed.data.into_iter().take(limit) {
+            rows.push_row(r.into_iter().map(|c| c.0));
+        }
         Ok(RawQueryResult {
             columns,
             rows,

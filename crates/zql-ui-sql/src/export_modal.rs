@@ -431,18 +431,27 @@ impl SqlExportModal {
                                 if let Some(parent) = bg_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                let rows: &[Vec<CellValue>] = selected_override
-                                    .as_deref()
-                                    .unwrap_or(res.rows.as_slice());
-                                let row_count = rows.len();
-                                export_result_to_file(
-                                    &bg_path,
-                                    format,
-                                    &res.columns,
-                                    rows,
-                                    &opts,
-                                )
-                                .map(|byte_len| (row_count, byte_len))
+                                if let Some(ref selected) = selected_override {
+                                    let row_count = selected.len();
+                                    export_result_to_file(
+                                        &bg_path,
+                                        format,
+                                        &res.columns,
+                                        selected.as_slice(),
+                                        &opts,
+                                    )
+                                    .map(|byte_len| (row_count, byte_len))
+                                } else {
+                                    let row_count = res.rows.len();
+                                    export_result_to_file(
+                                        &bg_path,
+                                        format,
+                                        &res.columns,
+                                        &res.rows,
+                                        &opts,
+                                    )
+                                    .map(|byte_len| (row_count, byte_len))
+                                }
                             })
                         })
                         .await;

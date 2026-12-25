@@ -4,10 +4,11 @@ use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
 use chrono::Utc;
 use zql_core::{
-    CellValue, ErrorCode, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
+    CellValue, DbType, ErrorCode, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError,
+    ZqlResult,
 };
 use zql_dialects::{DialectRegistry, SqlClassifier};
-use zql_engine::EngineHub;
+use zql_engine::{EngineHub, QueryBatch};
 use zql_store::{NewAuditEvent, SqlFileExecutionRecord, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +19,8 @@ use std::time::Instant;
 use uuid::Uuid;
 
 pub const TRANSFER_STREAM_PAGE_SIZE: usize = 1_000;
+const ORACLE_TRANSFER_INSERT_ALL_MAX_ROWS: usize = 50;
+const ORACLE_TRANSFER_INSERT_ALL_MAX_CELL_BYTES: usize = 4_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -161,30 +164,49 @@ impl DataTransferService {
         matched_indices: &[usize],
         chunk: &[Vec<CellValue>],
     ) -> String {
-        let tuples: Vec<String> = chunk
-            .iter()
-            .map(|row| {
-                let vals = matched_indices
-                    .iter()
-                    .map(|&idx| {
-                        let val = row.get(idx).unwrap_or(&CellValue::Null);
-                        // Portable boolean encoding `'1'` / `'0'` accepted by MySQL/PG/MSSQL/Oracle/SQLite
-                        match val {
-                            CellValue::Bool(b) => {
-                                if *b {
-                                    "'1'".into()
-                                } else {
-                                    "'0'".into()
-                                }
+        let format_row_tuple = |row: &Vec<CellValue>| -> String {
+            let vals = matched_indices
+                .iter()
+                .map(|&idx| {
+                    let val = row.get(idx).unwrap_or(&CellValue::Null);
+                    // Portable boolean encoding `'1'` / `'0'` accepted by MySQL/PG/MSSQL/Oracle/SQLite
+                    match val {
+                        CellValue::Bool(b) => {
+                            if *b {
+                                "'1'".into()
+                            } else {
+                                "'0'".into()
                             }
-                            other => dst_dialect.script_literal(other),
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("({vals})")
-            })
-            .collect();
+                        other => dst_dialect.script_literal(other),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({vals})")
+        };
+
+        if !dst_dialect.supports_multi_row_values()
+            && dst_dialect.supports_insert_all()
+            && conflict.conflict_clause.is_empty()
+            && conflict.insert_keyword.eq_ignore_ascii_case("INSERT INTO")
+            && chunk.len() > 1
+        {
+            let mut sql = String::with_capacity(chunk.len() * 128 + 32);
+            sql.push_str("INSERT ALL");
+            for row in chunk {
+                sql.push_str(" INTO ");
+                sql.push_str(dst_qualified);
+                sql.push_str(" (");
+                sql.push_str(col_list);
+                sql.push_str(") VALUES ");
+                sql.push_str(&format_row_tuple(row));
+            }
+            sql.push_str(" SELECT 1 FROM DUAL");
+            return sql;
+        }
+
+        let tuples: Vec<String> = chunk.iter().map(format_row_tuple).collect();
         let suffix = if conflict.conflict_clause.is_empty() {
             String::new()
         } else {
@@ -196,6 +218,50 @@ impl DataTransferService {
             conflict.values_keyword,
             tuples.join(", ")
         )
+    }
+
+    fn effective_batch_chunks<'a>(
+        dst_dialect: &dyn zql_dialects::DatabaseDialect,
+        conflict: &zql_dialects::ImportConflictStyle,
+        matched_indices: &[usize],
+        rows: &'a [Vec<CellValue>],
+    ) -> Vec<&'a [Vec<CellValue>]> {
+        if dst_dialect.supports_multi_row_values() {
+            return rows.chunks(100).collect();
+        }
+        let can_insert_all = dst_dialect.supports_insert_all()
+            && conflict.conflict_clause.is_empty()
+            && conflict.insert_keyword.eq_ignore_ascii_case("INSERT INTO");
+        if !can_insert_all {
+            return rows.chunks(1).collect();
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start < rows.len() {
+            let row_has_lob = |r: &Vec<CellValue>| {
+                matched_indices.iter().any(|&i| {
+                    matches!(
+                        r.get(i),
+                        Some(CellValue::String(s)) if s.len() > ORACLE_TRANSFER_INSERT_ALL_MAX_CELL_BYTES
+                    )
+                })
+            };
+            if row_has_lob(&rows[start]) {
+                out.push(&rows[start..start + 1]);
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < rows.len()
+                && end - start < ORACLE_TRANSFER_INSERT_ALL_MAX_ROWS
+                && !row_has_lob(&rows[end])
+            {
+                end += 1;
+            }
+            out.push(&rows[start..end]);
+            start = end;
+        }
+        out
     }
 
     /// Stage 1 of two-stage streaming transfer: streams rows page-by-page from source into a
@@ -262,64 +328,162 @@ impl DataTransferService {
         let part_path = sql_dir.join(format!(".{file_name}.part"));
 
         let stage_res: ZqlResult<(usize, i64, i64, String, ColumnMatch)> = async {
-            let file = std::fs::File::create(&part_path)
-                .map_err(|e| ZqlError::internal(i18n::format_transfer_create_staging_failed(e)))?;
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
-            let mut hasher = Sha256::new();
-            let mut total_bytes: i64 = 0;
+            let part_owned = part_path.clone();
+            let final_owned = final_path.clone();
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(8);
+            let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<bool>();
+            let locale = zql_core::i18n::current_locale();
+            let writer_handle = tokio::task::spawn_blocking(move || -> ZqlResult<(i64, String)> {
+                zql_core::i18n::with_locale(locale, || {
+                    let file = std::fs::File::create(&part_owned).map_err(|e| {
+                        ZqlError::internal(i18n::format_transfer_create_staging_failed(e))
+                    })?;
+                    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                    let mut hasher = Sha256::new();
+                    let mut total_bytes: i64 = 0;
+                    while let Some(chunk) = chunk_rx.blocking_recv() {
+                        let bytes = chunk.as_bytes();
+                        writer.write_all(bytes).map_err(|e| {
+                            ZqlError::internal(i18n::format_transfer_write_script_failed(e))
+                        })?;
+                        hasher.update(bytes);
+                        total_bytes += bytes.len() as i64;
+                    }
+                    if commit_rx.blocking_recv().unwrap_or(false) {
+                        writer.flush().map_err(|e| {
+                            ZqlError::internal(i18n::format_transfer_flush_script_failed(e))
+                        })?;
+                        drop(writer);
+                        std::fs::rename(&part_owned, &final_owned).map_err(|e| {
+                            ZqlError::internal(i18n::format_transfer_publish_script_failed(e))
+                        })?;
+                    }
+                    Ok((total_bytes, format!("{:x}", hasher.finalize())))
+                })
+            });
 
-            let mut write_str = |s: &str| -> ZqlResult<()> {
-                let bytes = s.as_bytes();
-                writer
-                    .write_all(bytes)
-                    .map_err(|e| ZqlError::internal(i18n::format_transfer_write_script_failed(e)))?;
-                hasher.update(bytes);
-                total_bytes += bytes.len() as i64;
-                Ok(())
-            };
-
-            write_str(&format!(
-                "-- ZQL Streaming Data Transfer\n-- Source: {} -> Target: {} ({})\n\n",
-                src_profile.name.replace(['\r', '\n'], " "),
-                dst_profile.name.replace(['\r', '\n'], " "),
-                dst_detail.name.replace(['\r', '\n'], " ")
-            ))?;
-
-            let dst_qualified =
-                dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
-            let batch_size = if dst_dialect.supports_multi_row_values() {
-                100
-            } else {
-                1
-            };
-            let sep = dst_dialect.script_statement_separator();
-            let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
-
-            let mut offset = 0usize;
-            let mut rows_staged = 0usize;
-            let mut stmt_count = 0i64;
-            let mut col_match: Option<ColumnMatch> = None;
-            let mut col_list = String::new();
-            let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
-
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(ZqlError::new(
-                        409,
-                        ErrorCode::SqlCancelled,
-                        DiffTransferMsg::TransferPrepareCancelled.text(),
-                    ));
+            let send_chunk = |tx: &tokio::sync::mpsc::Sender<String>, text: String| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(text).await.map_err(|_| {
+                        ZqlError::internal(i18n::format_transfer_write_script_failed("writer closed"))
+                    })
                 }
-                let paged_sql =
-                    src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
-                let raw = src_pooled
-                    .session()
-                    .execute_query(&paged_sql, &[], TRANSFER_STREAM_PAGE_SIZE, 1800, cancel.clone())
-                    .await?;
+            };
 
-                if col_match.is_none() {
-                    let matched = Self::match_columns(&raw.columns, &dst_detail)?;
-                    let c = dst_dialect
+            let stream_outcome: ZqlResult<(usize, i64, ColumnMatch)> = async {
+                send_chunk(
+                    &chunk_tx,
+                    format!(
+                        "-- ZQL Streaming Data Transfer\n-- Source: {} -> Target: {} ({})\n\n",
+                        src_profile.name.replace(['\r', '\n'], " "),
+                        dst_profile.name.replace(['\r', '\n'], " "),
+                        dst_detail.name.replace(['\r', '\n'], " ")
+                    ),
+                )
+                .await?;
+
+                let dst_qualified =
+                    dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
+                let sep = dst_dialect.script_statement_separator();
+                let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+
+                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+                let producer = src_pooled.session().query_batches(
+                    &read_sql,
+                    &[],
+                    0,
+                    TRANSFER_STREAM_PAGE_SIZE,
+                    1800,
+                    cancel.clone(),
+                    batch_tx,
+                );
+                let consumer = async {
+                    let mut rows_staged = 0usize;
+                    let mut stmt_count = 0i64;
+                    let mut col_match: Option<ColumnMatch> = None;
+                    let mut col_list = String::new();
+                    let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
+
+                    while let Some(batch) = batch_rx.recv().await {
+                        if cancel.is_cancelled() {
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                DiffTransferMsg::TransferPrepareCancelled.text(),
+                            ));
+                        }
+                        if col_match.is_none() {
+                            let matched = Self::match_columns(&batch.columns, &dst_detail)?;
+                            let c = dst_dialect
+                                .import_conflict_style(
+                                    req.conflict_mode,
+                                    &matched.matched_columns,
+                                    &dst_detail.primary_keys,
+                                )
+                                .ok_or_else(|| {
+                                    ZqlError::bad_request(
+                                        i18n::format_transfer_conflict_mode_unsupported(
+                                            dst_profile.db_type.label(),
+                                            req.conflict_mode,
+                                        ),
+                                    )
+                                })?;
+                            col_list = matched
+                                .matched_columns
+                                .iter()
+                                .map(|col| dst_dialect.quote_identifier(col))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            conflict = Some(c);
+                            col_match = Some(matched);
+                        }
+                        let matched_ref = col_match.as_ref().unwrap();
+                        let conflict_ref = conflict.as_ref().unwrap();
+                        let mut out_buf = String::with_capacity(64 * 1024);
+                        for chunk in Self::effective_batch_chunks(
+                            dst_dialect.as_ref(),
+                            conflict_ref,
+                            &matched_ref.matched_indices,
+                            &batch.rows,
+                        ) {
+                            let stmt = Self::format_insert_batch(
+                                dst_dialect.as_ref(),
+                                conflict_ref,
+                                &dst_qualified,
+                                &col_list,
+                                &matched_ref.matched_indices,
+                                chunk,
+                            );
+                            out_buf.push_str(&stmt);
+                            out_buf.push_str(sep);
+                            out_buf.push('\n');
+                            stmt_count += 1;
+                            if out_buf.len() >= 128 * 1024 {
+                                send_chunk(
+                                    &chunk_tx,
+                                    std::mem::replace(&mut out_buf, String::with_capacity(64 * 1024)),
+                                )
+                                .await?;
+                            }
+                        }
+                        if !out_buf.is_empty() {
+                            send_chunk(&chunk_tx, out_buf).await?;
+                        }
+                        rows_staged += batch.rows.len();
+                        op_guard
+                            .update_progress(Some("STAGING"), rows_staged as u64, None)
+                            .await;
+                    }
+                    Ok::<_, ZqlError>((rows_staged, stmt_count, col_match))
+                };
+
+                let (prod_res, cons_res) = tokio::join!(producer, consumer);
+                let (rows_staged, stmt_count, mut col_match) = cons_res?;
+                let summary = prod_res?;
+                if col_match.is_none() && !summary.columns.is_empty() {
+                    let matched = Self::match_columns(&summary.columns, &dst_detail)?;
+                    let _ = dst_dialect
                         .import_conflict_style(
                             req.conflict_mode,
                             &matched.matched_columns,
@@ -331,64 +495,27 @@ impl DataTransferService {
                                 req.conflict_mode,
                             ))
                         })?;
-                    col_list = matched
-                        .matched_columns
-                        .iter()
-                        .map(|col| dst_dialect.quote_identifier(col))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    conflict = Some(c);
                     col_match = Some(matched);
                 }
-
-                let page_rows = raw.rows.len();
-                if page_rows == 0 {
-                    break;
-                }
-                let matched_ref = col_match.as_ref().unwrap();
-                let conflict_ref = conflict.as_ref().unwrap();
-                for chunk in raw.rows.chunks(batch_size) {
-                    let stmt = Self::format_insert_batch(
-                        dst_dialect.as_ref(),
-                        conflict_ref,
-                        &dst_qualified,
-                        &col_list,
-                        &matched_ref.matched_indices,
-                        chunk,
-                    );
-                    write_str(&format!("{stmt}{sep}\n"))?;
-                    stmt_count += 1;
-                }
-                rows_staged += page_rows;
-                offset += page_rows;
-                op_guard
-                    .update_progress(Some("STAGING"), rows_staged as u64, None)
-                    .await;
-
-                if page_rows < TRANSFER_STREAM_PAGE_SIZE {
-                    break;
-                }
+                let matched = col_match.unwrap_or(ColumnMatch {
+                    matched_indices: Vec::new(),
+                    matched_columns: Vec::new(),
+                    skipped_source_columns: Vec::new(),
+                });
+                Ok((rows_staged, stmt_count, matched))
             }
+            .await;
 
-            writer
-                .flush()
-                .map_err(|e| ZqlError::internal(i18n::format_transfer_flush_script_failed(e)))?;
-            drop(writer);
-            std::fs::rename(&part_path, &final_path)
-                .map_err(|e| ZqlError::internal(i18n::format_transfer_publish_script_failed(e)))?;
+            let ok_flag = stream_outcome.is_ok();
+            drop(chunk_tx);
+            let _ = commit_tx.send(ok_flag);
+            let writer_res = writer_handle
+                .await
+                .map_err(|e| ZqlError::internal(i18n::format_transfer_write_script_failed(e)))?;
 
-            let matched = col_match.unwrap_or(ColumnMatch {
-                matched_indices: Vec::new(),
-                matched_columns: Vec::new(),
-                skipped_source_columns: Vec::new(),
-            });
-            Ok((
-                rows_staged,
-                stmt_count,
-                total_bytes,
-                format!("{:x}", hasher.finalize()),
-                matched,
-            ))
+            let (rows_staged, stmt_count, matched) = stream_outcome?;
+            let (total_bytes, checksum) = writer_res?;
+            Ok((rows_staged, stmt_count, total_bytes, checksum, matched))
         }
         .await;
 
@@ -536,41 +663,218 @@ impl DataTransferService {
 
         let dst_qualified =
             dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
-        let batch_size = if dst_dialect.supports_multi_row_values() {
-            100
-        } else {
-            1
-        };
 
-        let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+        let same_sqlite_db = src_profile.db_type == DbType::Sqlite
+            && dst_profile.db_type == DbType::Sqlite
+            && (src_profile.id == dst_profile.id || src_profile.jdbc_url == dst_profile.jdbc_url);
+
         let (dst_session, _tunnel) = self.engine.pools.open_dedicated(dst_profile.id).await?;
-        dst_session.begin_transaction().await?;
+        let use_tx = dst_dialect.supports_transactions();
+        if use_tx {
+            dst_session.begin_transaction().await?;
+        }
 
-        let mut offset = 0usize;
         let mut done = 0usize;
         let mut col_match: Option<ColumnMatch> = None;
-        let mut col_list = String::new();
-        let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
 
         let transfer_res: ZqlResult<()> = async {
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(ZqlError::new(
-                        409,
-                        ErrorCode::SqlCancelled,
-                        DiffTransferMsg::TransferCancelled.text(),
-                    ));
-                }
-                let paged_sql =
-                    src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
-                let raw = src_pooled
-                    .session()
-                    .execute_query(&paged_sql, &[], TRANSFER_STREAM_PAGE_SIZE, 1800, cancel.clone())
-                    .await?;
+            let mut col_list = String::new();
+            let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
 
-                if col_match.is_none() {
-                    let matched = Self::match_columns(&raw.columns, &dst_detail)?;
-                    let c = dst_dialect
+            if same_sqlite_db {
+                // Same SQLite file: finish each read chunk before writing so rollback-journal
+                // SHARED read locks never conflict with the dedicated writer's COMMIT lock.
+                let mut offset = 0usize;
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(ZqlError::new(
+                            409,
+                            ErrorCode::SqlCancelled,
+                            DiffTransferMsg::TransferCancelled.text(),
+                        ));
+                    }
+                    let page_sql =
+                        src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
+                    let qr = {
+                        let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+                        src_pooled
+                            .session()
+                            .execute_query(
+                                &page_sql,
+                                &[],
+                                TRANSFER_STREAM_PAGE_SIZE,
+                                300,
+                                cancel.clone(),
+                            )
+                            .await?
+                    };
+                    if col_match.is_none() {
+                        let matched = Self::match_columns(&qr.columns, &dst_detail)?;
+                        let c = dst_dialect
+                            .import_conflict_style(
+                                req.conflict_mode,
+                                &matched.matched_columns,
+                                &dst_detail.primary_keys,
+                            )
+                            .ok_or_else(|| {
+                                ZqlError::bad_request(
+                                    i18n::format_transfer_conflict_mode_unsupported(
+                                        dst_profile.db_type.label(),
+                                        req.conflict_mode,
+                                    ),
+                                )
+                            })?;
+                        col_list = matched
+                            .matched_columns
+                            .iter()
+                            .map(|col| dst_dialect.quote_identifier(col))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conflict = Some(c);
+                        col_match = Some(matched);
+                    }
+                    let page_len = qr.rows.len();
+                    if page_len == 0 {
+                        break;
+                    }
+                    let matched_ref = col_match.as_ref().unwrap();
+                    let conflict_ref = conflict.as_ref().unwrap();
+                    let page_rows = qr.rows.into_vec_rows();
+                    for chunk in Self::effective_batch_chunks(
+                        dst_dialect.as_ref(),
+                        conflict_ref,
+                        &matched_ref.matched_indices,
+                        &page_rows,
+                    ) {
+                        if cancel.is_cancelled() {
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                DiffTransferMsg::TransferCancelled.text(),
+                            ));
+                        }
+                        let stmt = Self::format_insert_batch(
+                            dst_dialect.as_ref(),
+                            conflict_ref,
+                            &dst_qualified,
+                            &col_list,
+                            &matched_ref.matched_indices,
+                            chunk,
+                        );
+                        dst_session
+                            .execute_update(&stmt, &[], 300, cancel.clone())
+                            .await?;
+                        done += chunk.len();
+                        op_guard
+                            .update_progress(Some("WRITING"), done as u64, None)
+                            .await;
+                    }
+                    if page_len < TRANSFER_STREAM_PAGE_SIZE {
+                        break;
+                    }
+                    offset += page_len;
+                }
+            } else {
+                let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+                let producer = src_pooled.session().query_batches(
+                    &read_sql,
+                    &[],
+                    0,
+                    TRANSFER_STREAM_PAGE_SIZE,
+                    1800,
+                    cancel.clone(),
+                    batch_tx,
+                );
+                let consumer = async {
+                    while let Some(batch) = batch_rx.recv().await {
+                        if cancel.is_cancelled() {
+                            drop(batch_rx);
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                DiffTransferMsg::TransferCancelled.text(),
+                            ));
+                        }
+                        if col_match.is_none() {
+                            let matched = match Self::match_columns(&batch.columns, &dst_detail) {
+                                Ok(m) => m,
+                                Err(err) => {
+                                    drop(batch_rx);
+                                    return Err(err);
+                                }
+                            };
+                            let c = match dst_dialect.import_conflict_style(
+                                req.conflict_mode,
+                                &matched.matched_columns,
+                                &dst_detail.primary_keys,
+                            ) {
+                                Some(c) => c,
+                                None => {
+                                    drop(batch_rx);
+                                    return Err(ZqlError::bad_request(
+                                        i18n::format_transfer_conflict_mode_unsupported(
+                                            dst_profile.db_type.label(),
+                                            req.conflict_mode,
+                                        ),
+                                    ));
+                                }
+                            };
+                            col_list = matched
+                                .matched_columns
+                                .iter()
+                                .map(|col| dst_dialect.quote_identifier(col))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            conflict = Some(c);
+                            col_match = Some(matched);
+                        }
+                        let matched_ref = col_match.as_ref().unwrap();
+                        let conflict_ref = conflict.as_ref().unwrap();
+                        for chunk in Self::effective_batch_chunks(
+                            dst_dialect.as_ref(),
+                            conflict_ref,
+                            &matched_ref.matched_indices,
+                            &batch.rows,
+                        ) {
+                            if cancel.is_cancelled() {
+                                drop(batch_rx);
+                                return Err(ZqlError::new(
+                                    409,
+                                    ErrorCode::SqlCancelled,
+                                    DiffTransferMsg::TransferCancelled.text(),
+                                ));
+                            }
+                            let stmt = Self::format_insert_batch(
+                                dst_dialect.as_ref(),
+                                conflict_ref,
+                                &dst_qualified,
+                                &col_list,
+                                &matched_ref.matched_indices,
+                                chunk,
+                            );
+                            if let Err(err) = dst_session
+                                .execute_update(&stmt, &[], 300, cancel.clone())
+                                .await
+                            {
+                                drop(batch_rx);
+                                return Err(err);
+                            }
+                            done += chunk.len();
+                            op_guard
+                                .update_progress(Some("WRITING"), done as u64, None)
+                                .await;
+                        }
+                    }
+                    Ok::<_, ZqlError>(())
+                };
+
+                let (prod_res, cons_res) = tokio::join!(producer, consumer);
+                cons_res?;
+                let summary = prod_res?;
+                if col_match.is_none() && !summary.columns.is_empty() {
+                    let matched = Self::match_columns(&summary.columns, &dst_detail)?;
+                    let _ = dst_dialect
                         .import_conflict_style(
                             req.conflict_mode,
                             &matched.matched_columns,
@@ -582,58 +886,20 @@ impl DataTransferService {
                                 req.conflict_mode,
                             ))
                         })?;
-                    col_list = matched
-                        .matched_columns
-                        .iter()
-                        .map(|col| dst_dialect.quote_identifier(col))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    conflict = Some(c);
                     col_match = Some(matched);
                 }
-
-                let page_rows = raw.rows.len();
-                if page_rows == 0 {
-                    break;
-                }
-                let matched_ref = col_match.as_ref().unwrap();
-                let conflict_ref = conflict.as_ref().unwrap();
-                for chunk in raw.rows.chunks(batch_size) {
-                    if cancel.is_cancelled() {
-                        return Err(ZqlError::new(
-                            409,
-                            ErrorCode::SqlCancelled,
-                            DiffTransferMsg::TransferCancelled.text(),
-                        ));
-                    }
-                    let stmt = Self::format_insert_batch(
-                        dst_dialect.as_ref(),
-                        conflict_ref,
-                        &dst_qualified,
-                        &col_list,
-                        &matched_ref.matched_indices,
-                        chunk,
-                    );
-                    dst_session
-                        .execute_update(&stmt, &[], 300, cancel.clone())
-                        .await?;
-                    done += chunk.len();
-                    op_guard
-                        .update_progress(Some("WRITING"), done as u64, None)
-                        .await;
-                }
-                offset += page_rows;
-                if page_rows < TRANSFER_STREAM_PAGE_SIZE {
-                    break;
-                }
             }
-            dst_session.commit_transaction().await?;
+            if use_tx {
+                dst_session.commit_transaction().await?;
+            }
             Ok(())
         }
         .await;
 
         if let Err(err) = transfer_res {
-            let _ = dst_session.rollback_transaction().await;
+            if use_tx {
+                let _ = dst_session.rollback_transaction().await;
+            }
             op_guard.finish();
             return Err(err);
         }

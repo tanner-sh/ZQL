@@ -597,7 +597,7 @@ async fn oracle_dm_and_h2_backends_return_structured_diagnostics() {
     let h2_disp = AgentDispatcher::with_default_locale(Arc::new(H2AgentBackend::new()), Locale::En);
     let h2_ping = h2_disp.dispatch("ping", json!({})).await.unwrap();
     assert_eq!(h2_ping["agent"], "zql-agent-h2");
-    assert_eq!(h2_ping["capabilities"]["pgWireLive"], true);
+    assert_eq!(h2_ping["capabilities"]["pgWireLive"], cfg!(feature = "h2"));
     let h2_err_en = h2_disp
         .dispatch(
             "session.open",
@@ -789,5 +789,109 @@ async fn trilingual_session_locale_caching_and_per_request_override() {
             err.message
         );
         srv.await.unwrap();
+    }
+}
+
+#[cfg(not(feature = "h2"))]
+#[tokio::test]
+async fn h2_pg_wire_returns_trilingual_501_when_h2_feature_disabled() {
+    let h2_disp = AgentDispatcher::with_default_locale(Arc::new(H2AgentBackend::new()), Locale::En);
+    for (tag, expected) in [
+        ("en", "built without the `h2`"),
+        ("zh-CN", "未启用 `h2`"),
+        ("zh-TW", "未啟用 `h2`"),
+    ] {
+        let err = h2_disp
+            .dispatch(
+                "session.open",
+                json!({
+                    "dbType": "h2",
+                    "jdbcUrl": "jdbc:h2:pg://127.0.0.1:5435/test",
+                    "locale": tag
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status, 501);
+        assert!(err.message.contains(expected), "tag={tag}, msg={}", err.message);
+    }
+}
+
+#[test]
+fn single_binary_cli_routing_supports_subcommands_flags_and_argv0_symlinks() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_zql-native-agent");
+
+    fn ping_process(program: &std::path::Path, args: &[&str]) -> Value {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn zql-native-agent");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n")
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "process exited with {} (stderr: {})",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let first = stdout.lines().next().expect("jsonrpc response line");
+        serde_json::from_str(first).unwrap()
+    }
+
+    // 1. Explicit subcommands and --backend flag
+    for (args, expected_agent) in [
+        (&["oracle"][..], "zql-agent-oracle"),
+        (&["dm"][..], "zql-agent-dm"),
+        (&["h2"][..], "zql-agent-h2"),
+        (&["--backend", "oracle"][..], "zql-agent-oracle"),
+        (&["--backend=dm"][..], "zql-agent-dm"),
+        (&["-b", "h2"][..], "zql-agent-h2"),
+    ] {
+        let resp = ping_process(std::path::Path::new(bin), args);
+        assert_eq!(resp["result"]["ok"], true);
+        assert_eq!(resp["result"]["agent"], expected_agent);
+        assert_eq!(resp["result"]["protocolVersion"], "2.0");
+    }
+
+    // 2. --help / --version exit 0; bare invocation without argv[0] match exits 2
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("zql-native-agent"));
+
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("zql-native-agent"));
+
+    let missing = Command::new(bin).output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+
+    // 3. Unix argv[0] symlink dispatch (exact sidecar discovery contract used by zql-engine)
+    #[cfg(unix)]
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "zql-native-agent-symlink-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for link_name in ["zql-agent-oracle", "zql-agent-dm", "zql-agent-h2"] {
+            let link_path = tmp.join(link_name);
+            std::os::unix::fs::symlink(bin, &link_path).unwrap();
+            let resp = ping_process(&link_path, &[]);
+            assert_eq!(resp["result"]["ok"], true);
+            assert_eq!(resp["result"]["agent"], link_name);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

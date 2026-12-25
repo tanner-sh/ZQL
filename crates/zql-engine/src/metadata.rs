@@ -594,7 +594,7 @@ impl MetadataCacheService {
                             {
                                 vec![
                                     req_schema
-                                        .map(|s| CellValue::String(s.to_string()))
+                                        .map(CellValue::from)
                                         .unwrap_or(CellValue::Null),
                                 ]
                             } else {
@@ -1160,13 +1160,13 @@ impl MetadataCacheService {
             ));
         }
         let pooled = self.pools.borrow(connection_id).await?;
-        let ns_param = schema.map(|s| zql_core::CellValue::String(s.to_string())).unwrap_or(zql_core::CellValue::Null);
+        let ns_param = schema.map(zql_core::CellValue::from).unwrap_or(zql_core::CellValue::Null);
         let res = pooled
             .session()
             .execute_query(
                 "SELECT ENGINE, TABLE_COLLATION, AUTO_INCREMENT, TABLE_COMMENT FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?",
-                &[ns_param, zql_core::CellValue::String(table.to_string())],
+                &[ns_param, zql_core::CellValue::from(table)],
                 1,
                 15,
                 CancellationToken::new(),
@@ -1209,9 +1209,9 @@ impl MetadataCacheService {
         let schema_param = schema
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| CellValue::String(s.to_string()))
+            .map(CellValue::from)
             .unwrap_or(CellValue::Null);
-        let table_param = CellValue::String(table.trim().to_string());
+        let table_param = CellValue::from(table.trim());
         let bind_params = [schema_param, table_param];
 
         let pooled = self.pools.borrow(connection_id).await?;
@@ -1238,7 +1238,7 @@ impl MetadataCacheService {
             storage.partitions = part_raw
                 .rows
                 .iter()
-                .filter_map(|r| parse_oracle_partition_row(r))
+                .filter_map(parse_oracle_partition_row)
                 .collect();
             if !storage.partitions.is_empty() {
                 storage.partitioned = true;

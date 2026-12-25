@@ -14,7 +14,7 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, OptsBuilder, Params, Row, SslOpts, Value as MysqlValue};
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -266,7 +266,7 @@ fn from_mysql_bytes_typed(
                 if let Ok(n) = trimmed.parse::<i64>() {
                     return CellValue::Int(n);
                 }
-                return CellValue::String(trimmed.to_string());
+                return CellValue::from(trimmed);
             }
         }
         Some(ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE) => {
@@ -277,7 +277,7 @@ fn from_mysql_bytes_typed(
                 {
                     return CellValue::Float(f);
                 }
-                return CellValue::String(trimmed.to_string());
+                return CellValue::from(trimmed);
             }
         }
         Some(ColumnType::MYSQL_TYPE_BIT) => {
@@ -291,17 +291,17 @@ fn from_mysql_bytes_typed(
                 }
                 return i64::try_from(acc)
                     .map(CellValue::Int)
-                    .unwrap_or_else(|_| CellValue::String(acc.to_string()));
+                    .unwrap_or_else(|_| CellValue::from(acc.to_string()));
             }
         }
         _ => {}
     }
 
     match String::from_utf8(bytes) {
-        Ok(s) => CellValue::String(s),
+        Ok(s) => CellValue::from(s),
         Err(err) => {
             let raw = err.into_bytes();
-            CellValue::String(super::encode_hex_prefixed("0x", &raw))
+            CellValue::from(super::encode_hex_prefixed("0x", &raw))
         }
     }
 }
@@ -314,7 +314,7 @@ fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
             if let Ok(n) = i64::try_from(u) {
                 CellValue::Int(n)
             } else {
-                CellValue::String(u.to_string())
+                CellValue::from(u.to_string())
             }
         }
         MysqlValue::Float(f) => CellValue::Float(f as f64),
@@ -326,15 +326,15 @@ fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
         ),
         MysqlValue::Date(y, m, d, h, mi, s, us) => {
             if h == 0 && mi == 0 && s == 0 && us == 0 {
-                CellValue::String(format!("{y:04}-{m:02}-{d:02}"))
+                CellValue::from(format!("{y:04}-{m:02}-{d:02}"))
             } else {
-                CellValue::String(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
+                CellValue::from(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
             }
         }
         MysqlValue::Time(neg, d, h, m, s, _us) => {
             let sign = if neg { "-" } else { "" };
             let total_h = d * 24 + u32::from(h);
-            CellValue::String(format!("{sign}{total_h:02}:{m:02}:{s:02}"))
+            CellValue::from(format!("{sign}{total_h:02}:{m:02}:{s:02}"))
         }
     }
 }
@@ -467,6 +467,73 @@ pub(crate) const MYSQL_LIST_OBJECT_REMARKS_SQL: &str =
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''";
 
+async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    max_rows: usize,
+    step: usize,
+    tx: &tokio::sync::mpsc::Sender<super::QueryBatch>,
+) -> Result<(Vec<ResultColumn>, u64, bool), mysql_async::Error> {
+    let col_defs: Vec<Column> = result.columns_ref().to_vec();
+    let mut columns: Option<Arc<Vec<ResultColumn>>> =
+        (!col_defs.is_empty()).then(|| Arc::new(build_mysql_columns(&col_defs)));
+    let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+    let mut total_rows = 0u64;
+    let mut has_more = false;
+
+    while let Some(row) = result.next().await? {
+        if columns.is_none() {
+            columns = Some(Arc::new(build_mysql_columns(row.columns_ref())));
+        }
+        if max_rows > 0 && total_rows >= max_rows as u64 {
+            has_more = true;
+            break;
+        }
+        batch.push(decode_mysql_row(row, &col_defs));
+        total_rows += 1;
+
+        if batch.len() >= step {
+            let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+            let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+            if tx
+                .send(super::QueryBatch {
+                    columns: cols_arc,
+                    rows: out,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    if !batch.is_empty() {
+        let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+        let _ = tx
+            .send(super::QueryBatch {
+                columns: cols_arc,
+                rows: batch,
+            })
+            .await;
+    }
+    // Drain any remaining wire frames cleanly so the pooled connection stays reusable.
+    let _ = result.drop_result().await;
+    Ok((
+        columns.map(|c| (*c).clone()).unwrap_or_default(),
+        total_rows,
+        has_more,
+    ))
+}
+
+fn decode_mysql_row(row: Row, col_defs: &[Column]) -> Vec<CellValue> {
+    let row_cols = row.columns();
+    let vals: Vec<MysqlValue> = row.unwrap();
+    vals.into_iter()
+        .enumerate()
+        .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
+        .collect()
+}
+
 #[async_trait]
 impl DbSession for MySqlSession {
     async fn ping(&self) -> ZqlResult<()> {
@@ -504,29 +571,44 @@ impl DbSession for MySqlSession {
             guard.clear();
         }
         let mp = to_mysql_params(params);
-        let row_cap = if max_rows > 0 {
-            max_rows.saturating_add(1)
-        } else {
-            usize::MAX
-        };
+        type DecodedSet = (Vec<ResultColumn>, zql_core::CellRows, i64, bool);
+
+        // Stream and decode each `Row` directly into contiguous `CellRows` without retaining raw
+        // `Vec<Row>` or per-row `Vec<CellValue>`, stopping once `max_rows + 1` is seen.
         let fut = async {
-            let mut sets: Vec<(Vec<Column>, Vec<Row>, i64)> = Vec::new();
+            let mut sets: Vec<DecodedSet> = Vec::new();
             if matches!(mp, Params::Empty) {
                 let mut result = conn.query_iter(sql).await?;
                 loop {
                     let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                    let mut raw_rows: Vec<Row> =
-                        Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+                    let mut columns: Option<Vec<ResultColumn>> =
+                        (!col_defs.is_empty()).then(|| build_mysql_columns(&col_defs));
+                    let mut decoded_rows = zql_core::CellRows::with_capacity(
+                        if max_rows > 0 { max_rows.min(4096) } else { 0 },
+                        col_defs.len(),
+                    );
+                    let mut has_more = false;
                     result
                         .for_each(|row: Row| {
-                            if raw_rows.len() < row_cap {
-                                raw_rows.push(row);
+                            if columns.is_none() {
+                                columns = Some(build_mysql_columns(row.columns_ref()));
                             }
+                            if max_rows > 0 && decoded_rows.len() >= max_rows {
+                                has_more = true;
+                                return;
+                            }
+                            decoded_rows.push_row_with(|out| {
+                                let raw_vals = row.unwrap();
+                                for (idx, val) in raw_vals.into_iter().enumerate() {
+                                    out.push(from_mysql_value(val, col_defs.get(idx)));
+                                }
+                            });
                         })
                         .await?;
                     let affected = result.affected_rows() as i64;
-                    if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
-                        sets.push((col_defs, raw_rows, affected));
+                    let cols = columns.unwrap_or_default();
+                    if !cols.is_empty() || !decoded_rows.is_empty() || sets.is_empty() {
+                        sets.push((cols, decoded_rows, affected, has_more));
                     }
                     if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
                         let _ = result.drop_result().await;
@@ -537,18 +619,34 @@ impl DbSession for MySqlSession {
                 let mut result = conn.exec_iter(sql, mp).await?;
                 loop {
                     let col_defs: Vec<Column> = result.columns_ref().to_vec();
-                    let mut raw_rows: Vec<Row> =
-                        Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+                    let mut columns: Option<Vec<ResultColumn>> =
+                        (!col_defs.is_empty()).then(|| build_mysql_columns(&col_defs));
+                    let mut decoded_rows = zql_core::CellRows::with_capacity(
+                        if max_rows > 0 { max_rows.min(4096) } else { 0 },
+                        col_defs.len(),
+                    );
+                    let mut has_more = false;
                     result
                         .for_each(|row: Row| {
-                            if raw_rows.len() < row_cap {
-                                raw_rows.push(row);
+                            if columns.is_none() {
+                                columns = Some(build_mysql_columns(row.columns_ref()));
                             }
+                            if max_rows > 0 && decoded_rows.len() >= max_rows {
+                                has_more = true;
+                                return;
+                            }
+                            decoded_rows.push_row_with(|out| {
+                                let raw_vals = row.unwrap();
+                                for (idx, val) in raw_vals.into_iter().enumerate() {
+                                    out.push(from_mysql_value(val, col_defs.get(idx)));
+                                }
+                            });
                         })
                         .await?;
                     let affected = result.affected_rows() as i64;
-                    if !col_defs.is_empty() || !raw_rows.is_empty() || sets.is_empty() {
-                        sets.push((col_defs, raw_rows, affected));
+                    let cols = columns.unwrap_or_default();
+                    if !cols.is_empty() || !decoded_rows.is_empty() || sets.is_empty() {
+                        sets.push((cols, decoded_rows, affected, has_more));
                     }
                     if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
                         let _ = result.drop_result().await;
@@ -576,40 +674,14 @@ impl DbSession for MySqlSession {
         let warnings = collect_mysql_warnings(&mut conn, sql).await;
         drop(conn);
 
-        let decode_set = |col_defs: Vec<Column>, raw_rows: Vec<Row>| -> (Vec<ResultColumn>, Vec<Vec<CellValue>>, bool) {
-            let columns = if !col_defs.is_empty() {
-                build_mysql_columns(&col_defs)
-            } else if let Some(first) = raw_rows.first() {
-                build_mysql_columns(first.columns_ref())
-            } else {
-                Vec::new()
-            };
-            let has_more = max_rows > 0 && raw_rows.len() > max_rows;
-            let limit = if max_rows > 0 { raw_rows.len().min(max_rows) } else { raw_rows.len() };
-            let mut rows = Vec::with_capacity(limit);
-            for row in raw_rows.into_iter().take(limit) {
-                let row_cols = row.columns();
-                let vals: Vec<MysqlValue> = row.unwrap();
-                let decoded: Vec<CellValue> = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
-                    .collect();
-                rows.push(decoded);
-            }
-            (columns, rows, has_more)
-        };
-
-        let (primary_cols, primary_rows, primary_affected) = if sets.is_empty() {
-            (Vec::new(), Vec::new(), 0)
+        let (columns, rows, primary_affected, has_more) = if sets.is_empty() {
+            (Vec::new(), zql_core::CellRows::new(), 0, false)
         } else {
             sets.remove(0)
         };
-        let (columns, rows, has_more) = decode_set(primary_cols, primary_rows);
 
         let mut extra_result_sets = Vec::new();
-        for (idx, (ecols, erows, eaff)) in sets.into_iter().enumerate() {
-            let (cols, decoded_rows, e_more) = decode_set(ecols, erows);
+        for (idx, (cols, decoded_rows, eaff, e_more)) in sets.into_iter().enumerate() {
             if cols.is_empty() && decoded_rows.is_empty() {
                 continue;
             }
@@ -629,6 +701,62 @@ impl DbSession for MySqlSession {
             has_more,
             warnings,
             extra_result_sets,
+        })
+    }
+
+    fn supports_streaming_batches(&self) -> bool {
+        true
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        batch_size: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<super::QueryBatch>,
+    ) -> ZqlResult<super::QueryBatchSummary> {
+        let mut conn = self.conn.lock().await;
+        if let Ok(mut guard) = self.last_warnings.lock() {
+            guard.clear();
+        }
+        let mp = to_mysql_params(params);
+        let step = batch_size.max(1);
+
+        let fut = async {
+            if matches!(mp, Params::Empty) {
+                let result = conn.query_iter(sql).await?;
+                stream_mysql_query_result(result, max_rows, step, &tx).await
+            } else {
+                let result = conn.exec_iter(sql, mp).await?;
+                stream_mysql_query_result(result, max_rows, step, &tx).await
+            }
+        };
+
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
+        let (cols_out, total_rows, has_more) = tokio::select! {
+            res = fut => res.map_err(mysql_err)?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+            }
+            _ = timeout => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill_query();
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
+            }
+        };
+        let warnings = collect_mysql_warnings(&mut conn, sql).await;
+        drop(conn);
+
+        Ok(super::QueryBatchSummary {
+            columns: cols_out,
+            total_rows,
+            has_more,
+            warnings,
         })
     }
 

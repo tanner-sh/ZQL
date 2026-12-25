@@ -38,7 +38,7 @@ impl Parameter {
             return Ok(CellValue::Null);
         };
         match kind.as_str() {
-            "TEXT" => Ok(CellValue::String(value)),
+            "TEXT" => Ok(CellValue::from(value)),
             "INTEGER" => value
                 .parse()
                 .map(CellValue::Int)
@@ -53,16 +53,16 @@ impl Parameter {
                     return Err(ApiMsg::SqlParamInvalidDecimal.text());
                 }
                 // 保留十进制原文，避免在 HTTP 层舍入高精度值。
-                Ok(CellValue::String(value))
+                Ok(CellValue::from(value))
             }
             "DATE" => chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d")
-                .map(|_| CellValue::String(value))
+                .map(|_| CellValue::from(value))
                 .map_err(|_| ApiMsg::SqlParamInvalidDate.text()),
             "TIMESTAMP" => chrono::NaiveDateTime::parse_from_str(
                 &value.replace('T', " "),
                 "%Y-%m-%d %H:%M:%S%.f",
             )
-            .map(|_| CellValue::String(value))
+            .map(|_| CellValue::from(value))
             .map_err(|_| ApiMsg::SqlParamInvalidTimestamp.text()),
             _ => Err(ApiMsg::SqlParamUnsupportedType.text()),
         }

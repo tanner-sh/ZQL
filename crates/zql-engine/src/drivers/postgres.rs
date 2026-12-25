@@ -1063,7 +1063,7 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
                 .map(PgBind::Json)
                 .map_err(|e| bad(format_pg_parse_type_with_err(s, "JSON", e))),
             Some(ty) if *ty == Type::BYTEA => Ok(PgBind::Bytes(decode_pg_bytea_param(s))),
-            _ => Ok(PgBind::Text(s.clone())),
+            _ => Ok(PgBind::Text(s.to_string())),
         },
     }
 }
@@ -1231,93 +1231,93 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
             .try_get::<_, Option<PgNumeric>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::DATE => row
             .try_get::<_, Option<NaiveDate>>(idx)
             .ok()
             .flatten()
-            .map(|d| CellValue::String(d.format("%Y-%m-%d").to_string()))
+            .map(|d| CellValue::from(d.format("%Y-%m-%d").to_string()))
             .unwrap_or(CellValue::Null),
         Type::TIME => row
             .try_get::<_, Option<NaiveTime>>(idx)
             .ok()
             .flatten()
-            .map(|t| CellValue::String(t.to_string()))
+            .map(|t| CellValue::from(t.to_string()))
             .unwrap_or(CellValue::Null),
         Type::TIMETZ => row
             .try_get::<_, Option<PgTimeTz>>(idx)
             .ok()
             .flatten()
-            .map(|t| CellValue::String(t.0))
+            .map(|t| CellValue::from(t.0))
             .unwrap_or(CellValue::Null),
         Type::TIMESTAMP => row
             .try_get::<_, Option<NaiveDateTime>>(idx)
             .ok()
             .flatten()
-            .map(|dt| CellValue::String(dt.to_string()))
+            .map(|dt| CellValue::from(dt.to_string()))
             .unwrap_or(CellValue::Null),
         Type::TIMESTAMPTZ => row
             .try_get::<_, Option<DateTime<Utc>>>(idx)
             .ok()
             .flatten()
-            .map(|dt| CellValue::String(dt.to_rfc3339()))
+            .map(|dt| CellValue::from(dt.to_rfc3339()))
             .unwrap_or(CellValue::Null),
         Type::UUID => row
             .try_get::<_, Option<Uuid>>(idx)
             .ok()
             .flatten()
-            .map(|u| CellValue::String(u.to_string()))
+            .map(|u| CellValue::from(u.to_string()))
             .unwrap_or(CellValue::Null),
         Type::INET | Type::CIDR => row
             .try_get::<_, Option<PgInet>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::INTERVAL => row
             .try_get::<_, Option<PgInterval>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::MACADDR | Type::MACADDR8 => row
             .try_get::<_, Option<PgMacAddr>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::MONEY => row
             .try_get::<_, Option<PgMoney>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::JSON | Type::JSONB => row
             .try_get::<_, Option<PgRawJson>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.0))
+            .map(|v| CellValue::from(v.0))
             .unwrap_or(CellValue::Null),
         Type::BYTEA => row
             .try_get::<_, Option<Vec<u8>>>(idx)
             .ok()
             .flatten()
-            .map(|bytes| CellValue::String(format_pg_hex(&bytes)))
+            .map(|bytes| CellValue::from(format_pg_hex(&bytes)))
             .unwrap_or(CellValue::Null),
         _ if matches!(ty.kind(), Kind::Array(_)) => row
             .try_get::<_, Option<PgGenericArray>>(idx)
             .ok()
             .flatten()
-            .map(|arr| CellValue::String(arr.0))
+            .map(|arr| CellValue::from(arr.0))
             .unwrap_or(CellValue::Null),
         _ => match row.try_get::<_, Option<String>>(idx) {
-            Ok(opt) => opt.map(CellValue::String).unwrap_or(CellValue::Null),
+            Ok(opt) => opt.map(CellValue::from).unwrap_or(CellValue::Null),
             Err(_) => row
                 .try_get::<_, Option<PgFallbackValue>>(idx)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.0))
+                .map(|v| CellValue::from(v.0))
                 .unwrap_or(CellValue::Null),
         },
     }
@@ -1397,25 +1397,42 @@ impl DbSession for PostgresSession {
 
         let binds = to_pg_binds(params, stmt.params())?;
         let refs = as_sql_refs(&binds);
-        let row_cap = if max_rows > 0 {
-            max_rows.saturating_add(1)
+        let stmt_columns = if !stmt.columns().is_empty() {
+            Some(build_result_columns(stmt.columns()))
         } else {
-            usize::MAX
+            None
         };
+
+        // Decode rows directly from the wire stream into contiguous `CellRows` without buffering raw
+        // `tokio_postgres::Row` frames or per-row `Vec<CellValue>`, stopping once `max_rows + 1` is seen.
         let fut = async {
             let stream = self.client.query_raw(&stmt, refs.iter().copied()).await?;
             futures::pin_mut!(stream);
-            let mut collected =
-                Vec::with_capacity(if max_rows > 0 { row_cap.min(4096) } else { 0 });
+            let mut columns = stmt_columns;
+            let initial_cols = columns.as_ref().map_or(0, Vec::len);
+            let mut rows = zql_core::CellRows::with_capacity(
+                if max_rows > 0 { max_rows.min(4096) } else { 0 },
+                initial_cols,
+            );
+            let mut has_more = false;
             while let Some(row) = stream.try_next().await? {
-                if collected.len() < row_cap {
-                    collected.push(row);
+                if columns.is_none() {
+                    columns = Some(build_result_columns(row.columns()));
                 }
+                if max_rows > 0 && rows.len() >= max_rows {
+                    has_more = true;
+                    break;
+                }
+                rows.push_row_with(|out| {
+                    for (idx, col) in row.columns().iter().enumerate() {
+                        out.push(extract_pg_cell(&row, idx, col.type_()));
+                    }
+                });
             }
-            Ok::<_, tokio_postgres::Error>(collected)
+            Ok::<_, tokio_postgres::Error>((columns.unwrap_or_default(), rows, has_more))
         };
 
-        let pg_rows = tokio::select! {
+        let (columns, rows, has_more) = tokio::select! {
             res = fut => res.map_err(|e| self.handle_pg_err(e))?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
@@ -1430,28 +1447,6 @@ impl DbSession for PostgresSession {
         };
 
         let warnings = self.drain_notices();
-        let columns = if !stmt.columns().is_empty() {
-            build_result_columns(stmt.columns())
-        } else if let Some(first) = pg_rows.first() {
-            build_result_columns(first.columns())
-        } else {
-            Vec::new()
-        };
-
-        let has_more = max_rows > 0 && pg_rows.len() > max_rows;
-        let limit = if max_rows > 0 {
-            pg_rows.len().min(max_rows)
-        } else {
-            pg_rows.len()
-        };
-        let mut rows = Vec::with_capacity(limit);
-        for row in pg_rows.iter().take(limit) {
-            let mut vals = Vec::with_capacity(row.columns().len());
-            for (idx, col) in row.columns().iter().enumerate() {
-                vals.push(extract_pg_cell(row, idx, col.type_()));
-            }
-            rows.push(vals);
-        }
 
         Ok(RawQueryResult {
             columns,
@@ -1460,6 +1455,125 @@ impl DbSession for PostgresSession {
             has_more,
             warnings,
             extra_result_sets: vec![],
+        })
+    }
+
+    fn supports_streaming_batches(&self) -> bool {
+        true
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        batch_size: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<super::QueryBatch>,
+    ) -> ZqlResult<super::QueryBatchSummary> {
+        let _ = self.drain_notices();
+        let cancel_tok = self.client.cancel_token();
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(timeout_secs.max(1));
+
+        let stmt = tokio::select! {
+            res = self.client.prepare(sql) => res.map_err(|e| self.handle_pg_err(e))?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
+            }
+        };
+
+        let binds = to_pg_binds(params, stmt.params())?;
+        let refs = as_sql_refs(&binds);
+        let step = batch_size.max(1);
+        let mut columns = if !stmt.columns().is_empty() {
+            Some(Arc::new(build_result_columns(stmt.columns())))
+        } else {
+            None
+        };
+
+        let fut = async {
+            let stream = self.client.query_raw(&stmt, refs.iter().copied()).await?;
+            futures::pin_mut!(stream);
+            let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+            let mut total_rows = 0u64;
+            let mut has_more = false;
+
+            while let Some(row) = stream.try_next().await? {
+                if columns.is_none() {
+                    columns = Some(Arc::new(build_result_columns(row.columns())));
+                }
+                if max_rows > 0 && total_rows >= max_rows as u64 {
+                    has_more = true;
+                    break;
+                }
+                let mut vals = Vec::with_capacity(row.columns().len());
+                for (idx, col) in row.columns().iter().enumerate() {
+                    vals.push(extract_pg_cell(&row, idx, col.type_()));
+                }
+                batch.push(vals);
+                total_rows += 1;
+
+                if batch.len() >= step {
+                    let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+                    let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                    if tx
+                        .send(super::QueryBatch {
+                            columns: cols_arc,
+                            rows: out,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if !batch.is_empty() {
+                let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+                let _ = tx
+                    .send(super::QueryBatch {
+                        columns: cols_arc,
+                        rows: batch,
+                    })
+                    .await;
+            }
+            Ok::<_, tokio_postgres::Error>((
+                columns.map(|c| (*c).clone()).unwrap_or_default(),
+                total_rows,
+                has_more,
+            ))
+        };
+
+        let (cols_out, total_rows, has_more) = tokio::select! {
+            res = fut => res.map_err(|e| self.handle_pg_err(e))?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
+            }
+        };
+
+        let warnings = self.drain_notices();
+        Ok(super::QueryBatchSummary {
+            columns: cols_out,
+            total_rows,
+            has_more,
+            warnings,
         })
     }
 

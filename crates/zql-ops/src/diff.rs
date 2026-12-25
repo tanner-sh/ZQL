@@ -1017,7 +1017,7 @@ impl DataDiffService {
                     ));
                 }
                 if let CellValue::String(s) = &row[i] {
-                    row_bytes += s.capacity();
+                    row_bytes += s.len();
                 }
             }
             for &ki in key_indices {

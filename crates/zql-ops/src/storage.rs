@@ -1,23 +1,57 @@
 use crate::i18n::storage as i18n;
 use crate::i18n::storage::StorageMsg;
 use async_trait::async_trait;
+#[cfg(feature = "storage-ftp")]
 use base64::Engine as _;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use zql_store::{StorageProfileRecord, StorageProfileSecrets};
+#[cfg(feature = "storage-sftp")]
 use russh::client::{self, AuthResult, Config};
+#[cfg(feature = "storage-sftp")]
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+#[cfg(feature = "storage-sftp")]
 use russh_sftp::client::SftpSession;
+#[cfg(feature = "storage-ftp")]
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+#[cfg(feature = "storage-ftp")]
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+#[cfg(feature = "storage-ftp")]
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+#[cfg(feature = "storage-ftp")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "storage-ftp")]
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(feature = "storage-sftp", feature = "storage-ftp"))]
 use std::time::Duration;
+#[cfg(any(feature = "storage-sftp", feature = "storage-ftp"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod network;
+
+#[cfg(not(all(
+    feature = "storage-sftp",
+    feature = "storage-ftp",
+    feature = "storage-smb",
+    feature = "storage-nfs"
+)))]
+pub(crate) fn storage_feature_disabled(
+    protocol: &str,
+    feature_name: &'static str,
+) -> ZqlError {
+    ZqlError::new(
+        501,
+        ErrorCode::StorageConnectionFailed,
+        format!(
+            "{protocol} direct backup storage is not enabled in this build (missing Cargo feature `{feature_name}`)."
+        ),
+    )
+    .with_details(serde_json::json!({
+        "protocol": protocol,
+        "missingFeature": feature_name,
+    }))
+}
 
 #[derive(Clone, Debug)]
 pub struct RemoteFileMeta {
@@ -242,11 +276,13 @@ impl BackupStorage for LocalBackupStorage {
 
 // ── SFTP Backup Storage (`russh` + `russh-sftp`) ─────────────────────────────
 
+#[cfg(feature = "storage-sftp")]
 struct SftpHandler {
     expected_fp: Option<String>,
     skip_verify: bool,
 }
 
+#[cfg(feature = "storage-sftp")]
 impl client::Handler for SftpHandler {
     type Error = russh::Error;
 
@@ -271,11 +307,41 @@ impl client::Handler for SftpHandler {
     }
 }
 
+#[cfg(feature = "storage-sftp")]
 pub struct SftpBackupStorage {
     profile: StorageProfileRecord,
     secrets: StorageProfileSecrets,
 }
 
+#[cfg(not(feature = "storage-sftp"))]
+pub struct SftpBackupStorage {
+    _private: (),
+}
+
+#[cfg(not(feature = "storage-sftp"))]
+#[async_trait]
+impl BackupStorage for SftpBackupStorage {
+    async fn test_connection(&self) -> ZqlResult<String> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+    async fn upload_atomic(&self, _local_path: &Path, _remote_name: &str) -> ZqlResult<String> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+    async fn download(&self, _remote_path: &str, _local_dest: &Path) -> ZqlResult<u64> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+    async fn delete(&self, _remote_path: &str) -> ZqlResult<()> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+    async fn size(&self, _remote_path: &str) -> ZqlResult<u64> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+    async fn list(&self) -> ZqlResult<Vec<RemoteFileMeta>> {
+        Err(storage_feature_disabled("SFTP", "storage-sftp"))
+    }
+}
+
+#[cfg(feature = "storage-sftp")]
 impl SftpBackupStorage {
     async fn connect(&self) -> ZqlResult<SftpSession> {
         if !self.profile.skip_server_verification
@@ -446,8 +512,10 @@ impl SftpBackupStorage {
 }
 
 /// 512 KiB SFTP I/O buffer saturates `russh-sftp`'s 16-request × 32 KiB concurrent pipeline.
+#[cfg(feature = "storage-sftp")]
 const SFTP_PIPELINE_BUF_BYTES: usize = 512 * 1024;
 
+#[cfg(feature = "storage-sftp")]
 #[async_trait]
 impl BackupStorage for SftpBackupStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
@@ -718,6 +786,7 @@ impl BackupStorage for SftpBackupStorage {
 
 // ── FTPS Custom ServerCertVerifier (skip / SHA-256 fingerprint pinning + hostname check) ──
 
+#[cfg(feature = "storage-ftp")]
 #[derive(Debug)]
 pub(crate) struct FtpsCertVerifier {
     skip_verification: bool,
@@ -726,10 +795,12 @@ pub(crate) struct FtpsCertVerifier {
     webpki: Option<Arc<dyn ServerCertVerifier>>,
 }
 
+#[cfg(feature = "storage-ftp")]
 static FTPS_WEBPKI_VERIFIER: std::sync::OnceLock<
     Result<Arc<dyn ServerCertVerifier>, String>,
 > = std::sync::OnceLock::new();
 
+#[cfg(feature = "storage-ftp")]
 fn cached_ftps_webpki_verifier(
     provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> ZqlResult<Arc<dyn ServerCertVerifier>> {
@@ -752,6 +823,7 @@ fn cached_ftps_webpki_verifier(
     }
 }
 
+#[cfg(feature = "storage-ftp")]
 impl FtpsCertVerifier {
     pub(crate) fn new(
         skip_verification: bool,
@@ -799,6 +871,7 @@ impl FtpsCertVerifier {
     }
 }
 
+#[cfg(feature = "storage-ftp")]
 impl ServerCertVerifier for FtpsCertVerifier {
     fn verify_server_cert(
         &self,
@@ -874,6 +947,7 @@ impl ServerCertVerifier for FtpsCertVerifier {
 }
 
 /// Pure-Rust DER X.509 SAN (dNSName / iPAddress) and CommonName hostname matcher for pinned FTPS certs.
+#[cfg(feature = "storage-ftp")]
 fn cert_matches_server_name(der: &[u8], server_name: &ServerName<'_>) -> bool {
     let (dns_sans, ip_sans, common_names) = extract_x509_names(der);
     match server_name {
@@ -898,6 +972,7 @@ fn cert_matches_server_name(der: &[u8], server_name: &ServerName<'_>) -> bool {
     }
 }
 
+#[cfg(feature = "storage-ftp")]
 fn dns_name_matches(pattern: &str, host: &str) -> bool {
     let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -913,6 +988,7 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
     false
 }
 
+#[cfg(feature = "storage-ftp")]
 fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let &tag = input.first()?;
     let &b1 = input.get(1)?;
@@ -937,6 +1013,7 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Extract `(dns_sans, ip_sans, common_names)` from a DER-encoded X.509 certificate.
+#[cfg(feature = "storage-ftp")]
 fn extract_x509_names(der: &[u8]) -> (Vec<String>, Vec<IpAddr>, Vec<String>) {
     // OID 2.5.4.3 (commonName)
     const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
@@ -1037,11 +1114,41 @@ fn extract_x509_names(der: &[u8]) -> (Vec<String>, Vec<IpAddr>, Vec<String>) {
 
 // ── FTP / Explicit FTPS Backup Storage (`suppaftp`) ──────────────────────────
 
+#[cfg(feature = "storage-ftp")]
 pub struct FtpBackupStorage {
     profile: StorageProfileRecord,
     secrets: StorageProfileSecrets,
 }
 
+#[cfg(not(feature = "storage-ftp"))]
+pub struct FtpBackupStorage {
+    _private: (),
+}
+
+#[cfg(not(feature = "storage-ftp"))]
+#[async_trait]
+impl BackupStorage for FtpBackupStorage {
+    async fn test_connection(&self) -> ZqlResult<String> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+    async fn upload_atomic(&self, _local_path: &Path, _remote_name: &str) -> ZqlResult<String> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+    async fn download(&self, _remote_path: &str, _local_dest: &Path) -> ZqlResult<u64> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+    async fn delete(&self, _remote_path: &str) -> ZqlResult<()> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+    async fn size(&self, _remote_path: &str) -> ZqlResult<u64> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+    async fn list(&self) -> ZqlResult<Vec<RemoteFileMeta>> {
+        Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+    }
+}
+
+#[cfg(feature = "storage-ftp")]
 impl FtpBackupStorage {
     fn build_tls_config(&self) -> ZqlResult<rustls::ClientConfig> {
         let verifier = Arc::new(FtpsCertVerifier::new(
@@ -1128,6 +1235,7 @@ impl FtpBackupStorage {
     }
 }
 
+#[cfg(feature = "storage-ftp")]
 #[async_trait]
 impl BackupStorage for FtpBackupStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
@@ -1423,13 +1531,33 @@ impl BackupStorageRegistry {
             .with_details(serde_json::json!({ "code": ErrorCode::StorageProfileDisabled })));
         }
         match profile.storage_type.to_ascii_uppercase().as_str() {
-            "SFTP" => Ok(Arc::new(SftpBackupStorage { profile, secrets })),
-            "FTP" | "FTPS" => Ok(Arc::new(FtpBackupStorage { profile, secrets })),
+            "SFTP" => {
+                #[cfg(feature = "storage-sftp")]
+                {
+                    Ok(Arc::new(SftpBackupStorage { profile, secrets }))
+                }
+                #[cfg(not(feature = "storage-sftp"))]
+                {
+                    let _ = secrets;
+                    Err(storage_feature_disabled("SFTP", "storage-sftp"))
+                }
+            }
+            "FTP" | "FTPS" => {
+                #[cfg(feature = "storage-ftp")]
+                {
+                    Ok(Arc::new(FtpBackupStorage { profile, secrets }))
+                }
+                #[cfg(not(feature = "storage-ftp"))]
+                {
+                    let _ = secrets;
+                    Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
+                }
+            }
             "SMB" if network::configured(&profile.smb_share) => {
-                Ok(Arc::new(network::NetworkStorage::smb(profile, secrets)?))
+                network::smb(profile, secrets)
             }
             "NFS" if network::configured(&profile.nfs_export_path) => {
-                Ok(Arc::new(network::NetworkStorage::nfs(profile)?))
+                network::nfs(profile)
             }
             "SMB" | "NFS" => {
                 let mount_path = profile
@@ -1491,6 +1619,7 @@ mod tests {
         storage.delete(&remote).await.unwrap();
     }
 
+    #[cfg(feature = "storage-ftp")]
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         if content.len() < 128 {
@@ -1507,6 +1636,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "storage-ftp")]
     fn synthetic_cert_der(cn: &str, san_dns: Option<&str>) -> Vec<u8> {
         // Minimal X.509 DER structure with subject CN and optional SAN dNSName
         let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
@@ -1538,6 +1668,7 @@ mod tests {
         der_tlv(0x30, &tbs)
     }
 
+    #[cfg(feature = "storage-ftp")]
     #[test]
     fn ftps_cert_verifier_enforces_skip_pinning_and_hostname() {
         let cert_bytes = synthetic_cert_der("ftps.internal", Some("*.backup.local"));
@@ -1577,5 +1708,96 @@ mod tests {
         assert!(bad_pin
             .verify_server_cert(&cert, &[], &matching_host, &[], now)
             .is_err());
+    }
+
+    #[cfg(not(all(
+        feature = "storage-sftp",
+        feature = "storage-ftp",
+        feature = "storage-smb",
+        feature = "storage-nfs"
+    )))]
+    #[tokio::test]
+    async fn minimal_feature_build_keeps_local_and_mount_and_returns_501_for_disabled_protocols() {
+        use zql_store::{StorageProfileRequest, Store};
+
+        fn sample_record(
+            store: &Store,
+            storage_type: &str,
+            mutate: impl FnOnce(&mut StorageProfileRequest),
+        ) -> StorageProfileRecord {
+            let mut req = StorageProfileRequest {
+                name: format!("test-{storage_type}-{}", uuid::Uuid::new_v4()),
+                storage_type: storage_type.into(),
+                host: "127.0.0.1".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            mutate(&mut req);
+            store.create_storage_profile(&req).unwrap()
+        }
+
+        let store = Store::open_in_memory("minimal-storage-test-key").unwrap();
+
+        // Local and mount-backed SMB/NFS remain functional without direct network protocol features.
+        let dir = tempfile::tempdir().unwrap();
+        let local_p = sample_record(&store, "LOCAL", |r| {
+            r.base_path = Some(dir.path().display().to_string());
+        });
+        let local = BackupStorageRegistry::for_profile(local_p, StorageProfileSecrets::default())
+            .unwrap();
+        assert!(local.test_connection().await.is_ok());
+
+        let mount_smb = sample_record(&store, "SMB", |r| {
+            r.base_path = Some(dir.path().display().to_string());
+        });
+        let mount = BackupStorageRegistry::for_profile(mount_smb, StorageProfileSecrets::default())
+            .unwrap();
+        assert!(mount.test_connection().await.is_ok());
+
+        let direct_smb = sample_record(&store, "SMB", |r| {
+            r.smb_share = Some("backups".into());
+        });
+        let direct_nfs = sample_record(&store, "NFS", |r| {
+            r.nfs_export_path = Some("/exports/backups".into());
+        });
+
+        for (enabled, profile, expected_feature) in [
+            (
+                cfg!(feature = "storage-sftp"),
+                sample_record(&store, "SFTP", |_| {}),
+                "storage-sftp",
+            ),
+            (
+                cfg!(feature = "storage-ftp"),
+                sample_record(&store, "FTPS", |_| {}),
+                "storage-ftp",
+            ),
+            (cfg!(feature = "storage-smb"), direct_smb, "storage-smb"),
+            (cfg!(feature = "storage-nfs"), direct_nfs, "storage-nfs"),
+        ] {
+            if enabled {
+                continue;
+            }
+            let err = match BackupStorageRegistry::for_profile(
+                profile,
+                StorageProfileSecrets::default(),
+            ) {
+                Ok(_) => panic!("expected 501 for disabled {expected_feature}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.status, 501, "{expected_feature}");
+            assert!(
+                err.message.contains(expected_feature),
+                "{expected_feature}: {}",
+                err.message
+            );
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .and_then(|d| d.get("missingFeature"))
+                    .and_then(|v| v.as_str()),
+                Some(expected_feature)
+            );
+        }
     }
 }

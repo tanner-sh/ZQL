@@ -105,7 +105,7 @@ impl SchemaObjectService {
         })?;
 
         let params = if list_sql.contains('?') || list_sql.contains("$1") || list_sql.contains("@P1") {
-            vec![schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null)]
+            vec![schema.map(CellValue::from).unwrap_or(CellValue::Null)]
         } else {
             vec![]
         };
@@ -260,11 +260,11 @@ impl SchemaObjectService {
 
         let params = if detail_sql.contains("$2") || detail_sql.contains("@P2") || detail_sql.matches('?').count() >= 2 {
             vec![
-                schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null),
-                CellValue::String(name.to_string()),
+                schema.map(CellValue::from).unwrap_or(CellValue::Null),
+                CellValue::from(name),
             ]
         } else if detail_sql.contains('?') || detail_sql.contains("$1") {
-            vec![CellValue::String(name.to_string())]
+            vec![CellValue::from(name)]
         } else {
             vec![]
         };
@@ -308,9 +308,9 @@ impl SchemaObjectService {
         let mut compilation_errors = Vec::new();
         if let Some(err_sql) = dialect.compilation_errors_sql() {
             let err_params = [
-                schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null),
-                CellValue::String(name.to_string()),
-                CellValue::String(oracle_object_type_name(kind).to_string()),
+                schema.map(CellValue::from).unwrap_or(CellValue::Null),
+                CellValue::from(name),
+                CellValue::from(oracle_object_type_name(kind)),
             ];
             if let Ok(eraw) = pooled
                 .session()
@@ -340,12 +340,12 @@ impl SchemaObjectService {
             {
                 vec![
                     schema
-                        .map(|s| CellValue::String(s.to_string()))
+                        .map(CellValue::from)
                         .unwrap_or(CellValue::Null),
-                    CellValue::String(name.to_string()),
+                    CellValue::from(name),
                 ]
             } else if dep_sql.contains('?') || dep_sql.contains("$1") || dep_sql.contains("@P1") {
-                vec![CellValue::String(name.to_string())]
+                vec![CellValue::from(name)]
             } else {
                 vec![]
             };
@@ -648,12 +648,12 @@ pub(crate) async fn introspect_routine_params_on_session(
             schema
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| CellValue::String(s.to_string()))
+                .map(CellValue::from)
                 .unwrap_or(CellValue::Null),
-            CellValue::String(name.to_string()),
+            CellValue::from(name),
         ]
     } else if param_sql.contains('?') || param_sql.contains("$1") || param_sql.contains("@P1") {
-        vec![CellValue::String(name.to_string())]
+        vec![CellValue::from(name)]
     } else {
         vec![]
     };
@@ -664,10 +664,12 @@ pub(crate) async fn introspect_routine_params_on_session(
     Ok(parse_routine_param_rows(&raw.rows))
 }
 
-pub(crate) fn parse_routine_param_rows(rows: &[Vec<CellValue>]) -> Vec<RoutineParameterMeta> {
-    rows.iter()
-        .enumerate()
-        .map(|(idx, row)| {
+pub(crate) fn parse_routine_param_rows<R: zql_core::CellRowSource + ?Sized>(
+    rows: &R,
+) -> Vec<RoutineParameterMeta> {
+    (0..rows.row_len())
+        .map(|idx| {
+            let row = rows.row_at(idx).unwrap_or(&[]);
             let name = row
                 .first()
                 .filter(|v| !v.is_null())

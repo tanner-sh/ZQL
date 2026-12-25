@@ -613,7 +613,7 @@ impl SqlService {
                     let warnings = pooled.session().drain_session_warnings().await;
                     Ok(crate::drivers::RawQueryResult {
                         columns: vec![],
-                        rows: vec![],
+                        rows: zql_core::CellRows::new(),
                         affected_rows: affected,
                         has_more: false,
                         warnings,
@@ -850,7 +850,7 @@ impl SqlService {
                     .await
                     .map(|affected| crate::drivers::RawQueryResult {
                         columns: vec![],
-                        rows: vec![],
+                        rows: zql_core::CellRows::new(),
                         affected_rows: affected,
                         has_more: false,
                         warnings: vec![],
@@ -1033,7 +1033,7 @@ impl SqlService {
             base_param_count,
         )?;
         for s in pushed.bind_values {
-            bind_vals.push(CellValue::String(s));
+            bind_vals.push(CellValue::from(s));
         }
 
         let page_size = req.page_size.clamp(1, HARD_SQL_MAX_ROWS);
@@ -1075,11 +1075,7 @@ impl SqlService {
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
             {
                 raw.columns.remove(pos);
-                for row in &mut raw.rows {
-                    if pos < row.len() {
-                        row.remove(pos);
-                    }
-                }
+                raw.rows.remove_column(pos);
             }
 
         let has_more = raw.rows.len() > page_size;
@@ -1581,7 +1577,7 @@ impl SqlService {
                     .await
                     .map(|aff| crate::drivers::RawQueryResult {
                         columns: vec![],
-                        rows: vec![],
+                        rows: zql_core::CellRows::new(),
                         affected_rows: aff,
                         has_more: false,
                         warnings: vec![],
@@ -1756,7 +1752,7 @@ impl SqlService {
         sql: &str,
         ast: Option<&SqlAstStatement>,
         columns: &mut [zql_core::ResultColumn],
-        rows: &[Vec<CellValue>],
+        rows: &zql_core::CellRows,
         lazy_locators: bool,
     ) -> (
         bool,
@@ -2422,9 +2418,9 @@ async fn fetch_compilation_errors(
     obj_type: &str,
 ) -> Vec<CompilationError> {
     let params = [
-        schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null),
-        CellValue::String(name.to_string()),
-        CellValue::String(obj_type.to_string()),
+        schema.map(CellValue::from).unwrap_or(CellValue::Null),
+        CellValue::from(name),
+        CellValue::from(obj_type),
     ];
     let Ok(res) = session
         .execute_query(sql, &params, 200, 10, CancellationToken::new())
@@ -2468,10 +2464,9 @@ fn merge_worst_statement_kind(a: StatementKind, b: StatementKind) -> StatementKi
     }
 }
 
-fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
-    let joined: String = rows
-        .iter()
-        .flat_map(|r| r.iter())
+fn analyze_explain_rows<R: zql_core::CellRowSource + ?Sized>(rows: &R) -> Vec<ExplainInsight> {
+    let joined: String = (0..rows.row_len())
+        .flat_map(|i| rows.row_at(i).unwrap_or(&[]).iter())
         .map(|v| v.as_display_string())
         .collect::<Vec<_>>()
         .join("\n");
@@ -2510,7 +2505,7 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
             detail: SqlMsg::ExplainMissingIndexDetail.text().into(),
         });
     }
-    if insights.is_empty() && !rows.is_empty() {
+    if insights.is_empty() && !rows.is_empty_rows() {
         insights.push(ExplainInsight {
             severity: "info".into(),
             title: SqlMsg::ExplainGeneratedTitle.text().into(),

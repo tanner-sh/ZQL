@@ -526,3 +526,93 @@ pub(crate) fn format_db_unsupported_create_object(
         Locale::En => format!("{db} does not support creating {obj}."),
     }
 }
+
+// ── Streaming export formatters ──────────────────────────────────────────────
+
+pub(crate) fn format_export_create_dir_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("创建导出目录失败：{err}"),
+        Locale::ZhTw => format!("建立匯出目錄失敗：{err}"),
+        Locale::En => format!("Failed to create export directory: {err}"),
+    }
+}
+
+pub(crate) fn format_export_create_tmp_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("创建导出临时文件失败：{err}"),
+        Locale::ZhTw => format!("建立匯出暫存檔案失敗：{err}"),
+        Locale::En => format!("Failed to create temporary export file: {err}"),
+    }
+}
+
+pub(crate) fn format_export_flush_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("刷新导出文件缓冲区失败：{err}"),
+        Locale::ZhTw => format!("重新整理匯出檔案緩衝區失敗：{err}"),
+        Locale::En => format!("Failed to flush export file buffer: {err}"),
+    }
+}
+
+pub(crate) fn format_export_finalize_tmp_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("落盘导出临时文件失败：{err}"),
+        Locale::ZhTw => format!("寫入匯出暫存檔案失敗：{err}"),
+        Locale::En => format!("Failed to finalize temporary export file: {err}"),
+    }
+}
+
+pub(crate) fn format_export_rename_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("原子写入导出文件失败：{err}"),
+        Locale::ZhTw => format!("原子寫入匯出檔案失敗：{err}"),
+        Locale::En => format!("Failed to atomically write export file: {err}"),
+    }
+}
+
+pub(crate) fn format_export_write_data_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("写入导出数据失败：{err}"),
+        Locale::ZhTw => format!("寫入匯出資料失敗：{err}"),
+        Locale::En => format!("Failed to write export data: {err}"),
+    }
+}
+
+pub(crate) fn format_export_json_write_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("JSON 导出写入失败：{err}"),
+        Locale::ZhTw => format!("JSON 匯出寫入失敗：{err}"),
+        Locale::En => format!("Failed to write JSON export: {err}"),
+    }
+}
+
+pub(crate) fn format_export_json_key_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("JSON 键序列化失败：{err}"),
+        Locale::ZhTw => format!("JSON 鍵序列化失敗：{err}"),
+        Locale::En => format!("Failed to serialize JSON key: {err}"),
+    }
+}
+
+pub(crate) fn format_export_json_num_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("JSON 数值序列化失败：{err}"),
+        Locale::ZhTw => format!("JSON 數值序列化失敗：{err}"),
+        Locale::En => format!("Failed to serialize JSON number: {err}"),
+    }
+}
+
+pub(crate) fn format_export_json_float_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("JSON 浮点序列化失败：{err}"),
+        Locale::ZhTw => format!("JSON 浮點數序列化失敗：{err}"),
+        Locale::En => format!("Failed to serialize JSON float: {err}"),
+    }
+}
+
+pub(crate) fn format_export_json_str_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("JSON 字符串序列化失败：{err}"),
+        Locale::ZhTw => format!("JSON 字串序列化失敗：{err}"),
+        Locale::En => format!("Failed to serialize JSON string: {err}"),
+    }
+}

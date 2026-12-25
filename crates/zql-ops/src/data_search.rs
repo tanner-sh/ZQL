@@ -229,13 +229,13 @@ impl DataSearchService {
                     like_pat.replace('\\', "\\\\").replace('\'', "\\'")
                 )
             } else {
-                dialect.script_literal(&CellValue::String(like_pat.clone()))
+                dialect.script_literal(&CellValue::from(like_pat.as_str()))
             };
 
             for col in &searchable_cols {
                 let qcol = dialect.quote_identifier(col);
                 let text_expr = SqlResultPushdown::text_expression(dialect.as_ref(), &qcol);
-                binds.push(CellValue::String(like_pat.clone()));
+                binds.push(CellValue::from(like_pat.as_str()));
                 let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
                 predicates.push(format!("LOWER({text_expr}) LIKE {p}{escape_clause}"));
                 drill_predicates.push(format!(
@@ -303,10 +303,8 @@ impl DataSearchService {
                                 matched_cols.push(col.label.clone());
                             }
                         }
-                        for row in &mut raw.rows {
-                            for cell in row.iter_mut() {
-                                truncate_sample_cell(cell, MAX_SEARCH_SAMPLE_VALUE_CHARS);
-                            }
+                        for cell in raw.rows.flat_cells_mut() {
+                            truncate_sample_cell(cell, MAX_SEARCH_SAMPLE_VALUE_CHARS);
                         }
                         let drill_down_sql = format!(
                             "SELECT {projection} FROM {qualified} WHERE {}",
@@ -316,7 +314,7 @@ impl DataSearchService {
                             table_name: table.name,
                             matched_columns: matched_cols,
                             columns: raw.columns.into_iter().map(|c| c.label).collect(),
-                            sample_rows: raw.rows,
+                            sample_rows: raw.rows.into_vec_rows(),
                             truncated_rows: truncated,
                             drill_down_sql,
                         });
@@ -377,7 +375,7 @@ fn truncate_sample_cell(cell: &mut CellValue, max_chars: usize) {
     {
         let mut truncated: String = s.chars().take(max_chars).collect();
         truncated.push('…');
-        *s = truncated;
+        *s = truncated.into_boxed_str();
     }
 }
 

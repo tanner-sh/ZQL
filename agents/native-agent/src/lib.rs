@@ -2,6 +2,7 @@
 //!
 //! Completely isolated from the root ZQL workspace (`Cargo.toml` defines its own `[workspace]`).
 
+pub mod cli;
 pub mod dm_backend;
 pub mod h2_backend;
 pub mod i18n;

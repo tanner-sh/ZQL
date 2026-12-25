@@ -31,8 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, SortDirection,
-    TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
+    CellRows, CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo,
+    SortDirection, TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
     i18n::{Locale, current_locale},
 };
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
@@ -53,10 +53,7 @@ const MAX_UNDO_STEPS: usize = 100;
 const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
 
 fn cell_heap_bytes(val: &CellValue) -> usize {
-    match val {
-        CellValue::String(s) => s.capacity(),
-        _ => 0,
-    }
+    val.heap_bytes()
 }
 
 fn history_estimated_bytes(entry: &EditHistory) -> usize {
@@ -228,7 +225,7 @@ pub struct StagedEditStore {
     pub table_name: String,
     pub columns: Vec<ColumnInfo>,
     pub col_meta: Vec<EditableColMeta>,
-    pub rows: Vec<Vec<CellValue>>,
+    pub rows: CellRows,
     pub row_locators: Vec<Option<String>>,
     pub primary_keys: Vec<String>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
@@ -256,7 +253,7 @@ impl Default for StagedEditStore {
             table_name: String::new(),
             columns: Vec::new(),
             col_meta: Vec::new(),
-            rows: Vec::new(),
+            rows: CellRows::new(),
             row_locators: Vec::new(),
             primary_keys: Vec::new(),
             foreign_keys: Vec::new(),
@@ -642,7 +639,7 @@ impl StagedEditStore {
             if let Some(def) = &col.default_value
                 && !col.auto_increment
             {
-                values.insert(col.name.clone(), CellValue::String(def.clone()));
+                values.insert(col.name.clone(), CellValue::from_string(def.as_str()));
             } else {
                 values.insert(col.name.clone(), CellValue::Null);
             }
@@ -1350,7 +1347,7 @@ pub fn parse_and_validate_inline_edit(
             }
         }
     } else {
-        CellValue::String(raw.to_string())
+        CellValue::from_string(raw)
     };
 
     validate_cell_value(col, &val, db_type, is_insert)?;
@@ -1396,7 +1393,7 @@ pub fn parse_inline_edit_value(
             _ => {}
         }
     }
-    Some(CellValue::String(raw.to_string()))
+    Some(CellValue::from_string(raw))
 }
 
 /// Oracle-family databases treat empty string `""` identically to `NULL`.
@@ -1408,7 +1405,7 @@ pub fn is_oracle_empty_string_dialect(db_type: DbType) -> bool {
 pub fn format_cell_copy(val: &CellValue) -> String {
     match val {
         CellValue::Null => "NULL".to_string(),
-        CellValue::String(s) => s.clone(),
+        CellValue::String(s) => s.to_string(),
         CellValue::Bool(b) => b.to_string(),
         CellValue::Int(n) => n.to_string(),
         CellValue::Float(n) => n.to_string(),
@@ -1516,7 +1513,7 @@ pub fn parse_small_csv_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String
                     if s.is_empty() {
                         CellValue::Null
                     } else {
-                        CellValue::String(s.to_string())
+                        CellValue::from_string(s)
                     }
                 })
                 .unwrap_or(CellValue::Null);
@@ -1556,11 +1553,11 @@ pub fn parse_small_json_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<Strin
                     } else if let Some(f) = n.as_f64() {
                         CellValue::Float(f)
                     } else {
-                        CellValue::String(n.to_string())
+                        CellValue::from_string(n.to_string())
                     }
                 }
-                serde_json::Value::String(s) => CellValue::String(s.clone()),
-                other => CellValue::String(other.to_string()),
+                serde_json::Value::String(s) => CellValue::from_string(s.as_str()),
+                other => CellValue::from_string(other.to_string()),
             };
             map.insert(k.clone(), cell);
         }
@@ -2589,7 +2586,7 @@ impl TableDelegate for EditableTableDelegate {
                                 view.set_cell_value(
                                     row,
                                     data_idx,
-                                    CellValue::String(String::new()),
+                                    CellValue::from_string(""),
                                     cx,
                                 );
                             }
@@ -3227,7 +3224,10 @@ impl EditableTableView {
                                         let val =
                                             this.batch_value_input.read(cx).value().to_string();
                                         this.update_store(cx, |s| {
-                                            s.batch_update_column(&col, CellValue::String(val));
+                                            s.batch_update_column(
+                                                &col,
+                                                CellValue::from_string(val),
+                                            );
                                         });
                                     }
                                 })),
@@ -3263,7 +3263,7 @@ impl EditableTableView {
                                         this.update_store(cx, |s| {
                                             s.batch_update_column(
                                                 &col,
-                                                CellValue::String(String::new()),
+                                                CellValue::from_string(""),
                                             );
                                         });
                                     }
@@ -3430,7 +3430,7 @@ impl EditableTableView {
                     .label(EditableTableMsg::MenuSetEmpty.get(locale))
                     .disabled(!editable)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_cell_value(row_ix, col_idx, CellValue::String(String::new()), cx);
+                        this.set_cell_value(row_ix, col_idx, CellValue::from_string(""), cx);
                         this.cell_modal = None;
                         cx.notify();
                     })),
@@ -3466,7 +3466,12 @@ impl EditableTableView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(m) = this.cell_modal.take() {
                             let text = m.editor.read(cx).value().to_string();
-                            this.set_cell_value(row_ix, col_idx, CellValue::String(text), cx);
+                            this.set_cell_value(
+                                row_ix,
+                                col_idx,
+                                CellValue::from_string(text),
+                                cx,
+                            );
                         }
                     })),
             )
@@ -3785,10 +3790,10 @@ mod tests {
                     extra: None,
                 },
             ],
-            rows: vec![
+            rows: CellRows::from(vec![
                 vec![CellValue::Int(1), CellValue::Int(10), CellValue::String("a".into())],
                 vec![CellValue::Int(2), CellValue::Int(20), CellValue::Null],
-            ],
+            ]),
             row_locators: vec![Some("loc1".into()), Some("loc2".into())],
             primary_keys: vec!["id".into()],
             editable: true,
@@ -3851,8 +3856,8 @@ mod tests {
         store.load_page(DbType::PostgreSql, sample_page(), vec![]);
 
         // Set row 0 note to empty string ""
-        assert!(store.set_cell(0, 2, CellValue::String(String::new())));
-        assert_eq!(store.cell_value(0, 2), CellValue::String(String::new()));
+        assert!(store.set_cell(0, 2, CellValue::from_string("")));
+        assert_eq!(store.cell_value(0, 2), CellValue::from_string(""));
         assert!(!store.cell_value(0, 2).is_null());
 
         // Set row 0 note to NULL
@@ -3861,7 +3866,7 @@ mod tests {
 
         // Undo back to ""
         assert!(store.undo());
-        assert_eq!(store.cell_value(0, 2), CellValue::String(String::new()));
+        assert_eq!(store.cell_value(0, 2), CellValue::from_string(""));
 
         // Redo back to NULL
         assert!(store.redo());
@@ -3921,7 +3926,7 @@ mod tests {
         let updated = store.snapshot();
         assert_eq!(store.stage_import_rows(vec![HashMap::new()]), 1);
         let imported = store.snapshot();
-        assert!(store.set_cell(0, 2, CellValue::String(String::new())));
+        assert!(store.set_cell(0, 2, CellValue::from_string("")));
         let edited = store.snapshot();
         store.toggle_select_row(0);
         store.toggle_select_row(1);
@@ -4060,7 +4065,7 @@ mod tests {
         assert_eq!(json_rows.len(), 2);
         assert_eq!(
             json_rows[1].get("name"),
-            Some(&CellValue::String(String::new()))
+            Some(&CellValue::from_string(""))
         );
     }
 
@@ -4188,7 +4193,7 @@ mod tests {
         assert!(
             validate_cell_value(
                 &name_col,
-                &CellValue::String(String::new()),
+                &CellValue::from_string(""),
                 DbType::Oracle,
                 false
             )
@@ -4197,7 +4202,7 @@ mod tests {
         assert!(
             validate_cell_value(
                 &name_col,
-                &CellValue::String(String::new()),
+                &CellValue::from_string(""),
                 DbType::PostgreSql,
                 false
             )
@@ -4319,11 +4324,11 @@ mod tests {
                     extra: None,
                 },
             ],
-            rows: vec![vec![
+            rows: CellRows::from(vec![vec![
                 CellValue::Int(1),
                 CellValue::Int(99),
-                CellValue::String(long_text.clone()),
-            ]],
+                CellValue::from_string(long_text.clone()),
+            ]]),
             row_locators: vec![Some("loc-1".into())],
             primary_keys: vec!["id".into()],
             editable: true,

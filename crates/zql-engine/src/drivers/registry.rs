@@ -375,15 +375,41 @@ pub fn match_jdbc_jars_for_db(db_type: DbType, jars: &[PathBuf]) -> Vec<String> 
 
 pub fn has_native_builtin(db_type: DbType, jdbc_url: &str) -> bool {
     match db_type {
-        DbType::Sqlite
-        | DbType::PostgreSql
-        | DbType::MySql
-        | DbType::MariaDb
-        | DbType::OceanBaseMySql
-        | DbType::SqlServer
-        | DbType::ClickHouse => true,
-        DbType::H2 => uses_postgres_wire_protocol(db_type, jdbc_url),
+        DbType::Sqlite => true,
+        DbType::PostgreSql => cfg!(feature = "driver-postgres"),
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => cfg!(feature = "driver-mysql"),
+        DbType::SqlServer => cfg!(feature = "driver-mssql"),
+        DbType::ClickHouse => cfg!(feature = "driver-clickhouse"),
+        DbType::H2 => {
+            cfg!(feature = "driver-postgres") && uses_postgres_wire_protocol(db_type, jdbc_url)
+        }
         DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => false,
+    }
+}
+
+#[cfg(not(all(
+    feature = "driver-postgres",
+    feature = "driver-mysql",
+    feature = "driver-mssql",
+    feature = "driver-clickhouse"
+)))]
+fn disabled_builtin_feature(db_type: DbType, jdbc_url: &str) -> Option<&'static str> {
+    match db_type {
+        DbType::PostgreSql if !cfg!(feature = "driver-postgres") => Some("driver-postgres"),
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql
+            if !cfg!(feature = "driver-mysql") =>
+        {
+            Some("driver-mysql")
+        }
+        DbType::SqlServer if !cfg!(feature = "driver-mssql") => Some("driver-mssql"),
+        DbType::ClickHouse if !cfg!(feature = "driver-clickhouse") => Some("driver-clickhouse"),
+        DbType::H2
+            if !cfg!(feature = "driver-postgres")
+                && uses_postgres_wire_protocol(db_type, jdbc_url) =>
+        {
+            Some("driver-postgres")
+        }
+        _ => None,
     }
 }
 
@@ -442,13 +468,28 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
         DriverMode::Native => {
             if native_ok {
                 Ok(DriverRoute::NativeBuiltin)
-            } else if params.db_type == DbType::H2 {
-                Err(super::unsupported::h2_embedded_diagnostic(&params.jdbc_url))
             } else {
-                Err(super::unsupported::proprietary_driver_diagnostic(
-                    params.db_type,
-                    &params.jdbc_url,
-                ))
+                #[cfg(not(all(
+                    feature = "driver-postgres",
+                    feature = "driver-mysql",
+                    feature = "driver-mssql",
+                    feature = "driver-clickhouse"
+                )))]
+                if let Some(missing) = disabled_builtin_feature(params.db_type, &params.jdbc_url) {
+                    return Err(super::unsupported::feature_disabled_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                        missing,
+                    ));
+                }
+                if params.db_type == DbType::H2 {
+                    Err(super::unsupported::h2_embedded_diagnostic(&params.jdbc_url))
+                } else {
+                    Err(super::unsupported::proprietary_driver_diagnostic(
+                        params.db_type,
+                        &params.jdbc_url,
+                    ))
+                }
             }
         }
         DriverMode::ExternalAgent => {
@@ -531,7 +572,7 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
     let mut entries = Vec::with_capacity(DbType::ALL.len());
     for &db_type in DbType::ALL {
         let tier = db_type.default_driver_tier();
-        let native_builtin = matches!(tier, DriverTier::Native);
+        let native_builtin = matches!(tier, DriverTier::Native) && has_native_builtin(db_type, "");
         let external_agent = find_external_agent_bin(db_type, &drivers_root);
         let has_primary_jar = all_jars.iter().any(|p| matches_jdbc_jar(db_type, p));
         let missing_companions = missing_companion_artifacts(db_type, &all_jars);
@@ -713,21 +754,32 @@ mod tests {
     #[test]
     fn auto_routes_tier1_and_h2_pg_to_native() {
         let dir = std::env::temp_dir().join(format!("zql-drv-test-{}", Uuid::new_v4()));
-        let pg = sample_params(
-            DbType::PostgreSql,
-            "jdbc:postgresql://localhost:5432/demo",
+        let sqlite = sample_params(
+            DbType::Sqlite,
+            "jdbc:sqlite::memory:",
             DriverMode::Auto,
             dir.clone(),
         );
-        assert_eq!(resolve_driver_route(&pg).unwrap(), DriverRoute::NativeBuiltin);
+        assert_eq!(resolve_driver_route(&sqlite).unwrap(), DriverRoute::NativeBuiltin);
 
-        let h2_pg = sample_params(
-            DbType::H2,
-            "jdbc:postgresql://localhost:5435/demo",
-            DriverMode::Auto,
-            dir.clone(),
-        );
-        assert_eq!(resolve_driver_route(&h2_pg).unwrap(), DriverRoute::NativeBuiltin);
+        #[cfg(feature = "driver-postgres")]
+        {
+            let pg = sample_params(
+                DbType::PostgreSql,
+                "jdbc:postgresql://localhost:5432/demo",
+                DriverMode::Auto,
+                dir.clone(),
+            );
+            assert_eq!(resolve_driver_route(&pg).unwrap(), DriverRoute::NativeBuiltin);
+
+            let h2_pg = sample_params(
+                DbType::H2,
+                "jdbc:postgresql://localhost:5435/demo",
+                DriverMode::Auto,
+                dir.clone(),
+            );
+            assert_eq!(resolve_driver_route(&h2_pg).unwrap(), DriverRoute::NativeBuiltin);
+        }
 
         let oracle_native = sample_params(
             DbType::Oracle,
@@ -755,9 +807,7 @@ mod tests {
             "jdbc/orai18n.jar", "jdbc/DmJdbcDriver18.jar"] {
             std::fs::write(root.join(file), b"test").unwrap();
         }
-        for name in ["zql-agent-oracle", "zql-agent-dm", "zql-agent-h2"] {
-            std::fs::write(binaries.join(name), b"test").unwrap();
-        }
+        std::fs::write(binaries.join("zql-native-agent"), b"test").unwrap();
         let cargo = tools.join("cargo");
         std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -836,9 +886,15 @@ mod tests {
         assert_eq!(dm.matched_jdbc_jars, vec!["DmJdbcDriver18.jar"]);
         let ora = ov.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
         assert_eq!(ora.matched_jdbc_jars, vec!["ojdbc11.jar"]);
-        let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
-        assert_eq!(pg.status, DriverRuntimeStatus::Ready);
-        assert_eq!(pg.tier, DriverTier::Native);
+        let sqlite = ov.entries.iter().find(|e| e.db_type == DbType::Sqlite).unwrap();
+        assert_eq!(sqlite.status, DriverRuntimeStatus::Ready);
+        assert_eq!(sqlite.tier, DriverTier::Native);
+        #[cfg(feature = "driver-postgres")]
+        {
+            let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
+            assert_eq!(pg.status, DriverRuntimeStatus::Ready);
+            assert_eq!(pg.tier, DriverTier::Native);
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

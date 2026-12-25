@@ -25,7 +25,7 @@ use zql_dialects::DialectRegistry;
 use zql_dialects::type_mapping::{
     CanonicalTypeKind, map_type_to_dialect, normalize_type,
 };
-use zql_engine::EngineHub;
+use zql_engine::{DbSession, EngineHub, QueryBatch, SshTunnelGuard};
 use zql_store::{
     MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord, NewAuditEvent, Store,
 };
@@ -46,6 +46,12 @@ pub const MAX_MIGRATION_CONCURRENCY: usize = 8;
 pub const MAX_BATCH_ROWS: usize = 1000;
 pub const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MIGRATION_READ_CHUNK_SIZE: usize = 10_000;
+pub const MIGRATION_STREAM_BATCH_SIZE: usize = 2_000;
+pub const MIGRATION_TX_COMMIT_ROWS: u64 = 2_000;
+pub const ORACLE_INSERT_ALL_MAX_ROWS: usize = 50;
+pub const ORACLE_INSERT_ALL_MAX_BYTES: usize = 256 * 1024;
+pub const ORACLE_INSERT_ALL_MAX_CELL_BYTES: usize = 4_000;
+pub const ORACLE_INSERT_ALL_MAX_RAW_BYTES: usize = 2_000;
 pub const L2_SAMPLE_LIMIT: usize = 100;
 
 /// Conflict handling policy when a target table already exists.
@@ -623,9 +629,13 @@ impl MigrationEngine {
             }
         }
 
-        // Phase 2: Concurrent multi-table data copy (default 4, max 8)
+        // Phase 2: Concurrent multi-table data copy (default 4, max 8; serialized for single-writer SQLite)
         self.update_job_phase(job.id, "DATA")?;
-        let concurrency = req.options.effective_concurrency();
+        let concurrency = if target_conn.db_type == DbType::Sqlite {
+            1
+        } else {
+            req.options.effective_concurrency()
+        };
         let source_schema = req.source_schema.clone();
         let target_schema = req.target_schema.clone();
         let options = req.options.clone();
@@ -877,8 +887,6 @@ impl MigrationEngine {
 
             let pooled = self.engine.pools.borrow(req.source_connection_id).await?;
             self.engine.pools.ensure_current(&source_conn)?;
-            let mut offset = 0usize;
-            let mut table_err: Option<String> = None;
             let mut tbl_stream = writer.begin_table_stream(
                 &table_id,
                 detail.schema_name.clone().or_else(|| source_schema.clone()),
@@ -888,44 +896,152 @@ impl MigrationEngine {
                 package::MAX_PART_BYTES,
             )?;
 
-            loop {
-                if cancel.is_cancelled() {
-                    table_err = Some(MigrationMsg::ExportCancelled.text().to_string());
-                    break;
-                }
-                let paged_sql =
-                    source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
-                match pooled
-                    .session()
-                    .execute_query(&paged_sql, &[], MIGRATION_READ_CHUNK_SIZE, 300, cancel.clone())
-                    .await
-                {
-                    Ok(qr) => {
-                        let page_len = qr.rows.len();
-                        for r in &qr.rows {
-                            let cells: Vec<ZqlbCell> = r
-                                .iter()
-                                .enumerate()
-                                .map(|(ci, v)| {
-                                    ZqlbCell::from_cell_value(
-                                        v,
-                                        col_hints.get(ci).copied().flatten(),
-                                    )
-                                })
-                                .collect();
-                            tbl_stream.write_row(&cells)?;
+            let table_err: Option<String> = if pooled.session().supports_streaming_batches() {
+                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+                let query_fut = pooled.session().query_batches(
+                    &base_sql,
+                    &[],
+                    0,
+                    MIGRATION_STREAM_BATCH_SIZE,
+                    3600,
+                    cancel.clone(),
+                    batch_tx,
+                );
+                let write_fut = async {
+                    let mut cells_buf: Vec<ZqlbCell> = Vec::with_capacity(col_hints.len());
+                    while let Some(batch) = batch_rx.recv().await {
+                        if cancel.is_cancelled() {
+                            drop(batch_rx);
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                MigrationMsg::ExportCancelled.text(),
+                            ));
                         }
-                        if page_len < MIGRATION_READ_CHUNK_SIZE {
-                            break;
+                        for r in &batch.rows {
+                            cells_buf.clear();
+                            for (ci, v) in r.iter().enumerate() {
+                                cells_buf.push(ZqlbCell::from_cell_value(
+                                    v,
+                                    col_hints.get(ci).copied().flatten(),
+                                ));
+                            }
+                            if let Err(err) = tbl_stream.write_row(&cells_buf) {
+                                drop(batch_rx);
+                                return Err(err);
+                            }
                         }
-                        offset += page_len;
+                        tokio::task::yield_now().await;
                     }
-                    Err(err) => {
-                        table_err = Some(err.message);
+                    Ok::<(), ZqlError>(())
+                };
+                let (query_res, write_res) = tokio::join!(query_fut, write_fut);
+                match (write_res, query_res) {
+                    (Err(err), _) => Some(err.message),
+                    (Ok(()), Err(err)) => Some(err.message),
+                    (Ok(()), Ok(_)) if cancel.is_cancelled() => {
+                        Some(MigrationMsg::ExportCancelled.text().to_string())
+                    }
+                    (Ok(()), Ok(_)) => None,
+                }
+            } else {
+                let keyset_pk = single_stable_pk_column(Some(detail));
+                let mut last_pk: Option<CellValue> = None;
+                let mut offset = 0usize;
+                let mut cells_buf: Vec<ZqlbCell> = Vec::with_capacity(col_hints.len());
+                let mut err_out: Option<String> = None;
+
+                loop {
+                    if cancel.is_cancelled() {
+                        err_out = Some(MigrationMsg::ExportCancelled.text().to_string());
                         break;
                     }
+                    let (paged_sql, used_keyset) = match keyset_pk {
+                        Some((_, pk_col)) => match build_keyset_page_query(
+                            source_dialect.as_ref(),
+                            &qualified,
+                            pk_col,
+                            last_pk.as_ref(),
+                            MIGRATION_READ_CHUNK_SIZE,
+                        ) {
+                            Some(q) => (q, true),
+                            None => (
+                                source_dialect.page_query(
+                                    &base_sql,
+                                    MIGRATION_READ_CHUNK_SIZE,
+                                    offset,
+                                ),
+                                false,
+                            ),
+                        },
+                        None => (
+                            source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset),
+                            false,
+                        ),
+                    };
+                    match pooled
+                        .session()
+                        .execute_query(
+                            &paged_sql,
+                            &[],
+                            MIGRATION_READ_CHUNK_SIZE,
+                            300,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(qr) => {
+                            let page_len = qr.rows.len();
+                            let drop_helper = (!used_keyset)
+                                .then(|| {
+                                    source_dialect.pagination_helper_column().and_then(|h| {
+                                        qr.columns
+                                            .last()
+                                            .filter(|c| c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h))
+                                            .map(|_| qr.columns.len() - 1)
+                                    })
+                                })
+                                .flatten();
+                            for r in &qr.rows {
+                                let row_slice = match drop_helper {
+                                    Some(idx) if r.len() > idx => &r[..idx],
+                                    _ => r,
+                                };
+                                cells_buf.clear();
+                                for (ci, v) in row_slice.iter().enumerate() {
+                                    cells_buf.push(ZqlbCell::from_cell_value(
+                                        v,
+                                        col_hints.get(ci).copied().flatten(),
+                                    ));
+                                }
+                                if let Err(err) = tbl_stream.write_row(&cells_buf) {
+                                    err_out = Some(err.message);
+                                    break;
+                                }
+                            }
+                            if err_out.is_some() || page_len < MIGRATION_READ_CHUNK_SIZE {
+                                break;
+                            }
+                            offset += page_len;
+                            if used_keyset
+                                && let Some((pk_idx, _)) = keyset_pk
+                                && let Some(last_row) = qr.rows.last()
+                                && let Some(pk_val) = last_row.get(pk_idx)
+                                && !matches!(pk_val, CellValue::Null)
+                            {
+                                last_pk = Some(pk_val.clone());
+                            } else if used_keyset {
+                                last_pk = None;
+                            }
+                        }
+                        Err(err) => {
+                            err_out = Some(err.message);
+                            break;
+                        }
+                    }
                 }
-            }
+                err_out
+            };
 
             if let Some(err_msg) = table_err {
                 self.update_item_failed(item.id, &err_msg)?;
@@ -1064,13 +1180,15 @@ impl MigrationEngine {
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
 
-        // Verify package integrity before touching target database
+        // Verify manifest/schema metadata up front in O(1); every `.zqlb` part SHA-256 is
+        // verified in a single streaming pass during `import_table_from_artifact` (and outer
+        // archive digest is verified by `load_source_from_artifact` via `artifacts::check_digest`).
         let artifact_path = PathBuf::from(&artifact.file_path);
         let locale = zql_core::i18n::current_locale();
         let reader = tokio::task::spawn_blocking(move || -> ZqlResult<ZqlPackageReader> {
             zql_core::i18n::with_locale(locale, || {
                 let mut reader = ZqlPackageReader::open(&artifact_path)?;
-                reader.verify_checksums()?;
+                reader.verify_metadata_and_schema()?;
                 Ok(reader)
             })
         })
@@ -1214,9 +1332,13 @@ impl MigrationEngine {
             }
         }
 
-        // Phase 2: Concurrent multi-table import (each worker opens its own ZipArchive handle)
+        // Phase 2: Concurrent multi-table import (serialized for single-writer SQLite)
         self.update_job_phase(job.id, "DATA")?;
-        let concurrency = req.options.effective_concurrency();
+        let concurrency = if target_conn.db_type == DbType::Sqlite {
+            1
+        } else {
+            req.options.effective_concurrency()
+        };
         let artifact_path = PathBuf::from(&artifact.file_path);
         let target_schema = req.target_schema.clone();
         let options = req.options.clone();
@@ -1569,9 +1691,9 @@ impl MigrationEngine {
             .dialects
             .dialect_for(target_conn.db_type, &target_conn.jdbc_url);
 
-        let mut artifact_reader = if let Some(aid) = job.source_artifact_id {
+        let artifact_path = if let Some(aid) = job.source_artifact_id {
             let art = self.get_artifact(aid)?;
-            Some(ZqlPackageReader::open(Path::new(&art.file_path))?)
+            Some(PathBuf::from(art.file_path))
         } else {
             None
         };
@@ -1595,31 +1717,59 @@ impl MigrationEngine {
                 job.target_schema.as_deref(),
                 &item.target_name,
             );
-            let (source_rows, source_digest) = if let Some(reader) = artifact_reader.as_mut() {
-                let tid = item.table_id.as_deref().unwrap_or("");
-                let paths: Vec<_> = reader.manifest.parts.iter()
-                    .filter(|part| part.table_id == tid)
-                    .map(|part| part.path.clone())
-                    .collect();
-                let mut acc = RowDigestAccumulator::new();
-                let mut count = 0u64;
-                for path in paths {
-                    check_verification_cancelled(cancel)?;
-                    for row in reader.read_part_rows(&path)? {
-                        check_verification_cancelled(cancel)?;
-                        if level == VerificationLevel::L3FullHash
-                            || (level == VerificationLevel::L2Sampled && count < L2_SAMPLE_LIMIT as u64)
-                        {
-                            let values: Vec<_> = row.iter().map(ZqlbCell::to_cell_value).collect();
-                            acc.add_row(&values);
+            let (source_rows, source_digest) = if let Some(art_path) = artifact_path.as_ref() {
+                let path_owned = art_path.clone();
+                let tid = item.table_id.clone().unwrap_or_default();
+                let cancel_bg = cancel.clone();
+                let locale = zql_core::i18n::current_locale();
+                tokio::task::spawn_blocking(move || -> ZqlResult<(u64, Option<String>)> {
+                    zql_core::i18n::with_locale(locale, || {
+                        let mut reader = ZqlPackageReader::open(&path_owned)?;
+                        let paths: Vec<String> = reader
+                            .manifest
+                            .parts
+                            .iter()
+                            .filter(|part| part.table_id == tid)
+                            .map(|part| part.path.clone())
+                            .collect();
+                        let mut acc = RowDigestAccumulator::new();
+                        let mut count = 0u64;
+                        let mut row_vals: Vec<CellValue> = Vec::new();
+                        for path in paths {
+                            check_verification_cancelled(&cancel_bg)?;
+                            reader.stream_part_rows(
+                                &path,
+                                MIGRATION_STREAM_BATCH_SIZE,
+                                |batch| {
+                                    check_verification_cancelled(&cancel_bg)?;
+                                    for row in &batch {
+                                        check_verification_cancelled(&cancel_bg)?;
+                                        if level == VerificationLevel::L3FullHash
+                                            || (level == VerificationLevel::L2Sampled
+                                                && count < L2_SAMPLE_LIMIT as u64)
+                                        {
+                                            row_vals.clear();
+                                            row_vals.extend(row.iter().map(ZqlbCell::to_cell_value));
+                                            acc.add_row(&row_vals);
+                                        }
+                                        count += 1;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
                         }
-                        count += 1;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                let digest = matches!(level, VerificationLevel::L2Sampled | VerificationLevel::L3FullHash)
-                    .then(|| acc.finish());
-                (count, digest)
+                        let digest = matches!(
+                            level,
+                            VerificationLevel::L2Sampled | VerificationLevel::L3FullHash
+                        )
+                        .then(|| acc.finish());
+                        Ok((count, digest))
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    ZqlError::internal(format!("Migration verify reader task failed: {e}"))
+                })??
             } else if let Some(src) = source_conn.as_ref() {
                 let src_dialect = self.dialects.dialect_for(src.db_type, &src.jdbc_url);
                 let src_qualified = qualify_table_name(
@@ -1875,7 +2025,7 @@ impl MigrationEngine {
             zql_core::i18n::with_locale(locale, || {
                 artifacts::check_digest(&artifact)?;
                 let mut reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
-                reader.verify_checksums()?;
+                reader.verify_metadata_and_schema()?;
                 let tables: Vec<ObjectDetail> = reader
                     .schema
                     .tables
@@ -2019,29 +2169,72 @@ impl MigrationEngine {
             VerificationLevel::L3FullHash => {
                 let mut acc = RowDigestAccumulator::new();
                 let base_sql = format!("SELECT * FROM {qualified_table}");
-                let mut offset = 0usize;
-                loop {
-                    check_verification_cancelled(cancel)?;
-                    let paged = dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
-                    let qr = pooled
-                        .session()
-                        .execute_query(
-                            &paged,
-                            &[],
-                            MIGRATION_READ_CHUNK_SIZE,
-                            300,
-                            cancel.clone(),
-                        )
-                        .await?;
-                    let page_len = qr.rows.len();
-                    for row in &qr.rows {
+                if pooled.session().supports_streaming_batches() {
+                    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+                    let query_fut = pooled.session().query_batches(
+                        &base_sql,
+                        &[],
+                        0,
+                        MIGRATION_STREAM_BATCH_SIZE,
+                        3600,
+                        cancel.clone(),
+                        batch_tx,
+                    );
+                    let hash_fut = async {
+                        while let Some(batch) = batch_rx.recv().await {
+                            if let Err(err) = check_verification_cancelled(cancel) {
+                                drop(batch_rx);
+                                return Err(err);
+                            }
+                            for row in &batch.rows {
+                                if let Err(err) = check_verification_cancelled(cancel) {
+                                    drop(batch_rx);
+                                    return Err(err);
+                                }
+                                acc.add_row(row);
+                            }
+                        }
+                        Ok::<(), ZqlError>(())
+                    };
+                    let (query_res, hash_res) = tokio::join!(query_fut, hash_fut);
+                    hash_res?;
+                    query_res?;
+                } else {
+                    let mut offset = 0usize;
+                    loop {
                         check_verification_cancelled(cancel)?;
-                        acc.add_row(row);
+                        let paged =
+                            dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
+                        let qr = pooled
+                            .session()
+                            .execute_query(
+                                &paged,
+                                &[],
+                                MIGRATION_READ_CHUNK_SIZE,
+                                300,
+                                cancel.clone(),
+                            )
+                            .await?;
+                        let page_len = qr.rows.len();
+                        let drop_helper = dialect.pagination_helper_column().and_then(|h| {
+                            qr.columns
+                                .last()
+                                .filter(|c| c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h))
+                                .map(|_| qr.columns.len() - 1)
+                        });
+                        for row in &qr.rows {
+                            check_verification_cancelled(cancel)?;
+                            let slice = match drop_helper {
+                                Some(idx) if row.len() > idx => &row[..idx],
+                                _ => row,
+                            };
+                            acc.add_row(slice);
+                        }
+                        if page_len < MIGRATION_READ_CHUNK_SIZE {
+                            break;
+                        }
+                        offset += page_len;
                     }
-                    if page_len < MIGRATION_READ_CHUNK_SIZE {
-                        break;
-                    }
-                    offset += page_len;
                 }
                 Some(acc.finish())
             }
@@ -2252,7 +2445,7 @@ async fn copy_table_direct(
     target_schema: Option<&str>,
     tbl: &TableAssessment,
     detail: Option<&ObjectDetail>,
-    options: &MigrationOptions,
+    _options: &MigrationOptions,
     cancel: &CancellationToken,
 ) -> ZqlResult<(u64, u64)> {
     let source_dialect = dialects.dialect_for(source.db_type, &source.jdbc_url);
@@ -2277,65 +2470,191 @@ async fn copy_table_direct(
         })
         .collect();
 
-    let mut total_rows = 0u64;
-    let mut total_bytes = 0u64;
-    let mut offset = 0usize;
+    let same_sqlite_db = source.db_type == DbType::Sqlite
+        && target.db_type == DbType::Sqlite
+        && (source.id == target.id || source.jdbc_url == target.jdbc_url);
 
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ZqlError::new(
-                499,
-                ErrorCode::SqlCancelled,
-                MigrationMsg::MigrationCancelled.text(),
-            ));
+    let mut tx_writer = TableTxBatchWriter::open(
+        engine,
+        dialects,
+        target,
+        target_schema,
+        &tbl.target_name,
+        &target_cols,
+        &target_col_kinds,
+    )
+    .await?;
+
+    let copy_res: ZqlResult<()> = async {
+        let can_stream = if same_sqlite_db {
+            false
+        } else {
+            let probe_pooled = engine.pools.borrow(source.id).await?;
+            engine.pools.ensure_current(source)?;
+            probe_pooled.session().supports_streaming_batches()
+        };
+
+        if can_stream {
+            let src_pooled = engine.pools.borrow(source.id).await?;
+            engine.pools.ensure_current(source)?;
+            let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+            let query_fut = src_pooled.session().query_batches(
+                &base_sql,
+                &[],
+                0,
+                MIGRATION_STREAM_BATCH_SIZE,
+                3600,
+                cancel.clone(),
+                batch_tx,
+            );
+            let write_fut = async {
+                while let Some(batch) = batch_rx.recv().await {
+                    if cancel.is_cancelled() {
+                        drop(batch_rx);
+                        return Err(ZqlError::new(
+                            499,
+                            ErrorCode::SqlCancelled,
+                            MigrationMsg::MigrationCancelled.text(),
+                        ));
+                    }
+                    let cells_rows: Vec<Vec<ZqlbCell>> = batch
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            r.iter()
+                                .enumerate()
+                                .map(|(i, v)| {
+                                    ZqlbCell::from_cell_value(v, col_hints.get(i).copied().flatten())
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    if let Err(err) = tx_writer.write_rows(&cells_rows, cancel).await {
+                        drop(batch_rx);
+                        return Err(err);
+                    }
+                }
+                Ok::<(), ZqlError>(())
+            };
+            let (query_res, write_res) = tokio::join!(query_fut, write_fut);
+            write_res?;
+            query_res?;
+            return Ok(());
         }
-        let paged_sql = source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
-        let pooled = engine.pools.borrow(source.id).await?;
-        engine.pools.ensure_current(source)?;
-        let qr = pooled
-            .session()
-            .execute_query(&paged_sql, &[], MIGRATION_READ_CHUNK_SIZE, 300, cancel.clone())
-            .await?;
-        drop(pooled);
-        let page_len = qr.rows.len();
-        if page_len == 0 {
-            break;
+
+        // Non-streaming driver (Oracle/Dameng/H2/ClickHouse) or same-file SQLite:
+        // Prefer Keyset Seek (`WHERE pk > last ORDER BY pk ASC`) to avoid O(N^2) OFFSET scans,
+        // releasing the source session before each target write batch.
+        let keyset_pk = single_stable_pk_column(detail);
+        let mut last_pk: Option<CellValue> = None;
+        let mut offset = 0usize;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ZqlError::new(
+                    499,
+                    ErrorCode::SqlCancelled,
+                    MigrationMsg::MigrationCancelled.text(),
+                ));
+            }
+            let (paged_sql, used_keyset) = match keyset_pk {
+                Some((_, pk_col)) => match build_keyset_page_query(
+                    source_dialect.as_ref(),
+                    &src_qualified,
+                    pk_col,
+                    last_pk.as_ref(),
+                    MIGRATION_READ_CHUNK_SIZE,
+                ) {
+                    Some(q) => (q, true),
+                    None => (
+                        source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset),
+                        false,
+                    ),
+                },
+                None => (
+                    source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset),
+                    false,
+                ),
+            };
+            let qr = {
+                let pooled = engine.pools.borrow(source.id).await?;
+                engine.pools.ensure_current(source)?;
+                pooled
+                    .session()
+                    .execute_query(
+                        &paged_sql,
+                        &[],
+                        MIGRATION_READ_CHUNK_SIZE,
+                        300,
+                        cancel.clone(),
+                    )
+                    .await?
+            };
+            let page_len = qr.rows.len();
+            if page_len == 0 {
+                break;
+            }
+            let drop_helper = (!used_keyset)
+                .then(|| {
+                    source_dialect.pagination_helper_column().and_then(|h| {
+                        qr.columns
+                            .last()
+                            .filter(|c| c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h))
+                            .map(|_| qr.columns.len() - 1)
+                    })
+                })
+                .flatten();
+
+            let cells_rows: Vec<Vec<ZqlbCell>> = qr
+                .rows
+                .iter()
+                .map(|r| {
+                    let slice = match drop_helper {
+                        Some(idx) if r.len() > idx => &r[..idx],
+                        _ => r,
+                    };
+                    slice
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            ZqlbCell::from_cell_value(v, col_hints.get(i).copied().flatten())
+                        })
+                        .collect()
+                })
+                .collect();
+
+            tx_writer.write_rows(&cells_rows, cancel).await?;
+
+            if page_len < MIGRATION_READ_CHUNK_SIZE {
+                break;
+            }
+            offset += page_len;
+            if used_keyset
+                && let Some((pk_idx, _)) = keyset_pk
+                && let Some(last_row) = qr.rows.last()
+                && let Some(pk_val) = last_row.get(pk_idx)
+                && !matches!(pk_val, CellValue::Null)
+            {
+                last_pk = Some(pk_val.clone());
+            } else if used_keyset {
+                last_pk = None;
+            }
         }
+        Ok(())
+    }
+    .await;
 
-        let cells_rows: Vec<Vec<ZqlbCell>> = qr
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .enumerate()
-                    .map(|(i, v)| ZqlbCell::from_cell_value(v, col_hints.get(i).copied().flatten()))
-                    .collect()
-            })
-            .collect();
-
-        let (w_rows, w_bytes) = write_rows_lob_batched(
-            engine,
-            dialects,
-            target,
-            target_schema,
-            &tbl.target_name,
-            &target_cols,
-            &target_col_kinds,
-            &cells_rows,
-            options.production_confirmed,
-            cancel,
-        )
-        .await?;
-        total_rows += w_rows;
-        total_bytes += w_bytes;
-
-        if page_len < MIGRATION_READ_CHUNK_SIZE {
-            break;
-        }
-        offset += page_len;
+    if let Err(err) = copy_res {
+        tx_writer.rollback().await;
+        return Err(err);
     }
 
-    Ok((total_rows, total_bytes))
+    tx_writer.finish().await
+}
+
+enum PartStreamEvent {
+    Batch(Vec<Vec<ZqlbCell>>),
+    PartFinished,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2347,18 +2666,9 @@ async fn import_table_from_artifact(
     target: &ConnectionProfile,
     target_schema: Option<&str>,
     tbl: &TableAssessment,
-    options: &MigrationOptions,
+    _options: &MigrationOptions,
     cancel: &CancellationToken,
 ) -> ZqlResult<(u64, u64, i32)> {
-    let mut reader = ZqlPackageReader::open(artifact_path)?;
-    let part_paths: Vec<String> = reader
-        .manifest
-        .parts
-        .iter()
-        .filter(|p| p.table_id == table_id)
-        .map(|p| p.path.clone())
-        .collect();
-
     let target_cols: Vec<String> = tbl
         .column_mappings
         .iter()
@@ -2366,73 +2676,273 @@ async fn import_table_from_artifact(
         .collect();
     let target_col_kinds = target_column_canonical_kinds(tbl);
 
-    let mut total_rows = 0u64;
-    let mut total_bytes = 0u64;
-    let mut completed_parts = 0i32;
+    let mut tx_writer = TableTxBatchWriter::open(
+        engine,
+        dialects,
+        target,
+        target_schema,
+        &tbl.target_name,
+        &target_cols,
+        &target_col_kinds,
+    )
+    .await?;
 
-    for part_path in part_paths {
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<PartStreamEvent>(4);
+    let path_owned = artifact_path.to_path_buf();
+    let tid_owned = table_id.to_string();
+    let cancel_reader = cancel.clone();
+    let locale = zql_core::i18n::current_locale();
+    let reader_handle = tokio::task::spawn_blocking(move || -> ZqlResult<()> {
+        zql_core::i18n::with_locale(locale, || {
+            let mut reader = ZqlPackageReader::open(&path_owned)?;
+            let part_paths: Vec<String> = reader
+                .manifest
+                .parts
+                .iter()
+                .filter(|p| p.table_id == tid_owned)
+                .map(|p| p.path.clone())
+                .collect();
+            for part_path in part_paths {
+                if cancel_reader.is_cancelled() {
+                    return Err(ZqlError::new(
+                        499,
+                        ErrorCode::SqlCancelled,
+                        MigrationMsg::ImportCancelled.text(),
+                    ));
+                }
+                reader.stream_part_rows(&part_path, MIGRATION_STREAM_BATCH_SIZE, |batch| {
+                    if cancel_reader.is_cancelled() {
+                        return Err(ZqlError::new(
+                            499,
+                            ErrorCode::SqlCancelled,
+                            MigrationMsg::ImportCancelled.text(),
+                        ));
+                    }
+                    if event_tx.blocking_send(PartStreamEvent::Batch(batch)).is_err() {
+                        return Err(ZqlError::new(
+                            499,
+                            ErrorCode::SqlCancelled,
+                            MigrationMsg::ImportCancelled.text(),
+                        ));
+                    }
+                    Ok(())
+                })?;
+                if event_tx.blocking_send(PartStreamEvent::PartFinished).is_err() {
+                    return Err(ZqlError::new(
+                        499,
+                        ErrorCode::SqlCancelled,
+                        MigrationMsg::ImportCancelled.text(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    });
+
+    let mut completed_parts = 0i32;
+    let mut write_err: Option<ZqlError> = None;
+
+    while let Some(ev) = event_rx.recv().await {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(
+            write_err = Some(ZqlError::new(
                 499,
                 ErrorCode::SqlCancelled,
                 MigrationMsg::ImportCancelled.text(),
             ));
+            break;
         }
-        let rows = reader.read_part_rows(&part_path)?;
-        let (r, b) = write_rows_lob_batched(
-            engine,
-            dialects,
-            target,
-            target_schema,
-            &tbl.target_name,
-            &target_cols,
-            &target_col_kinds,
-            &rows,
-            options.production_confirmed,
-            cancel,
-        )
-        .await?;
-        total_rows += r;
-        total_bytes += b;
-        completed_parts += 1;
+        match ev {
+            PartStreamEvent::Batch(rows) => {
+                if let Err(err) = tx_writer.write_rows(&rows, cancel).await {
+                    write_err = Some(err);
+                    break;
+                }
+            }
+            PartStreamEvent::PartFinished => {
+                completed_parts += 1;
+            }
+        }
     }
 
+    // Drop receiver BEFORE awaiting blocking reader so any in-flight `blocking_send` exits immediately.
+    drop(event_rx);
+    let reader_res = reader_handle
+        .await
+        .map_err(|e| ZqlError::internal(format!("Migration part reader task failed: {e}")))?;
+
+    if let Some(err) = write_err {
+        tx_writer.rollback().await;
+        return Err(err);
+    }
+    if let Err(err) = reader_res {
+        tx_writer.rollback().await;
+        return Err(err);
+    }
+
+    let (total_rows, total_bytes) = tx_writer.finish().await?;
     Ok((total_rows, total_bytes, completed_parts))
 }
 
-/// LOB-aware batch writer obeying max 1,000 rows or 32 MiB payload per batch and
-/// `dialect.supports_multi_row_values()`.
-#[allow(clippy::too_many_arguments)]
-async fn write_rows_lob_batched(
-    engine: &EngineHub,
-    dialects: &DialectRegistry,
-    target: &ConnectionProfile,
-    target_schema: Option<&str>,
-    target_table: &str,
-    target_cols: &[String],
-    target_col_kinds: &[CanonicalTypeKind],
-    rows: &[Vec<ZqlbCell>],
-    production_confirmed: bool,
-    cancel: &CancellationToken,
-) -> ZqlResult<(u64, u64)> {
-    if rows.is_empty() {
-        return Ok((0, 0));
+enum TargetWriteSession {
+    Dedicated {
+        session: Arc<dyn DbSession>,
+        _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
+    },
+    Pooled(zql_engine::PooledSession),
+}
+
+impl TargetWriteSession {
+    fn session(&self) -> &dyn DbSession {
+        match self {
+            Self::Dedicated { session, .. } => session.as_ref(),
+            Self::Pooled(p) => p.session().as_ref(),
+        }
     }
-    let dialect = dialects.dialect_for(target.db_type, &target.jdbc_url);
-    let qualified = qualify_table_name(dialect.as_ref(), target_schema, target_table);
-    let quoted_cols: Vec<String> = target_cols
-        .iter()
-        .map(|c| dialect.quote_identifier(c))
-        .collect();
-    let cols_clause = quoted_cols.join(", ");
-    let multi_row = dialect.supports_multi_row_values();
 
-    let mut written_rows = 0u64;
-    let mut written_bytes = 0u64;
-    let mut batch: Vec<&[ZqlbCell]> = Vec::new();
-    let mut batch_bytes = 0usize;
+    fn mark_discard_if_pooled(&mut self) {
+        if let Self::Pooled(p) = self {
+            p.mark_broken();
+        }
+    }
+}
 
-    for row in rows {
+/// Per-table dedicated-session transactional batch writer:
+/// - Reuses a single `open_dedicated` connection (and active SSH tunnel) for the whole table.
+/// - Commits explicit transactions every `MIGRATION_TX_COMMIT_ROWS` (2,000) rows when supported,
+///   rolling back cleanly on any error or cancellation.
+/// - Batches multi-row `VALUES` up to 1,000 rows / 32 MiB, or Oracle/Dameng `INSERT ALL` up to
+///   50 rows / 256 KiB with automatic single-row fallback for large LOB / raw cells.
+struct TableTxBatchWriter<'a> {
+    engine: &'a EngineHub,
+    target: &'a ConnectionProfile,
+    dialect: Arc<dyn zql_dialects::DatabaseDialect>,
+    write_session: TargetWriteSession,
+    qualified_table: String,
+    cols_clause: String,
+    target_col_kinds: &'a [CanonicalTypeKind],
+    supports_tx: bool,
+    in_tx: bool,
+    rows_in_tx: u64,
+    total_rows: u64,
+    total_bytes: u64,
+}
+
+impl<'a> TableTxBatchWriter<'a> {
+    async fn open(
+        engine: &'a EngineHub,
+        dialects: &DialectRegistry,
+        target: &'a ConnectionProfile,
+        target_schema: Option<&str>,
+        target_table: &str,
+        target_cols: &[String],
+        target_col_kinds: &'a [CanonicalTypeKind],
+    ) -> ZqlResult<Self> {
+        engine.pools.ensure_current(target)?;
+        let dialect = dialects.dialect_for(target.db_type, &target.jdbc_url);
+        let qualified_table = qualify_table_name(dialect.as_ref(), target_schema, target_table);
+        let quoted_cols: Vec<String> = target_cols
+            .iter()
+            .map(|c| dialect.quote_identifier(c))
+            .collect();
+        let cols_clause = quoted_cols.join(", ");
+        let supports_tx = dialect.supports_transactions();
+
+        let write_session =
+            if target.db_type == DbType::Sqlite && target.jdbc_url.contains(":memory:") {
+                TargetWriteSession::Pooled(engine.pools.borrow(target.id).await?)
+            } else {
+                let (session, tunnel) = engine.pools.open_dedicated(target.id).await?;
+                TargetWriteSession::Dedicated {
+                    session,
+                    _ssh_tunnel: tunnel,
+                }
+            };
+
+        Ok(Self {
+            engine,
+            target,
+            dialect,
+            write_session,
+            qualified_table,
+            cols_clause,
+            target_col_kinds,
+            supports_tx,
+            in_tx: false,
+            rows_in_tx: 0,
+            total_rows: 0,
+            total_bytes: 0,
+        })
+    }
+
+    async fn write_rows(
+        &mut self,
+        rows: &[Vec<ZqlbCell>],
+        cancel: &CancellationToken,
+    ) -> ZqlResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let multi_row = self.dialect.supports_multi_row_values();
+        let insert_all = !multi_row && self.dialect.supports_insert_all();
+
+        let mut batch: Vec<&[ZqlbCell]> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        for row in rows {
+            if cancel.is_cancelled() {
+                return Err(ZqlError::new(
+                    499,
+                    ErrorCode::SqlCancelled,
+                    MigrationMsg::MigrationCancelled.text(),
+                ));
+            }
+            let row_bytes: usize = row.iter().map(ZqlbCell::approx_bytes).sum();
+
+            if insert_all && row_requires_single_insert(row) {
+                if !batch.is_empty() {
+                    self.flush_batch(&batch, batch_bytes, cancel).await?;
+                    batch.clear();
+                    batch_bytes = 0;
+                }
+                self.flush_batch(&[row.as_slice()], row_bytes, cancel)
+                    .await?;
+                continue;
+            }
+
+            let (max_rows_now, max_bytes_now) = if multi_row {
+                (MAX_BATCH_ROWS, MAX_BATCH_BYTES)
+            } else if insert_all {
+                (ORACLE_INSERT_ALL_MAX_ROWS, ORACLE_INSERT_ALL_MAX_BYTES)
+            } else {
+                (1, MAX_BATCH_BYTES)
+            };
+
+            if !batch.is_empty()
+                && (batch.len() >= max_rows_now || batch_bytes + row_bytes > max_bytes_now)
+            {
+                self.flush_batch(&batch, batch_bytes, cancel).await?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch.push(row.as_slice());
+            batch_bytes += row_bytes;
+        }
+
+        if !batch.is_empty() {
+            self.flush_batch(&batch, batch_bytes, cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_batch(
+        &mut self,
+        batch: &[&[ZqlbCell]],
+        batch_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> ZqlResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
         if cancel.is_cancelled() {
             return Err(ZqlError::new(
                 499,
@@ -2440,85 +2950,182 @@ async fn write_rows_lob_batched(
                 MigrationMsg::MigrationCancelled.text(),
             ));
         }
-        let row_bytes: usize = row.iter().map(ZqlbCell::approx_bytes).sum();
-        let max_rows_now = if multi_row { MAX_BATCH_ROWS } else { 1 };
+        self.engine.pools.ensure_current(self.target)?;
+        let sql = build_insert_batch_sql(
+            self.dialect.as_ref(),
+            self.target.db_type,
+            &self.qualified_table,
+            &self.cols_clause,
+            self.target_col_kinds,
+            batch,
+        )?;
 
-        if !batch.is_empty()
-            && (batch.len() >= max_rows_now || batch_bytes + row_bytes > MAX_BATCH_BYTES)
-        {
-            flush_insert_batch(
-                engine,
-                dialect.as_ref(),
-                target,
-                &qualified,
-                &cols_clause,
-                target_col_kinds,
-                &batch,
-                production_confirmed,
-                cancel,
-            )
-            .await?;
-            written_rows += batch.len() as u64;
-            written_bytes += batch_bytes as u64;
-            batch.clear();
-            batch_bytes = 0;
+        if self.supports_tx && !self.in_tx {
+            self.write_session.session().begin_transaction().await?;
+            self.in_tx = true;
+            self.rows_in_tx = 0;
         }
-        batch.push(row.as_slice());
-        batch_bytes += row_bytes;
+
+        self.write_session
+            .session()
+            .execute_update(&sql, &[], 300, cancel.clone())
+            .await?;
+
+        self.rows_in_tx += batch.len() as u64;
+        self.total_rows += batch.len() as u64;
+        self.total_bytes += batch_bytes as u64;
+
+        if self.supports_tx && self.in_tx && self.rows_in_tx >= MIGRATION_TX_COMMIT_ROWS {
+            self.write_session.session().commit_transaction().await?;
+            self.in_tx = false;
+            self.rows_in_tx = 0;
+        }
+        Ok(())
     }
 
-    if !batch.is_empty() {
-        flush_insert_batch(
-            engine,
-            dialect.as_ref(),
-            target,
-            &qualified,
-            &cols_clause,
-            target_col_kinds,
-            &batch,
-            production_confirmed,
-            cancel,
-        )
-        .await?;
-        written_rows += batch.len() as u64;
-        written_bytes += batch_bytes as u64;
+    async fn finish(mut self) -> ZqlResult<(u64, u64)> {
+        if self.supports_tx && self.in_tx {
+            self.write_session.session().commit_transaction().await?;
+            self.in_tx = false;
+            self.rows_in_tx = 0;
+        }
+        Ok((self.total_rows, self.total_bytes))
     }
 
-    Ok((written_rows, written_bytes))
+    async fn rollback(mut self) {
+        if self.supports_tx && self.in_tx {
+            let _ = self.write_session.session().rollback_transaction().await;
+            self.in_tx = false;
+            self.rows_in_tx = 0;
+        }
+        self.write_session.mark_discard_if_pooled();
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_insert_batch(
-    engine: &EngineHub,
+pub(crate) fn row_requires_single_insert(row: &[ZqlbCell]) -> bool {
+    row.iter().any(|cell| match cell {
+        ZqlbCell::StreamBlob(_) | ZqlbCell::StreamClob(_) => true,
+        ZqlbCell::Bytes(b) => b.len() > ORACLE_INSERT_ALL_MAX_RAW_BYTES,
+        ZqlbCell::String(s)
+        | ZqlbCell::Json(s)
+        | ZqlbCell::Date(s)
+        | ZqlbCell::Time(s)
+        | ZqlbCell::DateTime(s)
+        | ZqlbCell::Decimal(s) => s.len() > ORACLE_INSERT_ALL_MAX_CELL_BYTES,
+        ZqlbCell::Null | ZqlbCell::Int64(_) | ZqlbCell::Double(_) | ZqlbCell::Bool(_) => false,
+    })
+}
+
+pub(crate) fn build_insert_batch_sql(
     dialect: &dyn zql_dialects::DatabaseDialect,
-    target: &ConnectionProfile,
+    target_db: DbType,
     qualified_table: &str,
     cols_clause: &str,
     target_col_kinds: &[CanonicalTypeKind],
     batch: &[&[ZqlbCell]],
-    _production_confirmed: bool,
-    _cancel: &CancellationToken,
-) -> ZqlResult<()> {
+) -> ZqlResult<String> {
     let mut tuples = Vec::with_capacity(batch.len());
     for row in batch {
         let mut vals = Vec::with_capacity(row.len());
         for (col_idx, c) in row.iter().enumerate() {
             let target_kind = target_col_kinds.get(col_idx).copied();
-            vals.push(format_cell_sql_literal(c, target_kind, dialect, target.db_type)?);
+            vals.push(format_cell_sql_literal(c, target_kind, dialect, target_db)?);
         }
         tuples.push(format!("({})", vals.join(", ")));
     }
-    let sql = format!(
-        "INSERT INTO {qualified_table} ({cols_clause}) VALUES {}",
-        tuples.join(", ")
+    if !dialect.supports_multi_row_values()
+        && dialect.supports_insert_all()
+        && tuples.len() > 1
+    {
+        let mut sql = String::with_capacity(tuples.len() * 64 + 32);
+        sql.push_str("INSERT ALL\n");
+        for tuple in &tuples {
+            sql.push_str("  INTO ");
+            sql.push_str(qualified_table);
+            sql.push_str(" (");
+            sql.push_str(cols_clause);
+            sql.push_str(") VALUES ");
+            sql.push_str(tuple);
+            sql.push('\n');
+        }
+        sql.push_str("SELECT 1 FROM DUAL");
+        Ok(sql)
+    } else {
+        Ok(format!(
+            "INSERT INTO {qualified_table} ({cols_clause}) VALUES {}",
+            tuples.join(", ")
+        ))
+    }
+}
+
+/// Identifies a single-column stable primary key suitable for deterministic Keyset Seek
+/// pagination (`WHERE pk > last_pk ORDER BY pk ASC`), excluding lossy float/LOB/temporal types.
+pub(crate) fn single_stable_pk_column(detail: Option<&ObjectDetail>) -> Option<(usize, &ColumnInfo)> {
+    let d = detail?;
+    let mut found: Option<(usize, &ColumnInfo)> = None;
+    for (idx, col) in d.columns.iter().enumerate() {
+        if col.primary_key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((idx, col));
+        }
+    }
+    let (idx, col) = found?;
+    let kind = normalize_type(&col.type_name).kind;
+    let seekable = matches!(
+        kind,
+        CanonicalTypeKind::TinyInt
+            | CanonicalTypeKind::SmallInt
+            | CanonicalTypeKind::Int
+            | CanonicalTypeKind::BigInt
+            | CanonicalTypeKind::Decimal
+            | CanonicalTypeKind::Char
+            | CanonicalTypeKind::Varchar
+            | CanonicalTypeKind::Uuid
     );
-    let pooled = engine.pools.borrow(target.id).await?;
-    engine.pools.ensure_current(target)?;
-    pooled
-        .session()
-        .execute_update(&sql, &[], 300, _cancel.clone())
-        .await?;
-    Ok(())
+    seekable.then_some((idx, col))
+}
+
+/// Builds a zero-`OFFSET` Keyset Seek page query (`WHERE pk > last ORDER BY pk ASC`)
+/// tailored for each dialect (Oracle `ROWNUM <= limit`, SQL Server `TOP limit`, standard `LIMIT`).
+pub(crate) fn build_keyset_page_query(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    qualified_table: &str,
+    pk_col: &ColumnInfo,
+    last_pk: Option<&CellValue>,
+    limit: usize,
+) -> Option<String> {
+    let quoted_pk = dialect.quote_identifier(&pk_col.name);
+    let pk_kind = normalize_type(&pk_col.type_name).kind;
+    let where_clause = match last_pk {
+        None => String::new(),
+        Some(CellValue::Int(n)) => format!(" WHERE {quoted_pk} > {}", dialect.literal(&CellValue::Int(*n))),
+        Some(CellValue::String(s)) => {
+            if pk_kind == CanonicalTypeKind::Decimal && is_valid_sql_decimal(s) {
+                format!(" WHERE {quoted_pk} > {}", s.trim())
+            } else {
+                format!(
+                    " WHERE {quoted_pk} > {}",
+                    dialect.literal(&CellValue::String(s.clone()))
+                )
+            }
+        }
+        Some(_) => return None,
+    };
+
+    let sql = match dialect.db_type() {
+        DbType::Oracle | DbType::OceanBaseOracle => format!(
+            "SELECT * FROM (SELECT * FROM {qualified_table}{where_clause} ORDER BY {quoted_pk} ASC) WHERE ROWNUM <= {limit}"
+        ),
+        DbType::SqlServer => format!(
+            "SELECT TOP {limit} * FROM {qualified_table}{where_clause} ORDER BY {quoted_pk} ASC"
+        ),
+        _ => format!(
+            "SELECT * FROM {qualified_table}{where_clause} ORDER BY {quoted_pk} ASC LIMIT {limit}"
+        ),
+    };
+    Some(sql)
 }
 
 /// Strictly validates that a decimal string contains only a safe SQL numeric literal
@@ -2636,7 +3243,7 @@ fn format_cell_sql_literal(
         | ZqlbCell::Time(s)
         | ZqlbCell::DateTime(s)
         | ZqlbCell::Json(s)
-        | ZqlbCell::StreamClob(s) => Ok(dialect.script_literal(&CellValue::String(s.clone()))),
+        | ZqlbCell::StreamClob(s) => Ok(dialect.script_literal(&CellValue::from(s.as_str()))),
         ZqlbCell::Bytes(b) | ZqlbCell::StreamBlob(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
             match target {
@@ -2934,10 +3541,12 @@ fn canonical_decimal_str(raw: &str) -> String {
 }
 
 /// Deterministic, order-independent SHA-256 accumulator over canonicalized rows.
-pub fn accumulate_rows_digest(rows: &[Vec<CellValue>]) -> String {
+pub fn accumulate_rows_digest<R: zql_core::CellRowSource + ?Sized>(rows: &R) -> String {
     let mut acc = RowDigestAccumulator::new();
-    for row in rows {
-        acc.add_row(row);
+    for i in 0..rows.row_len() {
+        if let Some(row) = rows.row_at(i) {
+            acc.add_row(row);
+        }
     }
     acc.finish()
 }
@@ -3219,5 +3828,279 @@ mod tests {
             accumulate_rows_digest(&mysql_rows),
             accumulate_rows_digest(&diff_rows)
         );
+    }
+
+    #[test]
+    fn keyset_page_query_uses_where_seek_without_offset_across_dialects() {
+        let reg = DialectRegistry::new();
+        let pk_col = ColumnInfo {
+            name: "id".into(),
+            type_name: "BIGINT".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: None,
+            primary_key: true,
+            auto_increment: true,
+            remarks: None,
+            extra: None,
+        };
+        let detail = ObjectDetail {
+            schema_name: Some("app".into()),
+            name: "orders".into(),
+            object_type: "TABLE".into(),
+            columns: vec![
+                pk_col.clone(),
+                ColumnInfo {
+                    name: "payload".into(),
+                    type_name: "TEXT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+            primary_keys: vec!["id".into()],
+            incoming_foreign_keys: vec![],
+            remarks: None,
+            structure_version: String::new(),
+        };
+        let (idx, detected) = single_stable_pk_column(Some(&detail)).expect("single int PK");
+        assert_eq!(idx, 0);
+        assert_eq!(detected.name, "id");
+
+        // Composite PK must NOT use single-column keyset seek
+        let mut composite = detail.clone();
+        composite.columns[1].primary_key = true;
+        assert!(single_stable_pk_column(Some(&composite)).is_none());
+
+        for db in [
+            DbType::PostgreSql,
+            DbType::MySql,
+            DbType::SqlServer,
+            DbType::Oracle,
+            DbType::Dameng,
+            DbType::Sqlite,
+        ] {
+            let dialect = reg.dialect_for(db, "");
+            let qualified = dialect.qualified_name(Some("app"), "orders");
+            let first =
+                build_keyset_page_query(dialect.as_ref(), &qualified, &pk_col, None, 2000).unwrap();
+            assert!(!first.contains("OFFSET"), "{db:?} first page should not use OFFSET: {first}");
+            assert!(first.contains("ORDER BY"), "{db:?} missing ORDER BY: {first}");
+
+            let next = build_keyset_page_query(
+                dialect.as_ref(),
+                &qualified,
+                &pk_col,
+                Some(&CellValue::Int(42_000)),
+                2000,
+            )
+            .unwrap();
+            assert!(!next.contains("OFFSET"), "{db:?} next page should not use OFFSET: {next}");
+            assert!(next.contains("> 42000"), "{db:?} missing keyset predicate: {next}");
+            if matches!(db, DbType::Oracle | DbType::OceanBaseOracle) {
+                assert!(next.contains("ROWNUM <= 2000"), "Oracle must push ROWNUM: {next}");
+                assert!(!next.contains("__ZQL_ROWNUM__"), "Oracle keyset avoids helper col: {next}");
+            } else if db == DbType::SqlServer {
+                assert!(next.contains("SELECT TOP 2000"), "MSSQL must use TOP: {next}");
+            } else {
+                assert!(next.contains("LIMIT 2000"), "{db:?} must use LIMIT: {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_and_dameng_insert_all_batches_standard_rows_and_falls_back_on_large_lobs() {
+        let reg = DialectRegistry::new();
+        let kinds = [CanonicalTypeKind::Int, CanonicalTypeKind::Varchar];
+        let r1 = vec![ZqlbCell::Int64(1), ZqlbCell::String("alpha".into())];
+        let r2 = vec![ZqlbCell::Int64(2), ZqlbCell::String("beta".into())];
+        let batch = vec![r1.as_slice(), r2.as_slice()];
+
+        for db in [DbType::Oracle, DbType::OceanBaseOracle, DbType::Dameng] {
+            let d = reg.dialect_for(db, "");
+            assert!(!d.supports_multi_row_values());
+            assert!(d.supports_insert_all());
+
+            let multi_sql =
+                build_insert_batch_sql(d.as_ref(), db, "\"T\"", "\"ID\", \"NAME\"", &kinds, &batch)
+                    .unwrap();
+            assert!(multi_sql.starts_with("INSERT ALL\n"), "{db:?}: {multi_sql}");
+            assert!(multi_sql.ends_with("SELECT 1 FROM DUAL"), "{db:?}: {multi_sql}");
+            assert_eq!(multi_sql.matches("INTO \"T\"").count(), 2);
+
+            // Single-row batch uses compact INSERT INTO instead of INSERT ALL
+            let single_sql = build_insert_batch_sql(
+                d.as_ref(),
+                db,
+                "\"T\"",
+                "\"ID\", \"NAME\"",
+                &kinds,
+                &[r1.as_slice()],
+            )
+            .unwrap();
+            assert!(single_sql.starts_with("INSERT INTO \"T\""));
+        }
+
+        // Standard multi-row dialect (PostgreSQL) still emits `VALUES (...), (...)`
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        let pg_sql = build_insert_batch_sql(
+            pg.as_ref(),
+            DbType::PostgreSql,
+            "\"t\"",
+            "\"id\", \"name\"",
+            &kinds,
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(
+            pg_sql,
+            "INSERT INTO \"t\" (\"id\", \"name\") VALUES (1, 'alpha'), (2, 'beta')"
+        );
+
+        // Large LOB / raw / string cells trigger single-row fallback guard
+        assert!(!row_requires_single_insert(&r1));
+        assert!(row_requires_single_insert(&[
+            ZqlbCell::Int64(3),
+            ZqlbCell::StreamClob("huge clob".into()),
+        ]));
+        assert!(row_requires_single_insert(&[
+            ZqlbCell::Int64(4),
+            ZqlbCell::String("x".repeat(ORACLE_INSERT_ALL_MAX_CELL_BYTES + 1)),
+        ]));
+        assert!(row_requires_single_insert(&[
+            ZqlbCell::Int64(5),
+            ZqlbCell::Bytes(vec![0xAB; ORACLE_INSERT_ALL_MAX_RAW_BYTES + 1]),
+        ]));
+    }
+
+    #[test]
+    fn zqlpkg_single_pass_stream_part_rows_validates_multi_batch_and_rejects_tampered_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("stream_check.zqlpkg");
+        let detail = ObjectDetail {
+            schema_name: Some("main".into()),
+            name: "events".into(),
+            object_type: "TABLE".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "msg".into(),
+                    type_name: "TEXT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+            primary_keys: vec!["id".into()],
+            incoming_foreign_keys: vec![],
+            remarks: None,
+            structure_version: String::new(),
+        };
+
+        let mut writer =
+            ZqlPackageWriter::create(&pkg_path, DbType::Sqlite, None, Some("main".into())).unwrap();
+        writer
+            .write_schema(&PackageSchema {
+                source_db_type: DbType::Sqlite,
+                source_schema: Some("main".into()),
+                tables: vec![detail],
+            })
+            .unwrap();
+        let rows: Vec<Vec<ZqlbCell>> = (1..=35i64)
+            .map(|i| vec![ZqlbCell::Int64(i), ZqlbCell::String(format!("evt-{i}"))])
+            .collect();
+        writer
+            .write_table_rows(
+                "t_0001",
+                Some("main".into()),
+                "events",
+                &["id".into(), "msg".into()],
+                &rows,
+            )
+            .unwrap();
+        let manifest = writer.finish().unwrap();
+        let part_path = manifest.parts[0].path.clone();
+
+        // 1. Valid single-pass streaming reads exact batches + passes SHA-256 verification
+        let mut reader = ZqlPackageReader::open(&pkg_path).unwrap();
+        reader.verify_metadata_and_schema().unwrap();
+        let mut batch_lens = Vec::new();
+        let mut streamed_ids = Vec::new();
+        let count = reader
+            .stream_part_rows(&part_path, 10, |batch| {
+                batch_lens.push(batch.len());
+                for r in batch {
+                    if let ZqlbCell::Int64(id) = r[0] {
+                        streamed_ids.push(id);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 35);
+        assert_eq!(batch_lens, vec![10, 10, 10, 5]);
+        assert_eq!(streamed_ids, (1..=35).collect::<Vec<_>>());
+
+        // 2. Rewrite archive with valid ZIP CRC-32 but modified .zqlb payload (leaving
+        // verify/checksums.json unchanged) -> single-pass stream_part_rows MUST catch SHA-256 mismatch
+        let tampered_path = dir.path().join("tampered.zqlpkg");
+        {
+            use std::io::{Read, Write};
+            let src_file = std::fs::File::open(&pkg_path).unwrap();
+            let mut src_zip = zip::ZipArchive::new(src_file).unwrap();
+            let dst_file = std::fs::File::create(&tampered_path).unwrap();
+            let mut dst_zip = zip::ZipWriter::new(dst_file);
+            for i in 0..src_zip.len() {
+                let mut entry = src_zip.by_index(i).unwrap();
+                let name = entry.name().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == part_path {
+                    let needle = b"evt-15";
+                    let pos = data
+                        .windows(needle.len())
+                        .position(|w| w == needle)
+                        .expect("zqlb row payload must exist");
+                    data[pos] = b'X';
+                }
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                dst_zip.start_file(&name, opts).unwrap();
+                dst_zip.write_all(&data).unwrap();
+            }
+            dst_zip.finish().unwrap();
+        }
+
+        let mut bad_reader = ZqlPackageReader::open(&tampered_path).unwrap();
+        let err = bad_reader
+            .stream_part_rows(&part_path, 10, |_batch| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
     }
 }

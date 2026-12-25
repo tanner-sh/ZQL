@@ -4,7 +4,7 @@
 use gpui_kit::{AppContext as _, TestAppContext, base::Root, px, size, test::TestWindowExt as _};
 use std::{hint::black_box, sync::Arc, time::Instant};
 use zql_core::{
-    CellValue, ResultColumn, SortDirection, SqlResult,
+    CellRows, CellValue, ResultColumn, SortDirection, SqlResult,
     unknown_objects::{KnownSchemaObjects, find_unknown_objects},
 };
 use zql_dialects::DialectRegistry;
@@ -77,10 +77,10 @@ fn result(rows: usize) -> SqlResult {
                 // 与两种行数互质，保证排序输入乱序且唯一。
                 let rank = row * 3571 % rows;
                 let mut cells = vec![CellValue::Int(row as i64)];
-                cells.extend((1..8).map(|col| CellValue::String(format!("r{rank:05}-c{col}"))));
+                cells.extend((1..8).map(|col| CellValue::from_string(format!("r{rank:05}-c{col}"))));
                 cells
             })
-            .collect(),
+            .collect::<CellRows>(),
         row_locators: vec![None; rows],
         edit_pk_columns: Vec::new(),
         affected_rows: 0,

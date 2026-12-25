@@ -657,8 +657,8 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
 
 /// Apply MCP `max_result_cells`, `max_cell_text_chars`, and `max_result_text_chars` caps.
 /// Preserves explicit `null` values verbatim.
-fn apply_mcp_result_limits(
-    rows: &[Vec<CellValue>],
+fn apply_mcp_result_limits<R: zql_core::CellRowSource + ?Sized>(
+    rows: &R,
     col_count: usize,
     settings: &McpSettings,
 ) -> (Vec<Vec<Value>>, bool, Option<String>) {
@@ -666,13 +666,14 @@ fn apply_mcp_result_limits(
     let max_cell_chars = settings.max_cell_text_chars.max(1) as usize;
     let max_text_chars = settings.max_result_text_chars.max(1) as usize;
 
-    let mut out_rows = Vec::with_capacity(rows.len());
+    let mut out_rows = Vec::with_capacity(rows.row_len());
     let mut cell_total = 0usize;
     let mut char_total = 0usize;
     let mut truncated = false;
     let mut reason: Option<String> = None;
 
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         if col_count > 0 && cell_total + col_count > max_cells {
             truncated = true;
             reason = Some(format_truncation_max_cells(max_cells));
@@ -706,7 +707,7 @@ fn apply_mcp_result_limits(
                         Value::String(clipped)
                     } else {
                         row_chars += s.len();
-                        Value::String(s.clone())
+                        Value::String(s.to_string())
                     }
                 }
             };

@@ -1460,10 +1460,10 @@ async fn collect_oracle_compilation_errors(
     };
     let params = [
         schema
-            .map(|s| CellValue::String(s.to_ascii_uppercase()))
+            .map(|s| CellValue::from(s.to_ascii_uppercase()))
             .unwrap_or(CellValue::Null),
-        CellValue::String(obj_name.to_ascii_uppercase()),
-        CellValue::String(obj_type),
+        CellValue::from(obj_name.to_ascii_uppercase()),
+        CellValue::from(obj_type),
     ];
     let Ok(res) = session
         .execute_query(err_sql, &params, 200, 10, CancellationToken::new())

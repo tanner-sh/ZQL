@@ -18,7 +18,7 @@ use super::{
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -84,7 +84,9 @@ struct JsonRpcResponse {
     #[allow(dead_code)]
     jsonrpc: Option<String>,
     id: Option<u64>,
-    result: Option<Value>,
+    /// Preserved as raw JSON text so large `session.query` payloads deserialize straight into
+    /// typed `RawQueryResult` structs without allocating an intermediate `serde_json::Value` DOM.
+    result: Option<Box<RawValue>>,
     error: Option<JsonRpcError>,
 }
 
@@ -96,7 +98,7 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
-type RpcResult = Result<Value, JsonRpcError>;
+type RpcResult = Result<Option<Box<RawValue>>, JsonRpcError>;
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>>;
 
 struct AgentProcess {
@@ -165,7 +167,7 @@ impl AgentProcess {
                                 let payload = if let Some(err) = resp.error {
                                     Err(err)
                                 } else {
-                                    Ok(resp.result.unwrap_or(Value::Null))
+                                    Ok(resp.result)
                                 };
                                 let _ = tx.send(payload);
                             }
@@ -237,7 +239,7 @@ impl AgentProcess {
         params: Value,
         timeout_secs: u64,
         cancel: Option<(&str, CancellationToken)>,
-    ) -> ZqlResult<Value> {
+    ) -> ZqlResult<Option<Box<RawValue>>> {
         if !self.is_alive() {
             return Err(ZqlError::new(
                 502,
@@ -593,7 +595,7 @@ struct ResultSetPayload {
     #[serde(default)]
     columns: Vec<ResultColumn>,
     #[serde(default)]
-    rows: Vec<Vec<CellValue>>,
+    rows: zql_core::CellRows,
     #[serde(default)]
     affected_rows: i64,
     #[serde(default)]
@@ -608,7 +610,7 @@ struct QueryResponsePayload {
     #[serde(default)]
     columns: Vec<ResultColumn>,
     #[serde(default)]
-    rows: Vec<Vec<CellValue>>,
+    rows: zql_core::CellRows,
     #[serde(default)]
     affected_rows: i64,
     #[serde(default)]
@@ -883,7 +885,7 @@ impl AgentSession {
                 return Err(e);
             }
         };
-        serde_json::from_value(res).map_err(|e| {
+        serde_json::from_str(res.as_deref().map(RawValue::get).unwrap_or("null")).map_err(|e| {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionTestFailed,
@@ -933,13 +935,16 @@ impl AgentSession {
                 return Err(e);
             }
         };
-        let parsed: OpenResponse = serde_json::from_value(res).map_err(|e| {
-            ZqlError::new(
-                502,
-                ErrorCode::ConnectionTestFailed,
-                format_agent_parse_open_failed(e),
-            )
-        })?;
+        let parsed: OpenResponse =
+            serde_json::from_str(res.as_deref().map(RawValue::get).unwrap_or("null")).map_err(
+                |e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format_agent_parse_open_failed(e),
+                    )
+                },
+            )?;
 
         Ok(Self {
             process,
@@ -972,7 +977,7 @@ impl AgentSession {
                 return Err(err);
             }
         };
-        serde_json::from_value(val).map_err(|e| {
+        serde_json::from_str(val.as_deref().map(RawValue::get).unwrap_or("null")).map_err(|e| {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionOperationFailed,

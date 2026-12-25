@@ -4,7 +4,7 @@
 name = "zql-native-agent"
 version = "1.0.3"
 edition = "2024"
-description = "ZQL Tier 2 standalone out-of-process native database driver agents (Oracle / OceanBase-Oracle / Dameng DM8 / H2)"
+description = "ZQL Tier 2 standalone out-of-process native database driver agent (Oracle / OceanBase-Oracle / Dameng DM8 / H2)"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -12,22 +12,15 @@ name = "zql_native_agent"
 path = "src/lib.rs"
 
 [[bin]]
-name = "zql-agent-oracle"
-path = "src/bin/zql-agent-oracle.rs"
-
-[[bin]]
-name = "zql-agent-dm"
-path = "src/bin/zql-agent-dm.rs"
-
-[[bin]]
-name = "zql-agent-h2"
-path = "src/bin/zql-agent-h2.rs"
+name = "zql-native-agent"
+path = "src/main.rs"
 
 [features]
-default = []
+default = ["h2"]
+h2 = ["dep:tokio-postgres"]
 oci = ["dep:libloading"]
 dpi = ["dep:libloading"]
-full = ["oci", "dpi"]
+full = ["h2", "oci", "dpi"]
 
 [dependencies]
 async-trait = "0.1"
@@ -36,6 +29,19 @@ libloading = { version = "0.7", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", optional = true }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
+
+# 与主仓对齐的发行体积优化配置
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# 正式打包发行配置：启用全程序 fat LTO 进一步收敛独立代理体积
+[profile.dist]
+inherits = "release"
+lto = "fat"

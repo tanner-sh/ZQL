@@ -12,6 +12,7 @@ use zql_core::{
 };
 use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, Query, QueryItem};
 use tokio::net::TcpStream;
@@ -407,58 +408,58 @@ fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
         ColumnData::I64(Some(n)) => CellValue::Int(*n),
         ColumnData::F32(Some(f)) => CellValue::Float(f64::from(*f)),
         ColumnData::F64(Some(f)) => CellValue::Float(*f),
-        ColumnData::String(Some(s)) => CellValue::String(s.to_string()),
-        ColumnData::Numeric(Some(n)) => CellValue::String(n.to_string()),
-        ColumnData::Guid(Some(g)) => CellValue::String(g.to_string()),
-        ColumnData::Xml(Some(x)) => CellValue::String(x.to_string()),
-        ColumnData::Binary(Some(b)) => CellValue::String(super::encode_hex_prefixed("0x", b)),
+        ColumnData::String(Some(s)) => CellValue::from(s.as_ref()),
+        ColumnData::Numeric(Some(n)) => CellValue::from(n.to_string()),
+        ColumnData::Guid(Some(g)) => CellValue::from(g.to_string()),
+        ColumnData::Xml(Some(x)) => CellValue::from(x.to_string()),
+        ColumnData::Binary(Some(b)) => CellValue::from(super::encode_hex_prefixed("0x", b)),
         ColumnData::Date(Some(d)) => {
             let owned = ColumnData::Date(Some(*d));
             chrono::NaiveDate::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.format("%Y-%m-%d").to_string()))
-                .unwrap_or_else(|| CellValue::String(format!("{d:?}")))
+                .map(|v| CellValue::from(v.format("%Y-%m-%d").to_string()))
+                .unwrap_or_else(|| CellValue::from(format!("{d:?}")))
         }
         ColumnData::Time(Some(t)) => {
             let owned = ColumnData::Time(Some(*t));
             chrono::NaiveTime::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.to_string()))
-                .unwrap_or_else(|| CellValue::String(format!("{t:?}")))
+                .map(|v| CellValue::from(v.to_string()))
+                .unwrap_or_else(|| CellValue::from(format!("{t:?}")))
         }
         ColumnData::DateTime(Some(dt)) => {
             let owned = ColumnData::DateTime(Some(*dt));
             chrono::NaiveDateTime::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.to_string()))
-                .unwrap_or_else(|| CellValue::String(format!("{dt:?}")))
+                .map(|v| CellValue::from(v.to_string()))
+                .unwrap_or_else(|| CellValue::from(format!("{dt:?}")))
         }
         ColumnData::SmallDateTime(Some(sdt)) => {
             let owned = ColumnData::SmallDateTime(Some(*sdt));
             chrono::NaiveDateTime::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.to_string()))
-                .unwrap_or_else(|| CellValue::String(format!("{sdt:?}")))
+                .map(|v| CellValue::from(v.to_string()))
+                .unwrap_or_else(|| CellValue::from(format!("{sdt:?}")))
         }
         ColumnData::DateTime2(Some(dt2)) => {
             let owned = ColumnData::DateTime2(Some(*dt2));
             chrono::NaiveDateTime::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.to_string()))
-                .unwrap_or_else(|| CellValue::String(format!("{dt2:?}")))
+                .map(|v| CellValue::from(v.to_string()))
+                .unwrap_or_else(|| CellValue::from(format!("{dt2:?}")))
         }
         ColumnData::DateTimeOffset(Some(dto)) => {
             let owned = ColumnData::DateTimeOffset(Some(*dto));
             chrono::DateTime::<chrono::FixedOffset>::from_sql(&owned)
                 .ok()
                 .flatten()
-                .map(|v| CellValue::String(v.to_rfc3339()))
-                .unwrap_or_else(|| CellValue::String(format!("{dto:?}")))
+                .map(|v| CellValue::from(v.to_rfc3339()))
+                .unwrap_or_else(|| CellValue::from(format!("{dto:?}")))
         }
         ColumnData::Bit(None)
         | ColumnData::U8(None)
@@ -497,6 +498,70 @@ pub(crate) const MSSQL_LIST_OBJECT_REMARKS_SQL: &str =
      JOIN sys.extended_properties ep \
        ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = N'MS_Description' \
      WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) AND ep.value IS NOT NULL";
+
+fn format_tds_type(ty: tiberius::ColumnType) -> Option<String> {
+    use tiberius::ColumnType;
+    let name = match ty {
+        ColumnType::Null => return None,
+        ColumnType::Bit | ColumnType::Bitn => "bit",
+        ColumnType::Int1 => "tinyint",
+        ColumnType::Int2 => "smallint",
+        ColumnType::Int4 | ColumnType::Intn => "int",
+        ColumnType::Int8 => "bigint",
+        ColumnType::Float4 => "real",
+        ColumnType::Float8 | ColumnType::Floatn => "float",
+        ColumnType::Money => "money",
+        ColumnType::Money4 => "smallmoney",
+        ColumnType::Decimaln => "decimal",
+        ColumnType::Numericn => "numeric",
+        ColumnType::Guid => "uniqueidentifier",
+        ColumnType::Datetime4 => "smalldatetime",
+        ColumnType::Datetime | ColumnType::Datetimen => "datetime",
+        ColumnType::Datetime2 => "datetime2",
+        ColumnType::DatetimeOffsetn => "datetimeoffset",
+        ColumnType::Daten => "date",
+        ColumnType::Timen => "time",
+        ColumnType::BigVarBin => "varbinary",
+        ColumnType::BigBinary => "binary",
+        ColumnType::BigVarChar => "varchar",
+        ColumnType::BigChar => "char",
+        ColumnType::NVarchar => "nvarchar",
+        ColumnType::NChar => "nchar",
+        ColumnType::Xml => "xml",
+        ColumnType::Udt => "udt",
+        ColumnType::Text => "text",
+        ColumnType::Image => "image",
+        ColumnType::NText => "ntext",
+        ColumnType::SSVariant => "sql_variant",
+    };
+    Some(name.to_string())
+}
+
+fn build_tds_columns(tds_cols: &[tiberius::Column]) -> Vec<ResultColumn> {
+    let mut cols = Vec::with_capacity(tds_cols.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for col in tds_cols {
+        let label = col.name().to_string();
+        let entry = seen.entry(label.clone()).or_insert(0);
+        *entry += 1;
+        let key = if *entry == 1 {
+            label.clone()
+        } else {
+            format!("{label}_{}", *entry)
+        };
+        cols.push(ResultColumn {
+            key,
+            label,
+            type_name: format_tds_type(col.column_type()),
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+            remarks: None,
+        });
+    }
+    cols
+}
 
 #[async_trait]
 impl DbSession for MsSqlSession {
@@ -559,79 +624,15 @@ impl DbSession for MsSqlSession {
                         CellValue::Bool(b) => q.bind(*b),
                         CellValue::Int(n) => q.bind(*n),
                         CellValue::Float(f) => q.bind(*f),
-                        CellValue::String(s) => q.bind(s.as_str()),
+                        CellValue::String(s) => q.bind(&**s),
                     }
                 }
                 q.query(&mut *client).await?
             };
             let mut order: Vec<usize> = Vec::new();
             let mut sets_cols: HashMap<usize, Vec<ResultColumn>> = HashMap::new();
-            let mut sets_rows: HashMap<usize, Vec<Vec<CellValue>>> = HashMap::new();
+            let mut sets_rows: HashMap<usize, zql_core::CellRows> = HashMap::new();
             let mut sets_more: HashMap<usize, bool> = HashMap::new();
-
-            let format_tds_type = |ty: tiberius::ColumnType| -> Option<String> {
-                use tiberius::ColumnType;
-                let name = match ty {
-                    ColumnType::Null => return None,
-                    ColumnType::Bit | ColumnType::Bitn => "bit",
-                    ColumnType::Int1 => "tinyint",
-                    ColumnType::Int2 => "smallint",
-                    ColumnType::Int4 | ColumnType::Intn => "int",
-                    ColumnType::Int8 => "bigint",
-                    ColumnType::Float4 => "real",
-                    ColumnType::Float8 | ColumnType::Floatn => "float",
-                    ColumnType::Money => "money",
-                    ColumnType::Money4 => "smallmoney",
-                    ColumnType::Decimaln => "decimal",
-                    ColumnType::Numericn => "numeric",
-                    ColumnType::Guid => "uniqueidentifier",
-                    ColumnType::Datetime4 => "smalldatetime",
-                    ColumnType::Datetime | ColumnType::Datetimen => "datetime",
-                    ColumnType::Datetime2 => "datetime2",
-                    ColumnType::DatetimeOffsetn => "datetimeoffset",
-                    ColumnType::Daten => "date",
-                    ColumnType::Timen => "time",
-                    ColumnType::BigVarBin => "varbinary",
-                    ColumnType::BigBinary => "binary",
-                    ColumnType::BigVarChar => "varchar",
-                    ColumnType::BigChar => "char",
-                    ColumnType::NVarchar => "nvarchar",
-                    ColumnType::NChar => "nchar",
-                    ColumnType::Xml => "xml",
-                    ColumnType::Udt => "udt",
-                    ColumnType::Text => "text",
-                    ColumnType::Image => "image",
-                    ColumnType::NText => "ntext",
-                    ColumnType::SSVariant => "sql_variant",
-                };
-                Some(name.to_string())
-            };
-
-            let build_cols = |tds_cols: &[tiberius::Column]| -> Vec<ResultColumn> {
-                let mut cols = Vec::with_capacity(tds_cols.len());
-                let mut seen: HashMap<String, usize> = HashMap::new();
-                for col in tds_cols {
-                    let label = col.name().to_string();
-                    let entry = seen.entry(label.clone()).or_insert(0);
-                    *entry += 1;
-                    let key = if *entry == 1 {
-                        label.clone()
-                    } else {
-                        format!("{label}_{}", *entry)
-                    };
-                    cols.push(ResultColumn {
-                        key,
-                        label,
-                        type_name: format_tds_type(col.column_type()),
-                        nullable: true,
-                        source_table: None,
-                        source_column: None,
-                        editable: false,
-                        remarks: None,
-                    });
-                }
-                cols
-            };
 
             while let Some(item) = stream.try_next().await? {
                 match item {
@@ -640,8 +641,14 @@ impl DbSession for MsSqlSession {
                             let ridx = meta.result_index();
                             if !sets_cols.contains_key(&ridx) && order.len() <= MAX_EXTRA_RESULT_SETS {
                                 order.push(ridx);
-                                sets_cols.insert(ridx, build_cols(meta.columns()));
-                                sets_rows.entry(ridx).or_default();
+                                let col_len = meta.columns().len();
+                                sets_cols.insert(ridx, build_tds_columns(meta.columns()));
+                                sets_rows.entry(ridx).or_insert_with(|| {
+                                    zql_core::CellRows::with_capacity(
+                                        if max_rows > 0 { max_rows.min(4096) } else { 0 },
+                                        col_len,
+                                    )
+                                });
                             }
                         }
                     }
@@ -652,19 +659,22 @@ impl DbSession for MsSqlSession {
                                 continue;
                             }
                             order.push(ridx);
-                            e.insert(build_cols(row.columns()));
+                            e.insert(build_tds_columns(row.columns()));
                         }
                         let bucket = sets_rows.entry(ridx).or_default();
                         if max_rows > 0 && bucket.len() >= max_rows {
                             sets_more.insert(ridx, true);
                         } else {
-                            let vals: Vec<CellValue> = row.into_iter().map(|c| from_tds_col(&c)).collect();
-                            bucket.push(vals);
+                            bucket.push_row_with(|out| {
+                                for c in row {
+                                    out.push(from_tds_col(&c));
+                                }
+                            });
                         }
                     }
                 }
             }
-            let mut collected: Vec<(Vec<ResultColumn>, Vec<Vec<CellValue>>, bool)> = Vec::with_capacity(order.len());
+            let mut collected: Vec<(Vec<ResultColumn>, zql_core::CellRows, bool)> = Vec::with_capacity(order.len());
             for ridx in order {
                 let cols = sets_cols.remove(&ridx).unwrap_or_default();
                 let rows = sets_rows.remove(&ridx).unwrap_or_default();
@@ -689,7 +699,7 @@ impl DbSession for MsSqlSession {
         };
 
         let (columns, rows, has_more) = if collected.is_empty() {
-            (Vec::new(), Vec::new(), false)
+            (Vec::new(), zql_core::CellRows::new(), false)
         } else {
             collected.remove(0)
         };
@@ -711,6 +721,139 @@ impl DbSession for MsSqlSession {
             has_more,
             warnings: vec![],
             extra_result_sets,
+        })
+    }
+
+    fn supports_streaming_batches(&self) -> bool {
+        true
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        batch_size: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<super::QueryBatch>,
+    ) -> ZqlResult<super::QueryBatchSummary> {
+        let translated = if params.is_empty() {
+            sql.to_string()
+        } else {
+            translate_question_marks_to_mssql(sql)
+        };
+        let step = batch_size.max(1);
+        let mut client = self.client.lock().await;
+
+        let fut = async {
+            let mut stream = if params.is_empty() {
+                client.simple_query(&translated).await?
+            } else {
+                let mut q = Query::new(&translated);
+                for p in params {
+                    match p {
+                        CellValue::Null => q.bind(None::<&str>),
+                        CellValue::Bool(b) => q.bind(*b),
+                        CellValue::Int(n) => q.bind(*n),
+                        CellValue::Float(f) => q.bind(*f),
+                        CellValue::String(s) => q.bind(&**s),
+                    }
+                }
+                q.query(&mut *client).await?
+            };
+            let mut primary_ridx: Option<usize> = None;
+            let mut columns: Option<Arc<Vec<ResultColumn>>> = None;
+            let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+            let mut total_rows = 0u64;
+            let mut has_more = false;
+            let mut aborted_early = false;
+
+            while let Some(item) = stream.try_next().await? {
+                match item {
+                    QueryItem::Metadata(meta) => {
+                        if !meta.columns().is_empty() && primary_ridx.is_none() {
+                            primary_ridx = Some(meta.result_index());
+                            columns = Some(Arc::new(build_tds_columns(meta.columns())));
+                        }
+                    }
+                    QueryItem::Row(row) => {
+                        let ridx = row.result_index();
+                        if primary_ridx.is_none() {
+                            primary_ridx = Some(ridx);
+                            columns = Some(Arc::new(build_tds_columns(row.columns())));
+                        }
+                        if primary_ridx != Some(ridx) || has_more {
+                            continue;
+                        }
+                        if max_rows > 0 && total_rows >= max_rows as u64 {
+                            has_more = true;
+                            continue;
+                        }
+                        let vals: Vec<CellValue> = row.into_iter().map(|c| from_tds_col(&c)).collect();
+                        batch.push(vals);
+                        total_rows += 1;
+
+                        if batch.len() >= step {
+                            let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+                            let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                            if tx
+                                .send(super::QueryBatch {
+                                    columns: cols_arc,
+                                    rows: out,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                aborted_early = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !batch.is_empty() && !aborted_early {
+                let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+                let _ = tx
+                    .send(super::QueryBatch {
+                        columns: cols_arc,
+                        rows: batch,
+                    })
+                    .await;
+            }
+            Ok::<_, tiberius::error::Error>((
+                columns.map(|c| (*c).clone()).unwrap_or_default(),
+                total_rows,
+                has_more,
+                aborted_early,
+            ))
+        };
+
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
+        let (cols_out, total_rows, has_more, aborted_early) = tokio::select! {
+            res = fut => res.map_err(mssql_err)?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+            }
+            _ = timeout => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
+            }
+        };
+        if aborted_early {
+            // TDS stream may still have unread tokens on wire: mark session broken so pool drops it cleanly.
+            self.broken.store(true, Ordering::Release);
+            self.spawn_server_kill();
+        }
+        Ok(super::QueryBatchSummary {
+            columns: cols_out,
+            total_rows,
+            has_more,
+            warnings: vec![],
         })
     }
 
@@ -740,7 +883,7 @@ impl DbSession for MsSqlSession {
                     CellValue::Bool(b) => q.bind(*b),
                     CellValue::Int(n) => q.bind(*n),
                     CellValue::Float(f) => q.bind(*f),
-                    CellValue::String(s) => q.bind(s.as_str()),
+                    CellValue::String(s) => q.bind(&**s),
                 }
             }
             let res = q.execute(&mut *client).await?;
@@ -823,7 +966,7 @@ impl DbSession for MsSqlSession {
         Ok(res.rows.into_iter().filter_map(|r| r.into_iter().next().map(|v| v.as_display_string())).collect())
     }
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
-        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
                 MSSQL_LIST_OBJECTS_SQL,
@@ -851,7 +994,7 @@ impl DbSession for MsSqlSession {
         &self,
         namespace: Option<&str>,
     ) -> ZqlResult<std::collections::HashMap<String, String>> {
-        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
                 MSSQL_LIST_OBJECT_REMARKS_SQL,
@@ -876,8 +1019,8 @@ impl DbSession for MsSqlSession {
             .collect())
     }
     async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
-        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
-        let tbl_param = CellValue::String(table.to_string());
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
+        let tbl_param = CellValue::from(table);
         let pk_res = self
             .execute_query(
                 "SELECT kcu.COLUMN_NAME \
@@ -961,7 +1104,7 @@ impl DbSession for MsSqlSession {
             .collect())
     }
     async fn inspect_indexes(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
-        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
                 "SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, c.name \
@@ -972,7 +1115,7 @@ impl DbSession for MsSqlSession {
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  WHERE i.name IS NOT NULL AND s.name = COALESCE(@P1, SCHEMA_NAME()) AND o.name = @P2 \
                  ORDER BY i.name, ic.key_ordinal",
-                &[ns_param, CellValue::String(table.to_string())],
+                &[ns_param, CellValue::from(table)],
                 1000,
                 30,
                 CancellationToken::new(),
@@ -1009,7 +1152,7 @@ impl DbSession for MsSqlSession {
         Ok(order.into_iter().filter_map(|k| map.remove(&k)).collect())
     }
     async fn inspect_foreign_keys(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
-        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
                 "SELECT fk.name, pc.name, rs.name, rt.name, rc.name \
@@ -1023,7 +1166,7 @@ impl DbSession for MsSqlSession {
                  JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
                  WHERE ps.name = COALESCE(@P1, SCHEMA_NAME()) AND pt.name = @P2 \
                  ORDER BY fk.name, fkc.constraint_column_id",
-                &[ns_param, CellValue::String(table.to_string())],
+                &[ns_param, CellValue::from(table)],
                 1000,
                 30,
                 CancellationToken::new(),
@@ -1048,7 +1191,7 @@ impl DbSession for MsSqlSession {
         namespace: Option<&str>,
     ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
         let ns_param = namespace
-            .map(|s| CellValue::String(s.to_string()))
+            .map(CellValue::from)
             .unwrap_or(CellValue::Null);
         let pk_res = self
             .execute_query(
@@ -1183,7 +1326,7 @@ impl DbSession for MsSqlSession {
     }
     async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let ns_param = namespace
-            .map(|s| CellValue::String(s.to_string()))
+            .map(CellValue::from)
             .unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
@@ -1194,7 +1337,7 @@ impl DbSession for MsSqlSession {
                  WHERE o.type IN ('V', 'P', 'FN', 'IF', 'TF', 'TR') \
                    AND s.name = COALESCE(@P1, SCHEMA_NAME()) \
                    AND o.name = @P2",
-                &[ns_param, CellValue::String(object_name.to_string())],
+                &[ns_param, CellValue::from(object_name)],
                 1,
                 15,
                 CancellationToken::new(),

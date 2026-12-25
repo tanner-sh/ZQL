@@ -255,16 +255,16 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
     assert_eq!(counts.rows[0], vec![CellValue::Int(2), CellValue::Int(1)]);
 
     // 覆盖原预览阈值的前一位、等值和超一位，比较完整内容。
-    for delta in [-1, 0, 1] {
-        let chars = (262_144 + delta) as usize;
-        let bytes = (65_536 + delta) as usize;
+    for delta in [-1isize, 0, 1] {
+        let chars = (262_144isize + delta) as usize;
+        let bytes = (65_536isize + delta) as usize;
         let result = hub.sql.execute(&SqlExecuteRequest {
             connection_id: dev_conn.id,
             sql: format!("SELECT CAST(REPEAT('a', {chars}) AS CLOB), CAST(REPEAT('b', {bytes}) AS BLOB)"),
             ..Default::default()
         }, true).await.unwrap();
-        assert!(result.rows[0][0] == CellValue::String("a".repeat(chars)));
-        assert!(result.rows[0][1] == CellValue::String(format!("0x{}", "62".repeat(bytes))));
+        assert!(result.rows[0][0] == CellValue::from("a".repeat(chars)));
+        assert!(result.rows[0][1] == CellValue::from(format!("0x{}", "62".repeat(bytes))));
     }
 
     // 3. Parameterized query + exact DECIMAL string decoding

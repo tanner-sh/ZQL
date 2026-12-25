@@ -2,8 +2,12 @@ use crate::i18n::drivers::{
     DriverMsg, format_sql_timeout, format_sqlite_exec_failed, format_sqlite_open_failed,
     format_sqlite_spawn_worker_failed,
 };
-use super::{ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult};
+use super::{
+    ConnectParams, DatabaseServerInfo, DbSession, QueryBatch, QueryBatchSummary, RawObjectSummary,
+    RawQueryResult,
+};
 use async_trait::async_trait;
+use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{
     CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
@@ -25,6 +29,15 @@ enum SqliteCmd {
         params: Vec<CellValue>,
         max_rows: usize,
         reply: oneshot::Sender<ZqlResult<RawQueryResult>>,
+    },
+    QueryBatches {
+        sql: String,
+        params: Vec<CellValue>,
+        max_rows: usize,
+        batch_size: usize,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<QueryBatch>,
+        reply: oneshot::Sender<ZqlResult<QueryBatchSummary>>,
     },
     Update {
         sql: String,
@@ -152,7 +165,7 @@ fn to_sqlite_params(params: &[CellValue]) -> Vec<SqliteValue> {
             CellValue::Bool(b) => SqliteValue::Integer(if *b { 1 } else { 0 }),
             CellValue::Int(n) => SqliteValue::Integer(*n),
             CellValue::Float(f) => SqliteValue::Real(*f),
-            CellValue::String(s) => SqliteValue::Text(s.clone()),
+            CellValue::String(s) => SqliteValue::Text(s.to_string()),
         })
         .collect()
 }
@@ -162,8 +175,8 @@ fn from_value_ref(v: ValueRef<'_>) -> CellValue {
         ValueRef::Null => CellValue::Null,
         ValueRef::Integer(n) => CellValue::Int(n),
         ValueRef::Real(f) => CellValue::Float(f),
-        ValueRef::Text(bytes) => CellValue::String(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => CellValue::String(super::encode_hex_prefixed("0x", bytes)),
+        ValueRef::Text(bytes) => CellValue::from(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => CellValue::from(super::encode_hex_prefixed("0x", bytes)),
     }
 }
 
@@ -215,6 +228,18 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             reply,
         } => {
             let res = run_query(conn, &sql, &params, max_rows);
+            let _ = reply.send(res);
+        }
+        SqliteCmd::QueryBatches {
+            sql,
+            params,
+            max_rows,
+            batch_size,
+            cancel,
+            tx,
+            reply,
+        } => {
+            let res = run_query_batches(conn, &sql, &params, max_rows, batch_size, &cancel, tx);
             let _ = reply.send(res);
         }
         SqliteCmd::Update { sql, params, reply } => {
@@ -433,13 +458,7 @@ fn inspect_sqlite_table_fks(
     Ok(out)
 }
 
-fn run_query(
-    conn: &Connection,
-    sql: &str,
-    params: &[CellValue],
-    max_rows: usize,
-) -> ZqlResult<RawQueryResult> {
-    let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
+fn build_sqlite_columns(stmt: &rusqlite::Statement<'_>) -> Vec<ResultColumn> {
     let col_count = stmt.column_count();
     let mut seen_keys: HashMap<String, usize> = HashMap::new();
     let mut columns = Vec::with_capacity(col_count);
@@ -463,6 +482,18 @@ fn run_query(
             remarks: None,
         });
     }
+    columns
+}
+
+fn run_query(
+    conn: &Connection,
+    sql: &str,
+    params: &[CellValue],
+    max_rows: usize,
+) -> ZqlResult<RawQueryResult> {
+    let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
+    let col_count = stmt.column_count();
+    let columns = build_sqlite_columns(&stmt);
 
     let bound = to_sqlite_params(params);
     if col_count == 0 {
@@ -471,7 +502,7 @@ fn run_query(
             .map_err(map_sqlite_error)?;
         return Ok(RawQueryResult {
             columns: vec![],
-            rows: vec![],
+            rows: zql_core::CellRows::new(),
             affected_rows: affected as i64,
             has_more: false,
             warnings: vec![],
@@ -482,19 +513,23 @@ fn run_query(
     let mut rows_cursor = stmt
         .query(rusqlite::params_from_iter(bound.iter()))
         .map_err(map_sqlite_error)?;
-    let mut rows = Vec::new();
+    let mut rows = zql_core::CellRows::with_capacity(
+        if max_rows > 0 { max_rows.min(4096) } else { 0 },
+        col_count,
+    );
     let mut has_more = false;
     while let Some(row) = rows_cursor.next().map_err(map_sqlite_error)? {
         if max_rows > 0 && rows.len() >= max_rows {
             has_more = true;
             break;
         }
-        let mut r = Vec::with_capacity(col_count);
-        for idx in 0..col_count {
-            let v = row.get_ref(idx).map_err(map_sqlite_error)?;
-            r.push(from_value_ref(v));
-        }
-        rows.push(r);
+        rows.try_push_row_with(|out| -> ZqlResult<()> {
+            for idx in 0..col_count {
+                let v = row.get_ref(idx).map_err(map_sqlite_error)?;
+                out.push(from_value_ref(v));
+            }
+            Ok(())
+        })?;
     }
 
     Ok(RawQueryResult {
@@ -504,6 +539,88 @@ fn run_query(
         has_more,
         warnings: vec![],
         extra_result_sets: vec![],
+    })
+}
+
+fn run_query_batches(
+    conn: &Connection,
+    sql: &str,
+    params: &[CellValue],
+    max_rows: usize,
+    batch_size: usize,
+    cancel: &CancellationToken,
+    tx: tokio::sync::mpsc::Sender<QueryBatch>,
+) -> ZqlResult<QueryBatchSummary> {
+    let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
+    let col_count = stmt.column_count();
+    let columns = build_sqlite_columns(&stmt);
+    let bound = to_sqlite_params(params);
+    if col_count == 0 {
+        stmt.execute(rusqlite::params_from_iter(bound.iter()))
+            .map_err(map_sqlite_error)?;
+        return Ok(QueryBatchSummary {
+            columns,
+            total_rows: 0,
+            has_more: false,
+            warnings: vec![],
+        });
+    }
+
+    let cols_arc = Arc::new(columns.clone());
+    let step = batch_size.max(1);
+    let mut rows_cursor = stmt
+        .query(rusqlite::params_from_iter(bound.iter()))
+        .map_err(map_sqlite_error)?;
+    let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+    let mut total_rows = 0u64;
+    let mut has_more = false;
+
+    while let Some(row) = rows_cursor.next().map_err(map_sqlite_error)? {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        if max_rows > 0 && total_rows >= max_rows as u64 {
+            has_more = true;
+            break;
+        }
+        let mut r = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let v = row.get_ref(idx).map_err(map_sqlite_error)?;
+            r.push(from_value_ref(v));
+        }
+        batch.push(r);
+        total_rows += 1;
+
+        if batch.len() >= step {
+            let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+            if tx
+                .blocking_send(QueryBatch {
+                    columns: cols_arc.clone(),
+                    rows: out,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    if !batch.is_empty() && !cancel.is_cancelled() {
+        let _ = tx.blocking_send(QueryBatch {
+            columns: cols_arc,
+            rows: batch,
+        });
+    }
+
+    Ok(QueryBatchSummary {
+        columns,
+        total_rows,
+        has_more,
+        warnings: vec![],
     })
 }
 
@@ -557,6 +674,57 @@ impl DbSession for SqliteSession {
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
         tokio::select! {
             res = rx => res.map_err(|_| {
+                self.broken.store(true, Ordering::Release);
+                ZqlError::internal(DriverMsg::SqliteQueryChannelClosed.text())
+            })?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.interrupt.interrupt();
+                Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()))
+            }
+            _ = timeout => {
+                self.broken.store(true, Ordering::Release);
+                self.interrupt.interrupt();
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)))
+            }
+        }
+    }
+
+    fn supports_streaming_batches(&self) -> bool {
+        true
+    }
+
+    async fn query_batches(
+        &self,
+        sql: &str,
+        params: &[CellValue],
+        max_rows: usize,
+        batch_size: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<QueryBatch>,
+    ) -> ZqlResult<QueryBatchSummary> {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(SqliteCmd::QueryBatches {
+            sql: sql.to_string(),
+            params: params.to_vec(),
+            max_rows,
+            batch_size: batch_size.max(1),
+            cancel: cancel.clone(),
+            tx,
+            reply: reply_tx,
+        })?;
+
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
+        tokio::select! {
+            res = reply_rx => res.map_err(|_| {
                 self.broken.store(true, Ordering::Release);
                 ZqlError::internal(DriverMsg::SqliteQueryChannelClosed.text())
             })?,
@@ -860,5 +1028,126 @@ mod tests {
         let aux_ddl = sess.inspect_ddl(Some("aux"), "shared_tbl").await.unwrap().unwrap();
         assert!(aux_ddl.contains("aux_code"));
         assert!(!aux_ddl.contains("main_label"));
+    }
+
+    #[tokio::test]
+    async fn query_batches_streams_multiple_batches_honors_max_rows_and_cancellation() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        assert!(sess.supports_streaming_batches());
+        sess.execute_update(
+            "CREATE TABLE stream_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        for i in 1..=50i64 {
+            sess.execute_update(
+                "INSERT INTO stream_items (id, label) VALUES (?, ?)",
+                &[CellValue::Int(i), CellValue::from(format!("row-{i}"))],
+                5,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+
+        // 1. Unlimited streaming (`max_rows = 0`, `batch_size = 7`) -> 7*7 + 1 = 8 batches
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let prod = sess.query_batches(
+            "SELECT id, label FROM stream_items ORDER BY id",
+            &[],
+            0,
+            7,
+            10,
+            CancellationToken::new(),
+            tx,
+        );
+        let cons = async {
+            let mut batch_sizes = Vec::new();
+            let mut ids = Vec::new();
+            while let Some(batch) = rx.recv().await {
+                assert_eq!(batch.columns.len(), 2);
+                batch_sizes.push(batch.rows.len());
+                for row in batch.rows {
+                    if let CellValue::Int(id) = row[0] {
+                        ids.push(id);
+                    }
+                }
+            }
+            (batch_sizes, ids)
+        };
+        let (summary_res, (batch_sizes, ids)) = tokio::join!(prod, cons);
+        let summary = summary_res.unwrap();
+        assert_eq!(summary.total_rows, 50);
+        assert!(!summary.has_more);
+        assert_eq!(batch_sizes, vec![7, 7, 7, 7, 7, 7, 7, 1]);
+        assert_eq!(ids, (1..=50).collect::<Vec<_>>());
+
+        // 2. Bounded `max_rows = 20` sets `has_more = true` and stops after 20 rows
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let prod = sess.query_batches(
+            "SELECT id FROM stream_items ORDER BY id",
+            &[],
+            20,
+            8,
+            10,
+            CancellationToken::new(),
+            tx,
+        );
+        let cons = async {
+            let mut count = 0usize;
+            while let Some(batch) = rx.recv().await {
+                count += batch.rows.len();
+            }
+            count
+        };
+        let (summary_res, count) = tokio::join!(prod, cons);
+        let summary = summary_res.unwrap();
+        assert_eq!(count, 20);
+        assert_eq!(summary.total_rows, 20);
+        assert!(summary.has_more);
+
+        // 3. Early receiver drop stops cleanly without hanging or breaking session
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let prod = sess.query_batches(
+            "SELECT id FROM stream_items ORDER BY id",
+            &[],
+            0,
+            5,
+            10,
+            CancellationToken::new(),
+            tx,
+        );
+        let cons = async {
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first.rows.len(), 5);
+            drop(rx);
+        };
+        let (summary_res, ()) = tokio::join!(prod, cons);
+        summary_res.unwrap();
+        assert!(!sess.is_broken());
+
+        // 4. Pre-cancelled token returns 409 SqlCancelled immediately
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let err = sess
+            .query_batches("SELECT id FROM stream_items", &[], 0, 5, 10, cancelled, tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SqlCancelled);
     }
 }

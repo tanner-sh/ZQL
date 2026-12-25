@@ -2,7 +2,7 @@
 //! cargo test --locked --release -p zql-ui-table --test perf_table -- --ignored --nocapture --test-threads=1
 
 use std::{hint::black_box, time::Instant};
-use zql_core::{CellValue, ColumnInfo};
+use zql_core::{CellRows, CellValue, ColumnInfo};
 use zql_ui_table::StagedEditStore;
 
 fn measure<S, T>(label: &str, prepare: impl Fn() -> S, run: impl Fn(&mut S) -> T) {
@@ -43,9 +43,9 @@ fn table(rows: usize, cols: usize, last_bytes: usize) -> StagedEditStore {
             extra: None,
         })
         .collect();
-    let mut row = vec![CellValue::String("x".repeat(16)); cols];
-    row[cols - 1] = CellValue::String("y".repeat(last_bytes));
-    store.rows = vec![row; rows];
+    let mut row = vec![CellValue::from_string("x".repeat(16)); cols];
+    row[cols - 1] = CellValue::from_string("y".repeat(last_bytes));
+    store.rows = CellRows::from(vec![row; rows]);
     store
 }
 
@@ -93,7 +93,7 @@ fn perf_table_staging() {
         let row = store
             .columns
             .iter()
-            .map(|c| (c.name.clone(), CellValue::String("x".repeat(16))))
+            .map(|c| (c.name.clone(), CellValue::from_string("x".repeat(16))))
             .collect();
         assert_eq!(store.stage_import_rows(vec![row; count]), count);
         let label = format!("暂存 {count} 行 × 8 列");

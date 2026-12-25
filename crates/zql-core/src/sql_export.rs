@@ -1,7 +1,7 @@
 use crate::enums::{DbType, ExportFormat};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
 use crate::i18n::{CoreMsg, messages};
-use crate::models::{CellValue, ResultColumn};
+use crate::models::{CellRowSource, CellValue, ResultColumn};
 use crate::xlsx::{write_xlsx, write_xlsx_to_writer};
 use std::collections::HashSet;
 use std::fs::File;
@@ -20,10 +20,10 @@ pub struct ExportOptions {
 }
 
 /// Format query/table rows into any of the 6 supported ZQL export formats.
-pub fn export_result(
+pub fn export_result<R: CellRowSource + ?Sized>(
     format: ExportFormat,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     options: &ExportOptions,
 ) -> ZqlResult<Vec<u8>> {
     export_result_with_dialect(format, columns, rows, options, None)
@@ -31,10 +31,10 @@ pub fn export_result(
 
 /// Dialect-aware variant of [`export_result`] that quotes SQL identifiers and escapes literals
 /// according to `db_type` when exporting [`ExportFormat::Sql`].
-pub fn export_result_with_dialect(
+pub fn export_result_with_dialect<R: CellRowSource + ?Sized>(
     format: ExportFormat,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<Vec<u8>> {
@@ -69,22 +69,22 @@ pub fn export_result_with_dialect(
 /// Atomically stream query/table rows in any of the 6 formats directly to `destination` via a
 /// same-directory `.part` temporary file and `BufWriter`, returning the final file size in bytes.
 /// Peak formatter buffer overhead stays O(1) (~64 KiB) even for 100,000-row exports.
-pub fn export_result_to_file(
+pub fn export_result_to_file<R: CellRowSource + ?Sized>(
     destination: &Path,
     format: ExportFormat,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     options: &ExportOptions,
 ) -> ZqlResult<u64> {
     export_result_to_file_with_dialect(destination, format, columns, rows, options, None)
 }
 
 /// Dialect-aware variant of [`export_result_to_file`].
-pub fn export_result_to_file_with_dialect(
+pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
     destination: &Path,
     format: ExportFormat,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<u64> {
@@ -143,11 +143,11 @@ pub fn export_result_to_file_with_dialect(
     write_outcome
 }
 
-fn write_export_to_writer<W: Write + Seek>(
+fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
     writer: &mut W,
     format: ExportFormat,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<()> {
@@ -166,7 +166,8 @@ fn write_export_to_writer<W: Write + Seek>(
             }
             line.push_str("\r\n");
             writer.write_all(line.as_bytes()).map_err(map_io)?;
-            for row in rows {
+            for row_idx in 0..rows.row_len() {
+                let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 for i in 0..columns.len() {
                     if i > 0 {
@@ -203,7 +204,8 @@ fn write_export_to_writer<W: Write + Seek>(
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut line = String::with_capacity(256);
-            for row in rows {
+            for row_idx in 0..rows.row_len() {
+                let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 line.push_str("INSERT INTO ");
                 line.push_str(table);
@@ -232,7 +234,8 @@ fn write_export_to_writer<W: Write + Seek>(
                 .map_err(map_io)?;
             let tags: Vec<String> = columns.iter().map(|c| sanitize_xml_tag(&c.label)).collect();
             let mut line = String::with_capacity(256);
-            for row in rows {
+            for row_idx in 0..rows.row_len() {
+                let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 line.push_str("  <row>\n");
                 for (i, tag) in tags.iter().enumerate() {
@@ -281,7 +284,8 @@ fn write_export_to_writer<W: Write + Seek>(
             }
             line.push('\n');
             writer.write_all(line.as_bytes()).map_err(map_io)?;
-            for row in rows {
+            for row_idx in 0..rows.row_len() {
+                let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 line.push('|');
                 for i in 0..columns.len() {
@@ -304,13 +308,13 @@ fn write_export_to_writer<W: Write + Seek>(
     }
 }
 
-fn write_json_stream<W: Write>(
+fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
     writer: &mut W,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
 ) -> ZqlResult<()> {
     let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_json_write_failed(e));
-    if rows.is_empty() {
+    if rows.is_empty_rows() {
         writer.write_all(b"[]").map_err(map_io)?;
         return Ok(());
     }
@@ -323,7 +327,8 @@ fn write_json_stream<W: Write>(
         key_literals.push(encoded);
     }
     let mut row_buf = Vec::with_capacity(256);
-    for (row_idx, row) in rows.iter().enumerate() {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         row_buf.clear();
         if row_idx > 0 {
             row_buf.extend_from_slice(b",\n");
@@ -373,7 +378,11 @@ fn write_json_stream<W: Write>(
     Ok(())
 }
 
-pub fn format_csv(columns: &[ResultColumn], rows: &[Vec<CellValue>], with_bom: bool) -> Vec<u8> {
+pub fn format_csv<R: CellRowSource + ?Sized>(
+    columns: &[ResultColumn],
+    rows: &R,
+    with_bom: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     if with_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -388,7 +397,8 @@ pub fn format_csv(columns: &[ResultColumn], rows: &[Vec<CellValue>], with_bom: b
     line.push_str("\r\n");
     out.extend_from_slice(line.as_bytes());
 
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         line.clear();
         for i in 0..columns.len() {
             if i > 0 {
@@ -458,8 +468,11 @@ fn unique_json_keys(columns: &[ResultColumn]) -> Vec<String> {
     keys
 }
 
-pub fn format_json(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> ZqlResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(rows.len().saturating_mul(columns.len()).saturating_mul(16));
+pub fn format_json<R: CellRowSource + ?Sized>(
+    columns: &[ResultColumn],
+    rows: &R,
+) -> ZqlResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(rows.row_len().saturating_mul(columns.len()).saturating_mul(16));
     write_json_stream(&mut out, columns, rows)?;
     Ok(out)
 }
@@ -507,17 +520,21 @@ fn dialect_sql_literal(db_type: DbType, val: &CellValue) -> String {
     }
 }
 
-pub fn format_sql_inserts(table: &str, columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
+pub fn format_sql_inserts<R: CellRowSource + ?Sized>(
+    table: &str,
+    columns: &[ResultColumn],
+    rows: &R,
+) -> String {
     format_sql_inserts_with(table, columns, rows, default_quote_ident, default_sql_literal)
 }
 
 /// 按指定数据库方言的标识符引用与字面量转义规则生成 `INSERT INTO` 语句。
 /// 调用方可传入已限定并引用好的 `table`（如 `dialect.qualified_name(...)`）。
-pub fn format_sql_inserts_for_db(
+pub fn format_sql_inserts_for_db<R: CellRowSource + ?Sized>(
     db_type: DbType,
     table: &str,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
 ) -> String {
     format_sql_inserts_with(
         table,
@@ -529,10 +546,10 @@ pub fn format_sql_inserts_for_db(
 }
 
 /// 支持自定义标识符引用函数与字面量转义函数的 `INSERT INTO` 生成器。
-pub fn format_sql_inserts_with<FI, FL>(
+pub fn format_sql_inserts_with<R: CellRowSource + ?Sized, FI, FL>(
     table: &str,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
     quote_ident: FI,
     format_literal: FL,
 ) -> String
@@ -546,7 +563,8 @@ where
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = String::new();
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         out.push_str("INSERT INTO ");
         out.push_str(table);
         out.push_str(" (");
@@ -564,9 +582,10 @@ where
     out
 }
 
-pub fn format_xml(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
+pub fn format_xml<R: CellRowSource + ?Sized>(columns: &[ResultColumn], rows: &R) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n");
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         out.push_str("  <row>\n");
         for (i, col) in columns.iter().enumerate() {
             let tag = sanitize_xml_tag(&col.label);
@@ -584,7 +603,7 @@ pub fn format_xml(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
     out
 }
 
-pub fn format_markdown(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
+pub fn format_markdown<R: CellRowSource + ?Sized>(columns: &[ResultColumn], rows: &R) -> String {
     if columns.is_empty() {
         return String::new();
     }
@@ -605,7 +624,8 @@ pub fn format_markdown(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> Str
         }
     }
     out.push('\n');
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         out.push('|');
         for i in 0..columns.len() {
             out.push(' ');
@@ -620,7 +640,11 @@ pub fn format_markdown(columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> Str
     out
 }
 
-fn is_numeric_column(col: &ResultColumn, col_idx: usize, rows: &[Vec<CellValue>]) -> bool {
+fn is_numeric_column<R: CellRowSource + ?Sized>(
+    col: &ResultColumn,
+    col_idx: usize,
+    rows: &R,
+) -> bool {
     if let Some(type_name) = col.type_name.as_deref() {
         let base = type_name
             .trim()
@@ -669,7 +693,8 @@ fn is_numeric_column(col: &ResultColumn, col_idx: usize, rows: &[Vec<CellValue>]
         }
     }
     let mut saw_value = false;
-    for row in rows {
+    for row_idx in 0..rows.row_len() {
+        let row = rows.row_at(row_idx).unwrap_or(&[]);
         match row.get(col_idx) {
             None | Some(CellValue::Null) => {}
             Some(CellValue::Int(_)) | Some(CellValue::Float(_)) => saw_value = true,

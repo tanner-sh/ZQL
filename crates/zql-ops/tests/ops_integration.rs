@@ -94,6 +94,7 @@ impl TestEnv {
             .await
             .expect("query sql")
             .rows
+            .into_vec_rows()
     }
 }
 
@@ -759,7 +760,7 @@ async fn data_transfer_preserves_null_vs_empty_and_audits_both_ends() {
     assert_eq!(dst_rows[0][1], CellValue::Null, "NULL must remain NULL");
     assert_eq!(
         dst_rows[1][1],
-        CellValue::String(String::new()),
+        CellValue::from(""),
         "empty string must remain empty string"
     );
     assert_eq!(dst_rows[2][1], CellValue::String("hello".into()));
@@ -984,7 +985,7 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
         .query(pkg_dst_id, "SELECT id, title, note FROM parents ORDER BY id")
         .await;
     assert_eq!(imported_parents[0][2], CellValue::Null);
-    assert_eq!(imported_parents[1][2], CellValue::String(String::new()));
+    assert_eq!(imported_parents[1][2], CellValue::from(""));
 }
 
 #[tokio::test]
@@ -1240,7 +1241,7 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
     // NULL vs "" and "007" vs 7 must remain distinct
     assert_ne!(
         accumulate_rows_digest(&[vec![CellValue::Null]]),
-        accumulate_rows_digest(&[vec![CellValue::String(String::new())]])
+        accumulate_rows_digest(&[vec![CellValue::from("")]])
     );
     assert_ne!(
         accumulate_rows_digest(&[vec![CellValue::String("007".into())]]),
@@ -2750,7 +2751,7 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
     let dst_rows = env.query(dst_id, "SELECT id, note FROM tx_dst ORDER BY id").await;
     assert_eq!(dst_rows.len(), 3);
     assert_eq!(dst_rows[0][1], CellValue::Null);
-    assert_eq!(dst_rows[1][1], CellValue::String(String::new()));
+    assert_eq!(dst_rows[1][1], CellValue::from(""));
     assert_eq!(dst_rows[2][1], CellValue::String("ok".into()));
 }
 

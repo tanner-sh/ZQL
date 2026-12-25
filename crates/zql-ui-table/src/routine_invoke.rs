@@ -478,7 +478,7 @@ impl RoutineInvokeModal {
                 let value = if p.is_null || p.mode == RoutineParamMode::Out {
                     CellValue::Null
                 } else {
-                    CellValue::String(p.value_input.read(cx).value().to_string())
+                    CellValue::from_string(p.value_input.read(cx).value().as_ref())
                 };
                 RoutineParamInput {
                     name,

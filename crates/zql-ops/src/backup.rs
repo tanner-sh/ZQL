@@ -11,11 +11,11 @@ use chrono::{Duration, Utc};
 use zql_core::cron_eval::CronSchedule;
 use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
-use zql_engine::{uses_postgres_wire_protocol, EngineHub};
+use zql_engine::{QueryBatch, uses_postgres_wire_protocol, EngineHub};
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -359,111 +359,221 @@ impl BackupService {
                 .collect()
         };
 
-        let mut file = std::fs::File::create(dest)
-            .map_err(|e| ZqlError::internal(i18n::format_backup_create_file_failed(e)))?;
-        let mut hasher = Sha256::new();
-        let mut total_bytes = 0u64;
+        // Offload all disk writes + SHA-256 hashing to a dedicated blocking task backed by a
+        // 256 KiB `BufWriter`, fed over a bounded channel while rows stream in 2,000-row batches.
+        let dest_owned = dest.to_path_buf();
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let locale = zql_core::i18n::current_locale();
+        let writer_handle = tokio::task::spawn_blocking(move || -> ZqlResult<(u64, String)> {
+            zql_core::i18n::with_locale(locale, || {
+                let file = std::fs::File::create(&dest_owned)
+                    .map_err(|e| ZqlError::internal(i18n::format_backup_create_file_failed(e)))?;
+                let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                let mut hasher = Sha256::new();
+                let mut total_bytes = 0u64;
+                while let Some(chunk) = chunk_rx.blocking_recv() {
+                    let bytes = chunk.as_bytes();
+                    writer
+                        .write_all(bytes)
+                        .map_err(|e| ZqlError::internal(i18n::format_backup_write_file_failed(e)))?;
+                    hasher.update(bytes);
+                    total_bytes += bytes.len() as u64;
+                }
+                writer
+                    .flush()
+                    .map_err(|e| ZqlError::internal(i18n::format_backup_flush_file_failed(e)))?;
+                Ok((total_bytes, format!("{:x}", hasher.finalize())))
+            })
+        });
 
-        let mut write_chunk = |s: &str| -> ZqlResult<()> {
-            let bytes = s.as_bytes();
-            file.write_all(bytes)
-                .map_err(|e| ZqlError::internal(i18n::format_backup_write_file_failed(e)))?;
-            hasher.update(bytes);
-            total_bytes += bytes.len() as u64;
-            Ok(())
+        let send_chunk = |tx: &tokio::sync::mpsc::Sender<String>, text: String| {
+            let tx = tx.clone();
+            async move {
+                tx.send(text).await.map_err(|_| {
+                    ZqlError::internal(i18n::format_backup_write_file_failed("writer closed"))
+                })
+            }
         };
 
-        write_chunk(&format!(
-            "-- ZQL Logical Backup\n-- Connection: {} ({:?})\n-- Generated: {}\n\n",
-            profile.name.replace(['\r','\n'], " "),
-            profile.db_type,
-            Utc::now().to_rfc3339()
-        ))?;
+        let stream_res: ZqlResult<()> = async {
+            send_chunk(
+                &chunk_tx,
+                format!(
+                    "-- ZQL Logical Backup\n-- Connection: {} ({:?})\n-- Generated: {}\n\n",
+                    profile.name.replace(['\r', '\n'], " "),
+                    profile.db_type,
+                    Utc::now().to_rfc3339()
+                ),
+            )
+            .await?;
 
-        let sep = dialect.script_statement_separator();
-        let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
-        for (idx, table) in tables.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(ZqlError::new(
-                    409,
-                    ErrorCode::SqlCancelled,
-                    BackupRestoreMsg::BackupCancelled.text(),
-                ));
-            }
-            self.coordinator
-                .update_progress(op_id, Some(&format!("BACKUP {table}")), idx as u64, Some(tables.len().max(1) as u64))
-                .await;
+            let sep = dialect.script_statement_separator();
+            let insert_batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
+            const BACKUP_STREAM_BATCH_ROWS: usize = 2_000;
 
-            // DDL
-            let ddl = self.engine.metadata.object_ddl(profile.id, schema, table).await?;
-            if uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url) {
-                for seq_sql in pg_sequence_create_statements(&ddl) {
-                    write_chunk(&format!("{seq_sql}{sep}\n"))?;
+            for (idx, table) in tables.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        BackupRestoreMsg::BackupCancelled.text(),
+                    ));
                 }
-            }
-            write_chunk(&format!("-- Table: {}\n{}\n", table.replace(['\r','\n'], " "), ddl.trim_end_matches(';')))?;
-            write_chunk(&format!("{sep}\n\n"))?;
+                self.coordinator
+                    .update_progress(
+                        op_id,
+                        Some(&format!("BACKUP {table}")),
+                        idx as u64,
+                        Some(tables.len().max(1) as u64),
+                    )
+                    .await;
 
-            // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
-            let pooled = self.engine.pools.borrow(profile.id).await?;
-            self.engine.pools.ensure_current(profile)?;
-            let qualified = dialect.qualified_name(schema, table);
-            let projection = if profile.db_type == DbType::Sqlite {
-                // SQLite 同列可混存文本和二进制，必须在驱动转成显示字符串之前逐值标记。
-                pooled.session().inspect_columns(schema, table).await?
-                    .into_iter()
-                    .map(|column| {
-                        let q = dialect.quote_identifier(&column.name);
-                        format!("CASE typeof({q}) WHEN 'blob' THEN 'B'||hex({q}) WHEN 'text' THEN 'T'||{q} ELSE {q} END AS {q}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                "*".into()
-            };
-            let select_sql = format!("SELECT {projection} FROM {qualified}");
-            let raw = pooled
-                .session()
-                .execute_query(&select_sql, &[], 0, 3600, cancel.clone())
-                .await?;
-            if !raw.columns.is_empty() && !raw.rows.is_empty() {
-                let col_list = raw
-                    .columns
-                    .iter()
-                    .map(|c| dialect.quote_identifier(&c.label))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                for chunk in raw.rows.chunks(batch_size) {
-                    let tuples: Vec<String> = chunk
-                        .iter()
-                        .map(|r| {
-                            let vals = raw.columns.iter().enumerate()
-                                .map(|(i, col)| {
+                // DDL
+                let ddl = self.engine.metadata.object_ddl(profile.id, schema, table).await?;
+                let mut ddl_block = String::with_capacity(ddl.len() + 128);
+                if uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url) {
+                    for seq_sql in pg_sequence_create_statements(&ddl) {
+                        ddl_block.push_str(&seq_sql);
+                        ddl_block.push_str(sep);
+                        ddl_block.push('\n');
+                    }
+                }
+                ddl_block.push_str("-- Table: ");
+                ddl_block.push_str(&table.replace(['\r', '\n'], " "));
+                ddl_block.push('\n');
+                ddl_block.push_str(ddl.trim_end_matches(';'));
+                ddl_block.push('\n');
+                ddl_block.push_str(sep);
+                ddl_block.push_str("\n\n");
+                send_chunk(&chunk_tx, ddl_block).await?;
+
+                // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
+                let pooled = self.engine.pools.borrow(profile.id).await?;
+                self.engine.pools.ensure_current(profile)?;
+                let qualified = dialect.qualified_name(schema, table);
+                let projection = if profile.db_type == DbType::Sqlite {
+                    // SQLite 同列可混存文本和二进制，必须在驱动转成显示字符串之前逐值标记。
+                    pooled
+                        .session()
+                        .inspect_columns(schema, table)
+                        .await?
+                        .into_iter()
+                        .map(|column| {
+                            let q = dialect.quote_identifier(&column.name);
+                            format!(
+                                "CASE typeof({q}) WHEN 'blob' THEN 'B'||hex({q}) WHEN 'text' THEN 'T'||{q} ELSE {q} END AS {q}"
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    "*".into()
+                };
+                let select_sql = format!("SELECT {projection} FROM {qualified}");
+                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+                let db_type = profile.db_type;
+                let dialect_ref = dialect.as_ref();
+
+                let producer = pooled.session().query_batches(
+                    &select_sql,
+                    &[],
+                    0,
+                    BACKUP_STREAM_BATCH_ROWS,
+                    3600,
+                    cancel.clone(),
+                    batch_tx,
+                );
+                let consumer = async {
+                    let mut col_list: Option<String> = None;
+                    let mut wrote_any = false;
+                    while let Some(batch) = batch_rx.recv().await {
+                        if cancel.is_cancelled() {
+                            return Err(ZqlError::new(
+                                409,
+                                ErrorCode::SqlCancelled,
+                                BackupRestoreMsg::BackupCancelled.text(),
+                            ));
+                        }
+                        if batch.columns.is_empty() || batch.rows.is_empty() {
+                            continue;
+                        }
+                        let cols_str = col_list.get_or_insert_with(|| {
+                            batch
+                                .columns
+                                .iter()
+                                .map(|c| dialect_ref.quote_identifier(&c.label))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        });
+                        let mut out_buf = String::with_capacity(64 * 1024);
+                        for chunk in batch.rows.chunks(insert_batch_size) {
+                            out_buf.push_str("INSERT INTO ");
+                            out_buf.push_str(&qualified);
+                            out_buf.push_str(" (");
+                            out_buf.push_str(cols_str);
+                            out_buf.push_str(") VALUES ");
+                            for (r_idx, r) in chunk.iter().enumerate() {
+                                if r_idx > 0 {
+                                    out_buf.push_str(", ");
+                                }
+                                out_buf.push('(');
+                                for (i, col) in batch.columns.iter().enumerate() {
+                                    if i > 0 {
+                                        out_buf.push_str(", ");
+                                    }
                                     let value = r.get(i).ok_or_else(|| {
                                         ZqlError::internal(
                                             BackupRestoreMsg::BackupRowMissingColumn.text(),
                                         )
                                     })?;
-                                    backup_literal(profile.db_type, col.type_name.as_deref(), value, &*dialect)
-                                })
-                                .collect::<ZqlResult<Vec<_>>>()?
-                                .join(", ");
-                            Ok(format!("({vals})"))
-                        })
-                        .collect::<ZqlResult<_>>()?;
-                    write_chunk(&format!(
-                        "INSERT INTO {qualified} ({col_list}) VALUES {}{sep}\n",
-                        tuples.join(", ")
-                    ))?;
-                }
-                write_chunk("\n")?;
-            }
-        }
+                                    let lit = backup_literal(
+                                        db_type,
+                                        col.type_name.as_deref(),
+                                        value,
+                                        dialect_ref,
+                                    )?;
+                                    out_buf.push_str(&lit);
+                                }
+                                out_buf.push(')');
+                            }
+                            out_buf.push_str(sep);
+                            out_buf.push('\n');
+                            if out_buf.len() >= 128 * 1024 {
+                                send_chunk(
+                                    &chunk_tx,
+                                    std::mem::replace(&mut out_buf, String::with_capacity(64 * 1024)),
+                                )
+                                .await?;
+                            }
+                        }
+                        if !out_buf.is_empty() {
+                            send_chunk(&chunk_tx, out_buf).await?;
+                        }
+                        wrote_any = true;
+                    }
+                    if wrote_any {
+                        send_chunk(&chunk_tx, "\n".to_string()).await?;
+                    }
+                    Ok::<_, ZqlError>(())
+                };
 
-        write_chunk("-- End of ZQL Logical Backup\n")?;
-        file.flush()
-            .map_err(|e| ZqlError::internal(i18n::format_backup_flush_file_failed(e)))?;
-        Ok((total_bytes, format!("{:x}", hasher.finalize())))
+                let (prod_res, cons_res) = tokio::join!(producer, consumer);
+                cons_res?;
+                prod_res?;
+            }
+
+            send_chunk(&chunk_tx, "-- End of ZQL Logical Backup\n".to_string()).await?;
+            Ok(())
+        }
+        .await;
+
+        drop(chunk_tx);
+        let writer_res = writer_handle
+            .await
+            .map_err(|e| ZqlError::internal(i18n::format_backup_write_file_failed(e)))?;
+
+        stream_res?;
+        writer_res
     }
 
     async fn run_native_backup(

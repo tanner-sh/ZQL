@@ -1,4 +1,13 @@
 //! Trilingual message catalog and formatters for drivers, agents, SSH tunnels, and connection pools.
+#![cfg_attr(
+    not(all(
+        feature = "driver-postgres",
+        feature = "driver-mysql",
+        feature = "driver-mssql",
+        feature = "driver-clickhouse"
+    )),
+    allow(dead_code)
+)]
 
 use std::fmt::Display;
 use zql_core::DbType;

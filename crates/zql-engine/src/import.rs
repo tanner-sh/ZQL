@@ -7,12 +7,13 @@ use crate::i18n::ops::{
 };
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
-use crate::sql::classify_sql_batch;
 use zql_core::xlsx::read_xlsx;
 use zql_core::{
     CellValue, ColumnInfo, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
 };
-use zql_dialects::{DatabaseDialect, DetailedStatementKind, DialectRegistry, SqlSplitter};
+use zql_dialects::{
+    DatabaseDialect, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter,
+};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -120,7 +121,7 @@ impl DataImportService {
                         }
                         rows.push(
                             r.into_iter()
-                                .map(|opt| opt.map(CellValue::String).unwrap_or(CellValue::Null))
+                                .map(|opt| opt.map(CellValue::from).unwrap_or(CellValue::Null))
                                 .collect(),
                         );
                     }
@@ -199,24 +200,29 @@ impl DataImportService {
     }
 
     /// Execute CSV/JSON/XLSX/SQL import inside a transaction with ExecutionGuard and audit.
+    /// Generates and executes tabular INSERT batches lazily in chunks (keeping only the first 5
+    /// statements for preview) so large imports never retain raw payload + parsed rows + all
+    /// generated SQL strings simultaneously in RAM.
     pub async fn execute_import(&self, req: &ImportRequest) -> ZqlResult<ImportResult> {
         let profile = self.store.get_connection(req.connection_id)?;
         ExecutionGuard::check_readonly(&profile, StatementKind::Mutation)?;
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let (statements, row_count) = self.generate_import_statements(req).await?;
-        let mut has_ddl = false;
         if req.format == ImportFormat::Sql {
+            let (statements, row_count) = self.generate_import_statements(req).await?;
+            let mut has_ddl = false;
             let mut unscoped = Vec::new();
             let mut worst_kind = StatementKind::Mutation;
             for stmt in &statements {
-                crate::validate_managed_statement(stmt, profile.db_type)?;
-                let (cls, stmt_unscoped, _) = classify_sql_batch(stmt, profile.db_type);
-                if cls.detailed_kind == DetailedStatementKind::Ddl {
+                let parsed = SqlClassifier::parse_statement(stmt, profile.db_type);
+                crate::execution_policy::validate_managed_parsed(&parsed, profile.db_type)?;
+                if parsed.classified.detailed_kind == DetailedStatementKind::Ddl {
                     has_ddl = true;
                     worst_kind = StatementKind::Ddl;
                 }
-                unscoped.extend(stmt_unscoped);
+                if parsed.classified.is_unscoped_mutation {
+                    unscoped.push(stmt.clone());
+                }
             }
             ExecutionGuard::check_execution(
                 &profile,
@@ -225,39 +231,183 @@ impl DataImportService {
                 &unscoped,
                 false,
             )?;
-        }
 
-        let preview: Vec<String> = statements.iter().take(5).cloned().collect();
-        if statements.is_empty() {
+            let preview: Vec<String> = statements.iter().take(5).cloned().collect();
+            if statements.is_empty() {
+                return Ok(ImportResult {
+                    statements_executed: 0,
+                    rows_imported: 0,
+                    generated_script_preview: preview,
+                });
+            }
+
+            let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+            self.pools.ensure_current(&profile)?;
+            if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
+                session.activate_namespace(ns).await?;
+            }
+            session.begin_transaction().await?;
+            for stmt in &statements {
+                if let Err(e) = session
+                    .execute_update(stmt, &[], 120, CancellationToken::new())
+                    .await
+                {
+                    let _ = session.rollback_transaction().await;
+                    return Err(e);
+                }
+            }
+            session.commit_transaction().await?;
+
+            if has_ddl {
+                self.metadata.invalidate_connection(profile.id).await;
+            }
+
+            let actor = req.actor.as_deref().unwrap_or("desktop");
+            let _ = self.store.append_audit_log(&NewAuditEvent {
+                actor: actor.into(),
+                action: "DATA_IMPORT_UPLOAD".into(),
+                connection_id: Some(profile.id),
+                target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
+                detail: Some(format!(
+                    "format={:?}, conflict={:?}, rows={row_count}",
+                    req.format, req.conflict_mode
+                )),
+                ..Default::default()
+            });
+
             return Ok(ImportResult {
-                statements_executed: 0,
-                rows_imported: 0,
+                statements_executed: statements.len(),
+                rows_imported: row_count,
                 generated_script_preview: preview,
             });
         }
 
+        // Tabular formats (CSV / JSON / XLSX): parse & validate once, then generate & execute
+        // each batch on the fly without materializing a full `Vec<String>` of all INSERT statements.
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let payload = req.payload.clone();
+        let format = req.format;
+        let locale = zql_core::i18n::current_locale();
+        let (headers, rows) = tokio::task::spawn_blocking(
+            move || -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
+                zql_core::i18n::with_locale(locale, || match format {
+                    ImportFormat::Csv => parse_csv_rows(&payload),
+                    ImportFormat::Json => parse_json_rows(&payload),
+                    ImportFormat::Xlsx => {
+                        let tbl = read_xlsx(&payload)?;
+                        let headers: Vec<String> = tbl
+                            .headers
+                            .into_iter()
+                            .map(|h| h.trim().to_string())
+                            .collect();
+                        let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
+                        for (row_idx, r) in tbl.rows.into_iter().enumerate() {
+                            if r.len() != headers.len() {
+                                return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
+                                    row_idx + 1,
+                                    r.len(),
+                                    headers.len(),
+                                )));
+                            }
+                            rows.push(
+                                r.into_iter()
+                                    .map(|opt| opt.map(CellValue::from).unwrap_or(CellValue::Null))
+                                    .collect(),
+                            );
+                        }
+                        Ok((headers, rows))
+                    }
+                    ImportFormat::Sql => unreachable!(),
+                })
+            },
+        )
+        .await
+        .map_err(|e| ZqlError::internal(format!("Import parse task failed: {e}")))??;
+
+        if headers.is_empty() || rows.is_empty() {
+            return Ok(ImportResult {
+                statements_executed: 0,
+                rows_imported: 0,
+                generated_script_preview: Vec::new(),
+            });
+        }
+
+        let detail = self
+            .metadata
+            .object_detail_shared(profile.id, req.schema_name.as_deref(), &req.table_name)
+            .await?;
+        validate_import_headers_and_rows(&headers, &rows, &detail.columns)?;
+
+        let conflict = dialect
+            .import_conflict_style(req.conflict_mode, &headers, &detail.primary_keys)
+            .ok_or_else(|| {
+                ZqlError::bad_request(format_import_conflict_unsupported(
+                    profile.db_type,
+                    req.conflict_mode,
+                ))
+            })?;
+
+        let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
+        let col_list = headers
+            .iter()
+            .map(|h| dialect.quote_identifier(h))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if conflict.conflict_clause.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", conflict.conflict_clause)
+        };
+        let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
+        let row_count = rows.len();
+
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
         self.pools.ensure_current(&profile)?;
-        if req.format == ImportFormat::Sql
-            && let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty())
-        {
-            session.activate_namespace(ns).await?;
-        }
         session.begin_transaction().await?;
-        for stmt in &statements {
+
+        let mut statements_executed = 0usize;
+        let mut preview = Vec::with_capacity(5);
+        let mut stmt_buf = String::with_capacity(4096);
+
+        for chunk in rows.chunks(batch_size) {
+            stmt_buf.clear();
+            stmt_buf.push_str(&conflict.insert_keyword);
+            stmt_buf.push(' ');
+            stmt_buf.push_str(&qualified);
+            stmt_buf.push_str(" (");
+            stmt_buf.push_str(&col_list);
+            stmt_buf.push_str(") ");
+            stmt_buf.push_str(&conflict.values_keyword);
+            stmt_buf.push(' ');
+            for (r_idx, r) in chunk.iter().enumerate() {
+                if r_idx > 0 {
+                    stmt_buf.push_str(", ");
+                }
+                stmt_buf.push('(');
+                for i in 0..headers.len() {
+                    if i > 0 {
+                        stmt_buf.push_str(", ");
+                    }
+                    let lit = dialect.script_literal(r.get(i).unwrap_or(&CellValue::Null));
+                    stmt_buf.push_str(&lit);
+                }
+                stmt_buf.push(')');
+            }
+            stmt_buf.push_str(&suffix);
+
+            if preview.len() < 5 {
+                preview.push(stmt_buf.clone());
+            }
             if let Err(e) = session
-                .execute_update(stmt, &[], 120, CancellationToken::new())
+                .execute_update(&stmt_buf, &[], 120, CancellationToken::new())
                 .await
             {
                 let _ = session.rollback_transaction().await;
                 return Err(e);
             }
+            statements_executed += 1;
         }
         session.commit_transaction().await?;
-
-        if has_ddl {
-            self.metadata.invalidate_connection(profile.id).await;
-        }
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -273,7 +423,7 @@ impl DataImportService {
         });
 
         Ok(ImportResult {
-            statements_executed: statements.len(),
+            statements_executed,
             rows_imported: row_count,
             generated_script_preview: preview,
         })
@@ -368,7 +518,7 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
                 if field.is_empty() {
                     CellValue::Null
                 } else {
-                    CellValue::String(field.to_string())
+                    CellValue::from(field)
                 }
             })
             .collect();
@@ -418,11 +568,11 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
                     } else if let Some(f) = n.as_f64() {
                         CellValue::Float(f)
                     } else {
-                        CellValue::String(n.to_string())
+                        CellValue::from(n.to_string())
                     }
                 }
-                Some(serde_json::Value::String(s)) => CellValue::String(s.clone()),
-                Some(other) => CellValue::String(other.to_string()),
+                Some(serde_json::Value::String(s)) => CellValue::from(s.as_str()),
+                Some(other) => CellValue::from(other.to_string()),
             })
             .collect();
         rows.push(row);

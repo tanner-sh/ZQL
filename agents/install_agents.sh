@@ -6,6 +6,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ZQL_HOME_DIR="${ZQL_HOME:-$HOME/.zql}"
 PROFILE="release"
 FEATURES=""
+NO_DEFAULT_FEATURES=0
 SKIP_JDBC=0
 SKIP_NATIVE=0
 
@@ -14,14 +15,18 @@ usage() {
 用法：./agents/install_agents.sh [选项]
 
 一键构建 ZQL 外置数据库驱动代理并安装至 <ZQL_HOME>/drivers/agents/ 与 <ZQL_HOME>/drivers/jdbc/。
+Tier 2 原生代理已合并为单一二进制 `zql-native-agent`，并按启用特性创建兼容软链
+`zql-agent-oracle` / `zql-agent-dm` / `zql-agent-h2`（通过 `argv[0]` 自动路由）。
 
 选项：
-  --zql-home <dir>   指定 ZQL_HOME 根目录（默认读取 $ZQL_HOME，否则 $HOME/.zql）
-  --features <list>  传给 agents/native-agent 的 Cargo features（例如 oci、dpi、full）
-  --debug            使用 debug 配置构建原生代理（默认 release）
-  --skip-jdbc        跳过构建与安装 zql-jdbc-agent.jar
-  --skip-native      跳过构建与安装 Tier 2 原生二进制代理
-  -h, --help         显示本帮助
+  --zql-home <dir>       指定 ZQL_HOME 根目录（默认读取 $ZQL_HOME，否则 $HOME/.zql）
+  --features <list>      传给 agents/native-agent 的 Cargo features（例如 oci、dpi、h2、full）
+  --no-default-features  关闭 agents/native-agent 默认特性（例如仅编译 --features oci 时不拉取 tokio-postgres）
+  --dist                 使用 dist 配置（fat LTO）构建最小体积原生代理
+  --debug                使用 debug 配置构建原生代理（默认 release）
+  --skip-jdbc            跳过构建与安装 zql-jdbc-agent.jar
+  --skip-native          跳过构建与安装 Tier 2 原生二进制代理
+  -h, --help             显示本帮助
 EOF
 }
 
@@ -36,6 +41,12 @@ while [ "$#" -gt 0 ]; do
             shift
             [ "$#" -gt 0 ] || { printf '错误：--features 需要特性名称\n' >&2; exit 2; }
             FEATURES="$1"
+            ;;
+        --no-default-features)
+            NO_DEFAULT_FEATURES=1
+            ;;
+        --dist)
+            PROFILE="dist"
             ;;
         --debug)
             PROFILE="debug"
@@ -76,12 +87,19 @@ fi
 
 if [ "$SKIP_NATIVE" -eq 0 ]; then
     if command -v cargo >/dev/null 2>&1; then
-        printf '[2/2] 构建 Tier 2 独立原生代理（profile=%s%s）...\n' \
-            "$PROFILE" "${FEATURES:+, features=$FEATURES}"
+        printf '[2/2] 构建 Tier 2 单一原生代理 zql-native-agent（profile=%s%s%s）...\n' \
+            "$PROFILE" \
+            "$([ "$NO_DEFAULT_FEATURES" -eq 1 ] && printf ', no-default-features' || true)" \
+            "${FEATURES:+, features=$FEATURES}"
         NATIVE_MANIFEST="$SCRIPT_DIR/native-agent/Cargo.toml"
-        set -- cargo build --manifest-path "$NATIVE_MANIFEST" --bins
-        if [ "$PROFILE" = "release" ]; then
-            set -- "$@" --release
+        set -- cargo build --manifest-path "$NATIVE_MANIFEST" --bin zql-native-agent
+        case "$PROFILE" in
+            release) set -- "$@" --release ;;
+            dist) set -- "$@" --profile dist ;;
+            debug) ;;
+        esac
+        if [ "$NO_DEFAULT_FEATURES" -eq 1 ]; then
+            set -- "$@" --no-default-features
         fi
         if [ -n "$FEATURES" ]; then
             set -- "$@" --features "$FEATURES"
@@ -89,27 +107,71 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
         "$@"
 
         BIN_SRC_DIR="$SCRIPT_DIR/native-agent/target/$PROFILE"
+        EXT=""
+        if [ -f "$BIN_SRC_DIR/zql-native-agent" ]; then
+            SRC_BIN="$BIN_SRC_DIR/zql-native-agent"
+        elif [ -f "$BIN_SRC_DIR/zql-native-agent.exe" ]; then
+            SRC_BIN="$BIN_SRC_DIR/zql-native-agent.exe"
+            EXT=".exe"
+        else
+            printf '错误：未找到构建产物 %s/zql-native-agent\n' "$BIN_SRC_DIR" >&2
+            exit 1
+        fi
+
+        BASE_NAME="zql-native-agent$EXT"
+        cp "$SRC_BIN" "$AGENTS_DIR/$BASE_NAME"
+        chmod +x "$AGENTS_DIR/$BASE_NAME"
+        printf '  已安装主二进制：%s\n' "$AGENTS_DIR/$BASE_NAME"
+
         # 不将仅提供诊断的程序安装到自动路由目录，以免遮蔽可用的 JDBC 驱动。
         enabled=$(printf '%s' "$FEATURES" | tr ' ' ',')
         for bin in zql-agent-oracle zql-agent-dm zql-agent-h2; do
             case "$bin" in
-                zql-agent-oracle) required=oci ;;
-                zql-agent-dm) required=dpi ;;
-                *) required="" ;;
+                zql-agent-oracle)
+                    required=oci
+                    is_enabled=0
+                    case ",$enabled," in
+                        *,full,*|*,oci,*) is_enabled=1 ;;
+                    esac
+                    ;;
+                zql-agent-dm)
+                    required=dpi
+                    is_enabled=0
+                    case ",$enabled," in
+                        *,full,*|*,dpi,*) is_enabled=1 ;;
+                    esac
+                    ;;
+                zql-agent-h2)
+                    required=h2
+                    is_enabled=0
+                    if [ "$NO_DEFAULT_FEATURES" -eq 0 ]; then
+                        is_enabled=1
+                    else
+                        case ",$enabled," in
+                            *,full,*|*,h2,*) is_enabled=1 ;;
+                        esac
+                    fi
+                    ;;
             esac
-            if [ -n "$required" ]; then
-                case ",$enabled," in
-                    *,full,*|*,"$required",*) ;;
-                    *) printf '  跳过仅诊断模式的 %s，启用 %s 特性后可安装。\n' "$bin" "$required"; continue ;;
-                esac
+
+            if [ "$is_enabled" -eq 0 ]; then
+                printf '  跳过仅诊断模式的 %s，启用 %s 特性后可安装。\n' "$bin" "$required"
+                continue
             fi
-            if [ -f "$BIN_SRC_DIR/$bin" ]; then
-                cp "$BIN_SRC_DIR/$bin" "$AGENTS_DIR/$bin"
-                chmod +x "$AGENTS_DIR/$bin"
-                printf '  已安装：%s\n' "$AGENTS_DIR/$bin"
-            elif [ -f "$BIN_SRC_DIR/$bin.exe" ]; then
-                cp "$BIN_SRC_DIR/$bin.exe" "$AGENTS_DIR/$bin.exe"
-                printf '  已安装：%s\n' "$AGENTS_DIR/$bin.exe"
+
+            TARGET_PATH="$AGENTS_DIR/$bin$EXT"
+            if [ -z "$EXT" ]; then
+                rm -f "$TARGET_PATH"
+                if ln -s "$BASE_NAME" "$TARGET_PATH" 2>/dev/null; then
+                    printf '  已安装兼容软链：%s -> %s\n' "$TARGET_PATH" "$BASE_NAME"
+                else
+                    cp "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH"
+                    chmod +x "$TARGET_PATH"
+                    printf '  已安装（回退拷贝）：%s\n' "$TARGET_PATH"
+                fi
+            else
+                cp "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH"
+                printf '  已安装：%s\n' "$TARGET_PATH"
             fi
         done
     else

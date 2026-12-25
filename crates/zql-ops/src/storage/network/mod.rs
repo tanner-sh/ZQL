@@ -1,32 +1,78 @@
 //! 每次操作只连接配置的共享目录，历史记录中只保存文件名。
+#[cfg(feature = "storage-nfs")]
 mod nfs;
+#[cfg(feature = "storage-smb")]
 mod smb;
 
-use super::{BackupStorage, RemoteFileMeta};
-use crate::i18n::storage as i18n;
-use crate::i18n::storage::StorageMsg;
-use async_trait::async_trait;
-use std::{path::Path, time::Duration};
-use tokio::{fs::File, io::AsyncWriteExt};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use super::BackupStorage;
+use std::sync::Arc;
+use zql_core::ZqlResult;
 use zql_store::{StorageProfileRecord, StorageProfileSecrets};
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use super::RemoteFileMeta;
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use crate::i18n::storage as i18n;
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use crate::i18n::storage::StorageMsg;
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use async_trait::async_trait;
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use std::{path::Path, time::Duration};
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use tokio::{fs::File, io::AsyncWriteExt};
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+use zql_core::{ErrorCode, ZqlError};
+
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 const CHUNK: usize = 64 * 1024;
 
 pub(super) fn configured(field: &Option<String>) -> bool {
     field.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
+pub(super) fn smb(
+    p: StorageProfileRecord,
+    secrets: StorageProfileSecrets,
+) -> ZqlResult<Arc<dyn BackupStorage>> {
+    #[cfg(feature = "storage-smb")]
+    {
+        Ok(Arc::new(NetworkStorage::Smb(smb::Config::new(p, secrets)?)))
+    }
+    #[cfg(not(feature = "storage-smb"))]
+    {
+        let _ = (p, secrets);
+        Err(super::storage_feature_disabled("SMB", "storage-smb"))
+    }
+}
+
+pub(super) fn nfs(p: StorageProfileRecord) -> ZqlResult<Arc<dyn BackupStorage>> {
+    #[cfg(feature = "storage-nfs")]
+    {
+        Ok(Arc::new(NetworkStorage::Nfs(nfs::Config::new(p)?)))
+    }
+    #[cfg(not(feature = "storage-nfs"))]
+    {
+        let _ = p;
+        Err(super::storage_feature_disabled("NFSv3", "storage-nfs"))
+    }
+}
+
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn failure(status: u16, message: impl Into<String>) -> ZqlError {
     ZqlError::new(status, ErrorCode::StorageConnectionFailed, message)
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn local_error(err: std::io::Error) -> ZqlError {
     ZqlError::internal(i18n::format_network_local_staging_io(err))
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn endpoint(p: &StorageProfileRecord, default: u16) -> ZqlResult<(String, u16)> {
     let port = u16::try_from(p.port.unwrap_or(default.into()))
         .ok()
@@ -47,6 +93,7 @@ fn endpoint(p: &StorageProfileRecord, default: u16) -> ZqlResult<(String, u16)> 
     Ok((host.to_owned(), port))
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !matches!(name, "." | "..")
@@ -55,6 +102,7 @@ fn valid_name(name: &str) -> bool {
         && !name.ends_with(['.', ' '])
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn check_name(name: &str) -> ZqlResult<()> {
     if valid_name(name) {
         Ok(())
@@ -63,6 +111,7 @@ fn check_name(name: &str) -> ZqlResult<()> {
     }
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 fn directory(path: &str) -> ZqlResult<&str> {
     let path = path.trim().trim_matches('/');
     if !path.is_empty() && path.split('/').any(|s| !valid_name(s)) {
@@ -71,11 +120,15 @@ fn directory(path: &str) -> ZqlResult<&str> {
     Ok(path)
 }
 
-pub(super) enum NetworkStorage {
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
+enum NetworkStorage {
+    #[cfg(feature = "storage-smb")]
     Smb(smb::Config),
+    #[cfg(feature = "storage-nfs")]
     Nfs(nfs::Config),
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 #[async_trait]
 trait Session: Send {
     async fn probe(&mut self) -> ZqlResult<()>;
@@ -87,23 +140,22 @@ trait Session: Send {
     async fn close(self: Box<Self>) {}
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 impl NetworkStorage {
-    pub(super) fn smb(p: StorageProfileRecord, secrets: StorageProfileSecrets) -> ZqlResult<Self> {
-        smb::Config::new(p, secrets).map(Self::Smb)
-    }
-    pub(super) fn nfs(p: StorageProfileRecord) -> ZqlResult<Self> {
-        nfs::Config::new(p).map(Self::Nfs)
-    }
     fn protocol(&self) -> &'static str {
         match self {
+            #[cfg(feature = "storage-smb")]
             Self::Smb(_) => "SMB",
+            #[cfg(feature = "storage-nfs")]
             Self::Nfs(_) => "NFSv3",
         }
     }
     async fn connect(&self) -> ZqlResult<Box<dyn Session>> {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             match self {
+                #[cfg(feature = "storage-smb")]
                 Self::Smb(cfg) => cfg.connect().await,
+                #[cfg(feature = "storage-nfs")]
                 Self::Nfs(cfg) => cfg.connect().await,
             }
         })
@@ -112,6 +164,7 @@ impl NetworkStorage {
     }
 }
 
+#[cfg(any(feature = "storage-smb", feature = "storage-nfs"))]
 #[async_trait]
 impl BackupStorage for NetworkStorage {
     async fn test_connection(&self) -> ZqlResult<String> {

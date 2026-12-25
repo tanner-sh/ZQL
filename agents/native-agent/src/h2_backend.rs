@@ -7,21 +7,29 @@
 //!   Tier 3 `zql-jdbc-agent` (`h2-*.jar`).
 
 use crate::i18n::{self, Locale};
+#[cfg(feature = "h2")]
 use crate::protocol::{
-    CellValue, ColumnInfo, DatabaseServerInfo, ForeignKeyInfo, IndexInfo, OpenSessionRequest,
-    QueryResponsePayload, RawObjectSummary, ResultColumn, ResultSetPayload, RoutineInvokeParams,
-    RoutineInvokeResult, RoutineParameterInfo, RpcError, RpcResult, UpdateResponsePayload,
+    CellValue, ColumnInfo, DatabaseServerInfo, ForeignKeyInfo, IndexInfo, QueryResponsePayload,
+    RawObjectSummary, ResultColumn, ResultSetPayload, RoutineInvokeParams, RoutineInvokeResult,
+    RoutineParameterInfo, UpdateResponsePayload,
 };
+use crate::protocol::{OpenSessionRequest, RpcError, RpcResult};
 use crate::server::{AgentBackend, AgentSessionHandle};
 use crate::url::{H2Endpoint, parse_h2_url_for};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+#[cfg(feature = "h2")]
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "h2")]
+use std::time::Instant;
 use tokio::net::TcpStream;
+#[cfg(feature = "h2")]
 use tokio_postgres::types::{ToSql, Type};
+#[cfg(feature = "h2")]
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
+#[cfg(feature = "h2")]
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -45,12 +53,12 @@ impl AgentBackend for H2AgentBackend {
 
     fn runtime_capabilities(&self) -> Value {
         json!({
-            "pgWireLive": true,
+            "pgWireLive": cfg!(feature = "h2"),
             "embeddedModeGuidance": true,
-            "nativeCancel": true,
-            "multiResultSet": true,
-            "invokeRoutine": true,
-            "inspectRoutineParameters": true,
+            "nativeCancel": cfg!(feature = "h2"),
+            "multiResultSet": cfg!(feature = "h2"),
+            "invokeRoutine": cfg!(feature = "h2"),
+            "inspectRoutineParameters": cfg!(feature = "h2"),
         })
     }
 
@@ -65,8 +73,23 @@ impl AgentBackend for H2AgentBackend {
                 database,
                 ..
             } => {
-                let sess = H2PgSession::connect(&host, port, &database, &req, locale).await?;
-                Ok(Arc::new(sess))
+                #[cfg(feature = "h2")]
+                {
+                    let sess = H2PgSession::connect(&host, port, &database, &req, locale).await?;
+                    Ok(Arc::new(sess))
+                }
+                #[cfg(not(feature = "h2"))]
+                {
+                    Err(RpcError::not_implemented_with_details(
+                        i18n::h2_diagnostic_no_h2_feature(locale, &host, port, &database),
+                        json!({
+                            "dbType": "h2",
+                            "mode": "pg-wire",
+                            "featureRequired": "h2",
+                            "recommendedFallback": "jdbc-agent (h2-*.jar)",
+                        }),
+                    ))
+                }
             }
             H2Endpoint::TcpServer { host, port, path } => {
                 let addr = format!("{host}:{port}");
@@ -105,6 +128,7 @@ impl AgentBackend for H2AgentBackend {
     }
 }
 
+#[cfg(feature = "h2")]
 pub struct H2PgSession {
     client: Arc<Client>,
     cancel_token: CancelToken,
@@ -112,6 +136,7 @@ pub struct H2PgSession {
     default_schema: Option<String>,
 }
 
+#[cfg(feature = "h2")]
 impl H2PgSession {
     async fn connect(
         host: &str,
@@ -181,6 +206,7 @@ impl H2PgSession {
     }
 }
 
+#[cfg(feature = "h2")]
 #[async_trait]
 impl AgentSessionHandle for H2PgSession {
     async fn ping(&self) -> RpcResult<()> {
@@ -683,6 +709,7 @@ impl AgentSessionHandle for H2PgSession {
     }
 }
 
+#[cfg(feature = "h2")]
 fn rewrite_qmark_to_pg(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 16);
     let mut in_single = false;
@@ -702,6 +729,7 @@ fn rewrite_qmark_to_pg(sql: &str) -> String {
     out
 }
 
+#[cfg(feature = "h2")]
 enum OwnedPgParam {
     Null(Option<String>),
     Bool(bool),
@@ -710,8 +738,10 @@ enum OwnedPgParam {
     Text(String),
 }
 
+#[cfg(feature = "h2")]
 struct OwnedPgParams(Vec<OwnedPgParam>);
 
+#[cfg(feature = "h2")]
 impl OwnedPgParams {
     fn from_cells(cells: &[CellValue]) -> Self {
         let items = cells
@@ -741,6 +771,7 @@ impl OwnedPgParams {
     }
 }
 
+#[cfg(feature = "h2")]
 fn build_pg_columns(cols: &[tokio_postgres::Column]) -> Vec<ResultColumn> {
     let mut seen = HashMap::<String, usize>::new();
     cols.iter()
@@ -765,6 +796,7 @@ fn build_pg_columns(cols: &[tokio_postgres::Column]) -> Vec<ResultColumn> {
         .collect()
 }
 
+#[cfg(feature = "h2")]
 fn decode_pg_row(row: &Row) -> Vec<CellValue> {
     let mut out = Vec::with_capacity(row.len());
     for (idx, col) in row.columns().iter().enumerate() {

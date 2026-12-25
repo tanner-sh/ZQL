@@ -559,8 +559,8 @@ async fn jdbc_h2_logical_backup_roundtrip_lob_boundaries_and_scoped_overwrite() 
     let inspect = "SELECT C,B FROM LOBS ORDER BY ID";
     let expected = env.query(src, inspect).await;
     for (index, row) in expected.iter().enumerate() {
-        assert!(row[0] == CellValue::String("a".repeat(262143 + index)));
-        assert!(row[1] == CellValue::String(format!("0x{}", "62".repeat(65535 + index))));
+        assert!(row[0] == CellValue::from("a".repeat(262143 + index)));
+        assert!(row[1] == CellValue::from(format!("0x{}", "62".repeat(65535 + index))));
     }
     let backup = &env.services.ops.backup;
     let task = backup

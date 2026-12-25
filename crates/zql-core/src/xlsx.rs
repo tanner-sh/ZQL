@@ -1,6 +1,6 @@
 use crate::error::{ZqlError, ZqlResult};
 use crate::i18n::{CoreMsg, messages};
-use crate::models::{CellValue, ResultColumn};
+use crate::models::{CellRowSource, CellValue, ResultColumn};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -23,125 +23,179 @@ const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
 
 /// Write a minimal single-worksheet OOXML `.xlsx` (inline strings, >15-digit ints forced to string,
 /// XML 1.0 illegal control characters stripped while preserving supplementary Unicode planes).
-pub fn write_xlsx(
+pub fn write_xlsx<R: CellRowSource + ?Sized>(
     sheet_name: &str,
     columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
+    rows: &R,
 ) -> ZqlResult<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     write_xlsx_to_writer(&mut buf, sheet_name, columns, rows)?;
     Ok(buf.into_inner())
 }
 
-/// Stream a single-worksheet OOXML `.xlsx` directly into any `Write + Seek` sink (such as a file
-/// or in-memory cursor) row-by-row without buffering the entire uncompressed worksheet XML in RAM.
-pub fn write_xlsx_to_writer<W: Write + Seek>(
-    writer: W,
-    sheet_name: &str,
-    columns: &[ResultColumn],
-    rows: &[Vec<CellValue>],
-) -> ZqlResult<()> {
-    if rows.len() + 1 > XLSX_MAX_ROWS {
-        return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+/// Streaming OOXML `.xlsx` writer that encodes rows directly into an 8 KiB DEFLATE chunk
+/// buffer without per-cell temporary `String` allocations or full-result RAM materialization.
+pub struct XlsxStreamWriter<W: Write + Seek> {
+    zip: ZipWriter<W>,
+    col_letters: Vec<String>,
+    chunk_buf: String,
+    cell_ref_buf: String,
+    row_count: usize,
+}
+
+impl<W: Write + Seek> XlsxStreamWriter<W> {
+    pub fn new(writer: W, sheet_name: &str, columns: &[ResultColumn]) -> ZqlResult<Self> {
+        let clean_name = sanitize_sheet_name(sheet_name);
+        let mut zip = ZipWriter::new(writer);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        fn write_part<W: Write + Seek>(
+            zip: &mut ZipWriter<W>,
+            opts: SimpleFileOptions,
+            name: &str,
+            body: &str,
+        ) -> ZqlResult<()> {
+            zip.start_file(name, opts)
+                .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
+            zip.write_all(body.as_bytes())
+                .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
+            Ok(())
+        }
+
+        write_part(&mut zip, opts, "[Content_Types].xml", CONTENT_TYPES)?;
+        write_part(&mut zip, opts, "_rels/.rels", ROOT_RELS)?;
+        let workbook = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            escape_xml_1_0(&clean_name)
+        );
+        write_part(&mut zip, opts, "xl/workbook.xml", &workbook)?;
+        write_part(&mut zip, opts, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
+
+        zip.start_file("xl/worksheets/sheet1.xml", opts)
+            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_sheet_failed(e)))?;
+
+        // Precompute column letter prefixes ("A", "B", ..., "AA") once instead of per-cell allocation
+        let col_letters: Vec<String> = (1..=columns.len()).map(column_letters).collect();
+        let mut chunk_buf = String::with_capacity(16 * 1024);
+        let mut cell_ref_buf = String::with_capacity(24);
+        chunk_buf.push_str(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+
+        // Header row (r=1)
+        chunk_buf.push_str("<row r=\"1\">");
+        for (idx, col) in columns.iter().enumerate() {
+            cell_ref_buf.clear();
+            cell_ref_buf.push_str(&col_letters[idx]);
+            cell_ref_buf.push('1');
+            write_inline_string(&mut chunk_buf, &cell_ref_buf, &col.label);
+        }
+        chunk_buf.push_str("</row>");
+
+        Ok(Self {
+            zip,
+            col_letters,
+            chunk_buf,
+            cell_ref_buf,
+            row_count: 0,
+        })
     }
-    let clean_name = sanitize_sheet_name(sheet_name);
-    let mut zip = ZipWriter::new(writer);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    fn write_part<W: Write + Seek>(
-        zip: &mut ZipWriter<W>,
-        opts: SimpleFileOptions,
-        name: &str,
-        body: &str,
-    ) -> ZqlResult<()> {
-        zip.start_file(name, opts)
-            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
-        zip.write_all(body.as_bytes())
-            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
-        Ok(())
-    }
+    pub fn write_row(&mut self, row: &[CellValue]) -> ZqlResult<()> {
+        if self.row_count + 2 > XLSX_MAX_ROWS {
+            return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+        }
+        let row_num = self.row_count + 2;
+        self.row_count += 1;
 
-    write_part(&mut zip, opts, "[Content_Types].xml", CONTENT_TYPES)?;
-    write_part(&mut zip, opts, "_rels/.rels", ROOT_RELS)?;
-    let workbook = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        escape_xml_1_0(&clean_name)
-    );
-    write_part(&mut zip, opts, "xl/workbook.xml", &workbook)?;
-    write_part(&mut zip, opts, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
-
-    zip.start_file("xl/worksheets/sheet1.xml", opts)
-        .map_err(|e| ZqlError::internal(messages::format_xlsx_write_sheet_failed(e)))?;
-
-    // Precompute column letter prefixes ("A", "B", ..., "AA") once instead of per-cell allocation
-    let col_letters: Vec<String> = (1..=columns.len()).map(column_letters).collect();
-    let mut chunk_buf = String::with_capacity(8192);
-    chunk_buf.push_str(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-    );
-
-    // Header row (r=1)
-    chunk_buf.push_str("<row r=\"1\">");
-    for (idx, col) in columns.iter().enumerate() {
-        let cell_ref = format!("{}1", col_letters[idx]);
-        write_inline_string(&mut chunk_buf, &cell_ref, &col.label);
-    }
-    chunk_buf.push_str("</row>");
-
-    // Stream data rows in bounded 8 KiB chunks into the DEFLATE writer
-    let mut num_buf = String::with_capacity(24);
-    for (r_idx, row) in rows.iter().enumerate() {
-        let row_num = r_idx + 2;
         use std::fmt::Write as _;
-        let _ = write!(chunk_buf, "<row r=\"{row_num}\">");
-        for (c_idx, col_prefix) in col_letters.iter().enumerate() {
+        let _ = write!(self.chunk_buf, "<row r=\"{row_num}\">");
+        for (c_idx, col_prefix) in self.col_letters.iter().enumerate() {
             if let Some(val) = row.get(c_idx)
                 && !val.is_null()
             {
-                num_buf.clear();
-                num_buf.push_str(col_prefix);
-                let _ = write!(num_buf, "{row_num}");
-                write_cell(&mut chunk_buf, &num_buf, val);
+                self.cell_ref_buf.clear();
+                self.cell_ref_buf.push_str(col_prefix);
+                let _ = write!(self.cell_ref_buf, "{row_num}");
+                write_cell(&mut self.chunk_buf, &self.cell_ref_buf, val);
             }
         }
-        chunk_buf.push_str("</row>");
-        if chunk_buf.len() >= 8192 {
-            zip.write_all(chunk_buf.as_bytes())
+        self.chunk_buf.push_str("</row>");
+        if self.chunk_buf.len() >= 8192 {
+            self.zip
+                .write_all(self.chunk_buf.as_bytes())
                 .map_err(|e| ZqlError::internal(messages::format_xlsx_write_data_failed(e)))?;
-            chunk_buf.clear();
+            self.chunk_buf.clear();
         }
+        Ok(())
     }
 
-    chunk_buf.push_str("</sheetData></worksheet>");
-    zip.write_all(chunk_buf.as_bytes())
-        .map_err(|e| ZqlError::internal(messages::format_xlsx_write_data_failed(e)))?;
-    zip.finish()
-        .map_err(|e| ZqlError::internal(messages::format_xlsx_finish_failed(e)))?;
+    pub fn write_batch<R: CellRowSource + ?Sized>(&mut self, rows: &R) -> ZqlResult<()> {
+        for row_idx in 0..rows.row_len() {
+            let row = rows.row_at(row_idx).unwrap_or(&[]);
+            self.write_row(row)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> ZqlResult<W> {
+        self.chunk_buf.push_str("</sheetData></worksheet>");
+        self.zip
+            .write_all(self.chunk_buf.as_bytes())
+            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_data_failed(e)))?;
+        self.zip
+            .finish()
+            .map_err(|e| ZqlError::internal(messages::format_xlsx_finish_failed(e)))
+    }
+}
+
+/// Stream a single-worksheet OOXML `.xlsx` directly into any `Write + Seek` sink (such as a file
+/// or in-memory cursor) row-by-row without buffering the entire uncompressed worksheet XML in RAM.
+pub fn write_xlsx_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
+    writer: W,
+    sheet_name: &str,
+    columns: &[ResultColumn],
+    rows: &R,
+) -> ZqlResult<()> {
+    if rows.row_len() + 1 > XLSX_MAX_ROWS {
+        return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+    }
+    let mut stream = XlsxStreamWriter::new(writer, sheet_name, columns)?;
+    stream.write_batch(rows)?;
+    let _ = stream.finish()?;
     Ok(())
 }
 
 fn write_cell(out: &mut String, cell_ref: &str, value: &CellValue) {
+    use std::fmt::Write as _;
     match value {
         CellValue::Null => {}
         CellValue::Bool(b) => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "<c r=\"{cell_ref}\" t=\"b\"><v>{}</v></c>",
-                if *b { 1 } else { 0 }
-            ));
+                u8::from(*b)
+            );
         }
         CellValue::Int(n) => {
             if n.abs() > MAX_SAFE_EXCEL_INT {
-                // Preserve >15-digit integers (Snowflake IDs) as inline strings!
-                write_inline_string(out, cell_ref, &n.to_string());
+                // Preserve >15-digit integers (Snowflake IDs) as inline strings without intermediate allocations!
+                let _ = write!(
+                    out,
+                    "<c r=\"{cell_ref}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{n}</t></is></c>"
+                );
             } else {
-                out.push_str(&format!("<c r=\"{cell_ref}\" t=\"n\"><v>{n}</v></c>"));
+                let _ = write!(out, "<c r=\"{cell_ref}\" t=\"n\"><v>{n}</v></c>");
             }
         }
         CellValue::Float(f) if f.is_finite() => {
-            out.push_str(&format!("<c r=\"{cell_ref}\" t=\"n\"><v>{f}</v></c>"));
+            let _ = write!(out, "<c r=\"{cell_ref}\" t=\"n\"><v>{f}</v></c>");
         }
         CellValue::Float(f) => {
-            write_inline_string(out, cell_ref, &f.to_string());
+            let _ = write!(
+                out,
+                "<c r=\"{cell_ref}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{f}</t></is></c>"
+            );
         }
         CellValue::String(s) => {
             write_inline_string(out, cell_ref, s);
@@ -150,15 +204,20 @@ fn write_cell(out: &mut String, cell_ref: &str, value: &CellValue) {
 }
 
 fn write_inline_string(out: &mut String, cell_ref: &str, text: &str) {
-    let truncated: String = if text.chars().count() > XLSX_MAX_CELL_CHARS {
-        text.chars().take(XLSX_MAX_CELL_CHARS).collect()
+    // Fast path: UTF-8 byte length >= char count, so strings <= XLSX_MAX_CELL_CHARS bytes never truncate.
+    let slice = if text.len() <= XLSX_MAX_CELL_CHARS {
+        text
     } else {
-        text.to_string()
+        match text.char_indices().nth(XLSX_MAX_CELL_CHARS) {
+            Some((byte_idx, _)) => &text[..byte_idx],
+            None => text,
+        }
     };
-    out.push_str(&format!(
-        "<c r=\"{cell_ref}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
-        escape_xml_1_0(&truncated)
-    ));
+    out.push_str("<c r=\"");
+    out.push_str(cell_ref);
+    out.push_str("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+    escape_xml_1_0_into(out, slice);
+    out.push_str("</t></is></c>");
 }
 
 pub fn sanitize_sheet_name(name: &str) -> String {
@@ -210,20 +269,38 @@ fn parse_col_index(cell_ref: &str) -> Option<usize> {
     if seen && col > 0 { Some(col - 1) } else { None }
 }
 
+/// Append XML 1.0 escaped `value` directly into `out` without allocating an intermediate `String`,
+/// stripping forbidden control characters while preserving supplementary Unicode codepoints.
+pub fn escape_xml_1_0_into(out: &mut String, value: &str) {
+    // Fast contiguous-slice scan: copy clean runs in bulk via `push_str` instead of char-by-char.
+    let mut last = 0usize;
+    for (idx, ch) in value.char_indices() {
+        let replacement = match ch {
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '&' => Some("&amp;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&apos;"),
+            c if is_allowed_xml_char(c as u32) => None,
+            _ => Some(""),
+        };
+        if let Some(rep) = replacement {
+            if idx > last {
+                out.push_str(&value[last..idx]);
+            }
+            out.push_str(rep);
+            last = idx + ch.len_utf8();
+        }
+    }
+    if last < value.len() {
+        out.push_str(&value[last..]);
+    }
+}
+
 /// XML 1.0 escape that strips forbidden control chars while preserving supplementary Unicode codepoints.
 pub fn escape_xml_1_0(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 16);
-    for ch in value.chars() {
-        match ch {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if is_allowed_xml_char(c as u32) => out.push(c),
-            _ => {}
-        }
-    }
+    escape_xml_1_0_into(&mut out, value);
     out
 }
 
@@ -978,5 +1055,82 @@ mod tests {
         assert!(!is_custom_date_format_code("0.00 \"USD\""));
         assert!(!is_custom_date_format_code("[Red]#,##0.00"));
         assert!(!is_custom_date_format_code("0.00\\m"));
+    }
+
+    #[test]
+    fn streaming_xlsx_writer_zero_alloc_escape_truncation_and_roundtrip() {
+        let cols = vec![
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("BIGINT".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "flag".into(),
+                label: "flag".into(),
+                type_name: Some("BOOLEAN".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "note".into(),
+                label: "note".into(),
+                type_name: Some("TEXT".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+        ];
+
+        let over_long = "A".repeat(XLSX_MAX_CELL_CHARS + 50);
+        let batch1 = vec![
+            vec![
+                CellValue::Int(1234567890123456789), // >15-digit Snowflake ID
+                CellValue::Bool(true),
+                CellValue::String("a<b&c>d\"e'f\u{0001}🚀".into()),
+            ],
+            vec![
+                CellValue::Float(f64::NAN),
+                CellValue::Null,
+                CellValue::String(over_long.into()),
+            ],
+        ];
+        let batch2 = vec![vec![
+            CellValue::Int(42),
+            CellValue::Bool(false),
+            CellValue::String("plain-fast-path".into()),
+        ]];
+
+        let mut cursor = Cursor::new(Vec::new());
+        let mut sw = XlsxStreamWriter::new(&mut cursor, "Streamed", &cols).unwrap();
+        sw.write_batch(&batch1).unwrap();
+        sw.write_batch(&batch2).unwrap();
+        let _ = sw.finish().unwrap();
+
+        let parsed = read_xlsx(&cursor.into_inner()).unwrap();
+        assert_eq!(parsed.headers, vec!["id", "flag", "note"]);
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0][0].as_deref(), Some("1234567890123456789"));
+        assert_eq!(parsed.rows[0][1].as_deref(), Some("true"));
+        assert_eq!(parsed.rows[0][2].as_deref(), Some("a<b&c>d\"e'f🚀"));
+        assert_eq!(parsed.rows[1][0].as_deref(), Some("NaN"));
+        assert_eq!(parsed.rows[1][1], None);
+        assert_eq!(
+            parsed.rows[1][2].as_deref().map(|s| s.chars().count()),
+            Some(XLSX_MAX_CELL_CHARS)
+        );
+        assert_eq!(parsed.rows[2][0].as_deref(), Some("42"));
+        assert_eq!(parsed.rows[2][1].as_deref(), Some("false"));
+        assert_eq!(parsed.rows[2][2].as_deref(), Some("plain-fast-path"));
     }
 }

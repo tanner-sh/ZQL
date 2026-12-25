@@ -252,6 +252,12 @@ pub trait DatabaseDialect: Send + Sync {
         true
     }
 
+    /// Returns `true` for Oracle-family dialects that lack `INSERT INTO ... VALUES (...), (...)`
+    /// but support multi-row `INSERT ALL INTO tbl (...) VALUES (...) ... SELECT 1 FROM DUAL`.
+    fn supports_insert_all(&self) -> bool {
+        false
+    }
+
     fn ddl_commits_implicitly(&self) -> bool {
         false
     }

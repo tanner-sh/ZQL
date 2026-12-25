@@ -65,7 +65,7 @@ impl MigrationEngine {
             if let [_, CellValue::String(ns), CellValue::String(path)] = row.as_slice()
                 && ns.eq_ignore_ascii_case(name)
             {
-                return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+                return Ok((!path.is_empty()).then(|| PathBuf::from(path.as_ref())));
             }
         }
         Err(ZqlError::bad_request(

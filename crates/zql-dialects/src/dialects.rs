@@ -953,6 +953,7 @@ impl DatabaseDialect for OracleDialect {
     fn fold_unquoted_identifier(&self, ident: &str) -> String { ident.to_ascii_uppercase() }
     fn cast_to_text(&self, expr: &str) -> String { format!("TO_CHAR({expr})") }
     fn supports_multi_row_values(&self) -> bool { false }
+    fn supports_insert_all(&self) -> bool { true }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn pagination_helper_column(&self) -> Option<&'static str> { Some(Self::PAGE_ROW_COL) }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
@@ -1061,6 +1062,7 @@ impl DatabaseDialect for OceanBaseOracleDialect {
     fn fold_unquoted_identifier(&self, ident: &str) -> String { OracleDialect.fold_unquoted_identifier(ident) }
     fn cast_to_text(&self, expr: &str) -> String { OracleDialect.cast_to_text(expr) }
     fn supports_multi_row_values(&self) -> bool { false }
+    fn supports_insert_all(&self) -> bool { true }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn pagination_helper_column(&self) -> Option<&'static str> { OracleDialect.pagination_helper_column() }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
@@ -1119,6 +1121,7 @@ impl DatabaseDialect for DamengDialect {
     fn fold_unquoted_identifier(&self, ident: &str) -> String { ident.to_ascii_uppercase() }
     fn cast_to_text(&self, expr: &str) -> String { format!("TO_CHAR({expr})") }
     fn supports_multi_row_values(&self) -> bool { false }
+    fn supports_insert_all(&self) -> bool { true }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn script_temporal_literal(&self, iso_text: &str) -> String { OracleDialect.script_temporal_literal(iso_text) }
     fn explain_sql(&self, sql: &str) -> Option<String> {
