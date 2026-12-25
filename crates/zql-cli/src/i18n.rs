@@ -248,6 +248,51 @@ zql_core::define_messages! {
             "警告：伺服器驗證已停用，任何具備網路存取權限的用戶端都將擁有完整權限。",
             "Warning: server authentication is DISABLED; anyone with network access has full privileges."
         ),
+        InvalidBasicAuthUsername => (
+            "Basic Auth 用户名不能包含 ':' 或控制字符。",
+            "Basic Auth 使用者名稱不能包含 ':' 或控制字元。",
+            "Basic Auth username must not contain ':' or control characters."
+        ),
+        InvalidTokenHeaderChars => (
+            "个人访问令牌（PAT）包含非法 HTTP 请求头字符（如换行或控制字符）。",
+            "個人存取權杖（PAT）包含無效的 HTTP 標頭字元（如換行或控制字元）。",
+            "Personal Access Token contains invalid HTTP header characters (such as newlines or control characters)."
+        ),
+        ServerUrlEmbeddedCredentials => (
+            "服务端 URL 不允许内嵌用户名或密码，请改用 --basic-user 与 --basic-pass-env 或自定义请求头配置网关凭据。",
+            "伺服器 URL 不允許內嵌使用者名稱或密碼，請改用 --basic-user 與 --basic-pass-env 或自訂標頭設定閘道憑證。",
+            "Server URL must not contain embedded credentials; configure gateway auth with --basic-user and --basic-pass-env or custom headers instead."
+        ),
+        ConflictingTokenInput => (
+            "不能同时指定 --token 和 --token-stdin。",
+            "不能同時指定 --token 與 --token-stdin。",
+            "Cannot specify both --token and --token-stdin."
+        ),
+        ProfileUrlChangedCredentialsCleared => (
+            "提示：目标服务端 URL 已变更，已清空该配置原有的令牌、自定义请求头与 Basic Auth 凭据（如需继续使用请显式重新配置）。",
+            "提示：目標伺服器 URL 已變更，已清空該設定檔原有的權杖、自訂標頭與 Basic Auth 憑證（如需繼續使用請明確重新設定）。",
+            "Note: target server URL changed; cleared previous token, custom headers, and Basic Auth credentials (re-specify them explicitly if needed)."
+        ),
+        InvalidMaxRows => (
+            "--max-rows 必须为大于 0 的正整数。",
+            "--max-rows 必須為大於 0 的正整數。",
+            "--max-rows must be a positive integer greater than 0."
+        ),
+        ReplConfirmUnscopedPrompt => (
+            "确认执行无 WHERE 条件变更？输入 yes 继续 [yes/N]: ",
+            "確認執行無 WHERE 條件變更？輸入 yes 繼續 [yes/N]: ",
+            "Proceed with unscoped mutation? Type yes to continue [yes/N]: "
+        ),
+        ReplConfirmUnscopedNonInteractive => (
+            "非交互式 REPL 无法确认无 WHERE 条件变更。请在交互式终端中运行 REPL，或改用 `zql sql exec --confirm-unscoped`。",
+            "非互動式 REPL 無法確認無 WHERE 條件變更。請在互動式終端機中執行 REPL，或改用 `zql sql exec --confirm-unscoped`。",
+            "Cannot confirm unscoped mutation in non-interactive REPL. Run REPL in an interactive terminal, or use `zql sql exec --confirm-unscoped`."
+        ),
+        ReplConfirmationCancelled => (
+            "已取消确认，未执行该操作。",
+            "已取消確認，未執行該操作。",
+            "Confirmation cancelled; operation was not executed."
+        ),
         ConflictingAuthHeaders => (
             "当前配置同时设置了 Basic Auth 与个人访问令牌（PAT），两者会在 HTTP Authorization 请求头上冲突。请移除其中一项（`zql profile set <name> --clear-basic-auth` 或 `zql logout`），或改用自定义请求头（`--header`）传递网关凭据。",
             "目前設定檔同時設定了 Basic Auth 與個人存取權杖（PAT），兩者會在 HTTP Authorization 標頭上衝突。請移除其中一項（`zql profile set <name> --clear-basic-auth` 或 `zql logout`），或改用自訂標頭（`--header`）傳遞閘道憑證。",
@@ -925,6 +970,20 @@ pub fn format_warn_version_mismatch(cli_ver: &str, server_ver: &str, locale: Loc
     }
 }
 
+pub fn format_warn_insecure_http_credentials(url: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "警告：正在通过未加密的 HTTP（{url}）向非回环主机发送凭据，敏感令牌可能在网络中明文暴露；请改用 HTTPS。"
+        ),
+        Locale::ZhTw => format!(
+            "警告：正在透過未加密的 HTTP（{url}）向非迴路主機傳送憑證，敏感權杖可能在網路中明文暴露；請改用 HTTPS。"
+        ),
+        Locale::En => format!(
+            "Warning: sending credentials over unencrypted HTTP to non-loopback host ({url}); credentials may be exposed in plaintext. Use HTTPS instead."
+        ),
+    }
+}
+
 pub fn format_invalid_server_json(status: u16, err: impl Display, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("服务端返回了无效的 JSON（HTTP {status}）：{err}"),
@@ -1082,6 +1141,14 @@ pub fn format_profile_write_failed(path: impl Display, err: impl Display) -> Str
         Locale::ZhCn => format!("写入配置文件 {path} 失败：{err}"),
         Locale::ZhTw => format!("寫入設定檔 {path} 失敗：{err}"),
         Locale::En => format!("Failed to write profile config {path}: {err}"),
+    }
+}
+
+pub fn format_profile_lock_failed(path: impl Display, err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("获取配置文件锁 {path} 失败：{err}"),
+        Locale::ZhTw => format!("取得設定檔鎖定 {path} 失敗：{err}"),
+        Locale::En => format!("Failed to lock profile config {path}: {err}"),
     }
 }
 
@@ -1425,6 +1492,26 @@ pub fn format_export_move_failed(path: impl Display, err: impl Display, locale: 
     }
 }
 
+pub fn format_export_symlink_failed(
+    path: impl Display,
+    err: impl Display,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => format!("解析导出目标符号链接 {path} 失败：{err}"),
+        Locale::ZhTw => format!("解析匯出目標符號連結 {path} 失敗：{err}"),
+        Locale::En => format!("Failed to resolve export target symlink {path}: {err}"),
+    }
+}
+
+pub fn format_export_symlink_loop(path: impl Display, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("导出目标符号链接层级过深或存在循环：{path}"),
+        Locale::ZhTw => format!("匯出目標符號連結層級過深或存在循環：{path}"),
+        Locale::En => format!("Export target symlink has too many levels or contains a loop: {path}"),
+    }
+}
+
 pub fn format_export_stream_interrupted(err: impl Display, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("导出数据流中断：{err}"),
@@ -1490,6 +1577,20 @@ pub fn format_invalid_script_task_id(id: &str, locale: Locale) -> String {
         Locale::ZhCn => format!("无效的脚本任务 ID '{id}'（需要正整数）。"),
         Locale::ZhTw => format!("無效的指令碼任務 ID '{id}'（需要正整數）。"),
         Locale::En => format!("Invalid script task ID '{id}' (expected positive integer)."),
+    }
+}
+
+pub fn format_script_wait_interrupted(task_id: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "已中断等待后台脚本 #{task_id}（任务仍在服务端运行；如需中止请执行 `zql sql script cancel {task_id}`）。"
+        ),
+        Locale::ZhTw => format!(
+            "已中斷等待背景指令碼 #{task_id}（任務仍在伺服器執行；如需中止請執行 `zql sql script cancel {task_id}`）。"
+        ),
+        Locale::En => format!(
+            "Interrupted waiting for background script #{task_id} (job is still running on server; run `zql sql script cancel {task_id}` to cancel)."
+        ),
     }
 }
 
@@ -1596,6 +1697,14 @@ pub fn format_repl_init_failed(err: impl Display, locale: Locale) -> String {
         Locale::ZhCn => format!("初始化 REPL 失败：{err}"),
         Locale::ZhTw => format!("初始化 REPL 失敗：{err}"),
         Locale::En => format!("Failed to initialize REPL: {err}"),
+    }
+}
+
+pub fn format_repl_confirm_read_failed(err: impl Display, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("读取确认输入失败：{err}"),
+        Locale::ZhTw => format!("讀取確認輸入失敗：{err}"),
+        Locale::En => format!("Failed to read confirmation input: {err}"),
     }
 }
 
@@ -1739,6 +1848,71 @@ pub fn format_repl_tx_rolled_back(tx_id: &str, locale: Locale) -> String {
     }
 }
 
+pub fn format_repl_confirm_prod_notice(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "安全确认：目标连接「{expected}」属于生产环境，请输入完整连接名「{expected}」以继续执行（直接回车取消）。"
+        ),
+        Locale::ZhTw => format!(
+            "安全確認：目標連線「{expected}」屬於正式環境，請輸入完整連線名稱「{expected}」以繼續執行（直接按 Enter 取消）。"
+        ),
+        Locale::En => format!(
+            "Safety confirmation: connection \"{expected}\" is a production environment. Type the exact connection name \"{expected}\" to proceed (press Enter to cancel)."
+        ),
+    }
+}
+
+pub fn format_repl_confirm_prod_prompt(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确认生产连接名 [{expected}]: "),
+        Locale::ZhTw => format!("確認正式連線名稱 [{expected}]: "),
+        Locale::En => format!("Confirm production connection [{expected}]: "),
+    }
+}
+
+pub fn format_repl_confirm_prod_mismatch(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => {
+            format!("生产连接确认失败：输入内容与「{expected}」不完全一致，已取消执行。")
+        }
+        Locale::ZhTw => {
+            format!("正式連線確認失敗：輸入內容與「{expected}」不完全一致，已取消執行。")
+        }
+        Locale::En => format!(
+            "Production confirmation mismatch: input did not match \"{expected}\"; execution cancelled."
+        ),
+    }
+}
+
+pub fn format_repl_confirm_prod_non_interactive(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "非交互式 REPL 无法提示生产环境确认。请在交互式终端中运行 REPL，或改用非交互命令并传入 --confirm-prod {expected}。"
+        ),
+        Locale::ZhTw => format!(
+            "非互動式 REPL 無法提示正式環境確認。請在互動式終端機中執行 REPL，或改用非互動命令並傳入 --confirm-prod {expected}。"
+        ),
+        Locale::En => format!(
+            "Cannot prompt for production confirmation in non-interactive REPL. Run REPL in an interactive terminal, or use a non-interactive CLI subcommand with --confirm-prod {expected}."
+        ),
+    }
+}
+
+pub fn format_repl_confirm_unscoped_notice(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "高危变更确认：检测到 {count} 条缺少顶层 WHERE 条件的 UPDATE/DELETE 语句，可能影响整张表："
+        ),
+        Locale::ZhTw => format!(
+            "高風險變更確認：偵測到 {count} 條缺少頂層 WHERE 條件的 UPDATE/DELETE 陳述式，可能影響整張資料表："
+        ),
+        Locale::En => format!(
+            "High-risk mutation confirmation: detected {count} UPDATE/DELETE {} without a top-level WHERE clause:",
+            en_plural(count, "statement", "statements")
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,6 +1945,7 @@ mod tests {
                     format_endpoint_not_desktop("http://x", "web", loc),
                     format_incompatible_api_version(1, "2.0.0", 2, loc),
                     format_warn_version_mismatch("1.0.3", "1.1.0", loc),
+                    format_warn_insecure_http_credentials("http://remote.example.com", loc),
                     format_invalid_server_json(500, "eof", loc),
                     format_invalid_header_name("X Bad", loc),
                     format_invalid_header_value("X-Test", loc),
@@ -1790,6 +1965,7 @@ mod tests {
                     format_profile_create_dir_failed("cfg", "io"),
                     format_profile_serialize_failed("err"),
                     format_profile_write_failed("p.json", "io"),
+                    format_profile_lock_failed("p.json.lock", "io"),
                     format_empty_env_var_header("env:", loc),
                     format_missing_env_var_header("VAR", "env:VAR", loc),
                     format_invalid_profile_name("a/b"),
@@ -1827,6 +2003,8 @@ mod tests {
                     format_export_create_tmp_failed("io", loc),
                     format_export_sync_failed("io", loc),
                     format_export_move_failed("out.csv", "io", loc),
+                    format_export_symlink_failed("out.csv", "io", loc),
+                    format_export_symlink_loop("out.csv", loc),
                     format_export_stream_interrupted("eof", loc),
                     format_export_write_failed("io", loc),
                     format_exported_to("csv", "out.csv", loc),
@@ -1835,6 +2013,7 @@ mod tests {
                     format_script_ended_status("FAILED", loc),
                     format_bg_script_failed("CANCELLED", loc),
                     format_invalid_script_task_id("0", loc),
+                    format_script_wait_interrupted(42, loc),
                     format_sql_affected_rows(1, 5, loc),
                     format_sql_affected_rows(3, 5, loc),
                     format_sql_row_count(1, 4, loc),
@@ -1848,6 +2027,7 @@ mod tests {
                     format_repl_unknown_sql_sub("x"),
                     format_repl_unknown_meta_command("\\x"),
                     format_repl_init_failed("tty", loc),
+                    format_repl_confirm_read_failed("eof", loc),
                     format_repl_help(loc),
                     format_repl_selected_conn("pg", 1, "postgresql", "dev", loc),
                     format_repl_active_schema("public", loc),
@@ -1858,6 +2038,12 @@ mod tests {
                     format_repl_tx_active("tx-1", 2, "public", loc),
                     format_repl_tx_committed("tx-1", loc),
                     format_repl_tx_rolled_back("tx-1", loc),
+                    format_repl_confirm_prod_notice("prod-pg", loc),
+                    format_repl_confirm_prod_prompt("prod-pg", loc),
+                    format_repl_confirm_prod_mismatch("prod-pg", loc),
+                    format_repl_confirm_prod_non_interactive("prod-pg", loc),
+                    format_repl_confirm_unscoped_notice(1, loc),
+                    format_repl_confirm_unscoped_notice(2, loc),
                 ];
 
                 for sample in samples {

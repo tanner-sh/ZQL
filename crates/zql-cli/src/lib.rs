@@ -178,7 +178,8 @@ async fn dispatch_cli(
         Some(Command::Meta { action }) => handle_meta_command(&ctx, action).await,
         Some(Command::Export(args)) => handle_export(&ctx, args, cli.format.as_deref()).await,
         Some(Command::Api(args)) => handle_api(&ctx, args).await,
-        Some(Command::Login(_) | Command::Logout | Command::Profile { .. }) => unreachable!(),
+        // Handled above before target resolution; kept exhaustive without `unreachable!()`.
+        Some(Command::Login(_) | Command::Logout | Command::Profile { .. }) => Ok(()),
     }
 }
 

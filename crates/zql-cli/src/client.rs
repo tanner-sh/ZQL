@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use zql_core::i18n::{Locale, current_locale};
 
+use crate::config::instance::is_insecure_remote_http_url;
 use crate::config::profiles::expand_header_value_for;
 use crate::errors::{CliError, CliResult, ExitCode};
 use crate::i18n::{self, CliMsg};
@@ -62,6 +63,13 @@ pub struct RawHttpResponse {
     pub body: Bytes,
 }
 
+#[derive(Default)]
+struct EmittedWarnings {
+    version_mismatch: bool,
+    auth_disabled: bool,
+    insecure_http_creds: bool,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     pub instance: ResolvedInstance,
@@ -71,7 +79,7 @@ pub struct ApiClient {
     env: HashMap<String, String>,
     http: Client,
     system_info: Arc<RwLock<Option<SystemInfoDto>>>,
-    warnings_emitted: Arc<RwLock<(bool, bool)>>,
+    warnings_emitted: Arc<RwLock<EmittedWarnings>>,
 }
 
 impl ApiClient {
@@ -201,7 +209,7 @@ impl ApiClient {
             env,
             http,
             system_info: Arc::new(RwLock::new(None)),
-            warnings_emitted: Arc::new(RwLock::new((false, false))),
+            warnings_emitted: Arc::new(RwLock::new(EmittedWarnings::default())),
         })
     }
 
@@ -274,15 +282,15 @@ impl ApiClient {
         if !self.quiet
             && let Ok(mut flags) = self.warnings_emitted.write()
         {
-            if !flags.0 && minor_mismatch(CLI_VERSION, &info.version) {
-                flags.0 = true;
+            if !flags.version_mismatch && minor_mismatch(CLI_VERSION, &info.version) {
+                flags.version_mismatch = true;
                 eprintln!(
                     "{}",
                     i18n::format_warn_version_mismatch(CLI_VERSION, &info.version, self.locale)
                 );
             }
-            if !flags.1 && info.auth_mode == "DISABLED" && info.mode != "desktop" {
-                flags.1 = true;
+            if !flags.auth_disabled && info.auth_mode == "DISABLED" && info.mode != "desktop" {
+                flags.auth_disabled = true;
                 eprintln!("{}", CliMsg::WarnServerAuthDisabled.get(self.locale));
             }
         }
@@ -343,6 +351,49 @@ impl ApiClient {
         Ok(resp)
     }
 
+    /// Return a security warning message if this request would transmit PAT or Basic Auth
+    /// credentials over unencrypted `http://` to a non-loopback host.
+    pub fn insecure_http_credential_warning(&self, options: &RequestOptions) -> Option<String> {
+        if !is_insecure_remote_http_url(&self.instance.url) {
+            return None;
+        }
+        let auth_disabled = self
+            .system_info
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.auth_mode == "DISABLED"))
+            .unwrap_or(false);
+        let will_send_pat = !auth_disabled && options.include_auth && self.instance.token.is_some();
+        let will_send_basic = self.instance.basic_auth.is_some();
+        if will_send_pat || will_send_basic {
+            Some(i18n::format_warn_insecure_http_credentials(
+                &self.instance.url,
+                self.locale,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Mark the insecure-HTTP credential warning as already emitted (e.g., pre-prompt during login).
+    pub(crate) fn mark_insecure_http_warned(&self) {
+        if let Ok(mut flags) = self.warnings_emitted.write() {
+            flags.insecure_http_creds = true;
+        }
+    }
+
+    fn emit_insecure_http_warning_once(&self, options: &RequestOptions) {
+        let Some(msg) = self.insecure_http_credential_warning(options) else {
+            return;
+        };
+        if let Ok(mut flags) = self.warnings_emitted.write()
+            && !flags.insecure_http_creds
+        {
+            flags.insecure_http_creds = true;
+            eprintln!("{msg}");
+        }
+    }
+
     /// Build request headers for a given set of options (exposed for unit tests).
     pub fn build_headers(&self, options: &RequestOptions) -> CliResult<HeaderMap> {
         let mut map = HeaderMap::new();
@@ -401,8 +452,14 @@ impl ApiClient {
             ));
         }
 
-        // Gateway Basic Auth (require non-empty password env var)
+        // Gateway Basic Auth (require non-empty password env var and valid username)
         if let Some(basic) = &self.instance.basic_auth {
+            if basic.username.contains(':') || basic.username.chars().any(|c| c.is_control()) {
+                return Err(CliError::usage(
+                    "INVALID_BASIC_AUTH",
+                    CliMsg::InvalidBasicAuthUsername.get(self.locale),
+                ));
+            }
             let password = self
                 .env
                 .get(&basic.password_env)
@@ -414,9 +471,13 @@ impl ApiClient {
                     )
                 })?;
             let encoded = BASE64.encode(format!("{}:{password}", basic.username));
-            if let Ok(val) = HeaderValue::from_str(&format!("Basic {encoded}")) {
-                map.insert(AUTHORIZATION, val);
-            }
+            let val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
+                CliError::usage(
+                    "INVALID_HEADER",
+                    i18n::format_invalid_header_value("Authorization", self.locale),
+                )
+            })?;
+            map.insert(AUTHORIZATION, val);
         }
 
         if auth_disabled {
@@ -426,17 +487,29 @@ impl ApiClient {
             );
         } else if will_send_pat
             && let Some(token) = &self.instance.token
-            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}"))
         {
+            let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                CliError::usage(
+                    "INVALID_TOKEN_FORMAT",
+                    CliMsg::InvalidTokenHeaderChars.get(self.locale),
+                )
+            })?;
             map.insert(AUTHORIZATION, val);
         }
 
         if let Some(confirm) = &options.production_confirmation {
             let encoded = percent_encode_header(confirm);
-            if let Ok(val) = HeaderValue::from_str(&encoded) {
-                map.insert(HeaderName::from_static("x-production-confirmation"), val);
-            }
+            let val = HeaderValue::from_str(&encoded).map_err(|_| {
+                CliError::usage(
+                    "INVALID_HEADER",
+                    i18n::format_invalid_header_value("x-production-confirmation", self.locale),
+                )
+            })?;
+            map.insert(HeaderName::from_static("x-production-confirmation"), val);
         }
+
+        // Warn once when sending PAT/Basic Auth over plain http:// to a non-loopback host
+        self.emit_insecure_http_warning_once(options);
 
         // Per-request custom headers (with env:VAR expansion)
         for (k, raw_v) in &options.headers {

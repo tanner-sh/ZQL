@@ -7,7 +7,9 @@ use zql_core::i18n::Locale;
 
 use crate::cli::{LoginArgs, ProfileSetArgs};
 use crate::client::{ApiClient, RequestOptions};
-use crate::config::instance::{normalize_server_url, same_server_url};
+use crate::config::instance::{
+    is_insecure_remote_http_url, normalize_server_url, same_server_url,
+};
 use crate::config::profiles::{
     derive_profile_name, load_profiles, parse_header_spec, update_profiles, validate_profile_name,
 };
@@ -29,6 +31,13 @@ pub async fn handle_login(
     env: &HashMap<String, String>,
     locale: Locale,
 ) -> CliResult<()> {
+    if args.token.is_some() && args.token_stdin {
+        return Err(CliError::usage(
+            "CONFLICTING_TOKEN_INPUT",
+            CliMsg::ConflictingTokenInput.get(locale),
+        ));
+    }
+
     let server_raw = server_opt.ok_or_else(|| {
         CliError::usage("MISSING_SERVER", CliMsg::MissingServerOnLogin.get(locale))
     })?;
@@ -75,17 +84,16 @@ pub async fn handle_login(
         return Ok(());
     }
 
+    let mut warned_insecure_http = false;
+    if is_insecure_remote_http_url(&url) && args.token.is_none() && !args.token_stdin && io::stdin().is_terminal() {
+        eprintln!("{}", i18n::format_warn_insecure_http_credentials(&url, locale));
+        warned_insecure_http = true;
+    }
+
     let token = if let Some(tok) = args.token.as_deref() {
         tok.trim().to_string()
     } else if args.token_stdin || !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf).map_err(|err| {
-            CliError::usage(
-                "STDIN_READ_FAILED",
-                i18n::format_stdin_token_read_failed(err, locale),
-            )
-        })?;
-        buf.trim().to_string()
+        read_token_from_reader(io::stdin(), locale)?
     } else {
         prompt_token(locale)?
     };
@@ -99,6 +107,12 @@ pub async fn handle_login(
             CliMsg::InvalidTokenFormat.get(locale),
         ));
     }
+    if token.chars().any(|c| c.is_control()) {
+        return Err(CliError::usage(
+            "INVALID_TOKEN_FORMAT",
+            CliMsg::InvalidTokenHeaderChars.get(locale),
+        ));
+    }
 
     let authed_instance = ResolvedInstance {
         token: Some(token.clone()),
@@ -106,6 +120,9 @@ pub async fn handle_login(
     };
     let authed_client =
         ApiClient::new_with_locale(authed_instance, timeout, quiet, env.clone(), locale)?;
+    if warned_insecure_http {
+        authed_client.mark_insecure_http_warned();
+    }
     let whoami: WhoAmIDto = authed_client
         .request_json("/api/auth/whoami", &RequestOptions::get())
         .await?;
@@ -203,18 +220,99 @@ fn run_stty(arg: &str) -> bool {
     try_bin("/bin/stty") || try_bin("stty")
 }
 
+#[cfg(windows)]
+struct TerminalEchoGuard {
+    handle: *mut std::ffi::c_void,
+    original_mode: u32,
+    disabled: bool,
+}
+
+#[cfg(windows)]
+impl TerminalEchoGuard {
+    fn disable_echo() -> Self {
+        const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+        const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+            fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+            fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+        }
+
+        if !io::stdin().is_terminal() {
+            return Self {
+                handle: std::ptr::null_mut(),
+                original_mode: 0,
+                disabled: false,
+            };
+        }
+        // SAFETY: Standard Win32 Console API calls on the process stdin handle.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let invalid_handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(usize::MAX);
+        if handle.is_null() || handle == invalid_handle {
+            return Self {
+                handle: std::ptr::null_mut(),
+                original_mode: 0,
+                disabled: false,
+            };
+        }
+        let mut original_mode: u32 = 0;
+        let got_mode = unsafe { GetConsoleMode(handle, &mut original_mode) };
+        if got_mode == 0 {
+            return Self {
+                handle,
+                original_mode: 0,
+                disabled: false,
+            };
+        }
+        let new_mode = original_mode & !ENABLE_ECHO_INPUT;
+        let set_ok = unsafe { SetConsoleMode(handle, new_mode) };
+        Self {
+            handle,
+            original_mode,
+            disabled: set_ok != 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+        }
+        if self.disabled && !self.handle.is_null() {
+            // SAFETY: Restores the console mode captured in `disable_echo`.
+            let _ = unsafe { SetConsoleMode(self.handle, self.original_mode) };
+        }
+    }
+}
+
+fn read_token_from_reader<R: Read>(mut reader: R, locale: Locale) -> CliResult<String> {
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).map_err(|err| {
+        CliError::usage(
+            "STDIN_READ_FAILED",
+            i18n::format_stdin_token_read_failed(err, locale),
+        )
+    })?;
+    Ok(buf.trim().to_string())
+}
+
 fn prompt_token(locale: Locale) -> CliResult<String> {
     eprint!("{}", CliMsg::PromptPasteToken.get(locale));
     let _ = io::stderr().flush();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let echo_guard = TerminalEchoGuard::disable_echo();
     let mut line = String::new();
     let read_res = io::stdin().read_line(&mut line);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let was_disabled = echo_guard.disabled;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     drop(echo_guard);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if was_disabled {
         eprintln!();
     }
@@ -380,9 +478,38 @@ pub fn handle_profile_rm(name: &str, profiles_path: &Path, quiet: bool) -> CliRe
 }
 
 pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bool) -> CliResult<()> {
+    handle_profile_set_with_reader(args, profiles_path, quiet, io::stdin())
+}
+
+/// Testable core of `handle_profile_set` accepting an injectable reader for `--token-stdin`.
+pub fn handle_profile_set_with_reader<R: Read>(
+    args: &ProfileSetArgs,
+    profiles_path: &Path,
+    quiet: bool,
+    token_reader: R,
+) -> CliResult<()> {
+    let locale = zql_core::i18n::current_locale();
+    if args.token.is_some() && args.token_stdin {
+        return Err(CliError::usage(
+            "CONFLICTING_TOKEN_INPUT",
+            CliMsg::ConflictingTokenInput.get(locale),
+        ));
+    }
+
+    let stdin_token = if args.token_stdin {
+        let tok = read_token_from_reader(token_reader, locale)?;
+        if tok.is_empty() {
+            return Err(CliError::usage("EMPTY_TOKEN", CliMsg::EmptyToken.get(locale)));
+        }
+        Some(tok)
+    } else {
+        None
+    };
+
     let name = validate_profile_name(&args.name)?;
-    update_profiles(profiles_path, |cfg| {
-        if !cfg.profiles.contains_key(&name) {
+    let (cleared_old_creds, warn_insecure_url) = update_profiles(profiles_path, |cfg| {
+        let existed = cfg.profiles.contains_key(&name);
+        if !existed {
             if let Some(raw_url) = args.url.as_deref() {
                 let normalized = normalize_server_url(raw_url)?;
                 cfg.profiles.insert(
@@ -406,13 +533,28 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
             }
         }
 
-        let profile = cfg.profiles.get_mut(&name).unwrap();
+        let profile = cfg.profiles.get_mut(&name).ok_or_else(|| {
+            CliError::usage("PROFILE_NOT_FOUND", i18n::format_profile_not_found(&name))
+        })?;
 
+        let mut cleared_old_creds = false;
         if let Some(raw_url) = args.url.as_deref() {
-            profile.url = normalize_server_url(raw_url)?;
+            let normalized = normalize_server_url(raw_url)?;
+            if existed && !same_server_url(&profile.url, &normalized) {
+                let had_creds = profile.token.is_some()
+                    || profile.headers.as_ref().is_some_and(|h| !h.is_empty())
+                    || profile.basic_auth.is_some();
+                profile.token = None;
+                profile.headers = None;
+                profile.basic_auth = None;
+                profile.auth_mode = None;
+                cleared_old_creds = had_creds;
+            }
+            profile.url = normalized;
         }
 
-        if let Some(tok) = args.token.as_deref() {
+        let explicit_token = stdin_token.as_deref().or(args.token.as_deref());
+        if let Some(tok) = explicit_token {
             let trimmed = tok.trim();
             if trimmed.is_empty() {
                 profile.token = None;
@@ -420,7 +562,13 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
                 if !trimmed.starts_with("zql_pat_") {
                     return Err(CliError::usage(
                         "INVALID_TOKEN_FORMAT",
-                        CliMsg::InvalidTokenFormat.text(),
+                        CliMsg::InvalidTokenFormat.get(locale),
+                    ));
+                }
+                if trimmed.chars().any(|c| c.is_control()) {
+                    return Err(CliError::usage(
+                        "INVALID_TOKEN_FORMAT",
+                        CliMsg::InvalidTokenHeaderChars.get(locale),
                     ));
                 }
                 profile.token = Some(trimmed.to_string());
@@ -466,6 +614,12 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
         } else if args.basic_user.is_some() || args.basic_pass_env.is_some() {
             match (args.basic_user.as_deref(), args.basic_pass_env.as_deref()) {
                 (Some(user), Some(pass_env)) if !user.is_empty() && !pass_env.is_empty() => {
+                    if user.contains(':') || user.chars().any(|c| c.is_control()) {
+                        return Err(CliError::usage(
+                            "INVALID_BASIC_AUTH",
+                            CliMsg::InvalidBasicAuthUsername.get(locale),
+                        ));
+                    }
                     profile.basic_auth = Some(ProfileBasicAuth {
                         username: user.to_string(),
                         password_env: pass_env.to_string(),
@@ -474,15 +628,29 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
                 _ => {
                     return Err(CliError::usage(
                         "INVALID_BASIC_AUTH",
-                        CliMsg::InvalidBasicAuthPair.text(),
+                        CliMsg::InvalidBasicAuthPair.get(locale),
                     ));
                 }
             }
         }
 
-        Ok(())
+        let warn_url = if is_insecure_remote_http_url(&profile.url)
+            && (profile.token.is_some() || profile.basic_auth.is_some())
+        {
+            Some(profile.url.clone())
+        } else {
+            None
+        };
+
+        Ok((cleared_old_creds, warn_url))
     })?;
 
+    if let Some(url) = warn_insecure_url {
+        eprintln!("{}", i18n::format_warn_insecure_http_credentials(&url, locale));
+    }
+    if cleared_old_creds && !quiet {
+        eprintln!("{}", CliMsg::ProfileUrlChangedCredentialsCleared.get(locale));
+    }
     if !quiet {
         println!("{}", i18n::format_updated_profile(&name));
     }

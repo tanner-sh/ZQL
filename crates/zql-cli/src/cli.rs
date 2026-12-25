@@ -225,9 +225,13 @@ pub struct ProfileSetArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
-    /// Personal Access Token (`zql_pat_*`)
+    /// Personal Access Token (`zql_pat_*`; prefer `--token-stdin` to avoid shell history/ps exposure)
     #[arg(long, value_name = "PAT")]
     pub token: Option<String>,
+
+    /// Read Personal Access Token (`zql_pat_*`) from standard input
+    #[arg(long = "token-stdin")]
+    pub token_stdin: bool,
 
     /// Custom header (`Name=Value` or `Name: Value`; values support `env:VAR`)
     #[arg(long = "header", value_name = "K=V")]
@@ -468,6 +472,10 @@ pub enum TxCommand {
     Exec {
         /// Transaction UUID returned by `zql sql tx begin`
         id: String,
+
+        /// Optional connection name or numeric ID (auto-detected if omitted when binding --param)
+        #[arg(long = "connection", alias = "conn", value_name = "CONN")]
+        connection: Option<String>,
 
         /// Inline SQL statement
         #[arg(short = 'c', long, value_name = "SQL")]
@@ -762,6 +770,10 @@ pub struct ExportArgs {
     /// Prepend UTF-8 BOM when exporting CSV
     #[arg(long)]
     pub bom: bool,
+
+    /// Maximum rows to export
+    #[arg(long = "max-rows", value_name = "N")]
+    pub max_rows: Option<usize>,
 
     /// Production safety confirmation (must match connection name)
     #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
