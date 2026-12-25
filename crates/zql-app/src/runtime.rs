@@ -23,6 +23,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 const DEFAULT_DESKTOP_PORT: u16 = 15173;
 const CRON_SWEEP_INTERVAL_SECS: u64 = 30;
 const STAGING_CLEANUP_INTERVAL_SECS: i64 = 3600;
+const DESKTOP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ROTATED_LOG_FILES: usize = 3;
 
@@ -407,6 +410,46 @@ pub struct DesktopShutdownHandle {
     instance_lock: Arc<Mutex<Option<InstanceLock>>>,
 }
 
+/// Execute a desktop shutdown future on `rt` with a hard timeout fallback (`P-04`), safe whether
+/// called from outside Tokio or inside an entered Tokio runtime (avoiding `block_on` panic and
+/// unbounded `.join()` stalls on hung requests or child-process teardown).
+/// Returns `true` if `fut` finished before `timeout`, or `false` if the hard timeout tripped.
+pub(crate) fn run_shutdown_with_hard_timeout<F>(
+    rt: Arc<Runtime>,
+    timeout: Duration,
+    fut: F,
+) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("zql-desktop-shutdown".into())
+            .spawn(move || {
+                let completed = rt.block_on(async move {
+                    tokio::time::timeout(timeout, fut).await.is_ok()
+                });
+                let _ = tx.send(completed);
+            });
+        match spawn_res {
+            Ok(_) => rx
+                .recv_timeout(timeout.saturating_add(Duration::from_millis(500)))
+                .unwrap_or(false),
+            Err(err) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %err,
+                    "Failed to spawn desktop shutdown thread; proceeding with best-effort cleanup"
+                );
+                false
+            }
+        }
+    } else {
+        rt.block_on(async move { tokio::time::timeout(timeout, fut).await.is_ok() })
+    }
+}
+
 impl DesktopShutdownHandle {
     pub fn shutdown(&self) {
         self.cron_cancel.cancel();
@@ -416,23 +459,45 @@ impl DesktopShutdownHandle {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some(handle) = handle {
-            tracing::info!(target: "zql_app", port = handle.port(), "Shutting down embedded HTTP/MCP server");
+            let port = handle.port();
+            let endpoint_path = handle
+                .endpoint_file_path()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| self.services.store.home().cli_endpoint_path());
+            tracing::info!(target: "zql_app", port, "Shutting down embedded HTTP/MCP server");
             let rt = self.tokio_rt.clone();
             let svc = self.services.clone();
-            // Avoid block_on panic if called inside entered Tokio context by running shutdown
-            // synchronously on a scoped OS thread if needed, ensuring cli-endpoint.json is removed
-            // and external driver agent child processes / SSH tunnels are terminated cleanly.
+            // Run shutdown with a bounded hard timeout so hung requests, SSH tunnels, or external
+            // driver agents can never deadlock desktop exit, and always ensure cli-endpoint.json
+            // is cleaned up afterwards (P-04).
             let shutdown_fut = async move {
-                handle.shutdown().await;
-                svc.engine.shutdown_all_resources().await;
+                handle.shutdown_with_timeout(SERVER_SHUTDOWN_TIMEOUT).await;
+                if tokio::time::timeout(
+                    ENGINE_SHUTDOWN_TIMEOUT,
+                    svc.engine.shutdown_all_resources(),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        target: "zql_app",
+                        timeout_ms = ENGINE_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                        "Desktop engine resource shutdown timed out; continuing exit"
+                    );
+                }
             };
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let _ = std::thread::spawn(move || {
-                    rt.block_on(shutdown_fut);
-                })
-                .join();
-            } else {
-                rt.block_on(shutdown_fut);
+            let completed =
+                run_shutdown_with_hard_timeout(rt, DESKTOP_SHUTDOWN_TIMEOUT, shutdown_fut);
+            if !completed {
+                tracing::warn!(
+                    target: "zql_app",
+                    port,
+                    timeout_ms = DESKTOP_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                    "Desktop graceful shutdown exceeded hard timeout; forcing cleanup"
+                );
+            }
+            if endpoint_path.exists() {
+                let _ = std::fs::remove_file(&endpoint_path);
             }
         }
         // Explicitly release single-instance lock before OS-level process termination (`cx.quit()`)
@@ -510,9 +575,37 @@ pub fn is_cron_due(
     schedule.is_due(tz, Some(last), now)
 }
 
+struct ActiveScheduledRun {
+    handle: tokio::task::JoinHandle<bool>,
+    fired_at: DateTime<Utc>,
+    previous_fired: Option<DateTime<Utc>>,
+}
+
+/// Returns `true` when a scheduled task was rejected before execution due to transient
+/// queue saturation, pool exhaustion, or per-connection background busy/conflict state,
+/// meaning `sweep.fired` must be rolled back so the cron window is retried on the next tick (R-20).
+/// Mirrors `zql-server/src/scheduler.rs::should_rollback_fired_on_error`.
+pub(crate) fn should_rollback_fired_on_error(err: &ZqlError) -> bool {
+    matches!(
+        err.code,
+        ErrorCode::ConnectionBackgroundBusy
+            | ErrorCode::ConnectionRestoreRunning
+            | ErrorCode::BackupAlreadyRunning
+            | ErrorCode::RestoreAlreadyRunning
+            | ErrorCode::ExportAlreadyRunning
+            | ErrorCode::ExportConnectionBusy
+            | ErrorCode::BackupQueueFull
+            | ErrorCode::ExportQueueFull
+            | ErrorCode::RestoreQueueFull
+            | ErrorCode::SqlFileQueueFull
+            | ErrorCode::MigrationQueueFull
+            | ErrorCode::RemotePoolExhausted
+    )
+}
+
 #[derive(Default)]
 struct ScheduleSweep {
-    active: HashMap<(&'static str, i64), tokio::task::JoinHandle<()>>,
+    active: HashMap<(&'static str, i64), ActiveScheduledRun>,
     fired: HashMap<(&'static str, i64), DateTime<Utc>>,
     empty_schedule_revision: Option<u64>,
     last_staging_cleanup_at: Option<DateTime<Utc>>,
@@ -539,14 +632,66 @@ impl ScheduleSweep {
         let text = latest.map(|dt| dt.to_rfc3339());
         is_cron_due(expr, zone, text.as_deref(), now, now)
     }
+
     fn start(
         &mut self,
         key: (&'static str, i64),
         now: DateTime<Utc>,
-        task: impl Future<Output = ()> + Send + 'static,
+        task: impl Future<Output = bool> + Send + 'static,
     ) {
-        self.fired.insert(key, now);
-        self.active.insert(key, tokio::spawn(task));
+        let previous_fired = self.fired.insert(key, now);
+        self.active.insert(
+            key,
+            ActiveScheduledRun {
+                handle: tokio::spawn(task),
+                fired_at: now,
+                previous_fired,
+            },
+        );
+    }
+
+    fn apply_rollback(
+        &mut self,
+        key: (&'static str, i64),
+        fired_at: DateTime<Utc>,
+        previous_fired: Option<DateTime<Utc>>,
+    ) {
+        if self.fired.get(&key) == Some(&fired_at) {
+            match previous_fired {
+                Some(prev) => {
+                    self.fired.insert(key, prev);
+                }
+                None => {
+                    self.fired.remove(&key);
+                }
+            }
+        }
+    }
+
+    async fn reap_finished(&mut self) {
+        let finished_keys: Vec<(&'static str, i64)> = self
+            .active
+            .iter()
+            .filter(|(_, run)| run.handle.is_finished())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in finished_keys {
+            if let Some(run) = self.active.remove(&key)
+                && matches!(run.handle.await, Ok(true))
+            {
+                self.apply_rollback(key, run.fired_at, run.previous_fired);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn drain_active(&mut self) {
+        let drained: Vec<_> = self.active.drain().collect();
+        for (key, run) in drained {
+            if matches!(run.handle.await, Ok(true)) {
+                self.apply_rollback(key, run.fired_at, run.previous_fired);
+            }
+        }
     }
 
     fn staging_cleanup_due(&self, now: DateTime<Utc>) -> bool {
@@ -641,7 +786,7 @@ async fn sweep_due_schedules(
     sweep: &mut ScheduleSweep,
     now: DateTime<Utc>,
 ) {
-    sweep.active.retain(|_, worker| !worker.is_finished());
+    sweep.reap_finished().await;
     let current_rev = services.store.schedule_revision();
     if sweep.active.is_empty() && sweep.empty_schedule_revision == Some(current_rev) {
         return;
@@ -681,10 +826,21 @@ async fn sweep_due_schedules(
                 let svc = services.clone();
                 let tid = task.id;
                 let tname = task.name.clone();
-                sweep.start(key,now,async move {
+                sweep.start(key, now, async move {
                     tracing::info!(target: "zql_app", task_id = tid, task = %tname, "Running scheduled backup task");
-                    if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
-                        tracing::warn!(target: "zql_app", task_id = tid, error = %err, "Scheduled backup failed");
+                    match svc.ops.backup.run_task(tid, "scheduler").await {
+                        Ok(_) => false,
+                        Err(err) => {
+                            let retryable = should_rollback_fired_on_error(&err);
+                            tracing::warn!(
+                                target: "zql_app",
+                                task_id = tid,
+                                error = %err,
+                                retryable,
+                                "Scheduled backup failed"
+                            );
+                            retryable
+                        }
                     }
                 });
             }
@@ -704,10 +860,21 @@ async fn sweep_due_schedules(
                 now,
             ) {
                 let svc = services.clone();
-                sweep.start(key,now,async move {
+                sweep.start(key, now, async move {
                     tracing::info!(target: "zql_app", task_id = sq.id, task = %sq.name, "Running scheduled query export");
-                    if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
-                        tracing::warn!(target: "zql_app", task_id = sq.id, error = %err, "Scheduled query failed");
+                    match svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
+                        Ok(_) => false,
+                        Err(err) => {
+                            let retryable = should_rollback_fired_on_error(&err);
+                            tracing::warn!(
+                                target: "zql_app",
+                                task_id = sq.id,
+                                error = %err,
+                                retryable,
+                                "Scheduled query failed"
+                            );
+                            retryable
+                        }
                     }
                 });
             }
@@ -746,14 +913,18 @@ async fn sweep_due_schedules(
                                 pruned = pruned,
                                 "Scheduled schema snapshot completed"
                             );
+                            false
                         }
                         Err(err) => {
+                            let retryable = should_rollback_fired_on_error(&err);
                             tracing::warn!(
                                 target: "zql_app",
                                 target_id = target.id,
                                 error = %err,
+                                retryable,
                                 "Scheduled schema snapshot failed"
                             );
+                            retryable
                         }
                     }
                 });
@@ -899,9 +1070,7 @@ mod schedule_tests {
         sweep_due_schedules(&services, &mut sweep, now).await;
         sweep_due_schedules(&services, &mut sweep, now).await;
         assert_eq!(sweep.active.len(), 1);
-        for (_, worker) in sweep.active.drain() {
-            worker.await.unwrap();
-        }
+        sweep.drain_active().await;
         let runs = services
             .store
             .list_scheduled_query_runs(task.id, 10)
@@ -925,9 +1094,7 @@ mod schedule_tests {
         assert!(sweep.active.is_empty());
         let later = last + chrono::Duration::hours(2);
         sweep_due_schedules(&services, &mut sweep, later).await;
-        for (_, worker) in sweep.active.drain() {
-            worker.await.unwrap();
-        }
+        sweep.drain_active().await;
         sweep_due_schedules(&services, &mut sweep, later).await;
         assert!(sweep.active.is_empty());
         assert_eq!(
@@ -998,9 +1165,7 @@ mod schedule_tests {
         let mut sweep = ScheduleSweep::default();
         sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
         assert_eq!(sweep.active.len(), 1);
-        for (_, worker) in sweep.active.drain() {
-            worker.await.unwrap();
-        }
+        sweep.drain_active().await;
 
         let remaining = services.ops.snapshots.timeline(db.id, Some("main"), 10).unwrap();
         assert_eq!(remaining.len(), 1, "run_target 应按 keep_snapshots=1 自动裁剪旧快照");
@@ -1102,10 +1267,210 @@ mod schedule_tests {
         );
         sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
         assert!(sweep.empty_schedule_revision.is_none());
-        for (_, worker) in sweep.active.drain() {
-            let _ = worker.await;
-        }
+        sweep.drain_active().await;
         drop(services);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shutdown_hard_timeout_bounds_stalled_futures_outside_and_inside_tokio() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        // Outside Tokio context: fast future succeeds, pending future hits timeout cleanly
+        assert!(run_shutdown_with_hard_timeout(
+            rt.clone(),
+            Duration::from_millis(120),
+            async {},
+        ));
+        let start = std::time::Instant::now();
+        assert!(!run_shutdown_with_hard_timeout(
+            rt.clone(),
+            Duration::from_millis(80),
+            std::future::pending::<()>(),
+        ));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hard timeout must return promptly instead of hanging"
+        );
+
+        // Inside entered Tokio context (matching GPUI main thread): must not panic and must time out cleanly
+        let _enter = rt.enter();
+        assert!(run_shutdown_with_hard_timeout(
+            rt.clone(),
+            Duration::from_millis(120),
+            async {},
+        ));
+        let start_entered = std::time::Instant::now();
+        assert!(!run_shutdown_with_hard_timeout(
+            rt.clone(),
+            Duration::from_millis(80),
+            std::future::pending::<()>(),
+        ));
+        assert!(
+            start_entered.elapsed() < Duration::from_secs(2),
+            "entered-runtime hard timeout must return promptly instead of deadlocking"
+        );
+    }
+
+    #[test]
+    fn should_rollback_fired_on_error_matches_all_transient_busy_and_queue_full_codes() {
+        let retryable = [
+            ErrorCode::ConnectionBackgroundBusy,
+            ErrorCode::ConnectionRestoreRunning,
+            ErrorCode::BackupAlreadyRunning,
+            ErrorCode::RestoreAlreadyRunning,
+            ErrorCode::ExportAlreadyRunning,
+            ErrorCode::ExportConnectionBusy,
+            ErrorCode::BackupQueueFull,
+            ErrorCode::ExportQueueFull,
+            ErrorCode::RestoreQueueFull,
+            ErrorCode::SqlFileQueueFull,
+            ErrorCode::MigrationQueueFull,
+            ErrorCode::RemotePoolExhausted,
+        ];
+        for code in retryable {
+            assert!(
+                should_rollback_fired_on_error(&ZqlError::new(409, code, "transient busy")),
+                "{code:?} must roll back sweep.fired"
+            );
+        }
+        let non_retryable = [
+            ErrorCode::BadRequest,
+            ErrorCode::AccessDenied,
+            ErrorCode::ReadonlyConnection,
+            ErrorCode::NotFound,
+            ErrorCode::ConnectionTestFailed,
+            ErrorCode::InternalError,
+        ];
+        for code in non_retryable {
+            assert!(
+                !should_rollback_fired_on_error(&ZqlError::new(400, code, "permanent error")),
+                "{code:?} must NOT roll back sweep.fired"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_query_rolls_back_fired_when_connection_is_busy_and_retries_next_tick() {
+        let dir = std::env::temp_dir().join(format!("zql-r20-retry-{}", uuid::Uuid::new_v4()));
+        let services = AppServices::from_store(Arc::new(
+            Store::open_with_crypto(
+                AppHome::new(dir.clone()),
+                Arc::new(CryptoService::new("r20-retry-test-key")),
+            )
+            .unwrap(),
+        ));
+        let db = services
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "busy-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", dir.join("busy.sqlite").display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let task = services
+            .ops
+            .scheduled_query
+            .create(&zql_ops::ScheduledQueryCreateRequest {
+                connection_id: db.id,
+                name: "retry-on-busy".into(),
+                sql_text: "SELECT 1 AS ok".into(),
+                export_format: ExportFormat::Csv,
+                cron: "0 * * * * *".into(),
+                schedule_zone: Some("UTC".into()),
+                enabled: true,
+                production_confirmation: None,
+                actor: None,
+            })
+            .unwrap();
+
+        // Hold an active heavy op on `db.id` so the scheduled query hits ConnectionBackgroundBusy
+        let blocker = services
+            .ops
+            .coordinator
+            .register_guarded(
+                "backup:blocker",
+                zql_ops::OperationKind::Backup,
+                Some(db.id),
+                "blocking-backup",
+                100,
+            )
+            .await
+            .unwrap();
+
+        let mut sweep = ScheduleSweep::default();
+        let now = Utc::now();
+        sweep_due_schedules(&services, &mut sweep, now).await;
+        assert_eq!(sweep.active.len(), 1);
+        sweep.drain_active().await;
+
+        assert!(
+            !sweep.fired.contains_key(&("query", task.id)),
+            "R-20: transient busy rejection must roll back sweep.fired to prevent missed window"
+        );
+        assert!(
+            services
+                .store
+                .list_scheduled_query_runs(task.id, 10)
+                .unwrap()
+                .is_empty(),
+            "rejected busy task should not have recorded a completed run"
+        );
+
+        // Release blocker: the very next sweep at the same `now` window must retry and succeed
+        blocker.finish();
+        sweep_due_schedules(&services, &mut sweep, now).await;
+        assert_eq!(
+            sweep.active.len(),
+            1,
+            "R-20: rolled-back cron window must re-fire once connection is no longer busy"
+        );
+        sweep.drain_active().await;
+
+        let runs = services
+            .store
+            .list_scheduled_query_runs(task.id, 10)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "SUCCESS");
+        assert!(sweep.fired.contains_key(&("query", task.id)));
+
+        drop(services);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sweep_preserves_fired_on_non_retryable_failure_and_restores_previous_on_retryable() {
+        let mut sweep = ScheduleSweep::default();
+        let key = ("backup", 77);
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        let t1 = Utc::now();
+        sweep.fired.insert(key, t0);
+
+        // Retryable failure restores previous `t0` instead of keeping `t1`
+        sweep.start(key, t1, async { true });
+        sweep.drain_active().await;
+        assert_eq!(sweep.fired.get(&key), Some(&t0));
+
+        // Non-retryable failure retains `t1` so the same window is not hammered repeatedly
+        sweep.start(key, t1, async { false });
+        sweep.drain_active().await;
+        assert_eq!(sweep.fired.get(&key), Some(&t1));
     }
 }

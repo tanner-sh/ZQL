@@ -10,6 +10,7 @@ use zql_ui_shell::shortcuts::{
     ToggleExplorer, ToggleTheme,
 };
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 gpui_kit::actions!(
     zql_app,
@@ -163,21 +164,76 @@ pub fn register_menus(locale: Locale, cx: &mut App) {
     sync_menus(locale, cx);
 }
 
-/// Open a local directory in the OS file manager (Finder / Explorer / xdg-open).
-pub fn open_directory_in_os_for(path: &Path, locale: Locale) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(path).status();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("explorer").arg(path).status();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let status = std::process::Command::new("xdg-open").arg(path).status();
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(i18n::format_open_dir_failed(s.code(), locale)),
-        Err(e) => Err(i18n::format_launch_file_manager_failed(e, locale)),
+/// Evaluate whether the OS file manager process exit code represents success.
+/// On Windows, `explorer.exe` commonly returns exit code `1` even when the folder opens cleanly.
+pub(crate) fn is_os_open_dir_exit_ok(exit_code: Option<i32>, is_windows: bool) -> bool {
+    match exit_code {
+        Some(0) => true,
+        Some(1) if is_windows => true,
+        _ => false,
     }
+}
+
+/// Ensure `path` exists as a directory before handing it to the OS file manager.
+pub(crate) fn prepare_directory_for_os_open(path: &Path, locale: Locale) -> Result<PathBuf, String> {
+    if !path.exists() {
+        std::fs::create_dir_all(path).map_err(|e| {
+            i18n::format_open_dir_create_failed(&path.display().to_string(), e, locale)
+        })?;
+    }
+    if !path.is_dir() {
+        return Err(i18n::format_open_dir_not_directory(
+            &path.display().to_string(),
+            locale,
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Open a local directory in the OS file manager (Finder / Explorer / xdg-open) without blocking
+/// the caller thread. A lightweight detached reaper thread collects the child exit status on
+/// completion to prevent zombie processes and suppresses Windows `explorer.exe` exit code `1`.
+pub fn open_directory_in_os_for(path: &Path, locale: Locale) -> Result<(), String> {
+    let dir = prepare_directory_for_os_open(path, locale)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = Command::new("xdg-open");
+
+    let mut child = cmd
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| i18n::format_launch_file_manager_failed(e, locale))?;
+
+    let dir_display = dir.display().to_string();
+    let _ = std::thread::Builder::new()
+        .name("zql-open-dir-reaper".into())
+        .spawn(move || match child.wait() {
+            Ok(status) if is_os_open_dir_exit_ok(status.code(), cfg!(target_os = "windows")) => {}
+            Ok(status) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    path = %dir_display,
+                    exit_code = ?status.code(),
+                    "{}",
+                    i18n::format_open_dir_failed(status.code(), locale)
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    path = %dir_display,
+                    error = %err,
+                    "Failed waiting for file manager child process"
+                );
+            }
+        });
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -310,5 +366,36 @@ mod tests {
         assert_eq!(cn[5].name.as_ref(), "窗口");
         assert_eq!(tw[5].name.as_ref(), "視窗");
         assert_eq!(en[5].name.as_ref(), "Window");
+    }
+
+    #[test]
+    fn os_open_dir_exit_code_allows_windows_explorer_exit_one() {
+        assert!(is_os_open_dir_exit_ok(Some(0), false));
+        assert!(is_os_open_dir_exit_ok(Some(0), true));
+        assert!(!is_os_open_dir_exit_ok(Some(1), false));
+        assert!(is_os_open_dir_exit_ok(Some(1), true));
+        assert!(!is_os_open_dir_exit_ok(Some(2), true));
+        assert!(!is_os_open_dir_exit_ok(None, false));
+        assert!(!is_os_open_dir_exit_ok(None, true));
+    }
+
+    #[test]
+    fn prepare_directory_for_os_open_creates_missing_dir_and_rejects_regular_file() {
+        let base = std::env::temp_dir().join(format!("zql-open-dir-{}", uuid::Uuid::new_v4()));
+        let nested = base.join("logs").join("nested");
+        let created = prepare_directory_for_os_open(&nested, Locale::En).expect("create dir");
+        assert_eq!(created, nested);
+        assert!(nested.is_dir());
+
+        let file_path = base.join("plain.txt");
+        std::fs::write(&file_path, b"hello").expect("write file");
+        for &loc in Locale::ALL {
+            let err = prepare_directory_for_os_open(&file_path, loc).unwrap_err();
+            assert!(!err.trim().is_empty());
+            if loc == Locale::En {
+                assert!(!contains_cjk(&err), "English error contains CJK: {err:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

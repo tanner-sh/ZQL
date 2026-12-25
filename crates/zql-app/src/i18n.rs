@@ -202,6 +202,26 @@ pub fn format_open_dir_failed(exit_code: Option<i32>, locale: Locale) -> String 
     }
 }
 
+pub fn format_open_dir_create_failed(
+    path: &str,
+    err: impl fmt::Display,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => format!("无法创建目录 {path}: {err}"),
+        Locale::ZhTw => format!("無法建立目錄 {path}: {err}"),
+        Locale::En => format!("Failed to create folder {path}: {err}"),
+    }
+}
+
+pub fn format_open_dir_not_directory(path: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("路径不是有效目录: {path}"),
+        Locale::ZhTw => format!("路徑不是有效目錄: {path}"),
+        Locale::En => format!("Path is not a valid folder: {path}"),
+    }
+}
+
 pub fn format_launch_file_manager_failed(err: impl fmt::Display, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("无法启动文件管理器: {err}"),
@@ -531,6 +551,8 @@ mod tests {
                 format_startup_failed(ErrorCode::InternalError, "boom", loc),
                 format_open_dir_failed(Some(1), loc),
                 format_open_dir_failed(None, loc),
+                format_open_dir_create_failed("/tmp/zql", "permission denied", loc),
+                format_open_dir_not_directory("/tmp/zql/file.txt", loc),
                 format_launch_file_manager_failed("io err", loc),
                 format_cli_current_exe_failed("io err", loc),
                 format_cli_binary_not_found("/tmp/bin", "zql", loc),

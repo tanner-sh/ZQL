@@ -41,6 +41,17 @@ pub fn parse_window_size_override(raw: &str) -> Option<(f32, f32)> {
     Some((w, h))
 }
 
+/// Determine whether automatic startup update check should run (P2-9):
+/// must be enabled by user preference `auto_check_updates`, not in automated quit smoke mode,
+/// and not in debug builds.
+pub(crate) fn should_auto_check_updates_on_startup(
+    auto_check_updates: bool,
+    quit_after_ms: Option<u64>,
+    is_debug: bool,
+) -> bool {
+    auto_check_updates && quit_after_ms.is_none() && !is_debug
+}
+
 /// Launch the native GPUI desktop application bound to `runtime`.
 pub fn run_desktop_app(runtime: DesktopRuntime) {
     // Enter the shared Tokio runtime on the GPUI main thread so all sibling UI crates
@@ -100,12 +111,15 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
 
             // Global app-level shortcut fallbacks: even if a transient popover/unmounted widget
             // leaves window focus outside `WorkbenchRootView`, global shortcuts still fire and
-            // heal focus back into the workbench.
+            // heal focus back into the workbench — while strictly respecting blocking overlays (P1-6/UI-02).
             {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &ToggleExplorer, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
                         let _ = weak.update(cx, |root, cx| {
+                            if root.has_blocking_overlay(cx) {
+                                return;
+                            }
                             root.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
                         });
                     }
@@ -116,6 +130,9 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 cx.on_action(move |_: &ToggleTheme, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
                         let _ = weak.update(cx, |root, cx| {
+                            if root.has_blocking_overlay(cx) {
+                                return;
+                            }
                             root.app_state.update(cx, |s, cx| s.toggle_theme(cx));
                         });
                     }
@@ -125,10 +142,17 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &OpenCommandPalette, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            root.app_state
-                                .update(cx, |s, cx| s.toggle_command_palette(cx));
-                        });
+                        if let Some(win) = cx.active_window() {
+                            let _ = win.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.toggle_command_palette_action(Some(window), cx);
+                                });
+                            });
+                        } else {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.toggle_command_palette_action(None, cx);
+                            });
+                        }
                     }
                 });
             }
@@ -136,10 +160,17 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &OpenObjectSearch, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            root.app_state
-                                .update(cx, |s, cx| s.toggle_object_search(cx));
-                        });
+                        if let Some(win) = cx.active_window() {
+                            let _ = win.update(cx, |_, window, cx| {
+                                let _ = weak.update(cx, |root, cx| {
+                                    root.toggle_object_search_action(Some(window), cx);
+                                });
+                            });
+                        } else {
+                            let _ = weak.update(cx, |root, cx| {
+                                root.toggle_object_search_action(None, cx);
+                            });
+                        }
                     }
                 });
             }
@@ -148,6 +179,9 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 cx.on_action(move |_: &OpenManagementCenter, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
                         let _ = weak.update(cx, |root, cx| {
+                            if root.has_blocking_overlay(cx) {
+                                return;
+                            }
                             root.app_state.update(cx, |s, cx| {
                                 s.open_settings(None, cx);
                             });
@@ -159,7 +193,12 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &NewSqlTab, cx: &mut App| {
                     if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| root.open_new_sql_tab_action(cx));
+                        let _ = weak.update(cx, |root, cx| {
+                            if root.has_blocking_overlay(cx) {
+                                return;
+                            }
+                            root.open_new_sql_tab_action(cx);
+                        });
                     }
                 });
             }
@@ -170,11 +209,17 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                         if let Some(win) = cx.active_window() {
                             let _ = win.update(cx, |_, window, cx| {
                                 let _ = weak.update(cx, |root, cx| {
+                                    if root.has_blocking_overlay(cx) {
+                                        return;
+                                    }
                                     root.close_active_tab_action(Some(window), cx);
                                 });
                             });
                         } else {
                             let _ = weak.update(cx, |root, cx| {
+                                if root.has_blocking_overlay(cx) {
+                                    return;
+                                }
                                 root.close_active_tab_action(None, cx);
                             });
                         }
@@ -245,6 +290,9 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                     cx.on_action(move |_: &$action, cx: &mut App| {
                         if let Some(weak) = slot.borrow().as_ref() {
                             let _ = weak.update(cx, |root, cx| {
+                                if root.has_blocking_overlay(cx) {
+                                    return;
+                                }
                                 root.app_state
                                     .update(cx, |s, cx| s.activate_tab_index($idx, cx));
                             });
@@ -327,8 +375,13 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 let focus = root.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
 
-                if quit_after_ms.is_none() && !cfg!(debug_assertions) {
-                    crate::updates::request(window, cx, false);
+                let auto_check_updates = app_state.read(cx).auto_check_updates;
+                if should_auto_check_updates_on_startup(
+                    auto_check_updates,
+                    quit_after_ms,
+                    cfg!(debug_assertions),
+                ) {
+                    crate::updates::request_with_preference(window, cx, false, auto_check_updates);
                 }
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 let tray_handle = if std::env::var("ZQL_TRAY").as_deref() != Ok("0") {
@@ -410,5 +463,14 @@ mod tests {
         assert_eq!(parse_window_size_override("300x200"), None);
         assert_eq!(parse_window_size_override("abcx760"), None);
         assert_eq!(parse_window_size_override("-1080x760"), None);
+    }
+
+    #[test]
+    fn startup_update_check_respects_auto_check_updates_preference() {
+        assert!(!should_auto_check_updates_on_startup(false, None, false));
+        assert!(should_auto_check_updates_on_startup(true, None, false));
+        assert!(!should_auto_check_updates_on_startup(true, Some(500), false));
+        assert!(!should_auto_check_updates_on_startup(true, None, true));
+        assert!(!should_auto_check_updates_on_startup(false, Some(500), true));
     }
 }
