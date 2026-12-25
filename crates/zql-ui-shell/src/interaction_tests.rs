@@ -304,13 +304,59 @@ fn shared_schema_catalogs_store_per_schema_arcs_and_invalidate_precisely() {
     assert_eq!(got_pub.tables[0].name, "users");
     assert!(got_ana_1.revision > got_pub.revision);
 
-    // Single-schema invalidation removes only `public` on conn 1
+    // Also populate default ("") slot on conn 1 to verify named invalidation clears it too
+    let mut default_slot_cat = SchemaCatalog {
+        active_schema: None,
+        schemas: vec!["public".into(), "analytics".into()],
+        ..Default::default()
+    };
+    default_slot_cat.merge_page(
+        vec![make_table(1, "public", "default_tbl")],
+        0,
+        100,
+        1,
+        false,
+        String::new(),
+    );
+    state.apply_set_schema_catalog(1, None, Arc::new(default_slot_cat));
+    assert!(state.schema_catalog_ref(1, None).is_some());
+
+    // Single-schema invalidation removes both `(1, "public")` and default `(1, "")` slot,
+    // while keeping `(1, "analytics")`, `namespaces[1]`, and conn 2 intact.
     assert!(state.apply_invalidate_schema_catalog(1, Some("PUBLIC")));
     assert!(state.schema_catalog(1, Some("public")).is_none());
+    assert!(state.schema_catalog_ref(1, None).is_none());
     assert!(state.schema_catalog(1, Some("analytics")).is_some());
+    assert!(state.connection_namespaces(1).is_some());
     assert!(state.schema_catalog(2, Some("public")).is_some());
 
-    // Connection invalidation removes all conn 1 catalogs & namespaces without touching conn 2
+    // `schema = None` invalidation clears ALL remaining schema slots for conn 1 (including
+    // `(1, "analytics")`) and legacy `catalogs[1]`, while preserving `namespaces[1]` and conn 2!
+    assert!(state.apply_invalidate_schema_catalog(1, None));
+    assert!(state.schema_catalog(1, Some("analytics")).is_none());
+    assert!(state.schema_catalog_ref(1, Some("analytics")).is_none());
+    assert!(!state.catalogs.contains_key(&1));
+    assert!(
+        state.connection_namespaces(1).is_some(),
+        "invalidate_schema_catalog(cid, None) must preserve connection namespaces"
+    );
+    assert!(state.schema_catalog(2, Some("public")).is_some());
+
+    // Re-populate conn 1 and verify full connection invalidation removes catalogs AND namespaces
+    let mut repop = SchemaCatalog {
+        active_schema: Some("analytics".into()),
+        schemas: vec!["public".into(), "analytics".into()],
+        ..Default::default()
+    };
+    repop.merge_page(
+        vec![make_table(1, "analytics", "events_v2")],
+        0,
+        100,
+        1,
+        false,
+        String::new(),
+    );
+    state.apply_set_schema_catalog(1, Some("analytics".into()), Arc::new(repop));
     assert!(state.apply_invalidate_connection_catalogs(1));
     assert!(state.schema_catalog(1, Some("analytics")).is_none());
     assert!(state.connection_namespaces(1).is_none());

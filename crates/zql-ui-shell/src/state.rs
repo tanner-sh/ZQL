@@ -1358,6 +1358,47 @@ impl AppState {
         cx.notify();
     }
 
+    /// Zero-copy borrowed lookup for the shared [`SchemaCatalog`] of `(connection_id, schema)`.
+    /// Prefer this over [`Self::schema_catalog`] on high-frequency paths (fingerprints, cache
+    /// keys, object counts) to avoid cloning fallback entries from [`Self::catalogs`].
+    pub fn schema_catalog_ref(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> Option<&SchemaCatalog> {
+        let key = normalize_schema_key(schema);
+        if let Some(arc) = self.schema_catalogs.get(&(connection_id, key)) {
+            return Some(arc.as_ref());
+        }
+        if schema.is_none()
+            && let Some(active_sc) = self
+                .catalogs
+                .get(&connection_id)
+                .and_then(|c| c.active_schema.as_deref())
+        {
+            let active_key = normalize_schema_key(Some(active_sc));
+            if let Some(arc) = self.schema_catalogs.get(&(connection_id, active_key)) {
+                return Some(arc.as_ref());
+            }
+        }
+        self.catalogs
+            .get(&connection_id)
+            .filter(|c| (c.objects_loaded || c.loaded_count() > 0) && c.matches_schema(schema))
+    }
+
+    /// Zero-copy borrowed lookup for the active sidebar connection's [`SchemaCatalog`].
+    pub fn active_catalog_ref(&self) -> Option<&SchemaCatalog> {
+        let cid = self.active_connection_id?;
+        if let Some(cat) = self.catalogs.get(&cid)
+            && (cat.loading || cat.error.is_some())
+            && cat.matches_schema(self.explorer_schema.as_deref())
+        {
+            return Some(cat);
+        }
+        self.schema_catalog_ref(cid, self.explorer_schema.as_deref())
+            .or_else(|| self.catalogs.get(&cid))
+    }
+
     /// Look up the shared read-only [`Arc<SchemaCatalog>`] for `(connection_id, schema)`.
     /// Only returns catalogs whose objects have actually been loaded (`objects_loaded == true`
     /// or non-empty object buckets), never an empty namespace-only shell.
@@ -1497,12 +1538,30 @@ impl AppState {
         schema: Option<&str>,
     ) -> bool {
         let key = normalize_schema_key(schema);
-        let removed_shared = self.schema_catalogs.remove(&(connection_id, key)).is_some();
-        let removed_legacy = if self
-            .catalogs
-            .get(&connection_id)
-            .is_some_and(|c| c.matches_schema(schema))
-        {
+        let removed_shared = if key.is_empty() {
+            // `schema = None` (or whitespace) clears all cached schema slots for `connection_id`
+            // while preserving `self.namespaces` (matching `MetadataCacheService::invalidate_schema`).
+            let before = self.schema_catalogs.len();
+            self.schema_catalogs
+                .retain(|(cid, _), _| *cid != connection_id);
+            self.schema_catalogs.len() != before
+        } else {
+            // Invalidate both the named schema slot and the connection's default ("") slot.
+            let removed_named = self.schema_catalogs.remove(&(connection_id, key)).is_some();
+            let removed_default = self
+                .schema_catalogs
+                .remove(&(connection_id, String::new()))
+                .is_some();
+            removed_named || removed_default
+        };
+        let removed_legacy = if self.catalogs.get(&connection_id).is_some_and(|c| {
+            c.matches_schema(schema)
+                || c.active_schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+        }) {
             self.catalogs.remove(&connection_id).is_some()
         } else {
             false

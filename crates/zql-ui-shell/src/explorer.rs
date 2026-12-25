@@ -283,6 +283,22 @@ pub struct ResourceExplorerView {
     _subscriptions: Vec<Subscription>,
 }
 
+fn resolve_explorer_catalog_ref<'a>(
+    state: &'a AppState,
+    connection_id: i64,
+    explorer_schema: Option<&str>,
+) -> Option<&'a SchemaCatalog> {
+    if let Some(cat) = state.catalogs.get(&connection_id)
+        && (cat.loading || cat.error.is_some())
+        && cat.matches_schema(explorer_schema)
+    {
+        return Some(cat);
+    }
+    state
+        .schema_catalog_ref(connection_id, explorer_schema)
+        .or_else(|| state.catalogs.get(&connection_id))
+}
+
 fn resolve_explorer_catalog(
     state: &AppState,
     connection_id: i64,
@@ -302,7 +318,7 @@ fn resolve_explorer_catalog(
 impl ResourceExplorerView {
     pub(crate) fn compute_watch_fingerprint(state: &AppState) -> ExplorerWatchFingerprint {
         let catalog_state = state.active_connection_id.and_then(|cid| {
-            resolve_explorer_catalog(state, cid, state.explorer_schema.as_deref()).map(|c| {
+            resolve_explorer_catalog_ref(state, cid, state.explorer_schema.as_deref()).map(|c| {
                 (
                     c.revision,
                     c.loading,
@@ -349,9 +365,9 @@ impl ResourceExplorerView {
                         let st = this.app_state.read(cx);
                         st.active_connection_id
                             .and_then(|cid| {
-                                resolve_explorer_catalog(st, cid, st.explorer_schema.as_deref())
+                                resolve_explorer_catalog_ref(st, cid, st.explorer_schema.as_deref())
                             })
-                            .map_or(0, |c| c.loaded_count())
+                            .map_or(0, SchemaCatalog::loaded_count)
                     };
                     this.filter_debounce_seq = this.filter_debounce_seq.wrapping_add(1);
                     if next_kw.is_empty() || total_objects <= EXPLORER_FILTER_DEBOUNCE_THRESHOLD {
@@ -389,7 +405,7 @@ impl ResourceExplorerView {
                     let (cid_opt, sc, should_server_search) = {
                         let st = this.app_state.read(cx);
                         let cat = st.active_connection_id.and_then(|cid| {
-                            resolve_explorer_catalog(st, cid, st.explorer_schema.as_deref())
+                            resolve_explorer_catalog_ref(st, cid, st.explorer_schema.as_deref())
                         });
                         let server_mode =
                             cat.is_some_and(|c| c.has_more || !c.loaded_keyword.is_empty());
@@ -810,8 +826,9 @@ impl ResourceExplorerView {
         let (locale, active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
             let state = self.app_state.read(cx);
             let active_cid = state.active_connection_id;
-            let cat = active_cid
-                .and_then(|cid| resolve_explorer_catalog(state, cid, state.explorer_schema.as_deref()));
+            let cat = active_cid.and_then(|cid| {
+                resolve_explorer_catalog_ref(state, cid, state.explorer_schema.as_deref())
+            });
             let schemas = active_cid
                 .map(|cid| state.connection_schema_names(cid).to_vec())
                 .unwrap_or_default();
@@ -819,8 +836,8 @@ impl ResourceExplorerView {
                 state.locale(),
                 active_cid,
                 state.explorer_schema.clone(),
-                cat.as_ref().is_some_and(|c| c.loading),
-                cat.as_ref().and_then(|c| c.error.clone()),
+                cat.is_some_and(|c| c.loading),
+                cat.and_then(|c| c.error.clone()),
                 schemas,
             )
         };
@@ -1037,9 +1054,9 @@ impl ResourceExplorerView {
         favorites_only: bool,
         local_tree_version: u64,
     ) -> ExplorerTreeCacheKey {
-        let cat_arc = resolve_explorer_catalog(state, connection_id, explorer_schema.as_deref())
-            .unwrap_or_else(|| Arc::new(SchemaCatalog::default()));
-        let cat = cat_arc.as_ref();
+        let empty_cat = SchemaCatalog::default();
+        let cat = resolve_explorer_catalog_ref(state, connection_id, explorer_schema.as_deref())
+            .unwrap_or(&empty_cat);
         ExplorerTreeCacheKey {
             connection_id,
             locale: state.locale(),

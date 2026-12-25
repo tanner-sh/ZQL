@@ -36,7 +36,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 use zql_core::command_palette::{
     PaletteCommand, ScoredCommand, filter_commands, group_commands, move_command_selection,
 };
@@ -946,21 +946,21 @@ pub(crate) struct ObjectSearchCacheKey {
     pub(crate) catalog_revision: u64,
 }
 
-/// Resolve the target catalog for `ObjectSearchModal` (`⌘P`):
+/// Zero-copy borrowed resolution of the target catalog for `ObjectSearchModal` (`⌘P`):
 /// 1. Prefer the active SQL tab's `(connection_id, execution_schema)` shared catalog;
-/// 2. Fall back to the sidebar's `active_catalog_arc()`.
-pub(crate) fn resolve_object_search_catalog(
+/// 2. Fall back to the sidebar's `active_catalog_ref()`.
+pub(crate) fn resolve_object_search_catalog_ref(
     state: &AppState,
-) -> Option<(i64, Option<String>, Arc<SchemaCatalog>)> {
+) -> Option<(i64, Option<&str>, &SchemaCatalog)> {
     if let Some(tab) = state.active_tab()
         && matches!(tab.id, DocumentTabId::Sql(_))
-        && let Some(cat) = state.schema_catalog(tab.connection_id, tab.execution_schema.as_deref())
+        && let Some(cat) = state.schema_catalog_ref(tab.connection_id, tab.execution_schema.as_deref())
     {
-        return Some((tab.connection_id, tab.execution_schema.clone(), cat));
+        return Some((tab.connection_id, tab.execution_schema.as_deref(), cat));
     }
     let cid = state.active_connection_id?;
-    let cat = state.active_catalog_arc()?;
-    Some((cid, state.explorer_schema.clone(), cat))
+    let cat = state.active_catalog_ref()?;
+    Some((cid, state.explorer_schema.as_deref(), cat))
 }
 
 fn contains_ci_search(haystack: &str, needle_lower: &str) -> bool {
@@ -1110,35 +1110,27 @@ impl ObjectSearchModal {
     /// catalog.revision)` changes, avoiding per-arrow-key full catalog scans and clones.
     pub(crate) fn ensure_matches(&mut self, cx: &Context<Self>) -> &[CatalogObjectItem] {
         let q = self.query_input.read(cx).value().trim().to_lowercase();
-        let resolved = {
-            let state = self.app_state.read(cx);
-            resolve_object_search_catalog(state)
-        };
-        let (key, cat_opt) = match resolved {
-            Some((cid, schema, cat)) => (
-                ObjectSearchCacheKey {
-                    query: q.clone(),
-                    kind_filter: self.kind_filter,
-                    connection_id: Some(cid),
-                    schema,
-                    catalog_revision: cat.revision,
-                },
-                Some(cat),
-            ),
-            None => (
-                ObjectSearchCacheKey {
-                    query: q.clone(),
-                    kind_filter: self.kind_filter,
-                    connection_id: None,
-                    schema: None,
-                    catalog_revision: 0,
-                },
-                None,
-            ),
+        let state = self.app_state.read(cx);
+        let resolved = resolve_object_search_catalog_ref(state);
+        let key = match resolved {
+            Some((cid, schema, cat)) => ObjectSearchCacheKey {
+                query: q.clone(),
+                kind_filter: self.kind_filter,
+                connection_id: Some(cid),
+                schema: schema.map(ToOwned::to_owned),
+                catalog_revision: cat.revision,
+            },
+            None => ObjectSearchCacheKey {
+                query: q.clone(),
+                kind_filter: self.kind_filter,
+                connection_id: None,
+                schema: None,
+                catalog_revision: 0,
+            },
         };
         if self.cached_key.as_ref() != Some(&key) {
-            self.cached_matches = match cat_opt {
-                Some(cat) => compute_top_object_matches(&cat, self.kind_filter, &q),
+            self.cached_matches = match resolved {
+                Some((_, _, cat)) => compute_top_object_matches(cat, self.kind_filter, &q),
                 None => Vec::new(),
             };
             self.cached_key = Some(key);
@@ -1592,6 +1584,21 @@ impl Render for ObjectSearchModal {
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_object_search_catalog(
+    state: &AppState,
+) -> Option<(i64, Option<String>, std::sync::Arc<SchemaCatalog>)> {
+    if let Some(tab) = state.active_tab()
+        && matches!(tab.id, DocumentTabId::Sql(_))
+        && let Some(cat) = state.schema_catalog(tab.connection_id, tab.execution_schema.as_deref())
+    {
+        return Some((tab.connection_id, tab.execution_schema.clone(), cat));
+    }
+    let cid = state.active_connection_id?;
+    let cat = state.active_catalog_arc()?;
+    Some((cid, state.explorer_schema.clone(), cat))
 }
 
 #[cfg(test)]
