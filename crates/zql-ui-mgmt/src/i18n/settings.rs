@@ -13,10 +13,30 @@ zql_core::define_messages! {
             "已取消正式環境操作。",
             "Production operation cancelled."
         ),
+        RuntimeBackgroundTaskFailed => (
+            "后台任务执行异常终止，请查看日志并重试。",
+            "背景任務執行異常終止，請查看日誌並重試。",
+            "Background task terminated unexpectedly; check logs and retry."
+        ),
         RuntimePasswordMinLen => (
-            "新密码长度至少需要 8 位字符。",
-            "新密碼長度至少需要 8 個字元。",
-            "New password must be at least 8 characters."
+            "新密码长度至少需要 12 位字符。",
+            "新密碼長度至少需要 12 個字元。",
+            "New password must be at least 12 characters."
+        ),
+        ArchiveOverwriteConfirmTitle => (
+            "确认覆盖导入配置归档",
+            "確認覆寫匯入設定封存",
+            "Confirm Overwrite Archive Import"
+        ),
+        ArchiveOverwriteConfirmDesc => (
+            "当前冲突策略为「覆盖已有」，同名数据库连接与授权配置将被归档内容直接覆盖。确认继续？",
+            "目前衝突策略為「覆寫現有」，同名資料庫連線與授權設定將被封存內容直接覆寫。確認繼續？",
+            "Conflict strategy is set to Overwrite. Existing connections and grants with matching names will be overwritten. Continue?"
+        ),
+        ArchiveOverwriteConfirmBtn => (
+            "确认覆盖导入",
+            "確認覆寫匯入",
+            "Overwrite & Import"
         ),
         TaskKindBackupSnapshot => ("备份快照", "備份快照", "Backup & Snapshot"),
         TaskKindRestoreMigrate => ("恢复迁移", "還原遷移", "Restore & Migrate"),

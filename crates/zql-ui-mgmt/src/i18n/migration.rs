@@ -83,6 +83,43 @@ zql_core::define_messages! {
             "請選擇遷移套件 (.zqlpkg)",
             "Please select a migration package (.zqlpkg)"
         ),
+        ErrInvalidConcurrency => (
+            "并行迁移工作线程须为 1–8 之间的正整数",
+            "並行遷移工作執行緒須為 1–8 之間的正整數",
+            "Parallel migration workers must be an integer between 1 and 8"
+        ),
+        ConfirmDestructiveConflictTitle => (
+            "确认破坏性目标表覆盖策略",
+            "確認破壞性目標資料表覆寫策略",
+            "Confirm Destructive Target Policy"
+        ),
+        ConfirmDestructiveConflictTruncateDesc => (
+            "目标同名表冲突策略已设为「清空重写 (TRUNCATE)」，目标库匹配表中的已有数据将被清空后重写。确认继续？",
+            "目標同名資料表衝突策略已設為「清空重寫 (TRUNCATE)」，目標資料庫符合資料表中的既有資料將被清空後重寫。確認繼續？",
+            "Target conflict policy is set to TRUNCATE. Existing rows in matching target tables will be cleared before writing. Continue?"
+        ),
+        ConfirmDestructiveConflictRecreateDesc => (
+            "目标同名表冲突策略已设为「删表重建 (DROP & RECREATE)」，目标库中同名表及其数据将被删除并重建。确认继续？",
+            "目標同名資料表衝突策略已設為「刪表重建 (DROP & RECREATE)」，目標資料庫中同名資料表及其資料將被刪除並重建。確認繼續？",
+            "Target conflict policy is set to DROP & RECREATE. Matching target tables and their data will be dropped and recreated. Continue?"
+        ),
+        ConfirmDestructiveConflictBtn => (
+            "确认并开始迁移",
+            "確認並開始遷移",
+            "Confirm & Start Migration"
+        ),
+        BtnCancelJob => ("取消任务", "取消任務", "Cancel Job"),
+        ReportNotifTitle => (
+            "导出迁移校验报告",
+            "匯出遷移驗證報告",
+            "Export Migration Report"
+        ),
+        BtnShowAllTables => ("展开全部", "展開全部", "Show All"),
+        BtnCollapseTables => (
+            "收起至前 20 张表",
+            "收合至前 20 張資料表",
+            "Show First 20"
+        ),
 
         // Top sub-tabs
         SubTabWizard => (
@@ -677,6 +714,36 @@ pub fn format_report_saved(path: &str, locale: Locale) -> String {
     }
 }
 
+pub fn format_report_save_failed(err: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("保存迁移报告失败：{err}"),
+        Locale::ZhTw => format!("儲存遷移報告失敗：{err}"),
+        Locale::En => format!("Failed to save migration report: {err}"),
+    }
+}
+
+pub fn format_job_cancelled(job_id: i64, cancelled: bool, locale: Locale) -> String {
+    match (locale, cancelled) {
+        (Locale::ZhCn, true) => format!("已请求取消迁移任务 #{job_id}"),
+        (Locale::ZhCn, false) => format!("迁移任务 #{job_id} 已结束或无法取消"),
+        (Locale::ZhTw, true) => format!("已請求取消遷移任務 #{job_id}"),
+        (Locale::ZhTw, false) => format!("遷移任務 #{job_id} 已結束或無法取消"),
+        (Locale::En, true) => format!("Cancellation requested for migration job #{job_id}"),
+        (Locale::En, false) => format!("Migration job #{job_id} is no longer running"),
+    }
+}
+
+pub fn format_assessment_showing_summary(shown: usize, total: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("当前显示 {shown} / 共 {total} 张表"),
+        Locale::ZhTw => format!("目前顯示 {shown} / 共 {total} 張資料表"),
+        Locale::En => format!(
+            "Showing {shown} of {total} {}",
+            en_plural(total, "table", "tables")
+        ),
+    }
+}
+
 pub fn format_artifacts_section_title(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("本地 .zqlpkg 迁移包资产 ({count})"),
@@ -758,6 +825,11 @@ pub fn assert_all_valid() {
             format_verified_diff_tables(2, loc),
             format_verified_at("2026-01-01T00:00:00Z", loc),
             format_report_saved("/tmp/migration-report.md", loc),
+            format_report_save_failed("permission denied", loc),
+            format_job_cancelled(7, true, loc),
+            format_job_cancelled(7, false, loc),
+            format_assessment_showing_summary(20, 42, loc),
+            format_assessment_showing_summary(1, 1, loc),
             format_artifacts_section_title(2, loc),
             format_artifact_row_meta(1, 1, "1.0 KB", "/tmp/a.zqlpkg", loc),
             format_artifact_row_meta(4, 200, "2.5 MB", "/tmp/b.zqlpkg", loc),

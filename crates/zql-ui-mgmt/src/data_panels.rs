@@ -1,8 +1,9 @@
 use crate::i18n::data::{self as i18n, DataMsg};
 use crate::runtime::{
     delete_scheduled_query, delete_schema_snapshot, delete_snapshot_target,
-    ensure_production_confirmation, list_scheduled_queries, list_scheduled_query_runs,
-    list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
+    ensure_production_confirmation, list_scheduled_queries,
+    list_scheduled_query_runs_for_connection, list_snapshot_targets, request_confirmation,
+    run_on_tokio, run_on_tokio_result, update_weak,
 };
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
@@ -17,7 +18,7 @@ use gpui_kit::{
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
-        select::{SearchableVec, Select, SelectEvent, SelectState},
+        select::{SearchableVec, SelectEvent, SelectState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -125,6 +126,15 @@ fn truncate_diff_value(raw: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+fn trimmed_opt_schema(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -253,7 +263,7 @@ impl SchemaDiffPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .schema_diff
@@ -787,7 +797,31 @@ impl SchemaSnapshotsPanelView {
                 state.locale(),
             )
         };
-        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe_in(&app_state, window, |this, state, window, cx| {
+            let (cid, inferred) = {
+                let s = state.read(cx);
+                (s.active_connection_id, infer_default_snapshot_schema(s))
+            };
+            let conn_changed = cid != this.last_connection_id;
+            if conn_changed || (!inferred.is_empty() && inferred != this.last_auto_schema) {
+                let cur = this.schema_input.read(cx).value().trim().to_string();
+                if conn_changed || cur.is_empty() || cur == this.last_auto_schema {
+                    let next_val = inferred.clone();
+                    this.schema_input
+                        .update(cx, |st, cx| st.set_value(next_val, window, cx));
+                }
+                this.last_connection_id = cid;
+                this.last_auto_schema = inferred;
+                if conn_changed {
+                    this.compare_baseline_id = None;
+                    this.compare_target_id = None;
+                    this.drift = None;
+                    this.reload(cx);
+                    return;
+                }
+            }
+            cx.notify();
+        });
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -879,7 +913,7 @@ impl SchemaSnapshotsPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .snapshots
@@ -932,13 +966,15 @@ impl SchemaSnapshotsPanelView {
                 v
             }
         };
-        let keep = self
-            .keep_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<i32>()
-            .unwrap_or(30);
+        let keep_raw = self.keep_input.read(cx).value().trim().to_string();
+        let keep = match keep_raw.parse::<i32>() {
+            Ok(v) if (1..=3650).contains(&v) => v,
+            _ => {
+                self.status_msg = Some((false, DataMsg::SnapshotsErrKeepCount.get(locale).into()));
+                cx.notify();
+                return;
+            }
+        };
         match self
             .services
             .ops
@@ -1017,6 +1053,99 @@ impl SchemaSnapshotsPanelView {
         cx.notify();
     }
 
+    fn delete_target(
+        &mut self,
+        target_id: i64,
+        schema_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: DataMsg::SnapshotsConfirmDeleteTargetTitle.get(locale).into(),
+                    description: DataMsg::SnapshotsConfirmDeleteTargetDesc
+                        .get(locale)
+                        .into(),
+                    confirm_label: DataMsg::BtnDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, _, cx| {
+                let loc = this.app_state.read(cx).locale();
+                match delete_snapshot_target(&this.services.store, target_id) {
+                    Ok(_) => {
+                        this.status_msg = Some((
+                            true,
+                            i18n::format_snapshot_target_deleted(&schema_name, loc),
+                        ));
+                        this.reload(cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_snapshot(&mut self, sid: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: DataMsg::SnapshotsConfirmDeleteSnapshotTitle
+                        .get(locale)
+                        .into(),
+                    description: DataMsg::SnapshotsConfirmDeleteSnapshotDesc
+                        .get(locale)
+                        .into(),
+                    confirm_label: DataMsg::BtnDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, _, cx| {
+                let loc = this.app_state.read(cx).locale();
+                match delete_schema_snapshot(&this.services.store, sid) {
+                    Ok(_) => {
+                        if this.compare_baseline_id == Some(sid) {
+                            this.compare_baseline_id = None;
+                        }
+                        if this.compare_target_id == Some(sid) {
+                            this.compare_target_id = None;
+                        }
+                        this.status_msg = Some((true, i18n::format_snapshot_deleted(sid, loc)));
+                        this.reload(cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn compare_drift(
         &mut self,
         baseline_id: i64,
@@ -1034,7 +1163,7 @@ impl SchemaSnapshotsPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .snapshots
@@ -1056,35 +1185,16 @@ impl SchemaSnapshotsPanelView {
 }
 
 impl Render for SchemaSnapshotsPanelView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, cid, inferred) = {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, locale) = {
             let state = self.app_state.read(cx);
-            (
-                state.tokens(),
-                state.locale(),
-                state.active_connection_id,
-                infer_default_snapshot_schema(state),
-            )
+            (state.tokens(), state.locale())
         };
-        let conn_changed = cid != self.last_connection_id;
-        if conn_changed || (!inferred.is_empty() && inferred != self.last_auto_schema) {
-            let cur = self.schema_input.read(cx).value().trim().to_string();
-            if conn_changed || cur.is_empty() || cur == self.last_auto_schema {
-                let next_val = inferred.clone();
-                self.schema_input
-                    .update(cx, |st, cx| st.set_value(next_val, window, cx));
-            }
-            self.last_connection_id = cid;
-            self.last_auto_schema = inferred;
-            if conn_changed {
-                self.reload(cx);
-            }
-        }
 
         let entity = cx.entity().clone();
         let a_opt = self.compare_baseline_id;
         let b_opt = self.compare_target_id;
-        let ab_ready = a_opt.is_some() && b_opt.is_some() && a_opt != b_opt;
+        let ab_pair = a_opt.zip(b_opt).filter(|(a, b)| a != b);
 
         div()
             .id("snap-scroll")
@@ -1148,9 +1258,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             .items_center()
                                             .gap(px(SPACE_SM))
                                             .flex_shrink_0()
-                                            .when(ab_ready, |d| {
-                                                let aid = a_opt.unwrap();
-                                                let bid = b_opt.unwrap();
+                                            .when_some(ab_pair, |d, (aid, bid)| {
                                                 d.child(
                                                     Button::new("snap-compare-ab")
                                                         .secondary()
@@ -1347,6 +1455,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
                                                                     let t1 = t_toggle.clone();
+                                                                    let schema_del = t_toggle.schema_name.clone();
                                                                     menu.min_w(px(196.0))
                                                                         .item(
                                                                             PopupMenuItem::new(
@@ -1377,12 +1486,12 @@ impl Render for SchemaSnapshotsPanelView {
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, window, cx| {
+                                                                                    let schema_del = schema_del.clone();
                                                                                     e2.update(
                                                                                         cx,
                                                                                         |this, cx| {
-                                                                                            let _ = delete_snapshot_target(&this.services.store, tid);
-                                                                                            this.reload(cx);
+                                                                                            this.delete_target(tid, schema_del, window, cx);
                                                                                         },
                                                                                     );
                                                                                 },
@@ -1708,26 +1817,11 @@ impl Render for SchemaSnapshotsPanelView {
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, window, cx| {
                                                                                     e3.update(
                                                                                         cx,
                                                                                         |this, cx| {
-                                                                                            let loc = this.app_state.read(cx).locale();
-                                                                                            if let Err(e) = delete_schema_snapshot(&this.services.store, sid) {
-                                                                                                this.status_msg = Some((false, e.message));
-                                                                                            } else {
-                                                                                                if this.compare_baseline_id == Some(sid) {
-                                                                                                    this.compare_baseline_id = None;
-                                                                                                }
-                                                                                                if this.compare_target_id == Some(sid) {
-                                                                                                    this.compare_target_id = None;
-                                                                                                }
-                                                                                                this.status_msg = Some((
-                                                                                                    true,
-                                                                                                    i18n::format_snapshot_deleted(sid, loc),
-                                                                                                ));
-                                                                                            }
-                                                                                            this.reload(cx);
+                                                                                            this.delete_snapshot(sid, window, cx);
                                                                                         },
                                                                                     );
                                                                                 },
@@ -1907,7 +2001,8 @@ impl DataDiffPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
-                run_on_tokio(async move { services.ops.data_diff.compare_data(&req).await }).await;
+                run_on_tokio_result(async move { services.ops.data_diff.compare_data(&req).await })
+                    .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -2038,10 +2133,13 @@ impl Render for DataDiffPanelView {
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
                                                         let loc = this.app_state.read(cx).locale();
+                                                        let dst_sc = trimmed_opt_schema(
+                                                            &this.dst_schema.read(cx).value(),
+                                                        );
                                                         send_sql_to_workbench(
                                                             &this.app_state,
                                                             dst_cid,
-                                                            None,
+                                                            dst_sc,
                                                             DataMsg::DataDiffSyncTabTitle
                                                                 .get(loc)
                                                                 .to_string(),
@@ -2690,6 +2788,16 @@ impl Render for DataDiffPanelView {
 // 4. Schema Export Panel (`ManagementSection::SchemaExport`)
 // ---------------------------------------------------------------------------
 
+const STANDARD_EXPORT_OBJECT_TYPES: &[&str] = &[
+    "TABLE",
+    "VIEW",
+    "MATERIALIZED VIEW",
+    "FUNCTION",
+    "PROCEDURE",
+    "TRIGGER",
+    "SEQUENCE",
+];
+
 pub struct SchemaExportPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
@@ -2698,6 +2806,10 @@ pub struct SchemaExportPanelView {
     type_filter: Option<String>,
     type_filter_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     candidates: Vec<(String, String)>, // (name, object_type)
+    candidates_revision: u64,
+    search_backend_active: bool,
+    search_truncated: bool,
+    search_total_matched: usize,
     selected: HashSet<String>,
     result: Option<SchemaExportResponse>,
     ddl_editor: Option<Entity<EditorState>>,
@@ -2711,17 +2823,28 @@ impl SchemaExportPanelView {
         candidates: &[(String, String)],
         locale: Locale,
     ) -> Vec<PlainSelectItem<Option<String>>> {
-        let mut available_types: Vec<String> =
-            candidates.iter().map(|(_, ty)| ty.clone()).collect();
-        available_types.sort();
-        available_types.dedup();
-        let mut items = Vec::with_capacity(available_types.len() + 1);
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (_, ty) in candidates {
+            *counts.entry(ty.to_ascii_uppercase()).or_insert(0) += 1;
+        }
+        let mut items = Vec::with_capacity(STANDARD_EXPORT_OBJECT_TYPES.len() + counts.len() + 1);
         items.push(PlainSelectItem::new(
             None,
             i18n::format_all_types_count(candidates.len(), locale),
         ));
-        for ty in available_types {
-            items.push(PlainSelectItem::new(Some(ty.clone()), ty));
+        for &std_ty in STANDARD_EXPORT_OBJECT_TYPES {
+            let cnt = counts.remove(std_ty).unwrap_or(0);
+            items.push(PlainSelectItem::new(
+                Some(std_ty.to_string()),
+                format!("{std_ty} ({cnt})"),
+            ));
+        }
+        for (extra_ty, cnt) in counts {
+            items.push(PlainSelectItem::new(
+                Some(extra_ty.clone()),
+                format!("{extra_ty} ({cnt})"),
+            ));
         }
         items
     }
@@ -2760,9 +2883,21 @@ impl SchemaExportPanelView {
                 .placeholder(DataMsg::SchemaExportFilterPlaceholder.get(locale))
                 .clean_on_escape()
         });
-        let search_sub = cx.subscribe_in(&search_input, window, |_, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
+        let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change => {
+                    if this.search_backend_active
+                        && this.search_input.read(cx).value().trim().is_empty()
+                    {
+                        this.load_candidates(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.search_candidates_backend(window, cx);
+                }
+                _ => {}
             }
         });
         let type_filter_select = cx.new(|cx| {
@@ -2821,6 +2956,10 @@ impl SchemaExportPanelView {
             type_filter: None,
             type_filter_select,
             candidates: Vec::new(),
+            candidates_revision: 0,
+            search_backend_active: false,
+            search_truncated: false,
+            search_total_matched: 0,
             selected: HashSet::new(),
             result: None,
             ddl_editor: None,
@@ -2836,28 +2975,89 @@ impl SchemaExportPanelView {
         let Some(cid) = self.app_state.read(cx).active_connection_id else {
             return;
         };
-        let sc = {
-            let v = self.schema_input.read(cx).value().trim().to_string();
-            if v.is_empty() { None } else { Some(v) }
-        };
+        let sc = trimmed_opt_schema(&self.schema_input.read(cx).value());
+        self.candidates_revision = self.candidates_revision.wrapping_add(1);
+        let rev = self.candidates_revision;
+        self.search_backend_active = false;
+        self.search_truncated = false;
+        self.search_total_matched = 0;
+
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let objs = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .engine
                     .metadata
                     .list_all_objects(cid, sc.as_deref())
                     .await
-                    .unwrap_or_default()
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
-                this.candidates = objs
-                    .into_iter()
-                    .map(|o| (o.name, o.object_type.to_ascii_uppercase()))
-                    .collect();
-                this.sync_type_filter_select(window, cx);
+                if this.candidates_revision != rev {
+                    return;
+                }
+                match res {
+                    Ok(objs) => {
+                        this.candidates = objs
+                            .into_iter()
+                            .map(|o| (o.name, o.object_type.to_ascii_uppercase()))
+                            .collect();
+                        this.sync_type_filter_select(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn search_candidates_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kw = self.search_input.read(cx).value().trim().to_string();
+        if kw.is_empty() {
+            self.load_candidates(window, cx);
+            return;
+        }
+        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            return;
+        };
+        let sc = trimmed_opt_schema(&self.schema_input.read(cx).value());
+        self.candidates_revision = self.candidates_revision.wrapping_add(1);
+        let rev = self.candidates_revision;
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio_result(async move {
+                services
+                    .engine
+                    .metadata
+                    .search_objects_with_truncation(cid, sc.as_deref(), &kw, 200)
+                    .await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                if this.candidates_revision != rev {
+                    return;
+                }
+                match res {
+                    Ok(found) => {
+                        this.search_backend_active = true;
+                        this.search_truncated = found.truncated;
+                        this.search_total_matched = found.total_matched;
+                        this.candidates = found
+                            .items
+                            .into_iter()
+                            .map(|h| (h.name, h.kind.to_ascii_uppercase()))
+                            .collect();
+                        this.sync_type_filter_select(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -2868,10 +3068,7 @@ impl SchemaExportPanelView {
         let Some(cid) = self.app_state.read(cx).active_connection_id else {
             return;
         };
-        let sc = {
-            let v = self.schema_input.read(cx).value().trim().to_string();
-            if v.is_empty() { None } else { Some(v) }
-        };
+        let sc = trimmed_opt_schema(&self.schema_input.read(cx).value());
         let sel: Option<Vec<String>> = if self.selected.is_empty() {
             None
         } else {
@@ -2884,7 +3081,7 @@ impl SchemaExportPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .schema_export
@@ -3004,6 +3201,18 @@ impl Render for SchemaExportPanelView {
                                                     .small()
                                                     .cleanable(true),
                                             ),
+                                    )
+                                    .child(
+                                        Button::new("se-backend-search")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Search)
+                                            .label(
+                                                DataMsg::SchemaExportBtnBackendSearch.get(locale),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.search_candidates_backend(window, cx);
+                                            })),
                                     ),
                             )
                             .child(
@@ -3050,18 +3259,27 @@ impl Render for SchemaExportPanelView {
                                                             else {
                                                                 return;
                                                             };
-                                                            let res = run_on_tokio(async move {
+                                                            let res = run_on_tokio_result(async move {
                                                                 if let Some(parent) = path.parent()
                                                                 {
-                                                                    let _ =
-                                                                        tokio::fs::create_dir_all(
-                                                                            parent,
+                                                                    tokio::fs::create_dir_all(
+                                                                        parent,
+                                                                    )
+                                                                    .await
+                                                                    .map_err(|e| {
+                                                                        zql_core::ZqlError::internal(
+                                                                            e.to_string(),
                                                                         )
-                                                                        .await;
+                                                                    })?;
                                                                 }
                                                                 tokio::fs::write(&path, data)
                                                                     .await
-                                                                    .map(|_| path)
+                                                                    .map_err(|e| {
+                                                                        zql_core::ZqlError::internal(
+                                                                            e.to_string(),
+                                                                        )
+                                                                    })?;
+                                                                Ok(path)
                                                             })
                                                             .await;
                                                             update_weak(
@@ -3091,7 +3309,7 @@ impl Render for SchemaExportPanelView {
                                                                         Err(e) => {
                                                                             this.status_msg = Some((
                                                                                 false,
-                                                                                e.to_string(),
+                                                                                e.message,
                                                                             ))
                                                                         }
                                                                     }
@@ -3113,10 +3331,13 @@ impl Render for SchemaExportPanelView {
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let loc = this.app_state.read(cx).locale();
+                                                    let sc = trimmed_opt_schema(
+                                                        &this.schema_input.read(cx).value(),
+                                                    );
                                                     send_sql_to_workbench(
                                                         &this.app_state,
                                                         cid,
-                                                        None,
+                                                        sc,
                                                         DataMsg::SchemaExportTabTitle
                                                             .get(loc)
                                                             .to_string(),
@@ -3143,6 +3364,17 @@ impl Render for SchemaExportPanelView {
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
+                    .when(self.search_truncated, |d| {
+                        d.child(callout_row(
+                            IconName::TriangleAlert,
+                            tokens.warning,
+                            i18n::format_schema_export_search_truncated(
+                                self.candidates.len(),
+                                self.search_total_matched,
+                                locale,
+                            ),
+                        ))
+                    })
                     // Candidate list section (hairline rows, NO nested subtle_card!)
                     .child(if self.candidates.is_empty() {
                         PanelEmpty::render(
@@ -3154,15 +3386,12 @@ impl Render for SchemaExportPanelView {
                         .into_any_element()
                     } else {
                         let type_selector: AnyElement = div()
-                            .w(px(196.0))
+                            .w(px(212.0))
                             .child(
-                                Select::new(&self.type_filter_select)
+                                styled_form_select(&self.type_filter_select, &tokens, false)
                                     .id("se-ty-select")
                                     .small()
-                                    .menu_width(px(220.0))
-                                    .when(tokens.mode.is_dark(), |s| {
-                                        s.bg(control_well_bg(&tokens))
-                                    }),
+                                    .menu_width(px(240.0)),
                             )
                             .into_any_element();
 
@@ -3240,52 +3469,53 @@ impl Render for SchemaExportPanelView {
                                             let nm_chk = name.clone();
                                             let sel = self.selected.contains(&name);
                                             list_row(("se-obj-row", i), sel, &tokens)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !this.selected.remove(&nm_row) {
-                                                        this.selected.insert(nm_row.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
+                                                .child(
+                                                    Checkbox::new(("se-obj-chk", i))
+                                                        .checked(sel)
+                                                        .on_change(cx.listener(
+                                                            move |this, checked: &bool, _, cx| {
+                                                                if *checked {
+                                                                    this.selected
+                                                                        .insert(nm_chk.clone());
+                                                                } else {
+                                                                    this.selected.remove(&nm_chk);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
                                                 .child(
                                                     div()
+                                                        .id(("se-obj-label", i))
                                                         .flex()
                                                         .items_center()
+                                                        .justify_between()
                                                         .gap(px(SPACE_SM))
                                                         .min_w_0()
                                                         .flex_1()
-                                                        .child(
-                                                            Checkbox::new(("se-obj-chk", i))
-                                                                .checked(sel)
-                                                                .on_change(cx.listener(
-                                                                    move |this,
-                                                                          checked: &bool,
-                                                                          _,
-                                                                          cx| {
-                                                                        if *checked {
-                                                                            this.selected.insert(
-                                                                                nm_chk.clone(),
-                                                                            );
-                                                                        } else {
-                                                                            this.selected
-                                                                                .remove(&nm_chk);
-                                                                        }
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this.selected.remove(&nm_row) {
+                                                                    this.selected
+                                                                        .insert(nm_row.clone());
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
                                                         .child(
                                                             div()
                                                                 .min_w_0()
+                                                                .flex_1()
                                                                 .truncate()
                                                                 .text_size(px(FONT_MD))
                                                                 .text_color(ThemeTokens::color(
                                                                     tokens.text,
                                                                 ))
                                                                 .child(name),
-                                                        ),
+                                                        )
+                                                        .child(type_chip(ty, &tokens)),
                                                 )
-                                                .child(type_chip(ty, &tokens))
                                         }),
                                     )),
                             )
@@ -3318,6 +3548,7 @@ impl Render for SchemaExportPanelView {
 pub struct ScheduledExportsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    last_connection_id: Option<i64>,
     editing_task_id: Option<i64>,
     task_enabled: bool,
     name_input: Entity<InputState>,
@@ -3349,8 +3580,19 @@ impl ScheduledExportsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let locale = app_state.read(cx).locale();
-        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (initial_conn_id, locale) = {
+            let st = app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let app_state_sub = cx.observe(&app_state, |this, state, cx| {
+            let cid = state.read(cx).active_connection_id;
+            if cid != this.last_connection_id {
+                this.last_connection_id = cid;
+                this.reload(cx);
+            } else {
+                cx.notify();
+            }
+        });
         let format_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(Self::format_select_items(locale)),
@@ -3425,6 +3667,7 @@ impl ScheduledExportsPanelView {
         let mut view = Self {
             services,
             app_state,
+            last_connection_id: initial_conn_id,
             editing_task_id: None,
             task_enabled: true,
             name_input: cx.new(|cx| {
@@ -3460,7 +3703,9 @@ impl ScheduledExportsPanelView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let cid = self.app_state.read(cx).active_connection_id;
         self.tasks = list_scheduled_queries(&self.services.store, cid).unwrap_or_default();
-        self.runs = list_scheduled_query_runs(&self.services.store, None, 50).unwrap_or_default();
+        self.runs =
+            list_scheduled_query_runs_for_connection(&self.services.store, cid, 50)
+                .unwrap_or_default();
         cx.notify();
     }
 
@@ -3552,7 +3797,7 @@ impl ScheduledExportsPanelView {
                 Err(_) => return,
             };
             let tid = task.id;
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services.ops.scheduled_query.save(
                     Some(tid),
                     &ScheduledQueryCreateRequest {
@@ -3634,7 +3879,7 @@ impl ScheduledExportsPanelView {
                 Err(_) => return,
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services.ops.scheduled_query.save(
                     editing_id,
                     &ScheduledQueryCreateRequest {
@@ -3675,13 +3920,64 @@ impl ScheduledExportsPanelView {
         .detach();
     }
 
+    fn delete_task(
+        &mut self,
+        task_id: i64,
+        task_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: DataMsg::ScheduledConfirmDeleteTitle.get(locale).into(),
+                    description: DataMsg::ScheduledConfirmDeleteDesc.get(locale).into(),
+                    confirm_label: DataMsg::BtnDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, window, cx| {
+                let loc = this.app_state.read(cx).locale();
+                match delete_scheduled_query(&this.services.store, task_id) {
+                    Ok(_) => {
+                        if this.editing_task_id == Some(task_id) {
+                            this.reset_form(window, cx);
+                        }
+                        this.status_msg = Some((
+                            true,
+                            i18n::format_scheduled_deleted(&task_name, loc),
+                        ));
+                        this.reload(cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn run_now(&mut self, task: ScheduledQueryRecord, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services.ops.scheduled_query.run_now(&task, "desktop").await
             })
             .await;
@@ -4045,6 +4341,7 @@ impl Render for ScheduledExportsPanelView {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
                                                                     let t1 = task_toggle.clone();
+                                                                    let del_name = task_toggle.name.clone();
                                                                     menu.min_w(px(204.0))
                                                                         .item(
                                                                             PopupMenuItem::new(
@@ -4075,12 +4372,12 @@ impl Render for ScheduledExportsPanelView {
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, window, cx| {
+                                                                                    let del_name = del_name.clone();
                                                                                     e2.update(
                                                                                         cx,
                                                                                         |this, cx| {
-                                                                                            let _ = delete_scheduled_query(&this.services.store, tid);
-                                                                                            this.reload(cx);
+                                                                                            this.delete_task(tid, del_name, window, cx);
                                                                                         },
                                                                                     );
                                                                                 },
@@ -4210,13 +4507,18 @@ impl Render for ScheduledExportsPanelView {
                                                                             else {
                                                                                 return;
                                                                             };
-                                                                            let res = run_on_tokio(
+                                                                            let res = run_on_tokio_result(
                                                                                 async move {
                                                                                     tokio::fs::copy(
                                                                                         &src, &dst,
                                                                                     )
                                                                                     .await
                                                                                     .map(|_| dst)
+                                                                                    .map_err(|e| {
+                                                                                        zql_core::ZqlError::internal(
+                                                                                            e.to_string(),
+                                                                                        )
+                                                                                    })
                                                                                 },
                                                                             )
                                                                             .await;
@@ -4248,7 +4550,7 @@ impl Render for ScheduledExportsPanelView {
                                                                                             this.status_msg = Some((
                                                                                                 false,
                                                                                                 i18n::format_save_failed(
-                                                                                                    &e.to_string(),
+                                                                                                    &e.message,
                                                                                                     loc,
                                                                                                 ),
                                                                                             ))
@@ -4307,8 +4609,10 @@ pub struct DataTransferPanelView {
     dst_table: Entity<InputState>,
     src_schemas: Vec<String>,
     src_tables: Vec<String>,
+    src_meta_revision: u64,
     dst_schemas: Vec<String>,
     dst_tables: Vec<String>,
+    dst_meta_revision: u64,
     conflict_mode: ImportConflictMode,
     conflict_mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<ImportConflictMode>>>>,
     prepared_task: Option<DataTransferPreparedTask>,
@@ -4450,8 +4754,10 @@ impl DataTransferPanelView {
             }),
             src_schemas: Vec::new(),
             src_tables: Vec::new(),
+            src_meta_revision: 0,
             dst_schemas: Vec::new(),
             dst_tables: Vec::new(),
+            dst_meta_revision: 0,
             conflict_mode: ImportConflictMode::Insert,
             conflict_mode_select,
             prepared_task: None,
@@ -4476,10 +4782,17 @@ impl DataTransferPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let rev = if is_source {
+            self.src_meta_revision = self.src_meta_revision.wrapping_add(1);
+            self.src_meta_revision
+        } else {
+            self.dst_meta_revision = self.dst_meta_revision.wrapping_add(1);
+            self.dst_meta_revision
+        };
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let (schemas, tables) = run_on_tokio(async move {
+            let res = run_on_tokio(async move {
                 let schemas = services
                     .engine
                     .metadata
@@ -4507,10 +4820,19 @@ impl DataTransferPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
-                if is_source && this.source_conn_id == Some(conn_id) {
+                let Ok((schemas, tables)) = res else {
+                    return;
+                };
+                if is_source
+                    && this.source_conn_id == Some(conn_id)
+                    && this.src_meta_revision == rev
+                {
                     this.src_schemas = schemas;
                     this.src_tables = tables;
-                } else if !is_source && this.target_conn_id == Some(conn_id) {
+                } else if !is_source
+                    && this.target_conn_id == Some(conn_id)
+                    && this.dst_meta_revision == rev
+                {
                     this.dst_schemas = schemas;
                     this.dst_tables = tables;
                 }
@@ -4560,6 +4882,9 @@ impl DataTransferPanelView {
     }
 
     fn prepare_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let mut req = match self.build_request(cx) {
             Ok(r) => r,
             Err(msg) => {
@@ -4629,9 +4954,10 @@ impl DataTransferPanelView {
             req.source_production_confirmation = src_prod_confirm;
             req.target_production_confirmation = dst_prod_confirm;
 
-            let res =
-                run_on_tokio(async move { services.ops.data_transfer.prepare_transfer(&req).await })
-                    .await;
+            let res = run_on_tokio_result(async move {
+                services.ops.data_transfer.prepare_transfer(&req).await
+            })
+            .await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
@@ -4663,6 +4989,9 @@ impl DataTransferPanelView {
     }
 
     fn execute_prepared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(prep) = self.prepared_task.clone() else {
             return;
         };
@@ -4711,7 +5040,7 @@ impl DataTransferPanelView {
 
             let svc_first = services.clone();
             let prod_first = prod_confirm.clone();
-            let first_res = run_on_tokio(async move {
+            let first_res = run_on_tokio_result(async move {
                 svc_first
                     .ops
                     .sql_file
@@ -4736,7 +5065,7 @@ impl DataTransferPanelView {
                     )
                     .await;
                     if confirmed.is_some() {
-                        run_on_tokio(async move {
+                        run_on_tokio_result(async move {
                             services
                                 .ops
                                 .sql_file
@@ -4796,6 +5125,9 @@ impl DataTransferPanelView {
     }
 
     fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let mut req = match self.build_request(cx) {
             Ok(r) => r,
             Err(msg) => {
@@ -4864,7 +5196,8 @@ impl DataTransferPanelView {
             req.target_production_confirmation = dst_prod_confirm;
 
             let res =
-                run_on_tokio(async move { services.ops.data_transfer.transfer(&req).await }).await;
+                run_on_tokio_result(async move { services.ops.data_transfer.transfer(&req).await })
+                    .await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
@@ -5569,6 +5902,7 @@ pub struct DataSearchPanelView {
     available_schemas: Vec<String>,
     schema_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     schemas_loading: bool,
+    schema_load_revision: u64,
     last_search_connection_id: Option<i64>,
     last_search_schema: Option<String>,
     keyword_input: Entity<InputState>,
@@ -5763,6 +6097,20 @@ impl DataSearchPanelView {
             },
         );
 
+        let keyword_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(DataMsg::SearchKeywordPlaceholder.get(locale))
+        });
+        let keyword_sub = cx.subscribe_in(
+            &keyword_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.run_search(window, cx);
+                }
+            },
+        );
+
         let mut view = Self {
             services,
             app_state,
@@ -5771,12 +6119,10 @@ impl DataSearchPanelView {
             available_schemas: Vec::new(),
             schema_select,
             schemas_loading: false,
+            schema_load_revision: 0,
             last_search_connection_id: initial_cid,
             last_search_schema: None,
-            keyword_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(DataMsg::SearchKeywordPlaceholder.get(locale))
-            }),
+            keyword_input,
             max_tables_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(DataMsg::PlaceholderUnlimited.get(locale))
             }),
@@ -5791,7 +6137,7 @@ impl DataSearchPanelView {
             hits_scroll_handle: UniformListScrollHandle::new(),
             busy: false,
             error: None,
-            _subscriptions: vec![app_state_sub, lang_sub, schema_sub],
+            _subscriptions: vec![app_state_sub, lang_sub, schema_sub, keyword_sub],
         };
         if let Some(cid) = initial_cid {
             view.load_schemas(cid, window, cx);
@@ -5834,12 +6180,14 @@ impl DataSearchPanelView {
     }
 
     fn load_schemas(&mut self, cid: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.schema_load_revision = self.schema_load_revision.wrapping_add(1);
+        let rev = self.schema_load_revision;
         self.schemas_loading = true;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let schemas = run_on_tokio(async move {
+            let res = run_on_tokio(async move {
                 services
                     .engine
                     .metadata
@@ -5849,19 +6197,21 @@ impl DataSearchPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
-                if this.selected_connection_id == Some(cid) {
+                if this.selected_connection_id == Some(cid) && this.schema_load_revision == rev {
                     this.schemas_loading = false;
-                    this.available_schemas = schemas;
-                    if let Some(cur) = &this.selected_schema
-                        && !this.available_schemas.is_empty()
-                        && !this
-                            .available_schemas
-                            .iter()
-                            .any(|s| s.eq_ignore_ascii_case(cur))
-                    {
-                        this.selected_schema = None;
+                    if let Ok(schemas) = res {
+                        this.available_schemas = schemas;
+                        if let Some(cur) = &this.selected_schema
+                            && !this.available_schemas.is_empty()
+                            && !this
+                                .available_schemas
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case(cur))
+                        {
+                            this.selected_schema = None;
+                        }
+                        this.sync_schema_select(window, cx);
                     }
-                    this.sync_schema_select(window, cx);
                     cx.notify();
                 }
             });
@@ -5980,7 +6330,7 @@ impl DataSearchPanelView {
                 }
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .data_search
@@ -6505,23 +6855,45 @@ mod tests {
     }
 
     #[test]
-    fn schema_export_type_filter_items_dedupes_and_includes_all_option() {
+    fn schema_export_type_filter_items_dedupes_and_includes_all_and_zero_object_categories() {
         let cands = vec![
             ("orders".into(), "TABLE".into()),
             ("users".into(), "TABLE".into()),
             ("v_orders".into(), "VIEW".into()),
             ("trg_audit".into(), "TRIGGER".into()),
+            ("pkg_billing".into(), "PACKAGE".into()),
         ];
         let items = SchemaExportPanelView::type_filter_items(&cands, Locale::ZhCn);
-        assert_eq!(items.len(), 4);
+        // 1 (All) + 7 standard categories + 1 extra ("PACKAGE") = 9
+        assert_eq!(items.len(), 9);
         assert_eq!(items[0].value, None);
-        assert_eq!(items[0].label.as_ref(), "全部类型 (4)");
+        assert_eq!(items[0].label.as_ref(), "全部类型 (5)");
         assert_eq!(items[1].value.as_deref(), Some("TABLE"));
-        assert_eq!(items[2].value.as_deref(), Some("TRIGGER"));
-        assert_eq!(items[3].value.as_deref(), Some("VIEW"));
+        assert_eq!(items[1].label.as_ref(), "TABLE (2)");
+        assert_eq!(items[2].value.as_deref(), Some("VIEW"));
+        assert_eq!(items[2].label.as_ref(), "VIEW (1)");
+        // Zero-object standard categories remain visible with (0)
+        assert_eq!(items[3].value.as_deref(), Some("MATERIALIZED VIEW"));
+        assert_eq!(items[3].label.as_ref(), "MATERIALIZED VIEW (0)");
+        assert_eq!(items[4].value.as_deref(), Some("FUNCTION"));
+        assert_eq!(items[4].label.as_ref(), "FUNCTION (0)");
+        assert_eq!(items[6].value.as_deref(), Some("TRIGGER"));
+        assert_eq!(items[6].label.as_ref(), "TRIGGER (1)");
+        assert_eq!(items[8].value.as_deref(), Some("PACKAGE"));
+        assert_eq!(items[8].label.as_ref(), "PACKAGE (1)");
 
         let items_en = SchemaExportPanelView::type_filter_items(&cands, Locale::En);
-        assert_eq!(items_en[0].label.as_ref(), "All Types (4)");
+        assert_eq!(items_en[0].label.as_ref(), "All Types (5)");
+    }
+
+    #[test]
+    fn trimmed_opt_schema_normalizes_blank_and_preserves_target_schema() {
+        assert_eq!(trimmed_opt_schema(""), None);
+        assert_eq!(trimmed_opt_schema("   \t "), None);
+        assert_eq!(
+            trimmed_opt_schema("  analytics "),
+            Some("analytics".to_string())
+        );
     }
 
     #[test]

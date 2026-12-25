@@ -145,6 +145,46 @@ zql_core::define_messages! {
             "連線 URL 不可為空。",
             "Connection URL is required."
         ),
+        ErrReenterDbPasswordOnTargetChange => (
+            "连接目标（类型 / URL / 用户名）已变更，请重新输入数据库密码后再测试，禁止向新主机发送原连接凭据。",
+            "連線目標（類型 / URL / 使用者名稱）已變更，請重新輸入資料庫密碼後再測試，禁止向新主機傳送原連線憑證。",
+            "Connection target (type, URL, or username) changed. Re-enter the database password before testing; stored credentials will not be sent to a different host."
+        ),
+        ErrReenterSshSecretOnTargetChange => (
+            "SSH 跳板机目标（主机 / 端口 / 用户名）已变更，请重新输入 SSH 密码或私钥后再测试，禁止向新主机发送原凭据。",
+            "SSH 跳板機目標（主機 / 連接埠 / 使用者名稱）已變更，請重新輸入 SSH 密碼或私鑰後再測試，禁止向新主機傳送原憑證。",
+            "SSH bastion target (host, port, or username) changed. Re-enter the SSH password or private key before testing; stored credentials will not be sent to a different host."
+        ),
+        BtnClearSavedSecret => (
+            "清除已存凭据",
+            "清除已存憑證",
+            "Clear saved"
+        ),
+        HintSecretMarkedForClear => (
+            "已标记清除：保存后将删除已保存的凭据（输入新值可取消清除）",
+            "已標記清除：儲存後將刪除已儲存的憑證（輸入新值可取消清除）",
+            "Marked for removal: saved credential will be cleared on save (type a new value to replace)"
+        ),
+        HintUrlParamsPreserved => (
+            "已保留原 URL 附加参数（如 TLS / SSL 选项），修改主机、端口或数据库时将自动保留",
+            "已保留原 URL 附加參數（如 TLS / SSL 選項），修改主機、連接埠或資料庫時將自動保留",
+            "Extra URL parameters (such as TLS/SSL options) are preserved automatically when editing host, port, or database"
+        ),
+        ConfirmDiscardDraftTitle => (
+            "放弃未保存的连接修改？",
+            "放棄未儲存的連線修改？",
+            "Discard Unsaved Connection Changes?"
+        ),
+        ConfirmDiscardDraftDesc => (
+            "当前连接表单存在未保存的编辑内容。继续切换将丢失这些修改。",
+            "目前連線表單存在未儲存的編輯內容。繼續切換將遺失這些修改。",
+            "The current connection form has unsaved edits. Switching now will discard them."
+        ),
+        ConfirmDiscardDraftBtn => (
+            "放弃并切换",
+            "放棄並切換",
+            "Discard & Switch"
+        ),
 
         // Connection row & context menu
         MoreActionsTooltip => ("更多操作", "更多操作", "More actions"),

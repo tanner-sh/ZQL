@@ -142,6 +142,66 @@ zql_core::define_messages! {
             "保留天數須為正整數。",
             "Retention days must be a positive integer."
         ),
+        ErrRetentionCountPositive => (
+            "保留份数需为大于 0 的整数。",
+            "保留份數須為大於 0 的整數。",
+            "Retention count must be a positive integer (> 0)."
+        ),
+        ErrStorageReenterCredentials => (
+            "存储目标（协议 / 主机 / 端口 / 用户名 / 共享路径）已变更，请重新输入密码或私钥后再测试，禁止向新主机发送原存储凭据。",
+            "儲存目標（通訊協定 / 主機 / 連接埠 / 使用者名稱 / 共用路徑）已變更，請重新輸入密碼或私鑰後再測試，禁止向新主機傳送原儲存憑證。",
+            "Storage target (protocol, host, port, username, or share/export) changed. Re-enter password or private key before testing; stored credentials will not be sent to a different host."
+        ),
+        HintLegacyTaskMissingTimezone => (
+            "旧任务未显式设置时区（原默认按 UTC 执行），保存前请确认目标 IANA 时区。",
+            "舊任務未明確設定時區（原預設按 UTC 執行），儲存前請確認目標 IANA 時區。",
+            "Legacy task has no explicit timezone (defaulted to UTC). Confirm the target IANA timezone before saving."
+        ),
+        BadgeMissingTimezone => (
+            "未设时区 (UTC)",
+            "未設時區 (UTC)",
+            "No TZ (UTC)"
+        ),
+        UnknownRestoreBannerTitle => (
+            "高危警告：存在提交结果不明 (UNKNOWN) 的恢复任务",
+            "高風險警告：存在提交結果不明 (UNKNOWN) 的還原任務",
+            "HIGH RISK: Restore Job Ended with UNKNOWN Commit Outcome"
+        ),
+        UnknownRestoreBannerDesc => (
+            "恢复事务在 COMMIT 阶段发生异常或连接中断，目标库可能已经提交变更。请先人工核实目标数据库数据与表结构状态，切勿盲目重试恢复！",
+            "還原交易在 COMMIT 階段發生異常或連線中斷，目標資料庫可能已經提交變更。請先人工核實目標資料庫資料與資料表結構狀態，切勿盲目重試還原！",
+            "An error or disconnect occurred during COMMIT, so changes may already be committed on the target database. Manually inspect the target database first and do NOT blindly retry restore!"
+        ),
+        BtnCancelRestore => (
+            "取消恢复",
+            "取消還原",
+            "Cancel Restore"
+        ),
+        StatusRestoreCancelRequested => (
+            "已请求取消恢复任务",
+            "已請求取消還原任務",
+            "Restore cancellation requested"
+        ),
+        ConfirmDeleteTaskTitle => (
+            "确认删除备份任务",
+            "確認刪除備份任務",
+            "Confirm Delete Backup Task"
+        ),
+        ConfirmDeleteHistoryTitle => (
+            "确认删除备份历史记录",
+            "確認刪除備份歷史記錄",
+            "Confirm Delete Backup History"
+        ),
+        ConfirmDeleteStorageTitle => (
+            "确认删除远程文件服务",
+            "確認刪除遠端檔案服務",
+            "Confirm Delete File Service"
+        ),
+        BtnConfirmDelete => (
+            "确认删除",
+            "確認刪除",
+            "Delete"
+        ),
         StatusCronValidPreview => (
             "Cron 计划表达式有效，已计算最近 5 次触发时间",
             "Cron 排程運算式有效，已計算最近 5 次觸發時間",
@@ -882,6 +942,81 @@ pub fn format_native_tool_meta(
     }
 }
 
+pub fn format_confirm_delete_task_desc(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要删除备份任务「{name}」吗？此操作不可撤销。"),
+        Locale::ZhTw => format!("確定要刪除備份任務「{name}」嗎？此操作無法復原。"),
+        Locale::En => format!("Delete backup task \"{name}\"? This action cannot be undone."),
+    }
+}
+
+pub fn format_task_deleted(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除备份任务「{name}」"),
+        Locale::ZhTw => format!("已刪除備份任務「{name}」"),
+        Locale::En => format!("Deleted backup task \"{name}\""),
+    }
+}
+
+pub fn format_confirm_delete_history_desc(id: i64, file_path: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要删除备份历史记录 #{id}（{file_path}）吗？"),
+        Locale::ZhTw => format!("確定要刪除備份歷史記錄 #{id}（{file_path}）嗎？"),
+        Locale::En => format!("Delete backup history entry #{id} ({file_path})?"),
+    }
+}
+
+pub fn format_history_deleted(id: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除备份历史记录 #{id}"),
+        Locale::ZhTw => format!("已刪除備份歷史記錄 #{id}"),
+        Locale::En => format!("Deleted backup history entry #{id}"),
+    }
+}
+
+pub fn format_confirm_delete_storage_desc(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要删除文件服务配置「{name}」吗？若仍有备份任务引用将拒绝删除。"),
+        Locale::ZhTw => format!("確定要刪除檔案服務設定「{name}」嗎？若仍有備份任務參照將拒絕刪除。"),
+        Locale::En => format!("Delete file service \"{name}\"? Deletion will be blocked if any backup task still references it."),
+    }
+}
+
+pub fn format_storage_deleted(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除文件服务「{name}」"),
+        Locale::ZhTw => format!("已刪除檔案服務「{name}」"),
+        Locale::En => format!("Deleted file service \"{name}\""),
+    }
+}
+
+pub fn format_tz_local_label(tz: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("{tz}（本机时区）"),
+        Locale::ZhTw => format!("{tz}（本機時區）"),
+        Locale::En => format!("{tz} (Local)"),
+    }
+}
+
+pub fn format_restore_unknown_status(job_id: i64, detail: Option<&str>, locale: Locale) -> String {
+    let suffix = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    match locale {
+        Locale::ZhCn => format!(
+            "恢复任务 #{job_id} 提交结果不明 (UNKNOWN)：请先核实目标库状态，切勿盲目重试{suffix}"
+        ),
+        Locale::ZhTw => format!(
+            "還原任務 #{job_id} 提交結果不明 (UNKNOWN)：請先核實目標資料庫狀態，切勿盲目重試{suffix}"
+        ),
+        Locale::En => format!(
+            "Restore job #{job_id} ended with UNKNOWN commit status: verify target database state before taking any action; do NOT blindly retry{suffix}"
+        ),
+    }
+}
+
 #[cfg(test)]
 pub fn assert_all_valid() {
     use zql_core::i18n::{assert_messages_valid, contains_cjk};
@@ -946,6 +1081,15 @@ pub fn assert_all_valid() {
             format_native_tools_ready_count(2, 5, loc),
             format_native_tool_meta(Some("/usr/bin/pg_dump"), Some("16.2"), loc),
             format_native_tool_meta(None, None, loc),
+            format_confirm_delete_task_desc("daily-full", loc),
+            format_task_deleted("daily-full", loc),
+            format_confirm_delete_history_desc(42, "/tmp/a.sql", loc),
+            format_history_deleted(42, loc),
+            format_confirm_delete_storage_desc("nas-01", loc),
+            format_storage_deleted("nas-01", loc),
+            format_tz_local_label("Asia/Shanghai", loc),
+            format_restore_unknown_status(9, Some("connection reset"), loc),
+            format_restore_unknown_status(9, None, loc),
         ];
 
         for s in samples {
