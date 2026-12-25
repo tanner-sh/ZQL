@@ -6,7 +6,7 @@ use crate::{
     style::clause_section_header,
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    Anchor, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
@@ -27,8 +27,8 @@ use zql_core::{
     i18n::{Locale, current_locale},
 };
 use zql_ui_shell::{
-    AppState, DRAWER_FORM_WIDTH, DrawerShell, FONT_SM, FONT_XS, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent,
+    AppState, DRAWER_FORM_WIDTH, DrawerShell, DropdownOption, DropdownSelect, DropdownTone,
+    FONT_SM, FONT_XS, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent,
     active_mono_font, form_cell, form_row, tinted_badge, zql_icon_button, zql_tool_button,
 };
 
@@ -744,7 +744,7 @@ impl Render for TableQueryBuilderDrawer {
         let weak_and = cx.weak_entity();
         let weak_or = cx.weak_entity();
 
-        // Filter logic toggle (AND / OR) — unified SegmentedControl with keyboard & click-on-release
+        // Filter logic selector (AND / OR) — compact 24px dropdown anchored right for narrow drawer
         let is_and = self.filter_logic == FilterLogic::And;
         let logic_accent = if is_and {
             tokens.code_keyword
@@ -758,6 +758,7 @@ impl Render for TableQueryBuilderDrawer {
             .gap(px(SPACE_SM))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(SPACE_XS))
@@ -775,36 +776,40 @@ impl Render for TableQueryBuilderDrawer {
                     )),
             )
             .child(
-                SegmentedControl::new("qb-logic-seg")
-                    .sm()
-                    .item(
-                        SegmentedOption::new(
-                            "qb-logic-and",
-                            QueryBuilderMsg::LogicAndOption.get(locale),
+                div().flex_shrink_0().child(
+                    DropdownSelect::new("qb-logic-select")
+                        .sm()
+                        .anchor(Anchor::TopRight)
+                        .locale(locale)
+                        .item(
+                            DropdownOption::new(
+                                "qb-logic-and",
+                                QueryBuilderMsg::LogicAndOption.get(locale),
+                            )
+                            .selected(is_and)
+                            .tone(DropdownTone::Tinted(tokens.code_keyword))
+                            .on_select(move |_, cx| {
+                                let _ = weak_and.update(cx, |this, cx| {
+                                    this.filter_logic = FilterLogic::And;
+                                    cx.notify();
+                                });
+                            }),
                         )
-                        .selected(is_and)
-                        .tone(SegmentedTone::Tinted(tokens.code_keyword))
-                        .on_select(move |_, cx| {
-                            let _ = weak_and.update(cx, |this, cx| {
-                                this.filter_logic = FilterLogic::And;
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    .item(
-                        SegmentedOption::new(
-                            "qb-logic-or",
-                            QueryBuilderMsg::LogicOrOption.get(locale),
-                        )
-                        .selected(!is_and)
-                        .tone(SegmentedTone::Tinted(tokens.warning))
-                        .on_select(move |_, cx| {
-                            let _ = weak_or.update(cx, |this, cx| {
-                                this.filter_logic = FilterLogic::Or;
-                                cx.notify();
-                            });
-                        }),
-                    ),
+                        .item(
+                            DropdownOption::new(
+                                "qb-logic-or",
+                                QueryBuilderMsg::LogicOrOption.get(locale),
+                            )
+                            .selected(!is_and)
+                            .tone(DropdownTone::Tinted(tokens.warning))
+                            .on_select(move |_, cx| {
+                                let _ = weak_or.update(cx, |this, cx| {
+                                    this.filter_logic = FilterLogic::Or;
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                ),
             );
 
         // Filter rows (2-column CONTROL_MD Select controls + CONTROL_MD value inputs, hairline-separated)
@@ -911,7 +916,7 @@ impl Render for TableQueryBuilderDrawer {
             card
         });
 
-        // Sort rows (unified CONTROL_MD Select + CONTROL_MD ASC/DESC SegmentedControl — zero 32px/24px mix)
+        // Sort rows (unified CONTROL_MD Select + CONTROL_MD ASC/DESC DropdownSelect — equal 32px height)
         let sort_count = self.sorts.len();
         let sort_cards = self.sorts.iter().enumerate().map(|(idx, sort)| {
             let row_id = sort.id;
@@ -931,7 +936,6 @@ impl Render for TableQueryBuilderDrawer {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(SPACE_SM))
@@ -957,38 +961,47 @@ impl Render for TableQueryBuilderDrawer {
                         .items_center()
                         .gap(px(SPACE_XS))
                         .child(
-                            SegmentedControl::new(("qb-sdir-seg", row_id))
-                                .md()
-                                .item(
-                                    SegmentedOption::new(("qb-sdir-asc", row_id), "↑ ASC")
-                                        .selected(is_asc)
-                                        .tone(SegmentedTone::Tinted(tokens.primary))
-                                        .on_select(move |_, cx| {
-                                            let _ = weak_asc.update(cx, |this, cx| {
-                                                if let Some(s) =
-                                                    this.sorts.iter_mut().find(|s| s.id == row_id)
-                                                {
-                                                    s.direction = SortDirection::Asc;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }),
-                                )
-                                .item(
-                                    SegmentedOption::new(("qb-sdir-desc", row_id), "↓ DESC")
-                                        .selected(!is_asc)
-                                        .tone(SegmentedTone::Tinted(tokens.object_routine))
-                                        .on_select(move |_, cx| {
-                                            let _ = weak_desc.update(cx, |this, cx| {
-                                                if let Some(s) =
-                                                    this.sorts.iter_mut().find(|s| s.id == row_id)
-                                                {
-                                                    s.direction = SortDirection::Desc;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }),
-                                ),
+                            div().w(px(108.0)).flex_shrink_0().child(
+                                DropdownSelect::new(("qb-sdir-select", row_id))
+                                    .md()
+                                    .full_width()
+                                    .anchor(Anchor::TopRight)
+                                    .locale(locale)
+                                    .item(
+                                        DropdownOption::new("qb-sdir-asc", "↑ ASC")
+                                            .selected(is_asc)
+                                            .tone(DropdownTone::Tinted(tokens.primary))
+                                            .on_select(move |_, cx| {
+                                                let _ = weak_asc.update(cx, |this, cx| {
+                                                    if let Some(s) = this
+                                                        .sorts
+                                                        .iter_mut()
+                                                        .find(|s| s.id == row_id)
+                                                    {
+                                                        s.direction = SortDirection::Asc;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        DropdownOption::new("qb-sdir-desc", "↓ DESC")
+                                            .selected(!is_asc)
+                                            .tone(DropdownTone::Tinted(tokens.object_routine))
+                                            .on_select(move |_, cx| {
+                                                let _ = weak_desc.update(cx, |this, cx| {
+                                                    if let Some(s) = this
+                                                        .sorts
+                                                        .iter_mut()
+                                                        .find(|s| s.id == row_id)
+                                                    {
+                                                        s.direction = SortDirection::Desc;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                    ),
+                            ),
                         )
                         .child(
                             zql_icon_button(("qb-sup", row_id), IconName::ChevronUp)

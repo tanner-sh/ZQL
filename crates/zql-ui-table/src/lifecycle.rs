@@ -32,9 +32,9 @@ use std::sync::Arc;
 use zql_core::{DbType, StatusKind, WorkspaceStatus, i18n::Locale};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DiffLineKind, DrawerShell, FONT_MD, FONT_SM,
-    ICON_MD, ROW_LIST, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, callout_box, diff_line_row,
+    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DiffLineKind, DrawerShell, DropdownOption,
+    DropdownSelect, DropdownTone, FONT_MD, FONT_SM, ICON_MD, ROW_LIST, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent, callout_box, diff_line_row,
     form_row, group_header, inline_feedback_banner, labeled_field, readonly_field_box,
     table_head_strip, zql_icon_button, zql_tool_button,
 };
@@ -580,39 +580,46 @@ impl Render for TableLifecyclePanel {
             let w_create = cx.weak_entity();
             let w_rename = cx.weak_entity();
             let w_drop = cx.weak_entity();
-            SegmentedControl::new("lc-mode-seg")
-                .md()
-                .item(
-                    SegmentedOption::new("lc-tab-create", LifecycleMsg::TabCreate.get(locale))
-                        .selected(is_create)
-                        .on_select(move |window, cx| {
-                            let _ = w_create.update(cx, |this, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Create, name, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    SegmentedOption::new("lc-tab-rename", LifecycleMsg::TabRename.get(locale))
-                        .selected(is_rename)
-                        .on_select(move |window, cx| {
-                            let _ = w_rename.update(cx, |this, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Rename, name, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    SegmentedOption::new("lc-tab-drop", LifecycleMsg::TabDrop.get(locale))
-                        .selected(is_drop)
-                        .tone(SegmentedTone::Danger)
-                        .on_select(move |window, cx| {
-                            let _ = w_drop.update(cx, |this, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Drop, name, window, cx);
-                            });
-                        }),
-                )
+            div().w(px(200.0)).flex_shrink_0().child(
+                DropdownSelect::new("lc-mode-select")
+                    .md()
+                    .full_width()
+                    .locale(locale)
+                    .item(
+                        DropdownOption::new("lc-tab-create", LifecycleMsg::TabCreate.get(locale))
+                            .icon(IconName::Plus)
+                            .selected(is_create)
+                            .on_select(move |window, cx| {
+                                let _ = w_create.update(cx, |this, cx| {
+                                    let name = this.table_name.clone();
+                                    this.open_mode(TableLifecycleMode::Create, name, window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        DropdownOption::new("lc-tab-rename", LifecycleMsg::TabRename.get(locale))
+                            .icon(IconName::Pencil)
+                            .selected(is_rename)
+                            .on_select(move |window, cx| {
+                                let _ = w_rename.update(cx, |this, cx| {
+                                    let name = this.table_name.clone();
+                                    this.open_mode(TableLifecycleMode::Rename, name, window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        DropdownOption::new("lc-tab-drop", LifecycleMsg::TabDrop.get(locale))
+                            .icon(IconName::Trash)
+                            .selected(is_drop)
+                            .tone(DropdownTone::Danger)
+                            .on_select(move |window, cx| {
+                                let _ = w_drop.update(cx, |this, cx| {
+                                    let name = this.table_name.clone();
+                                    this.open_mode(TableLifecycleMode::Drop, name, window, cx);
+                                });
+                            }),
+                    ),
+            )
         });
 
         let schema_display = self
@@ -814,51 +821,55 @@ impl Render for TableLifecyclePanel {
                                     .child(Input::new(&inp.name).small()),
                             )
                             .child(
-                                SegmentedControl::new(("lc-idx-type-seg", id))
-                                    .sm()
-                                    .item(
-                                        SegmentedOption::new(
-                                            ("lc-idx-norm", id),
-                                            LifecycleMsg::IdxNormal.get(locale),
+                                div().w(px(120.0)).flex_shrink_0().child(
+                                    DropdownSelect::new(("lc-idx-type-select", id))
+                                        .sm()
+                                        .full_width()
+                                        .locale(locale)
+                                        .item(
+                                            DropdownOption::new(
+                                                "lc-idx-norm",
+                                                LifecycleMsg::IdxNormal.get(locale),
+                                            )
+                                            .selected(!is_u)
+                                            .on_select(move |_, cx| {
+                                                let _ = w_norm.update(cx, |this, cx| {
+                                                    this.sync_create_inputs(cx);
+                                                    if let Some(i) = this
+                                                        .draft
+                                                        .indexes
+                                                        .iter_mut()
+                                                        .find(|i| i.id == id)
+                                                    {
+                                                        i.unique = false;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
                                         )
-                                        .selected(!is_u)
-                                        .on_select(move |_, cx| {
-                                            let _ = w_norm.update(cx, |this, cx| {
-                                                this.sync_create_inputs(cx);
-                                                if let Some(i) = this
-                                                    .draft
-                                                    .indexes
-                                                    .iter_mut()
-                                                    .find(|i| i.id == id)
-                                                {
-                                                    i.unique = false;
-                                                }
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                    .item(
-                                        SegmentedOption::new(
-                                            ("lc-idx-uniq", id),
-                                            LifecycleMsg::IdxUnique.get(locale),
-                                        )
-                                        .selected(is_u)
-                                        .tone(SegmentedTone::Tinted(tokens.object_routine))
-                                        .on_select(move |_, cx| {
-                                            let _ = w_uniq.update(cx, |this, cx| {
-                                                this.sync_create_inputs(cx);
-                                                if let Some(i) = this
-                                                    .draft
-                                                    .indexes
-                                                    .iter_mut()
-                                                    .find(|i| i.id == id)
-                                                {
-                                                    i.unique = true;
-                                                }
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ),
+                                        .item(
+                                            DropdownOption::new(
+                                                "lc-idx-uniq",
+                                                LifecycleMsg::IdxUnique.get(locale),
+                                            )
+                                            .selected(is_u)
+                                            .tone(DropdownTone::Tinted(tokens.object_routine))
+                                            .on_select(move |_, cx| {
+                                                let _ = w_uniq.update(cx, |this, cx| {
+                                                    this.sync_create_inputs(cx);
+                                                    if let Some(i) = this
+                                                        .draft
+                                                        .indexes
+                                                        .iter_mut()
+                                                        .find(|i| i.id == id)
+                                                    {
+                                                        i.unique = true;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
+                                ),
                             )
                             .child(
                                 div()
@@ -1048,6 +1059,14 @@ impl Render for TableLifecyclePanel {
                         .border_color(ThemeTokens::color(tokens.border_subtle))
                         .flex()
                         .items_center()
+                        .gap(px(SPACE_MD))
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(LifecycleMsg::LabelMode.get(locale)),
+                        )
                         .child(tabs),
                 )
             })

@@ -11,7 +11,6 @@ use crate::{
     },
     routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
-    style::accent_sub_tab_pill,
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -39,13 +38,14 @@ use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTabId, ErrorBanner, FONT_MD,
-    FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, ModalShell,
-    PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, active_mono_font, db_type_badge_for, hairline_v, inline_feedback_banner,
-    key_badge, matched_text, metadata_row, object_type_badge, status_dot, sub_toolbar,
-    tinted_badge, type_chip, workspace_toolbar, zql_icon_button, zql_tool_button,
+    AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
+    DropdownSelect, DropdownTone, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
+    HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, ModalShell, PanelEmpty, PanelLoading, ROW_LIST,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, db_type_badge_for,
+    hairline_v, inline_feedback_banner, key_badge, matched_text, metadata_row, object_type_badge,
+    status_dot, sub_toolbar, tinted_badge, type_chip, workspace_toolbar, zql_icon_button,
+    zql_tool_button,
 };
 
 pub const ALL_SCHEMA_OBJECT_KINDS: &[SchemaObjectKind] = &[
@@ -951,32 +951,43 @@ impl Render for SchemaObjectManagerView {
             .connection_by_id(self.connection_id)
             .map(|c| c.db_type);
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
+        let (_, active_kind_color) = kind_icon_and_color(active_kind, &tokens);
         let kind_bar = div()
             .flex()
             .items_center()
-            .gap(px(SPACE_XS))
-            .children(kinds.iter().enumerate().map(|(ix, &k)| {
-                let active = k == active_kind;
-                let (k_icon, k_color) = kind_icon_and_color(k, &tokens);
-                accent_sub_tab_pill(
-                    ("so-kind-tab", ix),
-                    Some(k_icon),
-                    k.label_for(locale),
-                    active.then_some(self.objects.len()),
-                    false,
-                    active,
-                    k_color,
-                    &tokens,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_kind = k;
-                    this.selected_name.clear();
-                    this.introspected_params.clear();
-                    this.compilation_errors.clear();
-                    this.dependencies.clear();
-                    this.load_list(window, cx);
-                }))
-            }))
+            .gap(px(SPACE_SM))
+            .child(
+                DropdownSelect::new("so-kind-select")
+                    .sm()
+                    .locale(locale)
+                    .placeholder(active_kind.label_for(locale))
+                    .items(kinds.iter().enumerate().map(|(ix, &k)| {
+                        let active = k == active_kind;
+                        let (k_icon, k_color) = kind_icon_and_color(k, &tokens);
+                        let weak = cx.weak_entity();
+                        DropdownOption::new(format!("so-kind-opt-{ix}"), k.label_for(locale))
+                            .icon(k_icon)
+                            .selected(active)
+                            .tone(DropdownTone::Tinted(k_color))
+                            .on_select(move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.active_kind != k {
+                                        this.active_kind = k;
+                                        this.selected_name.clear();
+                                        this.introspected_params.clear();
+                                        this.compilation_errors.clear();
+                                        this.dependencies.clear();
+                                        this.load_list(window, cx);
+                                    }
+                                });
+                            })
+                    })),
+            )
+            .child(tinted_badge(
+                self.objects.len().to_string(),
+                active_kind_color,
+                &tokens,
+            ))
             .into_any_element();
 
         // Left list sidebar (hairline master-detail split, no boxed cards)
@@ -1023,36 +1034,45 @@ impl Render for SchemaObjectManagerView {
                             .justify_between()
                             .gap(px(SPACE_XS))
                             .child(
-                                SegmentedControl::new("so-status-seg").sm().items(
-                                    [
-                                        ObjectStatusFilter::All,
-                                        ObjectStatusFilter::Valid,
-                                        ObjectStatusFilter::Invalid,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, sf)| {
-                                        let active = self.status_filter == sf;
-                                        let tone = match sf {
-                                            ObjectStatusFilter::All => SegmentedTone::Normal,
-                                            ObjectStatusFilter::Valid => {
-                                                SegmentedTone::Tinted(tokens.success)
-                                            }
-                                            ObjectStatusFilter::Invalid => {
-                                                SegmentedTone::Tinted(tokens.danger)
-                                            }
-                                        };
-                                        let weak = cx.weak_entity();
-                                        SegmentedOption::new(("so-sf", i), sf.short_label_for(locale))
-                                            .selected(active)
-                                            .tone(tone)
-                                            .on_select(move |window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.status_filter = sf;
-                                                    this.load_list(window, cx);
-                                                });
-                                            })
-                                    }),
+                                div().flex_1().min_w_0().child(
+                                    DropdownSelect::new("so-status-select")
+                                        .sm()
+                                        .full_width()
+                                        .locale(locale)
+                                        .items(
+                                            [
+                                                ObjectStatusFilter::All,
+                                                ObjectStatusFilter::Valid,
+                                                ObjectStatusFilter::Invalid,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, sf)| {
+                                                let active = self.status_filter == sf;
+                                                let tone = match sf {
+                                                    ObjectStatusFilter::All => DropdownTone::Normal,
+                                                    ObjectStatusFilter::Valid => {
+                                                        DropdownTone::Tinted(tokens.success)
+                                                    }
+                                                    ObjectStatusFilter::Invalid => {
+                                                        DropdownTone::Tinted(tokens.danger)
+                                                    }
+                                                };
+                                                let weak = cx.weak_entity();
+                                                DropdownOption::new(
+                                                    format!("so-sf-{i}"),
+                                                    sf.short_label_for(locale),
+                                                )
+                                                .selected(active)
+                                                .tone(tone)
+                                                .on_select(move |window, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.status_filter = sf;
+                                                        this.load_list(window, cx);
+                                                    });
+                                                })
+                                            }),
+                                        ),
                                 ),
                             )
                             .child(
@@ -1802,5 +1822,69 @@ mod tests {
         assert_eq!(ObjectStatusFilter::All.as_api_filter(), None);
         assert_eq!(ObjectStatusFilter::Valid.as_api_filter(), Some("VALID"));
         assert_eq!(ObjectStatusFilter::Invalid.as_api_filter(), Some("INVALID"));
+        for sf in [
+            ObjectStatusFilter::All,
+            ObjectStatusFilter::Valid,
+            ObjectStatusFilter::Invalid,
+        ] {
+            for &loc in Locale::ALL {
+                let short = sf.short_label_for(loc);
+                assert!(!short.is_empty());
+                if loc == Locale::En {
+                    assert!(
+                        !zql_core::i18n::contains_cjk(short),
+                        "English status filter label should not contain CJK: {short}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supported_schema_object_kinds_handles_default_single_and_empty_capabilities() {
+        assert_eq!(supported_schema_object_kinds(None), ALL_SCHEMA_OBJECT_KINDS);
+
+        let make_report = |kinds: &[SchemaObjectKind]| -> CapabilityReport {
+            let schema_objects: Vec<serde_json::Value> = kinds
+                .iter()
+                .map(|kind| {
+                    serde_json::json!({
+                        "kind": kind,
+                        "operations": [SchemaObjectOperation::List],
+                        "supportsStatusFilter": false,
+                        "supportsParameters": false,
+                        "supportsDependencies": false,
+                        "supportsDiagnostics": false
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "connectionId": 1,
+                "dbType": zql_core::DbType::Sqlite,
+                "capabilities": {
+                    "tableBrowse": true,
+                    "tableEdit": true,
+                    "tableDesign": true,
+                    "explain": true,
+                    "nativeBackupMethods": [],
+                    "nativeRestoreMethods": [],
+                    "schemaObjects": schema_objects
+                },
+                "serverInfo": null
+            }))
+            .expect("valid CapabilityReport fixture")
+        };
+
+        let single = make_report(&[SchemaObjectKind::Trigger]);
+        assert_eq!(
+            supported_schema_object_kinds(Some(&single)),
+            vec![SchemaObjectKind::Trigger]
+        );
+
+        let empty = make_report(&[]);
+        assert_eq!(
+            supported_schema_object_kinds(Some(&empty)),
+            vec![SchemaObjectKind::View]
+        );
     }
 }

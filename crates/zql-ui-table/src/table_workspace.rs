@@ -60,12 +60,12 @@ use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
     DocumentTabId, ErrorBanner, ExportModalSpec, FONT_SM, FONT_XS, HeaderDockAction,
     HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading,
-    ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row,
-    hairline_v, inline_feedback_banner, kbd_chip, labeled_field, render_export_modal_for,
+    PlainSelectItem, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row, hairline_v,
+    inline_feedback_banner, kbd_chip, labeled_field, render_export_modal_for,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
-    status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar, zql_icon_button,
-    zql_tool_button,
+    status_dot, styled_form_select, tinted_badge, workspace_footer_bar, workspace_toolbar,
+    zql_icon_button, zql_tool_button,
 };
 
 pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
@@ -85,6 +85,58 @@ pub const ALL_IMPORT_FORMATS: &[(ImportFormat, &str)] = &[
     (ImportFormat::Json, "JSON"),
     (ImportFormat::Sql, "SQL (.sql)"),
 ];
+
+pub const ALL_IMPORT_CONFLICT_MODES: &[ImportConflictMode] = &[
+    ImportConflictMode::Insert,
+    ImportConflictMode::Skip,
+    ImportConflictMode::Upsert,
+];
+
+fn import_format_items() -> Vec<PlainSelectItem<ImportFormat>> {
+    ALL_IMPORT_FORMATS
+        .iter()
+        .map(|&(format, label)| PlainSelectItem::new(format, label))
+        .collect()
+}
+
+fn import_format_index(format: ImportFormat) -> usize {
+    ALL_IMPORT_FORMATS
+        .iter()
+        .position(|&(f, _)| f == format)
+        .unwrap_or(0)
+}
+
+fn import_format_from_extension(ext: Option<&str>) -> Option<ImportFormat> {
+    match ext.map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("csv") => Some(ImportFormat::Csv),
+        Some("xlsx") | Some("xls") => Some(ImportFormat::Xlsx),
+        Some("json") => Some(ImportFormat::Json),
+        Some("sql") => Some(ImportFormat::Sql),
+        _ => None,
+    }
+}
+
+fn import_conflict_mode_label(mode: ImportConflictMode, locale: Locale) -> &'static str {
+    match mode {
+        ImportConflictMode::Insert => TableWorkspaceMsg::ImportConflictInsert.get(locale),
+        ImportConflictMode::Skip => TableWorkspaceMsg::ImportConflictSkip.get(locale),
+        ImportConflictMode::Upsert => TableWorkspaceMsg::ImportConflictUpsert.get(locale),
+    }
+}
+
+fn import_conflict_mode_items(locale: Locale) -> Vec<PlainSelectItem<ImportConflictMode>> {
+    ALL_IMPORT_CONFLICT_MODES
+        .iter()
+        .map(|&mode| PlainSelectItem::new(mode, import_conflict_mode_label(mode, locale)))
+        .collect()
+}
+
+fn import_conflict_mode_index(mode: ImportConflictMode) -> usize {
+    ALL_IMPORT_CONFLICT_MODES
+        .iter()
+        .position(|&m| m == mode)
+        .unwrap_or(0)
+}
 
 type PendingQueryMap = HashMap<(i64, String, String), TableQuery>;
 
@@ -307,7 +359,9 @@ async fn load_import_source(source: ImportSource, locale: Locale) -> zql_core::Z
 
 struct ImportModalState {
     format: ImportFormat,
+    format_select: Entity<SelectState<SearchableVec<PlainSelectItem<ImportFormat>>>>,
     conflict_mode: ImportConflictMode,
+    conflict_select: Entity<SelectState<SearchableVec<PlainSelectItem<ImportConflictMode>>>>,
     stage_small_locally: bool,
     file_path_input: Entity<InputState>,
     inline_text_editor: Entity<EditorState>,
@@ -315,6 +369,8 @@ struct ImportModalState {
     importing: bool,
     status_message: Option<String>,
     error: Option<String>,
+    _format_sub: Subscription,
+    _conflict_sub: Subscription,
 }
 
 /// Full Table Data Workspace: cursor pagination, on-demand `COUNT(*)`, uneditable protection,
@@ -491,6 +547,20 @@ impl TableWorkspaceView {
                         });
                     }
                     if let Some(ref modal) = this.import_modal {
+                        let cur_format = modal.format;
+                        let cur_conflict = modal.conflict_mode;
+                        modal.format_select.update(cx, |sel, cx| {
+                            sel.set_items(SearchableVec::new(import_format_items()), window, cx);
+                            sel.set_selected_value(&cur_format, window, cx);
+                        });
+                        modal.conflict_select.update(cx, |sel, cx| {
+                            sel.set_items(
+                                SearchableVec::new(import_conflict_mode_items(*locale)),
+                                window,
+                                cx,
+                            );
+                            sel.set_selected_value(&cur_conflict, window, cx);
+                        });
                         modal.file_path_input.update(cx, |inp, cx| {
                             inp.set_placeholder(
                                 TableWorkspaceMsg::ImportPathPlaceholder.get(*locale),
@@ -1619,6 +1689,48 @@ impl TableWorkspaceView {
 
     fn open_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
+        let initial_format = ImportFormat::Csv;
+        let initial_conflict = ImportConflictMode::Insert;
+        let format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(import_format_items()),
+                Some(IndexPath::new(import_format_index(initial_format))),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let format_sub = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ImportFormat>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = ev {
+                    this.set_import_format(*fmt, cx);
+                }
+            },
+        );
+        let conflict_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(import_conflict_mode_items(locale)),
+                Some(IndexPath::new(import_conflict_mode_index(initial_conflict))),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let conflict_sub = cx.subscribe_in(
+            &conflict_select,
+            window,
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<ImportConflictMode>>>,
+             _,
+             cx| {
+                if let SelectEvent::Confirm(Some(cm)) = ev {
+                    this.set_import_conflict_mode(*cm, cx);
+                }
+            },
+        );
         let file_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(TableWorkspaceMsg::ImportPathPlaceholder.get(locale))
@@ -1630,8 +1742,10 @@ impl TableWorkspaceView {
                 .default_value("")
         });
         self.import_modal = Some(ImportModalState {
-            format: ImportFormat::Csv,
-            conflict_mode: ImportConflictMode::Insert,
+            format: initial_format,
+            format_select,
+            conflict_mode: initial_conflict,
+            conflict_select,
             stage_small_locally: true,
             file_path_input,
             inline_text_editor,
@@ -1639,9 +1753,25 @@ impl TableWorkspaceView {
             importing: false,
             status_message: None,
             error: None,
+            _format_sub: format_sub,
+            _conflict_sub: conflict_sub,
         });
         window.focus(&self.modal_focus, cx);
         cx.notify();
+    }
+
+    fn set_import_format(&mut self, fmt: ImportFormat, cx: &mut Context<Self>) {
+        if let Some(ref mut m) = self.import_modal {
+            m.format = fmt;
+            cx.notify();
+        }
+    }
+
+    fn set_import_conflict_mode(&mut self, cm: ImportConflictMode, cx: &mut Context<Self>) {
+        if let Some(ref mut m) = self.import_modal {
+            m.conflict_mode = cm;
+            cx.notify();
+        }
     }
 
     fn collect_import_source(
@@ -2120,60 +2250,13 @@ impl TableWorkspaceView {
         let err = modal.error.clone();
         let dismissible = !importing && self.app_state.read(cx).pending_confirmation.is_none();
 
-        let format_seg = SegmentedControl::new("imp-fmt-seg")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (ImportFormat::Csv, "CSV"),
-                    (ImportFormat::Xlsx, "Excel"),
-                    (ImportFormat::Json, "JSON"),
-                    (ImportFormat::Sql, "SQL"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (fmt, lbl))| {
-                    let weak = cx.weak_entity();
-                    SegmentedOption::new(("imp-fmt", i), lbl)
-                        .selected(format == fmt)
-                        .disabled(importing)
-                        .on_select(move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if let Some(ref mut m) = this.import_modal {
-                                    m.format = fmt;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                }),
-            );
+        let format_select = styled_form_select(&modal.format_select, tokens, false)
+            .id("imp-format-select")
+            .disabled(importing);
 
-        let conflict_seg = SegmentedControl::new("imp-cm-seg")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (ImportConflictMode::Insert, "INSERT"),
-                    (ImportConflictMode::Skip, "SKIP"),
-                    (ImportConflictMode::Upsert, "UPSERT"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (cm, lbl))| {
-                    let weak = cx.weak_entity();
-                    SegmentedOption::new(("imp-cm", i), lbl)
-                        .selected(conflict == cm)
-                        .disabled(importing)
-                        .on_select(move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if let Some(ref mut m) = this.import_modal {
-                                    m.conflict_mode = cm;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                }),
-            );
+        let conflict_select = styled_form_select(&modal.conflict_select, tokens, false)
+            .id("imp-conflict-select")
+            .disabled(importing);
 
         let file_picker_row = div()
             .w_full()
@@ -2213,14 +2296,13 @@ impl TableWorkspaceView {
                                         m.file_path_input.update(cx, |i, cx| {
                                             i.set_value(p, window, cx);
                                         });
-                                        match ext.as_deref() {
-                                            Some("csv") => m.format = ImportFormat::Csv,
-                                            Some("xlsx") | Some("xls") => {
-                                                m.format = ImportFormat::Xlsx
-                                            }
-                                            Some("json") => m.format = ImportFormat::Json,
-                                            Some("sql") => m.format = ImportFormat::Sql,
-                                            _ => {}
+                                        if let Some(detected) =
+                                            import_format_from_extension(ext.as_deref())
+                                        {
+                                            m.format = detected;
+                                            m.format_select.update(cx, |sel, cx| {
+                                                sel.set_selected_value(&detected, window, cx);
+                                            });
                                         }
                                         cx.notify();
                                     }
@@ -2246,13 +2328,13 @@ impl TableWorkspaceView {
                         form_row()
                             .child(labeled_field(
                                 TableWorkspaceMsg::ImportLabelFormat.get(locale),
-                                format_seg.into_any_element(),
+                                format_select.into_any_element(),
                                 None,
                                 tokens,
                             ))
                             .child(labeled_field(
                                 TableWorkspaceMsg::ImportLabelConflict.get(locale),
-                                conflict_seg.into_any_element(),
+                                conflict_select.into_any_element(),
                                 None,
                                 tokens,
                             )),
@@ -3215,6 +3297,43 @@ mod tests {
             assert_eq!(ExportFormatSelectItem::index_of(fmt), i);
             assert_eq!(items[i].value(), &fmt);
             assert_eq!(items[i].title().as_ref(), lbl);
+        }
+    }
+
+    #[test]
+    fn import_select_items_and_extension_detection_stay_in_sync() {
+        let fmt_items = import_format_items();
+        assert_eq!(fmt_items.len(), ALL_IMPORT_FORMATS.len());
+        for (i, &(fmt, lbl)) in ALL_IMPORT_FORMATS.iter().enumerate() {
+            assert_eq!(import_format_index(fmt), i);
+            assert_eq!(fmt_items[i].value(), &fmt);
+            assert_eq!(fmt_items[i].title().as_ref(), lbl);
+        }
+
+        assert_eq!(import_format_from_extension(Some("csv")), Some(ImportFormat::Csv));
+        assert_eq!(import_format_from_extension(Some("CSV")), Some(ImportFormat::Csv));
+        assert_eq!(import_format_from_extension(Some("xlsx")), Some(ImportFormat::Xlsx));
+        assert_eq!(import_format_from_extension(Some("XLS")), Some(ImportFormat::Xlsx));
+        assert_eq!(import_format_from_extension(Some("json")), Some(ImportFormat::Json));
+        assert_eq!(import_format_from_extension(Some("sql")), Some(ImportFormat::Sql));
+        assert_eq!(import_format_from_extension(Some("txt")), None);
+        assert_eq!(import_format_from_extension(None), None);
+
+        for &loc in Locale::ALL {
+            let cm_items = import_conflict_mode_items(loc);
+            assert_eq!(cm_items.len(), ALL_IMPORT_CONFLICT_MODES.len());
+            for (i, &mode) in ALL_IMPORT_CONFLICT_MODES.iter().enumerate() {
+                assert_eq!(import_conflict_mode_index(mode), i);
+                assert_eq!(cm_items[i].value(), &mode);
+                let title = cm_items[i].title();
+                assert!(!title.is_empty());
+                if loc == Locale::En {
+                    assert!(
+                        !zql_core::i18n::contains_cjk(title.as_ref()),
+                        "English conflict mode option should not contain CJK: {title}"
+                    );
+                }
+            }
         }
     }
 

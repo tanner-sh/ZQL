@@ -37,12 +37,12 @@ use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, FONT_XS, ICON_SM,
-    MODAL_WIDE_WIDTH, ModalShell, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
-    WorkbenchEvent, active_mono_font, db_type_badge_for, group_header, inline_feedback_banner,
-    null_pill, object_type_badge, status_dot, table_head_strip, tinted_badge, type_chip,
-    zql_icon_button, zql_tool_button,
+    AppState, CONTROL_SM, DocumentTab, DocumentTabId, DropdownOption, DropdownSelect, DropdownTone,
+    FONT_GRID, FONT_SM, FONT_XS, ICON_SM, MODAL_WIDE_WIDTH, ModalShell, ROW_GRID, ROW_LIST,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent,
+    active_mono_font, db_type_badge_for, group_header, inline_feedback_banner, null_pill,
+    object_type_badge, status_dot, table_head_strip, tinted_badge, type_chip, zql_icon_button,
+    zql_tool_button,
 };
 
 /// Directional label and semantic accent for `IN` (cobalt), `OUT` (emerald), and `INOUT` (violet) parameters.
@@ -826,7 +826,7 @@ impl Render for RoutineInvokeModal {
                 )
                 .child(
                     div()
-                        .w(px(180.0))
+                        .w(px(120.0))
                         .flex_shrink_0()
                         .truncate()
                         .child(RoutineInvokeMsg::ColHeaderDirection.get(locale)),
@@ -942,16 +942,18 @@ impl Render for RoutineInvokeModal {
                         .child(Input::new(&p.name_input).small()),
                 )
                 .child(
-                    div().w(px(180.0)).flex_shrink_0().child({
+                    div().w(px(120.0)).flex_shrink_0().child({
                         let w_in = cx.weak_entity();
                         let w_out = cx.weak_entity();
                         let w_inout = cx.weak_entity();
-                        SegmentedControl::new(("ri-mode-seg", pid))
+                        DropdownSelect::new(("ri-mode-select", pid))
                             .sm()
+                            .full_width()
+                            .locale(locale)
                             .item(
-                                SegmentedOption::new(("ri-m-in", pid), "→ IN")
+                                DropdownOption::new("ri-m-in", "→ IN")
                                     .selected(mode == RoutineParamMode::In)
-                                    .tone(SegmentedTone::Tinted(tokens.primary))
+                                    .tone(DropdownTone::Tinted(tokens.primary))
                                     .on_select(move |_, cx| {
                                         let _ = w_in.update(cx, |this, cx| {
                                             if let Some(row) =
@@ -964,9 +966,9 @@ impl Render for RoutineInvokeModal {
                                     }),
                             )
                             .item(
-                                SegmentedOption::new(("ri-m-out", pid), "← OUT")
+                                DropdownOption::new("ri-m-out", "← OUT")
                                     .selected(mode == RoutineParamMode::Out)
-                                    .tone(SegmentedTone::Tinted(tokens.object_sequence))
+                                    .tone(DropdownTone::Tinted(tokens.object_sequence))
                                     .on_select(move |_, cx| {
                                         let _ = w_out.update(cx, |this, cx| {
                                             if let Some(row) =
@@ -979,9 +981,9 @@ impl Render for RoutineInvokeModal {
                                     }),
                             )
                             .item(
-                                SegmentedOption::new(("ri-m-inout", pid), "⇄ INOUT")
+                                DropdownOption::new("ri-m-inout", "⇄ INOUT")
                                     .selected(mode == RoutineParamMode::InOut)
-                                    .tone(SegmentedTone::Tinted(tokens.object_routine))
+                                    .tone(DropdownTone::Tinted(tokens.object_routine))
                                     .on_select(move |_, cx| {
                                         let _ = w_inout.update(cx, |this, cx| {
                                             if let Some(row) =

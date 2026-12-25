@@ -35,11 +35,11 @@ use zql_core::{
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
-    AppState, DiffLineKind, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone,
-    ThemeTokens, WorkbenchEvent, active_mono_font, diff_line_row, group_header, hairline_v,
-    inline_feedback_banner, key_badge, metadata_row, sub_toolbar, table_head_strip, tinted_badge,
-    zql_icon_button, zql_tool_button,
+    AppState, DiffLineKind, DropdownOption, DropdownSelect, DropdownTone, FONT_MD, FONT_SM,
+    ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent,
+    active_mono_font, diff_line_row, group_header, hairline_v, inline_feedback_banner, key_badge,
+    metadata_row, sub_toolbar, table_head_strip, tinted_badge, zql_icon_button, zql_tool_button,
 };
 
 /// SQLite and SQL Server do not support writable inline column comments in ZQL.
@@ -1342,11 +1342,13 @@ impl Render for TableDefinitionEditor {
                     div().w(px(148.0)).flex_shrink_0().child({
                         let w_norm = cx.weak_entity();
                         let w_uniq = cx.weak_entity();
-                        SegmentedControl::new(("td-idx-type-seg", idx_id))
+                        DropdownSelect::new(("td-idx-type-select", idx_id))
                             .sm()
+                            .full_width()
+                            .locale(locale)
                             .item(
-                                SegmentedOption::new(
-                                    ("td-idx-norm", idx_id),
+                                DropdownOption::new(
+                                    "td-idx-norm",
                                     TableDesignerMsg::IdxNormal.get(locale),
                                 )
                                 .selected(!is_unique)
@@ -1364,12 +1366,12 @@ impl Render for TableDefinitionEditor {
                                 }),
                             )
                             .item(
-                                SegmentedOption::new(
-                                    ("td-idx-uniq", idx_id),
+                                DropdownOption::new(
+                                    "td-idx-uniq",
                                     TableDesignerMsg::IdxUnique.get(locale),
                                 )
                                 .selected(is_unique)
-                                .tone(SegmentedTone::Tinted(tokens.object_routine))
+                                .tone(DropdownTone::Tinted(tokens.object_routine))
                                 .on_select(move |_, cx| {
                                     let _ = w_uniq.update(cx, |this, cx| {
                                         this.sync_from_inputs(cx);

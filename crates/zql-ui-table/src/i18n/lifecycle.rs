@@ -21,6 +21,7 @@ zql_core::define_messages! {
 
         // Header & mode tabs
         TitleCreate => ("新建表（可视化建表）", "新建資料表（視覺化建表）", "Create Table"),
+        LabelMode => ("操作模式", "操作模式", "Action"),
         TabCreate => ("新建表", "新建資料表", "Create"),
         TabRename => ("重命名", "重新命名", "Rename"),
         TabDrop => ("删除表", "刪除資料表", "Drop"),

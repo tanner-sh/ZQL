@@ -132,4 +132,45 @@ mod tests {
             "EditableTableView DataTable must use .bordered(false) to match ResultGridView"
         );
     }
+
+    #[test]
+    fn dropdown_migration_replaces_all_ten_table_selectors_and_preserves_sub_tabs() {
+        let table_ws = include_str!("table_workspace.rs");
+        assert!(table_ws.contains("\"imp-format-select\""));
+        assert!(table_ws.contains("\"imp-conflict-select\""));
+        assert!(!table_ws.contains("\"imp-fmt-seg\""));
+        assert!(!table_ws.contains("\"imp-cm-seg\""));
+
+        let routine = include_str!("routine_invoke.rs");
+        assert!(routine.contains("\"ri-mode-select\""));
+        assert!(!routine.contains("\"ri-mode-seg\""));
+        assert!(routine.contains("accent_sub_tab_pill("));
+
+        let qb = include_str!("query_builder.rs");
+        assert!(qb.contains("\"qb-logic-select\""));
+        assert!(qb.contains("\"qb-sdir-select\""));
+        assert!(!qb.contains("\"qb-logic-seg\""));
+        assert!(!qb.contains("\"qb-sdir-seg\""));
+
+        let lc = include_str!("lifecycle.rs");
+        assert!(lc.contains("\"lc-mode-select\""));
+        assert!(lc.contains("\"lc-idx-type-select\""));
+        assert!(!lc.contains("\"lc-mode-seg\""));
+        assert!(!lc.contains("\"lc-idx-type-seg\""));
+
+        let td = include_str!("table_designer.rs");
+        assert!(td.contains("\"td-idx-type-select\""));
+        assert!(!td.contains("\"td-idx-type-seg\""));
+        assert!(td.contains("\"td-sub-nav-seg\""));
+
+        let so = include_str!("schema_objects.rs");
+        assert!(so.contains("\"so-status-select\""));
+        assert!(so.contains("\"so-kind-select\""));
+        assert!(!so.contains("\"so-status-seg\""));
+        assert!(!so.contains("\"so-kind-tab\""));
+        assert!(so.contains("\"so-sub-tab-seg\""));
+
+        let od = include_str!("object_detail.rs");
+        assert!(od.contains("accent_sub_tab_pill("));
+    }
 }

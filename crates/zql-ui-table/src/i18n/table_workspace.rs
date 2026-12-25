@@ -112,6 +112,9 @@ zql_core::define_messages! {
         PromptChooseImportFile => ("选择要导入的数据文件", "選擇要匯入的資料檔案", "Select Data File to Import"),
         ImportLabelFormat => ("导入格式", "匯入格式", "Import Format"),
         ImportLabelConflict => ("主键 / 唯一键冲突策略", "主鍵 / 唯一鍵衝突策略", "PK / Unique Conflict Policy"),
+        ImportConflictInsert => ("INSERT（默认插入）", "INSERT（預設插入）", "INSERT (Default)"),
+        ImportConflictSkip => ("SKIP（跳过冲突行）", "SKIP（略過衝突列）", "SKIP (Ignore Conflicts)"),
+        ImportConflictUpsert => ("UPSERT（冲突更新）", "UPSERT（衝突更新）", "UPSERT (Update on Conflict)"),
         ImportLabelLocalFile => (
             "本地数据文件（留空则读取下方文本区）",
             "本機資料檔案（留空則讀取下方文字區）",
