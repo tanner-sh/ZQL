@@ -1,3 +1,7 @@
+use crate::i18n::ops::{
+    OpsMsg, format_db_unsupported_create_object, format_db_unsupported_object_kind,
+    format_db_unsupported_object_source,
+};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use zql_core::{
@@ -96,7 +100,7 @@ impl SchemaObjectService {
             ZqlError::new(
                 400,
                 ErrorCode::SchemaObjectKindUnsupported,
-                format!("{} 不支持 {} 对象。", profile.db_type.label(), kind.label()),
+                format_db_unsupported_object_kind(profile.db_type, kind),
             )
         })?;
 
@@ -300,7 +304,7 @@ impl SchemaObjectService {
         let profile = self.store.get_connection(connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let detail_sql = dialect.schema_objects().detail_sql(kind).ok_or_else(|| {
-            ZqlError::bad_request(format!("{} 不支持查看 {} 源码。", profile.db_type.label(), kind.label()))
+            ZqlError::bad_request(format_db_unsupported_object_source(profile.db_type, kind))
         })?;
 
         let params = if detail_sql.contains("$2") || detail_sql.contains("@P2") || detail_sql.matches('?').count() >= 2 {
@@ -461,7 +465,7 @@ impl SchemaObjectService {
             .schema_objects()
             .template_ddl(kind, schema, name)
             .ok_or_else(|| {
-                ZqlError::bad_request(format!("{} 不支持创建 {}。", profile.db_type.label(), kind.label()))
+                ZqlError::bad_request(format_db_unsupported_create_object(profile.db_type, kind))
             })
     }
 
@@ -492,23 +496,23 @@ impl SchemaObjectService {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ZqlError::bad_request("对象定义 DDL 不能为空。"))?;
+                    .ok_or_else(|| ZqlError::bad_request(OpsMsg::ObjectDdlEmpty.text()))?;
                 objs.create_or_replace_sql(req.kind, ddl)
             }
             SchemaObjectOperation::Drop => objs
                 .drop_sql_for_table(req.kind, req.schema_name.as_deref(), &req.name, target_table)
                 .ok_or_else(|| {
                     if req.kind == SchemaObjectKind::Trigger {
-                        ZqlError::bad_request(
-                            "删除该触发器需要所属表名（请提供 target_table 或使用 `table.trigger` 格式）。",
-                        )
+                        ZqlError::bad_request(OpsMsg::DropTriggerRequiresTable.text())
                     } else {
-                        ZqlError::bad_request("当前方言不支持删除该对象类型。")
+                        ZqlError::bad_request(OpsMsg::DropObjectKindUnsupported.text())
                     }
                 })?,
             SchemaObjectOperation::Refresh => objs
                 .refresh_sql(req.schema_name.as_deref(), &req.name)
-                .ok_or_else(|| ZqlError::bad_request("当前方言不支持刷新该物化视图。"))?,
+                .ok_or_else(|| {
+                    ZqlError::bad_request(OpsMsg::RefreshMaterializedViewUnsupported.text())
+                })?,
             SchemaObjectOperation::Enable => objs
                 .toggle_trigger_sql_for_table(
                     req.schema_name.as_deref(),
@@ -516,7 +520,7 @@ impl SchemaObjectService {
                     target_table,
                     true,
                 )
-                .ok_or_else(|| ZqlError::bad_request("当前方言不支持启用该触发器（或缺少所属表名）。"))?,
+                .ok_or_else(|| ZqlError::bad_request(OpsMsg::EnableTriggerUnsupported.text()))?,
             SchemaObjectOperation::Disable => objs
                 .toggle_trigger_sql_for_table(
                     req.schema_name.as_deref(),
@@ -524,9 +528,11 @@ impl SchemaObjectService {
                     target_table,
                     false,
                 )
-                .ok_or_else(|| ZqlError::bad_request("当前方言不支持禁用该触发器（或缺少所属表名）。"))?,
+                .ok_or_else(|| ZqlError::bad_request(OpsMsg::DisableTriggerUnsupported.text()))?,
             _ => {
-                return Err(ZqlError::bad_request("不支持的对象生命周期操作。"));
+                return Err(ZqlError::bad_request(
+                    OpsMsg::ObjectLifecycleOpUnsupported.text(),
+                ));
             }
         };
 

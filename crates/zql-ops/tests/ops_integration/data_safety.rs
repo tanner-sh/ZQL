@@ -65,8 +65,23 @@ async fn same_database_rejected_before_destructive_ddl_including_retry() {
             if target == alias {
                 req.target_schema = Some("main".into());
             }
-            let error = migration.start_direct_migration(req).await.unwrap_err();
-            assert!(error.message.contains("重叠"), "{}", error.message);
+            for &locale in zql_core::i18n::Locale::ALL {
+                let error = zql_ops::i18n::with_locale_async(
+                    locale,
+                    migration.start_direct_migration(req.clone()),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.status, 400);
+                assert_eq!(error.code, ErrorCode::BadRequest);
+                assert_eq!(
+                    error.message,
+                    zql_ops::i18n::migration::MigrationMsg::OverlappingTables.get(locale)
+                );
+                if locale == zql_core::i18n::Locale::En {
+                    assert!(!zql_core::i18n::contains_cjk(&error.message));
+                }
+            }
             assert_eq!(
                 env.query(src, "SELECT id FROM t").await,
                 vec![vec![CellValue::Int(42)]]
@@ -93,11 +108,20 @@ async fn same_database_rejected_before_destructive_ddl_including_retry() {
             Ok(())
         })
         .unwrap();
-    let error = migration
-        .retry_failed(failed.job.id, "tester")
+    for &locale in zql_core::i18n::Locale::ALL {
+        let error = zql_ops::i18n::with_locale_async(
+            locale,
+            migration.retry_failed(failed.job.id, "tester"),
+        )
         .await
         .unwrap_err();
-    assert!(error.message.contains("重叠"));
+        assert_eq!(error.status, 400);
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(
+            error.message,
+            zql_ops::i18n::migration::MigrationMsg::OverlappingTables.get(locale)
+        );
+    }
     assert_eq!(
         env.query(src, "SELECT id FROM t").await,
         vec![vec![CellValue::Int(42)]]

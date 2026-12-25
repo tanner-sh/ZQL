@@ -1,3 +1,7 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_ssh_auth_failed, format_ssh_bind_local_port_failed,
+    format_ssh_connect_failed, format_ssh_connect_timeout, format_ssh_read_local_port_failed,
+};
 use zql_core::{ErrorCode, ZqlError, ZqlResult, SshAuthMode, SshTunnelConfig};
 use russh::client::{self, AuthResult, Config, Handle};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -84,7 +88,7 @@ impl SshTunnelManager {
         target_port: u16,
     ) -> ZqlResult<SshTunnelGuard> {
         if ssh.host.trim().is_empty() {
-            return Err(ZqlError::bad_request("SSH 跳板机地址不能为空。"));
+            return Err(ZqlError::bad_request(DriverMsg::SshHostEmpty.text()));
         }
         if !ssh.skip_host_key_check
             && ssh
@@ -95,7 +99,7 @@ impl SshTunnelManager {
                 .is_empty()
         {
             return Err(ZqlError::bad_request(
-                "已开启 SSH 主机指纹校验，请填写服务器 SHA256 指纹，或显式勾选跳过主机密钥校验。",
+                DriverMsg::SshFingerprintRequired.text(),
             ));
         }
 
@@ -120,14 +124,14 @@ impl SshTunnelManager {
             ZqlError::new(
                 504,
                 ErrorCode::ConnectionTestFailed,
-                format!("连接 SSH 跳板机 {}:{} 超时。", ssh.host, port),
+                format_ssh_connect_timeout(&ssh.host, port),
             )
         })?
         .map_err(|e| {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionTestFailed,
-                format!("连接 SSH 跳板机失败（或主机指纹不匹配）：{e}"),
+                format_ssh_connect_failed(e),
             )
         })?;
 
@@ -162,26 +166,34 @@ impl SshTunnelManager {
         )
         .await
         .map_err(|_| {
-            ZqlError::new(504, ErrorCode::ConnectionTestFailed, "SSH 跳板机认证超时。")
+            ZqlError::new(
+                504,
+                ErrorCode::ConnectionTestFailed,
+                DriverMsg::SshAuthTimeout.text(),
+            )
         })?
         .map_err(|e| {
-            ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("SSH 跳板机认证失败：{e}"))
+            ZqlError::new(
+                502,
+                ErrorCode::ConnectionTestFailed,
+                format_ssh_auth_failed(e),
+            )
         })?;
 
         if !matches!(auth_result, AuthResult::Success) {
             return Err(ZqlError::new(
                 401,
                 ErrorCode::ConnectionTestFailed,
-                "SSH 跳板机认证被拒绝，请检查用户名、口令或私钥。",
+                DriverMsg::SshAuthRejected.text(),
             ));
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
-            ZqlError::internal(format!("绑定本地 SSH 隧道监听端口失败：{e}"))
+            ZqlError::internal(format_ssh_bind_local_port_failed(e))
         })?;
         let local_port = listener
             .local_addr()
-            .map_err(|e| ZqlError::internal(format!("读取本地隧道端口失败：{e}")))?
+            .map_err(|e| ZqlError::internal(format_ssh_read_local_port_failed(e)))?
             .port();
 
         let shared_handle = Arc::new(handle);

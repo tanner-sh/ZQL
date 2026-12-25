@@ -314,7 +314,10 @@ async fn desktop_cancellation_ids_cover_transactions_pages_and_explain() {
         });
         let result = result.unwrap();
         assert_eq!(result.status, "FAILED");
-        assert!(result.results[0].error.as_deref().unwrap().contains("取消"));
+        assert_eq!(
+            result.results[0].error.as_deref(),
+            Some(crate::i18n::DriverMsg::SqlCancelled.text())
+        );
         assert!(!hub.sql.cancel("editor-tx").await);
         hub.sql.finish_transaction(&tx.id, false, "desktop").await.unwrap();
 

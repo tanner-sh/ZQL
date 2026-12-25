@@ -1,7 +1,9 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+};
 use reqwest::{Client, Method, Response, StatusCode, Url, redirect};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -9,9 +11,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use zql_core::i18n::{Locale, current_locale};
 
-use crate::config::profiles::expand_header_value;
+use crate::config::profiles::expand_header_value_for;
 use crate::errors::{CliError, CliResult, ExitCode};
+use crate::i18n::{self, CliMsg};
 use crate::types::{InstanceSource, ResolvedInstance, SystemInfoDto};
 
 pub const EXPECTED_API_VERSION: u32 = 1;
@@ -63,6 +67,7 @@ pub struct ApiClient {
     pub instance: ResolvedInstance,
     pub timeout: Duration,
     pub quiet: bool,
+    pub locale: Locale,
     env: HashMap<String, String>,
     http: Client,
     system_info: Arc<RwLock<Option<SystemInfoDto>>>,
@@ -76,12 +81,22 @@ impl ApiClient {
         quiet: bool,
         env: HashMap<String, String>,
     ) -> CliResult<Self> {
+        Self::new_with_locale(instance, timeout, quiet, env, current_locale())
+    }
+
+    pub fn new_with_locale(
+        instance: ResolvedInstance,
+        timeout: Duration,
+        quiet: bool,
+        env: HashMap<String, String>,
+        locale: Locale,
+    ) -> CliResult<Self> {
         ensure_rustls_provider();
 
         let base_url = Url::parse(&instance.url).map_err(|_| {
             CliError::usage(
                 "INVALID_SERVER_URL",
-                format!("Invalid server URL: '{}'.", instance.url),
+                i18n::format_invalid_server_url(&instance.url, locale),
             )
         })?;
         let expected_origin = base_url.origin();
@@ -89,11 +104,11 @@ impl ApiClient {
 
         let redirect_policy = redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 3 {
-                return attempt.error("too many redirects");
+                return attempt.error(CliMsg::RedirectTooMany.get(locale));
             }
             if attempt.url().origin() != expected_origin || attempt.url().scheme() != expected_scheme
             {
-                return attempt.error("cross-origin redirect rejected");
+                return attempt.error(CliMsg::RedirectCrossOriginRejected.get(locale));
             }
             attempt.follow()
         });
@@ -106,13 +121,13 @@ impl ApiClient {
             let pem = fs::read(ca_path).map_err(|err| {
                 CliError::usage(
                     "TLS_CA_READ_FAILED",
-                    format!("Failed to read CA file '{ca_path}': {err}"),
+                    i18n::format_tls_ca_read_failed(ca_path, err, locale),
                 )
             })?;
             let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
                 CliError::usage(
                     "TLS_CA_INVALID",
-                    format!("Invalid PEM CA certificate '{ca_path}': {err}"),
+                    i18n::format_tls_ca_invalid(ca_path, err, locale),
                 )
             })?;
             for cert in certs {
@@ -125,7 +140,7 @@ impl ApiClient {
                 let mut combined = fs::read(cert_path).map_err(|err| {
                     CliError::usage(
                         "TLS_CERT_READ_FAILED",
-                        format!("Failed to read client cert '{cert_path}': {err}"),
+                        i18n::format_tls_cert_read_failed(cert_path, err, locale),
                     )
                 })?;
                 if !combined.ends_with(b"\n") {
@@ -134,7 +149,7 @@ impl ApiClient {
                 let key_bytes = fs::read(key_path).map_err(|err| {
                     CliError::usage(
                         "TLS_KEY_READ_FAILED",
-                        format!("Failed to read client key '{key_path}': {err}"),
+                        i18n::format_tls_key_read_failed(key_path, err, locale),
                     )
                 })?;
                 combined.extend_from_slice(&key_bytes);
@@ -142,7 +157,7 @@ impl ApiClient {
                 let identity = reqwest::Identity::from_pem(&combined).map_err(|err| {
                     CliError::usage(
                         "TLS_IDENTITY_INVALID",
-                        format!("Invalid mTLS client certificate/key: {err}"),
+                        i18n::format_tls_identity_pair_invalid(err, locale),
                     )
                 })?;
                 builder = builder.identity(identity);
@@ -151,13 +166,13 @@ impl ApiClient {
                 let pem = fs::read(cert_path).map_err(|err| {
                     CliError::usage(
                         "TLS_CERT_READ_FAILED",
-                        format!("Failed to read client cert '{cert_path}': {err}"),
+                        i18n::format_tls_cert_read_failed(cert_path, err, locale),
                     )
                 })?;
                 let identity = reqwest::Identity::from_pem(&pem).map_err(|err| {
                     CliError::usage(
                         "TLS_IDENTITY_INVALID",
-                        format!("Invalid mTLS client identity '{cert_path}': {err}"),
+                        i18n::format_tls_identity_file_invalid(cert_path, err, locale),
                     )
                 })?;
                 builder = builder.identity(identity);
@@ -165,7 +180,7 @@ impl ApiClient {
             (None, Some(_)) => {
                 return Err(CliError::usage(
                     "TLS_CERT_REQUIRED",
-                    "mTLS private key (--key) requires a matching client certificate (--cert).",
+                    CliMsg::TlsCertRequired.get(locale),
                 ));
             }
             (None, None) => {}
@@ -174,7 +189,7 @@ impl ApiClient {
         let http = builder.build().map_err(|err| {
             CliError::execution(
                 "HTTP_CLIENT_INIT_FAILED",
-                format!("Failed to initialize HTTP client: {err}"),
+                i18n::format_http_client_init_failed(err, locale),
             )
         })?;
 
@@ -182,11 +197,18 @@ impl ApiClient {
             instance,
             timeout,
             quiet,
+            locale,
             env,
             http,
             system_info: Arc::new(RwLock::new(None)),
             warnings_emitted: Arc::new(RwLock::new((false, false))),
         })
+    }
+
+    /// Return a cloned client configured with a different negotiated language.
+    pub fn with_locale(mut self, locale: Locale) -> Self {
+        self.locale = locale;
+        self
     }
 
     /// Probe `GET /api/system/info` without sending PAT to verify target identity and API version.
@@ -209,25 +231,23 @@ impl ApiClient {
             .await?;
 
         if !resp.status.is_success() {
-            return Err(map_error_response(resp.status, &resp.body));
+            return Err(map_error_response_for(resp.status, &resp.body, self.locale));
         }
 
         let info: SystemInfoDto = serde_json::from_slice(&resp.body).map_err(|_| {
             CliError::unreachable(
                 "INVALID_BACKEND",
-                format!(
-                    "Target {} is not a valid ZQL server.",
-                    self.instance.url
-                ),
+                i18n::format_invalid_backend_url(&self.instance.url, self.locale),
             )
         })?;
 
         if info.product != "ZQL" {
             return Err(CliError::unreachable(
                 "INVALID_BACKEND",
-                format!(
-                    "Target {} returned unexpected product '{}'.",
-                    self.instance.url, info.product
+                i18n::format_unexpected_backend_product(
+                    &self.instance.url,
+                    &info.product,
+                    self.locale,
                 ),
             ));
         }
@@ -235,19 +255,18 @@ impl ApiClient {
         if self.instance.source == InstanceSource::Desktop && info.mode != "desktop" {
             return Err(CliError::unreachable(
                 "DESKTOP_NOT_RUNNING",
-                format!(
-                    "Endpoint {} is not ZQL Desktop (mode={}). Start ZQL Desktop first.",
-                    self.instance.url, info.mode
-                ),
+                i18n::format_endpoint_not_desktop(&self.instance.url, &info.mode, self.locale),
             ));
         }
 
         if info.api_version != EXPECTED_API_VERSION {
             return Err(CliError::incompatible(
                 "INCOMPATIBLE_API_VERSION",
-                format!(
-                    "CLI (api v{EXPECTED_API_VERSION}) is incompatible with server {} (api v{}).",
-                    info.version, info.api_version
+                i18n::format_incompatible_api_version(
+                    EXPECTED_API_VERSION,
+                    &info.version,
+                    info.api_version,
+                    self.locale,
                 ),
             ));
         }
@@ -258,15 +277,13 @@ impl ApiClient {
             if !flags.0 && minor_mismatch(CLI_VERSION, &info.version) {
                 flags.0 = true;
                 eprintln!(
-                    "Warning: CLI version ({CLI_VERSION}) differs from server version ({}).",
-                    info.version
+                    "{}",
+                    i18n::format_warn_version_mismatch(CLI_VERSION, &info.version, self.locale)
                 );
             }
             if !flags.1 && info.auth_mode == "DISABLED" && info.mode != "desktop" {
                 flags.1 = true;
-                eprintln!(
-                    "Warning: server authentication is DISABLED; anyone with network access has full privileges."
-                );
+                eprintln!("{}", CliMsg::WarnServerAuthDisabled.get(self.locale));
             }
         }
 
@@ -286,15 +303,12 @@ impl ApiClient {
         self.probe_system_info(false).await?;
         let resp = self.send_raw(api_path, options).await?;
         if !resp.status.is_success() {
-            return Err(map_error_response(resp.status, &resp.body));
+            return Err(map_error_response_for(resp.status, &resp.body, self.locale));
         }
         serde_json::from_slice(&resp.body).map_err(|err| {
             CliError::execution(
                 "INVALID_JSON",
-                format!(
-                    "Server returned invalid JSON (HTTP {}): {err}",
-                    resp.status.as_u16()
-                ),
+                i18n::format_invalid_server_json(resp.status.as_u16(), err, self.locale),
             )
         })
     }
@@ -308,7 +322,7 @@ impl ApiClient {
         self.probe_system_info(false).await?;
         let resp = self.send_raw(api_path, options).await?;
         if !resp.status.is_success() {
-            return Err(map_error_response(resp.status, &resp.body));
+            return Err(map_error_response_for(resp.status, &resp.body, self.locale));
         }
         Ok(resp)
     }
@@ -324,7 +338,7 @@ impl ApiClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.bytes().await.unwrap_or_default();
-            return Err(map_error_response(status, &body));
+            return Err(map_error_response_for(status, &body, self.locale));
         }
         Ok(resp)
     }
@@ -341,20 +355,31 @@ impl ApiClient {
             HeaderName::from_static("x-zql-client"),
             HeaderValue::from_static("cli"),
         );
+        map.insert(
+            HeaderName::from_static("x-zql-lang"),
+            HeaderValue::from_static(self.locale.code()),
+        );
+        map.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static(self.locale.code()),
+        );
         if let Ok(val) = HeaderValue::from_str(&safe_client_host(&self.env)) {
             map.insert(HeaderName::from_static("x-zql-client-host"), val);
         }
 
         // Custom gateway headers from profile with env:VAR expansion
         for (k, raw_v) in &self.instance.headers {
-            let expanded = expand_header_value(raw_v, &self.env)?;
+            let expanded = expand_header_value_for(raw_v, &self.env, self.locale)?;
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
-                CliError::usage("INVALID_HEADER", format!("Invalid header name: '{k}'."))
+                CliError::usage(
+                    "INVALID_HEADER",
+                    i18n::format_invalid_header_name(k, self.locale),
+                )
             })?;
             let value = HeaderValue::from_str(&expanded).map_err(|_| {
                 CliError::usage(
                     "INVALID_HEADER",
-                    format!("Invalid header value for '{k}'."),
+                    i18n::format_invalid_header_value(k, self.locale),
                 )
             })?;
             map.insert(name, value);
@@ -372,7 +397,7 @@ impl ApiClient {
         if self.instance.basic_auth.is_some() && will_send_pat {
             return Err(CliError::usage(
                 "CONFLICTING_AUTH_HEADERS",
-                "Profile configures both Basic Auth and a Personal Access Token, which conflict on the HTTP Authorization header. Remove one (`zql profile set <name> --clear-basic-auth` or `zql logout`), or pass gateway credentials via a custom header (`--header`).",
+                CliMsg::ConflictingAuthHeaders.get(self.locale),
             ));
         }
 
@@ -385,10 +410,7 @@ impl ApiClient {
                 .ok_or_else(|| {
                     CliError::usage(
                         "MISSING_ENV_VAR",
-                        format!(
-                            "Basic auth password environment variable '{}' is not set or empty.",
-                            basic.password_env
-                        ),
+                        i18n::format_missing_basic_auth_env(&basic.password_env, self.locale),
                     )
                 })?;
             let encoded = BASE64.encode(format!("{}:{password}", basic.username));
@@ -418,14 +440,17 @@ impl ApiClient {
 
         // Per-request custom headers (with env:VAR expansion)
         for (k, raw_v) in &options.headers {
-            let expanded = expand_header_value(raw_v, &self.env)?;
+            let expanded = expand_header_value_for(raw_v, &self.env, self.locale)?;
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
-                CliError::usage("INVALID_HEADER", format!("Invalid header name: '{k}'."))
+                CliError::usage(
+                    "INVALID_HEADER",
+                    i18n::format_invalid_header_name(k, self.locale),
+                )
             })?;
             let value = HeaderValue::from_str(&expanded).map_err(|_| {
                 CliError::usage(
                     "INVALID_HEADER",
-                    format!("Invalid header value for '{k}'."),
+                    i18n::format_invalid_header_value(k, self.locale),
                 )
             })?;
             map.insert(name, value);
@@ -468,7 +493,7 @@ impl ApiClient {
         Err(last_err.unwrap_or_else(|| {
             CliError::unreachable(
                 "NETWORK_ERROR",
-                format!("Failed to reach {}.", self.instance.url),
+                i18n::format_failed_to_reach(&self.instance.url, self.locale),
             )
         }))
     }
@@ -477,7 +502,7 @@ impl ApiClient {
         if !api_path.starts_with('/') {
             return Err(CliError::usage(
                 "INVALID_API_PATH",
-                format!("API path must start with '/': '{api_path}'."),
+                i18n::format_api_path_leading_slash(api_path, self.locale),
             ));
         }
 
@@ -498,7 +523,7 @@ impl ApiClient {
             let bytes = serde_json::to_vec(json_val).map_err(|err| {
                 CliError::execution(
                     "JSON_ENCODE_FAILED",
-                    format!("Failed to encode JSON body: {err}"),
+                    i18n::format_json_encode_failed(err, self.locale),
                 )
             })?;
             req = req.body(bytes);
@@ -511,27 +536,33 @@ impl ApiClient {
         if err.is_timeout() {
             return CliError::unreachable(
                 "REQUEST_TIMEOUT",
-                format!("Request timed out after {}s.", self.timeout.as_secs()),
+                i18n::format_request_timeout(self.timeout.as_secs(), self.locale),
             );
         }
         if err.is_redirect() {
             return CliError::execution(
                 "CROSS_ORIGIN_REDIRECT",
-                format!("Redirect rejected for {}: {err}", self.instance.url),
+                i18n::format_redirect_rejected(&self.instance.url, err, self.locale),
             );
         }
         let hint = if self.instance.source == InstanceSource::Desktop {
-            "Cannot reach local ZQL Desktop instance; make sure ZQL Desktop is running."
-                .to_string()
+            CliMsg::CannotReachLocalDesktop.get(self.locale).to_string()
         } else {
-            format!("Cannot reach {}: {err}", self.instance.url)
+            i18n::format_cannot_reach_remote(&self.instance.url, err, self.locale)
         };
         CliError::unreachable("NETWORK_ERROR", hint)
     }
 }
 
-/// Map non-2xx HTTP responses into structured `[CODE] message` CLI errors with actionable hints.
+/// Map non-2xx HTTP responses into structured `[CODE] message` CLI errors with actionable hints
+/// using the current thread/default locale.
 pub fn map_error_response(status: StatusCode, body: &[u8]) -> CliError {
+    map_error_response_for(status, body, current_locale())
+}
+
+/// Map non-2xx HTTP responses into structured `[CODE] message` CLI errors using an explicit
+/// [`Locale`] so CLI hints strictly match the server's negotiated language.
+pub fn map_error_response_for(status: StatusCode, body: &[u8], locale: Locale) -> CliError {
     let text = String::from_utf8_lossy(body).trim().to_string();
     let payload: Value = if text.is_empty() {
         Value::Object(Default::default())
@@ -551,7 +582,7 @@ pub fn map_error_response(status: StatusCode, body: &[u8]) -> CliError {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Request failed (HTTP {}).", status.as_u16()));
+        .unwrap_or_else(|| i18n::format_http_request_failed(status.as_u16(), locale));
 
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return CliError::auth(code, message).with_details(payload);
@@ -560,24 +591,22 @@ pub fn map_error_response(status: StatusCode, body: &[u8]) -> CliError {
     match code.as_str() {
         "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED" => CliError::usage(
             code,
-            format!("{message} Re-run with --confirm-unscoped to proceed."),
+            i18n::append_hint(&message, CliMsg::HintConfirmUnscoped.get(locale), locale),
         )
         .with_details(payload),
         "SCRIPT_DELIMITER_DETECTED" => CliError::usage(
             code,
-            format!("{message} Specify the script delimiter with --delimiter."),
+            i18n::append_hint(&message, CliMsg::HintScriptDelimiter.get(locale), locale),
         )
         .with_details(payload),
         "LARGE_SCRIPT_CONFIRMATION_REQUIRED" => CliError::usage(
             code,
-            format!(
-                "{message} Use `zql sql script submit` or pass --allow-large-script for synchronous execution."
-            ),
+            i18n::append_hint(&message, CliMsg::HintLargeScript.get(locale), locale),
         )
         .with_details(payload),
         "SQL_EXPORT_TARGET_REQUIRED" => CliError::usage(
             code,
-            format!("{message} Specify --target-table <table> for SQL query exports."),
+            i18n::append_hint(&message, CliMsg::HintSqlExportTarget.get(locale), locale),
         )
         .with_details(payload),
         "PRODUCTION_CONFIRMATION_REQUIRED" => {
@@ -585,11 +614,9 @@ pub fn map_error_response(status: StatusCode, body: &[u8]) -> CliError {
                 .get("confirmationText")
                 .and_then(Value::as_str)
                 .unwrap_or("<connection-name>");
-            CliError::execution(
-                code,
-                format!("{message} Re-run with --confirm-prod {expected}."),
-            )
-            .with_details(payload)
+            let hint = i18n::format_hint_confirm_prod(expected, locale);
+            CliError::execution(code, i18n::append_hint(&message, &hint, locale))
+                .with_details(payload)
         }
         _ => CliError::execution(code, message).with_details(payload),
     }

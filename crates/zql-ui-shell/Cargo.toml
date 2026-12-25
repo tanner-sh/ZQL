@@ -9,6 +9,7 @@ description = "GPUI workbench shell, theme tokens, explorer, document tabs, comm
 zql-core.workspace = true
 zql-store.workspace = true
 gpui-kit.workspace = true
+sys-locale.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 uuid.workspace = true

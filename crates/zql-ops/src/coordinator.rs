@@ -1,3 +1,5 @@
+use crate::i18n::coordinator as i18n;
+use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use zql_store::Store;
@@ -221,7 +223,7 @@ impl BackgroundTaskCoordinator {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| ZqlError::internal("后台任务并发信号量已关闭。"))
+            .map_err(|_| ZqlError::internal(CoordMsg::SemaphoreClosed.text()))
     }
 
     /// Configured per-connection script concurrency limit (1..=16) from `mcp_settings`.
@@ -298,7 +300,7 @@ impl BackgroundTaskCoordinator {
         if guard.contains_key(&id) {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,
-                "该任务已经在运行。",
+                CoordMsg::TaskAlreadyRunning.text(),
             ));
         }
 
@@ -320,9 +322,7 @@ impl BackgroundTaskCoordinator {
                     return Err(ZqlError::new(
                         429,
                         ErrorCode::SqlFileQueueFull,
-                        format!(
-                            "当前连接已有 {same_conn_scripts} 个脚本任务运行中（同连接并发上限 {limit}），请等待完成后再提交。"
-                        ),
+                        i18n::format_script_concurrency_limit(same_conn_scripts, limit),
                     ));
                 }
             }
@@ -480,16 +480,16 @@ fn is_script_op(kind: OperationKind) -> bool {
     )
 }
 
-fn kind_label(kind: OperationKind) -> &'static str {
+fn kind_msg(kind: OperationKind) -> CoordMsg {
     match kind {
-        OperationKind::Backup => "备份任务",
-        OperationKind::Restore => "恢复任务",
-        OperationKind::ScheduledQuery => "定时导出任务",
-        OperationKind::SqlFile => "SQL 文件任务",
-        OperationKind::CommandWindow => "命令窗口任务",
-        OperationKind::DataTransfer => "数据传输任务",
-        OperationKind::Migration => "数据库迁移任务",
-        OperationKind::DriverInstall => "驱动安装任务",
+        OperationKind::Backup => CoordMsg::KindBackup,
+        OperationKind::Restore => CoordMsg::KindRestore,
+        OperationKind::ScheduledQuery => CoordMsg::KindScheduledQuery,
+        OperationKind::SqlFile => CoordMsg::KindSqlFile,
+        OperationKind::CommandWindow => CoordMsg::KindCommandWindow,
+        OperationKind::DataTransfer => CoordMsg::KindDataTransfer,
+        OperationKind::Migration => CoordMsg::KindMigration,
+        OperationKind::DriverInstall => CoordMsg::KindDriverInstall,
     }
 }
 
@@ -498,72 +498,63 @@ fn queue_full_error(kind: OperationKind) -> ZqlError {
         OperationKind::Backup => ZqlError::new(
             429,
             ErrorCode::BackupQueueFull,
-            "后台备份/恢复执行队列已满，请等待当前任务完成后重试。",
+            CoordMsg::QueueFullBackupRestore.text(),
         ),
         OperationKind::Restore => ZqlError::new(
             429,
             ErrorCode::RestoreQueueFull,
-            "后台备份/恢复执行队列已满，请等待当前任务完成后重试。",
+            CoordMsg::QueueFullBackupRestore.text(),
         ),
         OperationKind::ScheduledQuery => ZqlError::new(
             429,
             ErrorCode::ExportQueueFull,
-            "后台定时导出执行队列已满，请等待当前任务完成后重试。",
+            CoordMsg::QueueFullScheduledQuery.text(),
         ),
         OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
             ZqlError::new(
                 429,
                 ErrorCode::SqlFileQueueFull,
-                "后台脚本执行队列已满，请等待当前任务完成后重试。",
+                CoordMsg::QueueFullScript.text(),
             )
         }
         OperationKind::Migration => ZqlError::new(
             429,
             ErrorCode::MigrationQueueFull,
-            "后台迁移执行队列已满，请等待当前任务完成后重试。",
+            CoordMsg::QueueFullMigration.text(),
         ),
         OperationKind::DriverInstall => ZqlError::new(
             429,
             ErrorCode::ArtifactInUse,
-            "正在安装其他驱动组件，请稍后重试。",
+            CoordMsg::QueueFullDriverInstall.text(),
         ),
     }
 }
 
 fn heavy_op_conflict_error(incoming: OperationKind, existing: &ActiveOperationItem) -> ZqlError {
     match (incoming, existing.kind) {
-        (OperationKind::Backup, OperationKind::Backup) => {
-            ZqlError::conflict(ErrorCode::BackupAlreadyRunning, "当前连接已有备份任务正在运行。")
-        }
-        (OperationKind::Restore, OperationKind::Restore) => {
-            ZqlError::conflict(ErrorCode::RestoreAlreadyRunning, "当前连接已有恢复任务正在运行。")
-        }
-        (OperationKind::ScheduledQuery, OperationKind::ScheduledQuery) => {
-            ZqlError::conflict(ErrorCode::ExportAlreadyRunning, "当前连接已有定时导出任务正在运行。")
-        }
+        (OperationKind::Backup, OperationKind::Backup) => ZqlError::conflict(
+            ErrorCode::BackupAlreadyRunning,
+            CoordMsg::ConflictBackupRunning.text(),
+        ),
+        (OperationKind::Restore, OperationKind::Restore) => ZqlError::conflict(
+            ErrorCode::RestoreAlreadyRunning,
+            CoordMsg::ConflictRestoreRunning.text(),
+        ),
+        (OperationKind::ScheduledQuery, OperationKind::ScheduledQuery) => ZqlError::conflict(
+            ErrorCode::ExportAlreadyRunning,
+            CoordMsg::ConflictScheduledQueryRunning.text(),
+        ),
         (_, OperationKind::Restore) => ZqlError::conflict(
             ErrorCode::ConnectionRestoreRunning,
-            format!(
-                "当前连接正在执行恢复任务「{}」，无法同时启动{}。",
-                existing.title,
-                kind_label(incoming)
-            ),
+            i18n::format_conflict_with_restore(&existing.title, kind_msg(incoming)),
         ),
         (OperationKind::ScheduledQuery, _) => ZqlError::conflict(
             ErrorCode::ExportConnectionBusy,
-            format!(
-                "当前连接正在执行{}「{}」，无法同时启动定时导出。",
-                kind_label(existing.kind),
-                existing.title
-            ),
+            i18n::format_conflict_scheduled_query_busy(kind_msg(existing.kind), &existing.title),
         ),
         _ => ZqlError::conflict(
             ErrorCode::ConnectionBackgroundBusy,
-            format!(
-                "当前连接正在执行{}「{}」，同一连接不能同时执行备份、恢复或定时导出。",
-                kind_label(existing.kind),
-                existing.title
-            ),
+            i18n::format_conflict_heavy_op_busy(kind_msg(existing.kind), &existing.title),
         ),
     }
 }

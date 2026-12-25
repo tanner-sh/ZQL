@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use zql_core::i18n::current_locale;
 
 use crate::config::desktop::{DiscoveredDesktop, discover_desktop_instance};
 use crate::config::profiles::{load_profiles, resolve_profiles_path_with};
 use crate::errors::{CliError, CliResult};
+use crate::i18n::{self, CliMsg};
 use crate::types::{InstanceSource, ProfilesFile, ResolvedInstance};
 
 /// Normalize and validate an `http://` or `https://` server base URL.
@@ -12,13 +14,13 @@ pub fn normalize_server_url(raw: &str) -> CliResult<String> {
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
         CliError::usage(
             "INVALID_SERVER_URL",
-            format!("Invalid server URL: '{raw}'."),
+            i18n::format_invalid_server_url(raw, current_locale()),
         )
     })?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(CliError::usage(
             "INVALID_SERVER_URL",
-            format!("Server URL must use http:// or https:// with a valid host: '{raw}'."),
+            i18n::format_server_url_scheme_required(raw),
         ));
     }
     Ok(trimmed.to_string())
@@ -70,7 +72,7 @@ where
     if opts.profile.is_some() && opts.server.is_some() {
         return Err(CliError::usage(
             "CONFLICTING_TARGET",
-            "Cannot specify both --profile and --server.",
+            CliMsg::ConflictingTarget.text(),
         ));
     }
 
@@ -90,7 +92,7 @@ where
         let profile = cfg.profiles.get(profile_name).ok_or_else(|| {
             CliError::usage(
                 "PROFILE_NOT_FOUND",
-                format!("Profile '{profile_name}' not found."),
+                i18n::format_profile_not_found(profile_name),
             )
         })?;
         return Ok(ResolvedInstance {
@@ -115,7 +117,7 @@ where
         {
             return Err(CliError::usage(
                 "TOKEN_SERVER_MISMATCH",
-                "--server does not match ZQL_SERVER; configure a dedicated profile or align ZQL_SERVER before using ZQL_TOKEN.",
+                CliMsg::TokenServerMismatch.text(),
             ));
         }
         return Ok(ResolvedInstance {
@@ -135,7 +137,7 @@ where
     if env_token.is_some() && env_server.is_none() {
         return Err(CliError::usage(
             "TOKEN_WITHOUT_SERVER",
-            "ZQL_TOKEN is set without ZQL_SERVER or --server. Specify the target server explicitly to prevent leaking tokens.",
+            CliMsg::TokenWithoutServer.text(),
         ));
     }
     if let Some(env_srv) = env_server {
@@ -188,7 +190,7 @@ where
 
     Err(CliError::unreachable(
         "DESKTOP_NOT_RUNNING",
-        "No running ZQL Desktop instance found. Start ZQL Desktop or run `zql login --server <url>`.",
+        CliMsg::DesktopNotRunning.text(),
     ))
 }
 

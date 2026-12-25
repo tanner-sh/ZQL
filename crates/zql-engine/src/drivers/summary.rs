@@ -100,7 +100,9 @@ impl DriverSummaryCache {
             summary
         })
         .await
-        .map_err(|err| ZqlError::internal(format!("驱动摘要探测任务失败：{err}")))
+        .map_err(|err| {
+            ZqlError::internal(crate::i18n::drivers::format_driver_summary_probe_failed(err))
+        })
     }
 }
 

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zql_core::i18n::Locale;
 
 use crate::cli::{LoginArgs, ProfileSetArgs};
 use crate::client::{ApiClient, RequestOptions};
@@ -12,10 +13,12 @@ use crate::config::profiles::{
 };
 use crate::errors::{CliError, CliResult};
 use crate::format::format_tabular;
+use crate::i18n::{self, CliMsg};
 use crate::types::{
     InstanceSource, OutputFormat, ProfileBasicAuth, ProfileConfig, ResolvedInstance, WhoAmIDto,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_login(
     server_opt: Option<&str>,
     profile_opt: Option<&str>,
@@ -24,12 +27,10 @@ pub async fn handle_login(
     timeout: Duration,
     quiet: bool,
     env: &HashMap<String, String>,
+    locale: Locale,
 ) -> CliResult<()> {
     let server_raw = server_opt.ok_or_else(|| {
-        CliError::usage(
-            "MISSING_SERVER",
-            "Specify --server <url> when logging in.",
-        )
+        CliError::usage("MISSING_SERVER", CliMsg::MissingServerOnLogin.get(locale))
     })?;
     let url = normalize_server_url(server_raw)?;
     let profile_name = match profile_opt {
@@ -59,14 +60,16 @@ pub async fn handle_login(
         source: InstanceSource::Profile,
     };
 
-    let probe_client = ApiClient::new(probe_instance.clone(), timeout, quiet, env.clone())?;
+    let probe_client =
+        ApiClient::new_with_locale(probe_instance.clone(), timeout, quiet, env.clone(), locale)?;
     let info = probe_client.probe_system_info(true).await?;
 
     if info.auth_mode == "DISABLED" {
         save_logged_in_profile(profiles_path, &profile_name, &url, None, &info.auth_mode)?;
         if !quiet {
             println!(
-                "Saved profile \"{profile_name}\" ({url}, auth disabled) and set as active."
+                "{}",
+                i18n::format_saved_profile_auth_disabled(&profile_name, &url, locale)
             );
         }
         return Ok(());
@@ -79,24 +82,21 @@ pub async fn handle_login(
         io::stdin().read_to_string(&mut buf).map_err(|err| {
             CliError::usage(
                 "STDIN_READ_FAILED",
-                format!("Failed to read token from stdin: {err}"),
+                i18n::format_stdin_token_read_failed(err, locale),
             )
         })?;
         buf.trim().to_string()
     } else {
-        prompt_token()?
+        prompt_token(locale)?
     };
 
     if token.is_empty() {
-        return Err(CliError::usage(
-            "EMPTY_TOKEN",
-            "Personal Access Token cannot be empty.",
-        ));
+        return Err(CliError::usage("EMPTY_TOKEN", CliMsg::EmptyToken.get(locale)));
     }
     if !token.starts_with("zql_pat_") {
         return Err(CliError::usage(
             "INVALID_TOKEN_FORMAT",
-            "Personal Access Token must start with 'zql_pat_'.",
+            CliMsg::InvalidTokenFormat.get(locale),
         ));
     }
 
@@ -104,14 +104,15 @@ pub async fn handle_login(
         token: Some(token.clone()),
         ..probe_instance
     };
-    let authed_client = ApiClient::new(authed_instance, timeout, quiet, env.clone())?;
+    let authed_client =
+        ApiClient::new_with_locale(authed_instance, timeout, quiet, env.clone(), locale)?;
     let whoami: WhoAmIDto = authed_client
         .request_json("/api/auth/whoami", &RequestOptions::get())
         .await?;
     if !whoami.authenticated {
         return Err(CliError::auth(
             "INVALID_ACCESS_TOKEN",
-            "Personal Access Token is invalid, expired, or revoked.",
+            CliMsg::InvalidAccessToken.get(locale),
         ));
     }
 
@@ -125,12 +126,10 @@ pub async fn handle_login(
 
     if !quiet {
         let user = whoami.username.as_deref().unwrap_or("unknown");
-        let role = whoami
-            .role
-            .as_deref()
-            .map(|r| format!(", {r}"))
-            .unwrap_or_default();
-        println!("Logged into \"{profile_name}\" as {user}{role} and set as active profile.");
+        println!(
+            "{}",
+            i18n::format_logged_in_profile(&profile_name, user, whoami.role.as_deref(), locale)
+        );
     }
     Ok(())
 }
@@ -204,8 +203,8 @@ fn run_stty(arg: &str) -> bool {
     try_bin("/bin/stty") || try_bin("stty")
 }
 
-fn prompt_token() -> CliResult<String> {
-    eprint!("Paste Personal Access Token (zql_pat_*): ");
+fn prompt_token(locale: Locale) -> CliResult<String> {
+    eprint!("{}", CliMsg::PromptPasteToken.get(locale));
     let _ = io::stderr().flush();
     #[cfg(unix)]
     let echo_guard = TerminalEchoGuard::disable_echo();
@@ -222,7 +221,7 @@ fn prompt_token() -> CliResult<String> {
     read_res.map_err(|err| {
         CliError::usage(
             "STDIN_READ_FAILED",
-            format!("Failed to read token input: {err}"),
+            i18n::format_prompt_token_read_failed(err, locale),
         )
     })?;
     Ok(line.trim().to_string())
@@ -238,17 +237,17 @@ pub fn handle_logout(
             .map(ToOwned::to_owned)
             .or_else(|| cfg.default_profile.clone())
             .ok_or_else(|| {
-                CliError::usage("PROFILE_NOT_FOUND", "No active profile to log out from.")
+                CliError::usage("PROFILE_NOT_FOUND", CliMsg::NoActiveProfileToLogout.text())
             })?;
         let profile = cfg.profiles.get_mut(&target).ok_or_else(|| {
-            CliError::usage("PROFILE_NOT_FOUND", format!("Profile '{target}' not found."))
+            CliError::usage("PROFILE_NOT_FOUND", i18n::format_profile_not_found(&target))
         })?;
         profile.token = None;
         Ok(target)
     })?;
 
     if !quiet {
-        println!("Cleared stored access token from profile \"{removed_from}\".");
+        println!("{}", i18n::format_logged_out_profile(&removed_from));
     }
     Ok(())
 }
@@ -256,16 +255,25 @@ pub fn handle_logout(
 pub fn handle_profile_ls(format: OutputFormat, profiles_path: &Path) -> CliResult<()> {
     let cfg = load_profiles(profiles_path)?;
     if cfg.profiles.is_empty() && format == OutputFormat::Table {
-        println!("No saved profiles (defaulting to local ZQL Desktop auto-discovery).");
+        println!("{}", CliMsg::NoSavedProfiles.text());
         return Ok(());
     }
 
-    let headers = vec![
-        "Active".to_string(),
-        "Name".to_string(),
-        "URL".to_string(),
-        "Auth".to_string(),
-    ];
+    let headers = if format == OutputFormat::Table {
+        vec![
+            CliMsg::ColActive.text().to_string(),
+            CliMsg::ColName.text().to_string(),
+            CliMsg::ColUrl.text().to_string(),
+            CliMsg::ColAuth.text().to_string(),
+        ]
+    } else {
+        vec![
+            "Active".to_string(),
+            "Name".to_string(),
+            "URL".to_string(),
+            "Auth".to_string(),
+        ]
+    };
 
     let rows: Vec<Vec<Value>> = cfg
         .profiles
@@ -276,7 +284,15 @@ pub fn handle_profile_ls(format: OutputFormat, profiles_path: &Path) -> CliResul
             } else {
                 ""
             };
-            let auth = if p.auth_mode.as_deref() == Some("DISABLED") {
+            let auth = if format == OutputFormat::Table {
+                if p.auth_mode.as_deref() == Some("DISABLED") {
+                    CliMsg::AuthDisabledLabel.text()
+                } else if p.token.is_some() {
+                    CliMsg::AuthPatSavedLabel.text()
+                } else {
+                    CliMsg::AuthNoTokenLabel.text()
+                }
+            } else if p.auth_mode.as_deref() == Some("DISABLED") {
                 "disabled"
             } else if p.token.is_some() {
                 "PAT saved"
@@ -326,7 +342,7 @@ pub fn handle_profile_use(name: &str, profiles_path: &Path, quiet: bool) -> CliR
         if !cfg.profiles.contains_key(name) {
             return Err(CliError::usage(
                 "PROFILE_NOT_FOUND",
-                format!("Profile '{name}' not found."),
+                i18n::format_profile_not_found(name),
             ));
         }
         cfg.default_profile = Some(name.to_string());
@@ -335,9 +351,9 @@ pub fn handle_profile_use(name: &str, profiles_path: &Path, quiet: bool) -> CliR
 
     if !quiet {
         if switched_to_local {
-            println!("Switched active target back to local ZQL Desktop discovery.");
+            println!("{}", CliMsg::SwitchedToLocalDesktop.text());
         } else {
-            println!("Active profile set to \"{name}\".");
+            println!("{}", i18n::format_active_profile_set(name));
         }
     }
     Ok(())
@@ -348,7 +364,7 @@ pub fn handle_profile_rm(name: &str, profiles_path: &Path, quiet: bool) -> CliRe
         if cfg.profiles.remove(name).is_none() {
             return Err(CliError::usage(
                 "PROFILE_NOT_FOUND",
-                format!("Profile '{name}' not found."),
+                i18n::format_profile_not_found(name),
             ));
         }
         if cfg.default_profile.as_deref() == Some(name) {
@@ -358,7 +374,7 @@ pub fn handle_profile_rm(name: &str, profiles_path: &Path, quiet: bool) -> CliRe
     })?;
 
     if !quiet {
-        println!("Removed profile \"{name}\".");
+        println!("{}", i18n::format_removed_profile(name));
     }
     Ok(())
 }
@@ -385,9 +401,7 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
             } else {
                 return Err(CliError::usage(
                     "PROFILE_NOT_FOUND",
-                    format!(
-                        "Profile '{name}' not found. Provide --url <URL> to create it or run `zql login`."
-                    ),
+                    i18n::format_profile_not_found_create_hint(&name),
                 ));
             }
         }
@@ -406,7 +420,7 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
                 if !trimmed.starts_with("zql_pat_") {
                     return Err(CliError::usage(
                         "INVALID_TOKEN_FORMAT",
-                        "Personal Access Token must start with 'zql_pat_'.",
+                        CliMsg::InvalidTokenFormat.text(),
                     ));
                 }
                 profile.token = Some(trimmed.to_string());
@@ -460,7 +474,7 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
                 _ => {
                     return Err(CliError::usage(
                         "INVALID_BASIC_AUTH",
-                        "Both --basic-user and --basic-pass-env must be provided together.",
+                        CliMsg::InvalidBasicAuthPair.text(),
                     ));
                 }
             }
@@ -470,7 +484,7 @@ pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bo
     })?;
 
     if !quiet {
-        println!("Updated profile \"{name}\".");
+        println!("{}", i18n::format_updated_profile(&name));
     }
     Ok(())
 }

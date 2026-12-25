@@ -1,4 +1,6 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::i18n::coordinator as i18n;
+use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -74,13 +76,15 @@ impl ScheduledQueryService {
         req: &ScheduledQueryCreateRequest,
     ) -> ZqlResult<ScheduledQueryRecord> {
         if req.name.trim().is_empty() {
-            return Err(ZqlError::bad_request("任务名称不能为空。"));
+            return Err(ZqlError::bad_request(
+                CoordMsg::ScheduledQueryNameEmpty.text(),
+            ));
         }
         let profile = self.store.get_connection(req.connection_id)?;
         if !SqlClassifier::is_readonly_query(&req.sql_text, profile.db_type) {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "定时导出仅允许保存单条只读查询语句。",
+                CoordMsg::ScheduledQueryReadonlyRequired.text(),
             ));
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -91,7 +95,9 @@ impl ScheduledQueryService {
         let saved = if let Some(id) = id {
             let mut task = self.store.get_scheduled_query(id)?;
             if task.connection_id != req.connection_id {
-                return Err(ZqlError::bad_request("不能改变定时任务所属的连接。"));
+                return Err(ZqlError::bad_request(
+                    CoordMsg::ScheduledQueryConnectionImmutable.text(),
+                ));
             }
             task.name = req.name.clone();
             task.sql_text = req.sql_text.clone();
@@ -198,14 +204,15 @@ impl ScheduledQueryService {
                     return Err(ZqlError::new(
                         409,
                         ErrorCode::SqlCancelled,
-                        "定时导出已取消。",
+                        CoordMsg::ScheduledQueryCancelled.text(),
                     ));
                 }
                 if summary.truncated {
-                    return Err(ZqlError::bad_request(format!(
-                        "查询结果超过 {} 行上限，未生成导出文件。请缩小查询范围。",
-                        summary.row_limit.unwrap_or(summary.row_count)
-                    )));
+                    return Err(ZqlError::bad_request(
+                        i18n::format_scheduled_query_row_limit_exceeded(
+                            summary.row_limit.unwrap_or(summary.row_count),
+                        ),
+                    ));
                 }
 
                 self.prune_old_files(&task_dir);
@@ -216,7 +223,9 @@ impl ScheduledQueryService {
                     connection_id: task.connection_id,
                     task_name: task.name.clone(),
                     status: "SUCCESS".into(),
-                    message: Some(format!("已导出 {} 行", summary.row_count)),
+                    message: Some(i18n::format_scheduled_query_exported_rows(
+                        summary.row_count,
+                    )),
                     started_at: started_at.clone(),
                     finished_at: Some(Utc::now().to_rfc3339()),
                     file_name: Some(file_name),
@@ -274,7 +283,7 @@ impl ScheduledQueryService {
         if self.coordinator.is_active(&format!("sched_query:{task_id}")) {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,
-                "定时导出任务正在运行中，请先取消后再删除。",
+                CoordMsg::ScheduledQueryRunningCannotDelete.text(),
             ));
         }
         let task = self.store.get_scheduled_query(task_id)?;
@@ -291,7 +300,7 @@ impl ScheduledQueryService {
         if active_db_run {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,
-                "定时导出任务存在运行中的执行记录，无法删除。",
+                CoordMsg::ScheduledQueryActiveRunCannotDelete.text(),
             ));
         }
         self.store.delete_scheduled_query(task_id)?;

@@ -3,6 +3,8 @@ mod nfs;
 mod smb;
 
 use super::{BackupStorage, RemoteFileMeta};
+use crate::i18n::storage as i18n;
+use crate::i18n::storage::StorageMsg;
 use async_trait::async_trait;
 use std::{path::Path, time::Duration};
 use tokio::{fs::File, io::AsyncWriteExt};
@@ -22,14 +24,14 @@ fn failure(status: u16, message: impl Into<String>) -> ZqlError {
 }
 
 fn local_error(err: std::io::Error) -> ZqlError {
-    ZqlError::internal(format!("读写本地备份暂存文件失败：{err}"))
+    ZqlError::internal(i18n::format_network_local_staging_io(err))
 }
 
 fn endpoint(p: &StorageProfileRecord, default: u16) -> ZqlResult<(String, u16)> {
     let port = u16::try_from(p.port.unwrap_or(default.into()))
         .ok()
         .filter(|v| *v != 0)
-        .ok_or_else(|| failure(400, "文件服务端口应为 1 到 65535。"))?;
+        .ok_or_else(|| failure(400, StorageMsg::NetworkInvalidPort.text()))?;
     let host = p.host.trim();
     let host = host
         .strip_prefix('[')
@@ -40,7 +42,7 @@ fn endpoint(p: &StorageProfileRecord, default: u16) -> ZqlResult<(String, u16)> 
         || host.chars().any(char::is_whitespace)
         || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
     {
-        return Err(failure(400, "请单独填写文件服务主机名或 IP 地址。"));
+        return Err(failure(400, StorageMsg::NetworkInvalidHost.text()));
     }
     Ok((host.to_owned(), port))
 }
@@ -57,20 +59,14 @@ fn check_name(name: &str) -> ZqlResult<()> {
     if valid_name(name) {
         Ok(())
     } else {
-        Err(failure(
-            400,
-            "请使用共享目录下的普通文件名，禁止路径分隔符和目录跳转。",
-        ))
+        Err(failure(400, StorageMsg::NetworkInvalidFileName.text()))
     }
 }
 
 fn directory(path: &str) -> ZqlResult<&str> {
     let path = path.trim().trim_matches('/');
     if !path.is_empty() && path.split('/').any(|s| !valid_name(s)) {
-        return Err(failure(
-            400,
-            "共享目录路径无效，请用 / 分隔各级目录，禁止目录跳转。",
-        ));
+        return Err(failure(400, StorageMsg::NetworkInvalidDirPath.text()));
     }
     Ok(path)
 }
@@ -112,12 +108,7 @@ impl NetworkStorage {
             }
         })
         .await
-        .map_err(|_| {
-            failure(
-                504,
-                format!("{} 连接超时，请检查主机和端口。", self.protocol()),
-            )
-        })?
+        .map_err(|_| failure(504, i18n::format_network_connect_timeout(self.protocol())))?
     }
 }
 
@@ -129,7 +120,7 @@ impl BackupStorage for NetworkStorage {
         session.close().await;
         result?;
         super::probe_write_read_delete(self).await?;
-        Ok(format!("{} 共享目录读写与删除探测正常。", self.protocol()))
+        Ok(i18n::format_network_probe_ok(self.protocol()))
     }
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
         check_name(remote_name)?;

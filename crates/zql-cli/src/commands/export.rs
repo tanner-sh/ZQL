@@ -4,12 +4,14 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 use uuid::Uuid;
+use zql_core::i18n::Locale;
 
 use crate::cli::ExportArgs;
 use crate::client::RequestOptions;
 use crate::commands::meta::split_object_name;
 use crate::commands::{CommandContext, read_sql_input, resolve_conn_arg, resolve_connection};
 use crate::errors::{CliError, CliResult};
+use crate::i18n::{self, CliMsg};
 use crate::types::CliExportFormat;
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -19,6 +21,7 @@ pub async fn handle_export(
     args: &ExportArgs,
     global_format: Option<&str>,
 ) -> CliResult<()> {
+    let locale = ctx.locale();
     let raw_fmt = args
         .export_format
         .as_deref()
@@ -29,7 +32,7 @@ pub async fn handle_export(
     if args.table.is_some() && (args.sql.is_some() || args.file.is_some()) {
         return Err(CliError::usage(
             "CONFLICTING_EXPORT_SOURCE",
-            "Cannot specify both --table and SQL input (-c/--sql or -f/--file).",
+            CliMsg::ConflictingExportSource.get(locale),
         ));
     }
 
@@ -43,7 +46,7 @@ pub async fn handle_export(
         {
             return Err(CliError::usage(
                 "INVALID_EXPORT_TARGET",
-                "--target-table is only valid for SQL query exports with 1 to 3 dot-separated identifier parts.",
+                CliMsg::InvalidExportTarget.get(locale),
             ));
         }
         Some(parts)
@@ -108,9 +111,10 @@ pub async fn handle_export(
         {
             return Err(CliError::execution(
                 "UNEXPECTED_EXPORT_CONTENT",
-                format!(
-                    "Server returned unexpected Content-Type '{media_type}' for {} export.",
-                    export_format.as_str()
+                i18n::format_unexpected_export_content(
+                    &media_type,
+                    export_format.as_str(),
+                    locale,
                 ),
             ));
         }
@@ -132,7 +136,7 @@ pub async fn handle_export(
             fs::create_dir_all(parent).map_err(|err| {
                 CliError::execution(
                     "EXPORT_WRITE_FAILED",
-                    format!("Failed to create directory {}: {err}", parent.display()),
+                    i18n::format_export_create_dir_failed(parent.display(), err, locale),
                 )
             })?;
         }
@@ -141,17 +145,20 @@ pub async fn handle_export(
             let mut file = File::create(&temp_path).map_err(|err| {
                 CliError::execution(
                     "EXPORT_WRITE_FAILED",
-                    format!("Failed to create temporary export file: {err}"),
+                    i18n::format_export_create_tmp_failed(err, locale),
                 )
             })?;
-            write_stream_with_optional_bom(&mut stream, &mut file, need_bom).await?;
+            write_stream_with_optional_bom(&mut stream, &mut file, need_bom, locale).await?;
             file.sync_all().map_err(|err| {
-                CliError::execution("EXPORT_WRITE_FAILED", format!("Failed to sync export file: {err}"))
+                CliError::execution(
+                    "EXPORT_WRITE_FAILED",
+                    i18n::format_export_sync_failed(err, locale),
+                )
             })?;
             fs::rename(&temp_path, out_path).map_err(|err| {
                 CliError::execution(
                     "EXPORT_WRITE_FAILED",
-                    format!("Failed to move export into {}: {err}", out_path.display()),
+                    i18n::format_export_move_failed(out_path.display(), err, locale),
                 )
             })?;
             Ok::<(), CliError>(())
@@ -164,17 +171,20 @@ pub async fn handle_export(
         }
 
         if !ctx.quiet {
-            eprintln!("Exported ({}) to {}", export_format.as_str(), out_path.display());
+            eprintln!(
+                "{}",
+                i18n::format_exported_to(export_format.as_str(), out_path.display(), locale)
+            );
         }
     } else {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        write_stream_with_optional_bom(&mut stream, &mut handle, need_bom).await?;
+        write_stream_with_optional_bom(&mut stream, &mut handle, need_bom, locale).await?;
         let _ = handle.flush();
     }
 
     if truncated && !ctx.quiet {
-        eprintln!("Warning: export reached server row limit and was truncated.");
+        eprintln!("{}", CliMsg::WarnExportTruncated.get(locale));
     }
 
     Ok(())
@@ -184,6 +194,7 @@ async fn write_stream_with_optional_bom<S, W>(
     stream: &mut S,
     writer: &mut W,
     prepend_bom: bool,
+    locale: Locale,
 ) -> CliResult<()>
 where
     S: futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
@@ -197,7 +208,10 @@ where
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|err| {
-            CliError::unreachable("EXPORT_STREAM_FAILED", format!("Export stream interrupted: {err}"))
+            CliError::unreachable(
+                "EXPORT_STREAM_FAILED",
+                i18n::format_export_stream_interrupted(err, locale),
+            )
         })?;
         if let Some(buf) = prefix.as_mut() {
             buf.extend_from_slice(&chunk);
@@ -205,25 +219,38 @@ where
                 continue;
             }
             if !buf.starts_with(UTF8_BOM) {
-                writer.write_all(UTF8_BOM).map_err(map_write_err)?;
+                writer
+                    .write_all(UTF8_BOM)
+                    .map_err(|err| map_write_err(err, locale))?;
             }
-            writer.write_all(buf).map_err(map_write_err)?;
+            writer
+                .write_all(buf)
+                .map_err(|err| map_write_err(err, locale))?;
             prefix = None;
         } else {
-            writer.write_all(&chunk).map_err(map_write_err)?;
+            writer
+                .write_all(&chunk)
+                .map_err(|err| map_write_err(err, locale))?;
         }
     }
 
     if let Some(buf) = prefix {
-        writer.write_all(UTF8_BOM).map_err(map_write_err)?;
+        writer
+            .write_all(UTF8_BOM)
+            .map_err(|err| map_write_err(err, locale))?;
         if !buf.is_empty() {
-            writer.write_all(&buf).map_err(map_write_err)?;
+            writer
+                .write_all(&buf)
+                .map_err(|err| map_write_err(err, locale))?;
         }
     }
 
     Ok(())
 }
 
-fn map_write_err(err: io::Error) -> CliError {
-    CliError::execution("EXPORT_WRITE_FAILED", format!("Failed to write export output: {err}"))
+fn map_write_err(err: io::Error, locale: Locale) -> CliError {
+    CliError::execution(
+        "EXPORT_WRITE_FAILED",
+        i18n::format_export_write_failed(err, locale),
+    )
 }

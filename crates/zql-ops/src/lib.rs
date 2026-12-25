@@ -19,6 +19,7 @@ pub mod coordinator;
 pub mod data_search;
 pub mod data_transfer;
 pub mod diff;
+pub mod i18n;
 pub mod migration;
 pub mod native_tools;
 pub mod restore;
@@ -241,7 +242,7 @@ impl OpsHub {
             tracing::warn!(
                 total_recovered = report.total_recovered,
                 files_cleaned = cleanup.total_removed,
-                "启动恢复完成：已回收异常中断的后台任务并清理残留暂存文件"
+                "Startup recovery complete: recovered interrupted background jobs and cleaned residual staging files"
             );
             let _ = self.store.append_audit_log(&NewAuditEvent {
                 actor: "system".into(),
@@ -299,16 +300,26 @@ impl OpsHub {
                 {
                     let mut stmt = conn
                         .prepare("SELECT id, file_path FROM restore_upload WHERE expires_at <= ?1")
-                        .map_err(|e| ZqlError::internal(format!("查询过期恢复上传记录失败：{e}")))?;
+                        .map_err(|e| {
+                            ZqlError::internal(
+                                i18n::coordinator::format_cleanup_query_expired_uploads(e),
+                            )
+                        })?;
                     let rows = stmt
                         .query_map([&now_rfc3339], |r| {
                             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                         })
-                        .map_err(|e| ZqlError::internal(format!("读取过期恢复上传记录失败：{e}")))?;
+                        .map_err(|e| {
+                            ZqlError::internal(
+                                i18n::coordinator::format_cleanup_read_expired_uploads(e),
+                            )
+                        })?;
                     for row in rows {
-                        expired.push(
-                            row.map_err(|e| ZqlError::internal(format!("解析过期上传记录失败：{e}")))?,
-                        );
+                        expired.push(row.map_err(|e| {
+                            ZqlError::internal(
+                                i18n::coordinator::format_cleanup_parse_expired_uploads(e),
+                            )
+                        })?);
                     }
                 }
                 for (id, _) in &expired {
@@ -318,10 +329,18 @@ impl OpsHub {
                 {
                     let mut stmt = conn
                         .prepare("SELECT file_path FROM restore_upload")
-                        .map_err(|e| ZqlError::internal(format!("查询有效恢复上传记录失败：{e}")))?;
+                        .map_err(|e| {
+                            ZqlError::internal(
+                                i18n::coordinator::format_cleanup_query_active_uploads(e),
+                            )
+                        })?;
                     let rows = stmt
                         .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(|e| ZqlError::internal(format!("读取有效恢复上传记录失败：{e}")))?;
+                        .map_err(|e| {
+                            ZqlError::internal(
+                                i18n::coordinator::format_cleanup_read_active_uploads(e),
+                            )
+                        })?;
                     for row in rows.flatten() {
                         if let Ok(canon) = std::fs::canonicalize(&row) {
                             active.insert(canon);
@@ -380,15 +399,21 @@ impl OpsHub {
                        AND staging_file_path IS NOT NULL
                        AND COALESCE(finished_at, started_at) <= ?1",
                 )
-                .map_err(|e| ZqlError::internal(format!("查询过期失败暂存记录失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::internal(i18n::coordinator::format_cleanup_query_expired_staging(e))
+                })?;
             let rows = stmt
                 .query_map([&staging_cutoff], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
-                .map_err(|e| ZqlError::internal(format!("读取过期失败暂存记录失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::internal(i18n::coordinator::format_cleanup_read_expired_staging(e))
+                })?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(r.map_err(|e| ZqlError::internal(format!("解析失败暂存记录失败：{e}")))?);
+                out.push(r.map_err(|e| {
+                    ZqlError::internal(i18n::coordinator::format_cleanup_parse_expired_staging(e))
+                })?);
             }
             Ok(out)
         })?;

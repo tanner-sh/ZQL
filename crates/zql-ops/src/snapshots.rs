@@ -1,4 +1,6 @@
 use crate::diff::{SchemaDiffResponse, compare_snapshot_drift};
+use crate::i18n::diff_transfer as i18n;
+use crate::i18n::diff_transfer::DiffTransferMsg;
 use zql_core::{AuditLogEntry, ErrorCode, ZqlError, ZqlResult, ObjectDetail};
 use zql_engine::EngineHub;
 use zql_store::{
@@ -41,7 +43,7 @@ impl SchemaSnapshotService {
     ) -> ZqlResult<(SchemaSnapshotCaptureResult, Vec<String>)> {
         let (details, warnings) = self.read_sorted_details(connection_id, schema_name).await?;
         let content = serde_json::to_string(&details)
-            .map_err(|e| ZqlError::internal(format!("序列化结构快照失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_snapshot_serialize_failed(e)))?;
         let checksum = format!("{:x}", Sha256::digest(content.as_bytes()));
 
         let res = self.store.capture_schema_snapshot(
@@ -99,7 +101,7 @@ impl SchemaSnapshotService {
             .capture(
                 target.connection_id,
                 &target.schema_name,
-                Some("定时快照"),
+                Some(DiffTransferMsg::SnapshotScheduledLabel.text()),
                 actor,
             )
             .await
@@ -111,11 +113,12 @@ impl SchemaSnapshotService {
                     target.keep_snapshots.max(1) as usize,
                 )?;
                 let msg = if res.deduplicated {
-                    format!("结构无变化（保留最新 {} 份，本次清理 {pruned} 份）", target.keep_snapshots)
+                    i18n::format_snapshot_unchanged_msg(target.keep_snapshots, pruned)
                 } else {
-                    format!(
-                        "已采集快照 #{}（{} 张表，清理 {pruned} 份旧快照）",
-                        res.snapshot.id, res.snapshot.table_count
+                    i18n::format_snapshot_captured_msg(
+                        res.snapshot.id,
+                        res.snapshot.table_count,
+                        pruned,
                     )
                 };
                 let _ = self
@@ -202,17 +205,22 @@ impl SchemaSnapshotService {
     ) -> ZqlResult<SchemaDriftResponse> {
         let baseline = self.store.get_schema_snapshot(baseline_id)?;
         if baseline.connection_id != connection_id {
-            return Err(ZqlError::bad_request("基线快照不属于当前连接。"));
+            return Err(ZqlError::bad_request(
+                DiffTransferMsg::SnapshotBaselineWrongConnection.text(),
+            ));
         }
         let target = target_id.map(|id| self.store.get_schema_snapshot(id)).transpose()?;
         let baseline_tables: Vec<ObjectDetail> = serde_json::from_str(&baseline.content)
-            .map_err(|e| ZqlError::internal(format!("解析快照内容失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_snapshot_parse_failed(e)))?;
         let (live_tables, warnings) = if let Some(other) = &target {
             if other.connection_id != connection_id || other.schema_name != baseline.schema_name {
-                return Err(ZqlError::bad_request("两个快照应来自同一连接及命名空间。"));
+                return Err(ZqlError::bad_request(
+                    DiffTransferMsg::SnapshotDifferentScope.text(),
+                ));
             }
-            let tables = serde_json::from_str(&other.content)
-                .map_err(|_| ZqlError::internal("解析目标快照失败。"))?;
+            let tables = serde_json::from_str(&other.content).map_err(|_| {
+                ZqlError::internal(DiffTransferMsg::SnapshotParseTargetFailed.text())
+            })?;
             (tables, Vec::new())
         } else {
             self.read_sorted_details(connection_id, &baseline.schema_name).await?
@@ -240,9 +248,9 @@ impl SchemaSnapshotService {
             .collect::<Vec<_>>();
 
         let audit_notice = if audit_events.is_empty() {
-            "审计记录中未找到经由本工具发起的结构变更 —— 这表示变更不是从 ZQL 发起的，不代表没人改过库。".into()
+            DiffTransferMsg::SnapshotAuditNoneFound.text().into()
         } else {
-            format!("以下 {} 条记录为经由本工具发起的结构变更线索（外部客户端变更不在此列）。", audit_events.len())
+            i18n::format_snapshot_audit_found(audit_events.len())
         };
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -279,8 +287,10 @@ impl SchemaSnapshotService {
             .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
             .collect();
         if base.len() > 500 {
-            return Err(ZqlError::bad_request("单次快照采集最多支持 500 张表。")
-                .with_details(serde_json::json!({ "code": ErrorCode::SchemaSnapshotTooManyTables })));
+            return Err(
+                ZqlError::bad_request(DiffTransferMsg::SnapshotTooManyTables.text())
+                    .with_details(serde_json::json!({ "code": ErrorCode::SchemaSnapshotTooManyTables })),
+            );
         }
 
         let mut details = Vec::with_capacity(base.len());
@@ -298,7 +308,7 @@ impl SchemaSnapshotService {
                     details.push(d);
                 }
                 Err(e) => {
-                    warnings.push(format!("未能读取表「{}」的结构（快照不完整）：{}", o.name, e.message));
+                    warnings.push(i18n::format_snapshot_read_table_failed(&o.name, &e.message));
                 }
             }
         }

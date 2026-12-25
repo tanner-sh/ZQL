@@ -1,3 +1,10 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_init_tls_config_failed, format_pg_cancelled_or_timeout,
+    format_pg_connect_failed, format_pg_db_error, format_pg_exec_failed,
+    format_pg_int_out_of_range, format_pg_numeric_invalid_exp, format_pg_numeric_invalid_value,
+    format_pg_param_adapt_failed, format_pg_parse_type_failed, format_pg_parse_type_with_err,
+    format_pg_parse_url_failed, format_pg_tls_connect_failed, format_sql_timeout,
+};
 use super::{
     parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
@@ -60,7 +67,7 @@ fn build_pg_tls_config() -> ZqlResult<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| ZqlError::internal(format!("初始化 TLS 配置失败：{e}")))?
+        .map_err(|e| ZqlError::internal(format_init_tls_config_failed(e)))?
         .with_root_certificates(root_store)
         .with_no_client_auth()
         .pipe_ok()
@@ -137,7 +144,7 @@ async fn connect_pg_plain(
 impl PostgresSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("无法解析 PostgreSQL 连接地址：{}", params.jdbc_url))
+            ZqlError::bad_request(format_pg_parse_url_failed(&params.jdbc_url))
         })?;
         let mut cfg = Config::new();
         cfg.host(&ep.host);
@@ -170,7 +177,7 @@ impl PostgresSession {
                     ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format!("PostgreSQL TLS 连接失败：{e}"),
+                        format_pg_tls_connect_failed(e),
                     )
                 })?;
                 (client, Some(tls_cfg))
@@ -182,16 +189,16 @@ impl PostgresSession {
                     return Err(ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format!("PostgreSQL TLS 连接失败：{tls_err}"),
+                        format_pg_tls_connect_failed(tls_err),
                     ));
                 }
                 Err((tls_err, false)) => {
-                    tracing::debug!(error = %tls_err, "PostgreSQL sslmode=prefer TLS 握手失败，回退明文连接");
+                    tracing::debug!(error = %tls_err, "PostgreSQL sslmode=prefer TLS handshake failed; falling back to plaintext");
                     let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
                         ZqlError::new(
                             502,
                             ErrorCode::ConnectionTestFailed,
-                            format!("PostgreSQL 连接失败：{e}"),
+                            format_pg_connect_failed(e),
                         )
                     })?;
                     (client, None)
@@ -203,7 +210,7 @@ impl PostgresSession {
                     return Err(ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format!("PostgreSQL 连接失败：{plain_err}"),
+                        format_pg_connect_failed(plain_err),
                     ));
                 }
                 Err((_, false)) => {
@@ -211,7 +218,7 @@ impl PostgresSession {
                         ZqlError::new(
                             502,
                             ErrorCode::ConnectionTestFailed,
-                            format!("PostgreSQL TLS 连接失败：{e}"),
+                            format_pg_tls_connect_failed(e),
                         )
                     })?;
                     (client, Some(tls_cfg))
@@ -222,7 +229,7 @@ impl PostgresSession {
                     ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format!("PostgreSQL 连接失败：{e}"),
+                        format_pg_connect_failed(e),
                     )
                 })?;
                 (client, None)
@@ -273,16 +280,12 @@ fn pg_err(err: tokio_postgres::Error) -> ZqlError {
             return ZqlError::new(
                 408,
                 ErrorCode::SqlTimeout,
-                format!("PostgreSQL 语句已取消或超时：{}", db_err.message()),
+                format_pg_cancelled_or_timeout(db_err.message()),
             );
         }
-        return ZqlError::bad_request(format!(
-            "PostgreSQL 错误 [{}]：{}",
-            db_err.code().code(),
-            db_err.message()
-        ));
+        return ZqlError::bad_request(format_pg_db_error(db_err.code().code(), db_err.message()));
     }
-    ZqlError::bad_request(format!("PostgreSQL 执行失败：{err}"))
+    ZqlError::bad_request(format_pg_exec_failed(err))
 }
 
 // ── PostgreSQL Binary Wire Codecs (zero extra external crates) ───────────────
@@ -416,7 +419,7 @@ impl PgNumeric {
             (false, trimmed)
         };
         if body.is_empty() {
-            return Err("空数值无法编码为 PostgreSQL NUMERIC".into());
+            return Err(DriverMsg::PgNumericEmpty.text().into());
         }
 
         // Expand scientific notation if present (e.g. "1.5e-3")
@@ -424,7 +427,7 @@ impl PgNumeric {
             if let Some(pos) = body.find(['e', 'E']) {
                 let exp: i32 = body[pos + 1..]
                     .parse()
-                    .map_err(|_| format!("无效的 NUMERIC 指数：{trimmed}"))?;
+                    .map_err(|_| format_pg_numeric_invalid_exp(trimmed))?;
                 (&body[..pos], exp)
             } else {
                 (body, 0)
@@ -438,7 +441,7 @@ impl PgNumeric {
             || !frac_raw.bytes().all(|b| b.is_ascii_digit())
             || (int_raw.is_empty() && frac_raw.is_empty())
         {
-            return Err(format!("无效的 NUMERIC 数值：{trimmed}"));
+            return Err(format_pg_numeric_invalid_value(trimmed));
         }
 
         let mut all_digits = String::with_capacity(int_raw.len() + frac_raw.len());
@@ -468,7 +471,7 @@ impl PgNumeric {
         };
 
         let dscale = u16::try_from(frac_part.len())
-            .map_err(|_| "NUMERIC 小数位过长".to_string())?;
+            .map_err(|_| DriverMsg::PgNumericScaleTooLong.text().to_string())?;
         let int_trimmed = int_part.trim_start_matches('0');
 
         // Build base-10000 groups for integer part (right-aligned) and fractional part (left-aligned)
@@ -516,13 +519,14 @@ impl PgNumeric {
                 while slice.last() == Some(&0) {
                     slice.pop();
                 }
-                let w = i16::try_from(weight).map_err(|_| "NUMERIC 权重越界".to_string())?;
+                let w = i16::try_from(weight)
+                    .map_err(|_| DriverMsg::PgNumericWeightOutOfRange.text().to_string())?;
                 (slice, w, if neg { 0x4000u16 } else { 0x0000u16 })
             }
         };
 
         let ndigits = u16::try_from(final_digits.len())
-            .map_err(|_| "NUMERIC 位数过多".to_string())?;
+            .map_err(|_| DriverMsg::PgNumericTooManyDigits.text().to_string())?;
         let mut out = Vec::with_capacity(8 + final_digits.len() * 2);
         out.extend_from_slice(&ndigits.to_be_bytes());
         out.extend_from_slice(&final_weight.to_be_bytes());
@@ -902,9 +906,7 @@ enum PgBind {
 }
 
 fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlResult<PgBind> {
-    let bad = |msg: String| {
-        ZqlError::bad_request(format!("PostgreSQL 第 {} 个参数类型适配失败：{msg}", idx + 1))
-    };
+    let bad = |msg: String| ZqlError::bad_request(format_pg_param_adapt_failed(idx + 1, &msg));
     match val {
         CellValue::Null => Ok(PgBind::Null(PgNull)),
         CellValue::Bool(b) => match target_ty {
@@ -918,14 +920,20 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
         },
         CellValue::Int(n) => match target_ty {
             Some(ty) if *ty == Type::INT2 => {
-                i16::try_from(*n).map(PgBind::Int2).map_err(|_| bad(format!("整数 {n} 超出 INT2 范围")))
+                i16::try_from(*n)
+                    .map(PgBind::Int2)
+                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT2")))
             }
             Some(ty) if *ty == Type::INT4 => {
-                i32::try_from(*n).map(PgBind::Int4).map_err(|_| bad(format!("整数 {n} 超出 INT4 范围")))
+                i32::try_from(*n)
+                    .map(PgBind::Int4)
+                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT4")))
             }
             Some(ty) if *ty == Type::INT8 => Ok(PgBind::Int8(*n)),
             Some(ty) if *ty == Type::OID => {
-                u32::try_from(*n).map(PgBind::Oid).map_err(|_| bad(format!("整数 {n} 超出 OID 范围")))
+                u32::try_from(*n)
+                    .map(PgBind::Oid)
+                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "OID")))
             }
             Some(ty) if *ty == Type::FLOAT4 => Ok(PgBind::Float4(*n as f32)),
             Some(ty) if *ty == Type::FLOAT8 => Ok(PgBind::Float8(*n as f64)),
@@ -953,32 +961,32 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
                 .trim()
                 .parse::<i16>()
                 .map(PgBind::Int2)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT2：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "INT2", e))),
             Some(ty) if *ty == Type::INT4 => s
                 .trim()
                 .parse::<i32>()
                 .map(PgBind::Int4)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT4：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "INT4", e))),
             Some(ty) if *ty == Type::INT8 => s
                 .trim()
                 .parse::<i64>()
                 .map(PgBind::Int8)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 INT8：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "INT8", e))),
             Some(ty) if *ty == Type::OID => s
                 .trim()
                 .parse::<u32>()
                 .map(PgBind::Oid)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 OID：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "OID", e))),
             Some(ty) if *ty == Type::FLOAT4 => s
                 .trim()
                 .parse::<f32>()
                 .map(PgBind::Float4)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 FLOAT4：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "FLOAT4", e))),
             Some(ty) if *ty == Type::FLOAT8 => s
                 .trim()
                 .parse::<f64>()
                 .map(PgBind::Float8)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 FLOAT8：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "FLOAT8", e))),
             Some(ty) if *ty == Type::NUMERIC => {
                 PgNumeric::encode_wire(s).map_err(bad)?;
                 Ok(PgBind::Numeric(PgNumeric(s.trim().to_string())))
@@ -986,26 +994,26 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
             Some(ty) if *ty == Type::BOOL => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "t" | "1" | "yes" | "on" => Ok(PgBind::Bool(true)),
                 "false" | "f" | "0" | "no" | "off" => Ok(PgBind::Bool(false)),
-                _ => Err(bad(format!("无法将 '{s}' 解析为 BOOL"))),
+                _ => Err(bad(format_pg_parse_type_failed(s, "BOOL"))),
             },
             Some(ty) if *ty == Type::UUID => Uuid::parse_str(s.trim())
                 .map(PgBind::Uuid)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 UUID：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "UUID", e))),
             Some(ty) if *ty == Type::DATE => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
                 .map(PgBind::Date)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 DATE：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "DATE", e))),
             Some(ty) if *ty == Type::TIME => parse_pg_time(s.trim())
                 .map(PgBind::Time)
-                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIME"))),
+                .ok_or_else(|| bad(format_pg_parse_type_failed(s, "TIME"))),
             Some(ty) if *ty == Type::TIMESTAMP => parse_pg_timestamp(s.trim())
                 .map(PgBind::Timestamp)
-                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIMESTAMP"))),
+                .ok_or_else(|| bad(format_pg_parse_type_failed(s, "TIMESTAMP"))),
             Some(ty) if *ty == Type::TIMESTAMPTZ => parse_pg_timestamptz(s.trim())
                 .map(PgBind::Timestamptz)
-                .ok_or_else(|| bad(format!("无法将 '{s}' 解析为 TIMESTAMPTZ"))),
+                .ok_or_else(|| bad(format_pg_parse_type_failed(s, "TIMESTAMPTZ"))),
             Some(ty) if matches!(*ty, Type::JSON | Type::JSONB) => serde_json::from_str(s)
                 .map(PgBind::Json)
-                .map_err(|e| bad(format!("无法将 '{s}' 解析为 JSON：{e}"))),
+                .map_err(|e| bad(format_pg_parse_type_with_err(s, "JSON", e))),
             Some(ty) if *ty == Type::BYTEA => Ok(PgBind::Bytes(decode_pg_bytea_param(s))),
             _ => Ok(PgBind::Text(s.clone())),
         },
@@ -1312,12 +1320,12 @@ impl DbSession for PostgresSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = tokio::time::sleep_until(deadline) => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
 
@@ -1346,12 +1354,12 @@ impl DbSession for PostgresSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = tokio::time::sleep_until(deadline) => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
 
@@ -1407,12 +1415,12 @@ impl DbSession for PostgresSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = tokio::time::sleep_until(deadline) => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
 
@@ -1424,12 +1432,12 @@ impl DbSession for PostgresSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = tokio::time::sleep_until(deadline) => {
                 self.broken.store(true, Ordering::Release);
                 self.send_cancel(cancel_tok).await;
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
         Ok(affected as i64)
@@ -1481,7 +1489,9 @@ impl DbSession for PostgresSession {
             .map_err(|e| self.handle_pg_err(e))?;
         // PostgreSQL 接受不存在的 search_path 项，必须确认实际生效的 Schema。
         if self.current_namespace().await?.as_deref() != Some(namespace) {
-            return Err(ZqlError::bad_request("目标 Schema 不存在或无访问权限。"));
+            return Err(ZqlError::bad_request(
+                DriverMsg::PgTargetSchemaInvalidOrDenied.text(),
+            ));
         }
         Ok(())
     }

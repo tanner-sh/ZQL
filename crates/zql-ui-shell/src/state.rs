@@ -1,3 +1,4 @@
+use crate::i18n::{ShellMsg, shell::format_sql_tab_title};
 use crate::shortcuts::{
     effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
     register_keybindings_with_overrides, shortcut_descriptor,
@@ -7,6 +8,7 @@ use crate::theme::{
 };
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
+use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
 use zql_core::{
     ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
 };
@@ -149,26 +151,34 @@ impl SettingsSection {
         Self::About,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::General => "通用",
-            Self::Appearance => "外观",
-            Self::Mcp => "MCP Server",
-            Self::ConfigArchive => "配置与归档",
-            Self::Shortcuts => "快捷键",
-            Self::About => "关于",
+            Self::General => ShellMsg::SettingsGeneral.get(locale),
+            Self::Appearance => ShellMsg::SettingsAppearance.get(locale),
+            Self::Mcp => ShellMsg::SettingsMcp.get(locale),
+            Self::ConfigArchive => ShellMsg::SettingsConfigArchive.get(locale),
+            Self::Shortcuts => ShellMsg::SettingsShortcuts.get(locale),
+            Self::About => ShellMsg::SettingsAbout.get(locale),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
+    }
+
+    pub const fn subtitle_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::General => ShellMsg::SettingsGeneralSubtitle.get(locale),
+            Self::Appearance => ShellMsg::SettingsAppearanceSubtitle.get(locale),
+            Self::Mcp => ShellMsg::SettingsMcpSubtitle.get(locale),
+            Self::ConfigArchive => ShellMsg::SettingsConfigArchiveSubtitle.get(locale),
+            Self::Shortcuts => ShellMsg::SettingsShortcutsSubtitle.get(locale),
+            Self::About => ShellMsg::SettingsAboutSubtitle.get(locale),
         }
     }
 
     pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::General => "语言偏好、默认导出目录与本地工作目录",
-            Self::Appearance => "浅色与深色主题、侧栏布局与编辑器等宽字体",
-            Self::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与本机客户端一键接入",
-            Self::ConfigArchive => "加密导出或导入数据库连接配置与 MCP 授权归档",
-            Self::Shortcuts => "查看并自定义全部工作台与编辑器快捷键（修改即时生效）",
-            Self::About => "版本信息、软件更新与开源项目链接",
-        }
+        self.subtitle_for(current_locale())
     }
 }
 
@@ -185,16 +195,20 @@ pub enum WorkspaceToolKind {
 }
 
 impl WorkspaceToolKind {
-    pub fn label(self) -> &'static str {
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Connections => "连接管理",
-            Self::Backups => "备份与恢复",
-            Self::Diagnostics => "运行诊断",
-            Self::Compare => "对比与漂移",
-            Self::ExportTransfer => "导出与迁移",
-            Self::DataSearch => "数据检索",
-            Self::Audit => "审计日志",
+            Self::Connections => ShellMsg::ToolConnections.get(locale),
+            Self::Backups => ShellMsg::ToolBackups.get(locale),
+            Self::Diagnostics => ShellMsg::ToolDiagnostics.get(locale),
+            Self::Compare => ShellMsg::ToolCompare.get(locale),
+            Self::ExportTransfer => ShellMsg::ToolExportTransfer.get(locale),
+            Self::DataSearch => ShellMsg::ToolDataSearch.get(locale),
+            Self::Audit => ShellMsg::ToolAudit.get(locale),
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
     }
 
     pub fn default_section(self) -> ManagementSection {
@@ -294,28 +308,34 @@ impl DocumentTabId {
     }
 }
 
-/// Tab title for a `ManagementSection` (Settings tab itself shows "系统设置" in the tab strip).
-pub fn management_tab_title(section: ManagementSection) -> String {
+/// Tab title for a `ManagementSection` in the requested [`Locale`]
+/// (Settings tab itself renders `ShellMsg::SettingsTitle` in the tab strip).
+pub fn management_tab_title_for(section: ManagementSection, locale: Locale) -> String {
     let label = match section {
-        ManagementSection::Connections => "连接管理",
-        ManagementSection::Backups => "备份与恢复",
-        ManagementSection::Sessions => "活动会话",
-        ManagementSection::ServerInfo => "服务器信息",
-        ManagementSection::Pool => "连接池",
-        ManagementSection::SchemaDiff => "结构对比",
-        ManagementSection::SchemaSnapshots => "结构快照",
-        ManagementSection::DataDiff => "数据对比",
-        ManagementSection::SchemaExport => "Schema 导出",
-        ManagementSection::ScheduledExports => "定时导出",
-        ManagementSection::DataTransfer => "跨连接传输",
-        ManagementSection::DatabaseMigration => "异构迁移",
-        ManagementSection::DataSearch => "数据检索",
-        ManagementSection::Mcp => "MCP Server",
-        ManagementSection::Audit => "审计日志",
-        ManagementSection::Users => "用户管理",
-        ManagementSection::Access => "访问与 PAT",
+        ManagementSection::Connections => ShellMsg::MgmtConnections.get(locale),
+        ManagementSection::Backups => ShellMsg::MgmtBackups.get(locale),
+        ManagementSection::Sessions => ShellMsg::MgmtSessions.get(locale),
+        ManagementSection::ServerInfo => ShellMsg::MgmtServerInfo.get(locale),
+        ManagementSection::Pool => ShellMsg::MgmtPool.get(locale),
+        ManagementSection::SchemaDiff => ShellMsg::MgmtSchemaDiff.get(locale),
+        ManagementSection::SchemaSnapshots => ShellMsg::MgmtSchemaSnapshots.get(locale),
+        ManagementSection::DataDiff => ShellMsg::MgmtDataDiff.get(locale),
+        ManagementSection::SchemaExport => ShellMsg::MgmtSchemaExport.get(locale),
+        ManagementSection::ScheduledExports => ShellMsg::MgmtScheduledExports.get(locale),
+        ManagementSection::DataTransfer => ShellMsg::MgmtDataTransfer.get(locale),
+        ManagementSection::DatabaseMigration => ShellMsg::MgmtDatabaseMigration.get(locale),
+        ManagementSection::DataSearch => ShellMsg::MgmtDataSearch.get(locale),
+        ManagementSection::Mcp => ShellMsg::MgmtMcp.get(locale),
+        ManagementSection::Audit => ShellMsg::MgmtAudit.get(locale),
+        ManagementSection::Users => ShellMsg::MgmtUsers.get(locale),
+        ManagementSection::Access => ShellMsg::MgmtAccess.get(locale),
     };
     label.to_string()
+}
+
+/// Tab title for a `ManagementSection` using the active [`current_locale`].
+pub fn management_tab_title(section: ManagementSection) -> String {
+    management_tab_title_for(section, current_locale())
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +357,16 @@ pub struct HeaderDockAction {
     pub primary: bool,
     pub danger: bool,
     pub disabled: bool,
+}
+
+/// Semantic tone for `HeaderDockState::badge_text`, replacing localized substring matching.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DockBadgeTone {
+    #[default]
+    Default,
+    Running,
+    Warning,
+    Danger,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -767,7 +797,38 @@ pub enum WorkbenchEvent {
     RequestCloseOtherTabs(DocumentTabId),
     RequestCloseRightTabs(DocumentTabId),
     KeybindingsChanged,
+    LanguageChanged(Locale),
     RestoreFocus,
+}
+
+/// Resolve the effective startup [`Locale`] in priority order:
+/// 1. `ZQL_LANG` environment variable (when valid BCP-47 tag);
+/// 2. persisted [`LanguagePreference`] (when explicit, i.e., not `System`);
+/// 3. OS-detected `system_locale` (already resolved via `Locale::resolve_system_tags` with `Locale::En` fallback).
+pub fn resolve_startup_locale(
+    env_lang: Option<&str>,
+    pref: LanguagePreference,
+    system_locale: Locale,
+) -> Locale {
+    if let Some(raw) = env_lang
+        && let Some(env_locale) = Locale::from_bcp47_tag(raw)
+    {
+        return env_locale;
+    }
+    match pref {
+        LanguagePreference::System => system_locale,
+        LanguagePreference::ZhCn => Locale::ZhCn,
+        LanguagePreference::ZhTw => Locale::ZhTw,
+        LanguagePreference::En => Locale::En,
+    }
+}
+
+fn sync_runtime_locale(locale: Locale) {
+    set_default_locale(locale);
+    // Sync gpui-component built-in widget locale (`zh-CN` / `zh-TW` / `en`).
+    // Note: in `gpui-component 1.0.0`, `zh-TW` only falls back to English upstream on
+    // two keys (`Input.Whole Word` and `Table.SortPriority`); all other built-in strings are localized.
+    gpui_kit::component::set_locale(locale.code());
 }
 
 pub fn default_sql_delimiter_label(db_type: Option<DbType>) -> &'static str {
@@ -802,6 +863,7 @@ pub struct AppState {
     next_sql_tab_seq: usize,
 
     pub header_dock: HeaderDockState,
+    pub header_dock_badge_tone: DockBadgeTone,
     /// Currently active SQL statement delimiter key (`"auto"` | `"semicolon"` | `"go"` | `"slash"`)
     /// surfaced as `.checked(...)` inside `HeaderDockView`'s split run menu.
     pub active_sql_delimiter: String,
@@ -825,6 +887,8 @@ pub struct AppState {
     pub management_section: ManagementSection,
     pub settings_section: SettingsSection,
     pub language: String,
+    locale: Locale,
+    system_locale: Locale,
     pub editor_font_family: Option<String>,
     pub editor_font_size: f32,
     pub auto_check_updates: bool,
@@ -861,6 +925,11 @@ impl AppState {
 
         let theme_mode = ThemeMode::from_pref(&prefs.theme);
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
+        let system_locale = Locale::resolve_system_tags(sys_locale::get_locales());
+        let lang_pref = prefs.language_preference();
+        let env_lang = std::env::var("ZQL_LANG").ok();
+        let locale = resolve_startup_locale(env_lang.as_deref(), lang_pref, system_locale);
+        sync_runtime_locale(locale);
 
         let mut tabs = Vec::new();
         let mut pinned_tab_ids = HashSet::new();
@@ -923,11 +992,12 @@ impl AppState {
             saved_sql_baselines,
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
+            header_dock_badge_tone: DockBadgeTone::Default,
             active_sql_delimiter: "auto".to_string(),
             active_operations: ActiveOperations::default(),
             status: WorkspaceStatus {
                 kind: StatusKind::Info,
-                text: "就绪".to_string(),
+                text: ShellMsg::StatusReady.get(locale).to_string(),
                 detail: None,
             },
             trailing_status: None,
@@ -951,7 +1021,9 @@ impl AppState {
             management_open: false,
             management_section: ManagementSection::Mcp,
             settings_section: SettingsSection::General,
-            language: prefs.language,
+            language: lang_pref.as_str().to_string(),
+            locale,
+            system_locale,
             editor_font_family: prefs.editor_font_family,
             editor_font_size: prefs.editor_font_size.clamp(12.0, 20.0),
             auto_check_updates: prefs.auto_check_updates,
@@ -1108,7 +1180,7 @@ impl AppState {
                     next_activated = Some(next.id.clone());
                 } else {
                     self.active_tab_id = None;
-                    self.header_dock = HeaderDockState::default();
+                    self.clear_header_dock();
                 }
             }
             self.persist_preferences();
@@ -1334,17 +1406,73 @@ impl AppState {
         }
     }
 
-    pub fn set_language(&mut self, lang: impl Into<String>, cx: &mut Context<Self>) {
-        let next = lang.into();
-        let normalized = match next.as_str() {
-            "zh-CN" | "en" | "system" => next,
-            _ => "system".to_string(),
+    pub fn locale(&self) -> Locale {
+        self.locale
+    }
+
+    pub fn language_preference(&self) -> LanguagePreference {
+        LanguagePreference::parse(&self.language)
+    }
+
+    pub fn system_locale(&self) -> Locale {
+        self.system_locale
+    }
+
+    /// Pure language preference transition: updates cached `locale` & `language`, refreshes default
+    /// ready status and non-connection-scoped tab titles, syncs core + gpui-component locale, and
+    /// persists preferences. Returns `(state_changed, effective_locale_changed)`.
+    pub fn apply_language_preference(&mut self, pref: LanguagePreference) -> (bool, Option<Locale>) {
+        let next_locale = match pref {
+            LanguagePreference::System => self.system_locale,
+            LanguagePreference::ZhCn => Locale::ZhCn,
+            LanguagePreference::ZhTw => Locale::ZhTw,
+            LanguagePreference::En => Locale::En,
         };
-        if self.language != normalized {
-            self.language = normalized;
-            self.persist_preferences();
+        let next_pref_str = pref.as_str();
+        let pref_changed = self.language != next_pref_str;
+        let locale_changed = self.locale != next_locale;
+        if !pref_changed && !locale_changed {
+            return (false, None);
+        }
+        self.language = next_pref_str.to_string();
+        self.locale = next_locale;
+        if self.status.kind == StatusKind::Info
+            && self.status.detail.is_none()
+            && Locale::ALL
+                .iter()
+                .any(|&loc| self.status.text == ShellMsg::StatusReady.get(loc))
+        {
+            self.status.text = ShellMsg::StatusReady.get(next_locale).to_string();
+        }
+        for tab in &mut self.tabs {
+            match &tab.id {
+                DocumentTabId::Management => {
+                    tab.title = ShellMsg::SettingsTitle.get(next_locale).to_string();
+                }
+                DocumentTabId::Tool(kind) => {
+                    tab.title = kind.label_for(next_locale).to_string();
+                }
+                _ => {}
+            }
+        }
+        sync_runtime_locale(next_locale);
+        self.persist_preferences();
+        (true, locale_changed.then_some(next_locale))
+    }
+
+    pub fn set_language_preference(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
+        let (changed, locale_changed) = self.apply_language_preference(pref);
+        if let Some(next_locale) = locale_changed {
+            cx.emit(WorkbenchEvent::LanguageChanged(next_locale));
+        }
+        if changed {
             cx.notify();
         }
+    }
+
+    pub fn set_language(&mut self, lang: impl Into<String>, cx: &mut Context<Self>) {
+        let raw = lang.into();
+        self.set_language_preference(LanguagePreference::parse(&raw), cx);
     }
 
     pub fn set_editor_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
@@ -1500,7 +1628,7 @@ impl AppState {
             });
         let tab = DocumentTab {
             id: id.clone(),
-            title: title.unwrap_or_else(|| format!("查询 {seq}")),
+            title: title.unwrap_or_else(|| format_sql_tab_title(seq, self.locale)),
             connection_id,
             execution_schema: resolved_schema,
             dirty: false,
@@ -1511,12 +1639,12 @@ impl AppState {
     }
 
     pub fn activate_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter().find(|t| &t.id == id) {
-            self.active_tab_id = Some(tab.id.clone());
-            if !tab.id.is_connection_scoped() {
-                self.header_dock = HeaderDockState::default();
+        if let Some(tab_id) = self.tabs.iter().find(|t| &t.id == id).map(|t| t.id.clone()) {
+            self.active_tab_id = Some(tab_id.clone());
+            if !tab_id.is_connection_scoped() {
+                self.clear_header_dock();
             }
-            if !matches!(tab.id, DocumentTabId::Sql(_)) {
+            if !matches!(tab_id, DocumentTabId::Sql(_)) {
                 self.editor_cursor = None;
                 self.active_tx_badge = None;
                 if let Some(ent) = self.editor_cursor_entity.clone() {
@@ -1528,8 +1656,7 @@ impl AppState {
                     });
                 }
             }
-            self.management_open = matches!(tab.id, DocumentTabId::Management);
-            let tab_id = tab.id.clone();
+            self.management_open = matches!(tab_id, DocumentTabId::Management);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::ActivateTab(tab_id));
             self.after_active_tab_changed(cx);
@@ -1710,22 +1837,22 @@ impl AppState {
 
         let mut next_activated: Option<DocumentTabId> = None;
         if self.active_tab_id.as_ref() == Some(id) {
-            let next_tab = if pos < self.tabs.len() {
-                self.tabs.get(pos)
+            let next_tab_id = if pos < self.tabs.len() {
+                self.tabs.get(pos).map(|t| t.id.clone())
             } else {
-                self.tabs.last()
+                self.tabs.last().map(|t| t.id.clone())
             };
-            if let Some(next) = next_tab {
-                self.active_tab_id = Some(next.id.clone());
-                if !next.id.is_connection_scoped() {
-                    self.header_dock = HeaderDockState::default();
+            if let Some(next_id) = next_tab_id {
+                self.active_tab_id = Some(next_id.clone());
+                if !next_id.is_connection_scoped() {
+                    self.clear_header_dock();
                 }
-                self.management_open = matches!(next.id, DocumentTabId::Management);
-                next_activated = Some(next.id.clone());
+                self.management_open = matches!(next_id, DocumentTabId::Management);
+                next_activated = Some(next_id);
             } else {
                 self.active_tab_id = None;
                 self.management_open = false;
-                self.header_dock = HeaderDockState::default();
+                self.clear_header_dock();
             }
         }
         self.persist_preferences();
@@ -2153,8 +2280,25 @@ impl AppState {
         }
     }
 
+    pub fn clear_header_dock(&mut self) {
+        self.header_dock = HeaderDockState::default();
+        self.header_dock_badge_tone = DockBadgeTone::Default;
+    }
+
     pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
         self.header_dock = dock;
+        self.header_dock_badge_tone = DockBadgeTone::Default;
+        cx.notify();
+    }
+
+    pub fn set_header_dock_with_tone(
+        &mut self,
+        dock: HeaderDockState,
+        badge_tone: DockBadgeTone,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_dock = dock;
+        self.header_dock_badge_tone = badge_tone;
         cx.notify();
     }
 
@@ -2204,10 +2348,10 @@ impl AppState {
             .filter(|s| kind.sections().contains(s))
             .unwrap_or_else(|| self.active_tool_section(kind));
         self.tool_sections.insert(kind, target_sec);
-        self.header_dock = HeaderDockState::default();
+        self.clear_header_dock();
         let tab = DocumentTab {
             id: DocumentTabId::Tool(kind),
-            title: kind.label().to_string(),
+            title: kind.label_for(self.locale).to_string(),
             connection_id: 0,
             execution_schema: None,
             dirty: false,
@@ -2227,10 +2371,10 @@ impl AppState {
         if target == SettingsSection::Mcp {
             self.management_section = ManagementSection::Mcp;
         }
-        self.header_dock = HeaderDockState::default();
+        self.clear_header_dock();
         let tab = DocumentTab {
             id: DocumentTabId::Management,
-            title: "系统设置".to_string(),
+            title: ShellMsg::SettingsTitle.get(self.locale).to_string(),
             connection_id: 0,
             execution_schema: None,
             dirty: false,

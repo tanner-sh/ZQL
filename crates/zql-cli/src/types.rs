@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::errors::{CliError, CliResult};
+use crate::i18n;
 
 /// CLI structured output format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +25,7 @@ impl OutputFormat {
             "csv" => Ok(Self::Csv),
             other => Err(CliError::usage(
                 "INVALID_FORMAT",
-                format!("Unsupported output format '{other}' (expected: table, json, ndjson, csv)."),
+                i18n::format_invalid_output_format(other),
             )),
         }
     }
@@ -68,9 +69,7 @@ impl CliExportFormat {
             "xlsx" => Ok(Self::Xlsx),
             other => Err(CliError::usage(
                 "INVALID_EXPORT_FORMAT",
-                format!(
-                    "Unsupported export format '{other}' (expected: csv, json, sql, xml, markdown, xlsx)."
-                ),
+                i18n::format_invalid_export_format(other),
             )),
         }
     }

@@ -7,6 +7,7 @@ use crate::commands::{
 };
 use crate::errors::CliResult;
 use crate::format::format_tabular;
+use crate::i18n::CliMsg;
 use crate::types::{
     MetadataObjectItemDto, MetadataResponseDto, ObjectDdlResponseDto, ObjectDetailDto,
     ObjectSearchResponseDto, OutputFormat,
@@ -94,7 +95,15 @@ pub async fn handle_meta_namespaces(ctx: &CommandContext, conn_ref: &str) -> Cli
         .unwrap_or_default();
     let current = meta.current_schema.as_deref();
 
-    let headers = vec!["Namespace".to_string(), "Current".to_string()];
+    let locale = ctx.locale();
+    let headers = if ctx.format == OutputFormat::Table {
+        vec![
+            CliMsg::ColNamespace.get(locale).to_string(),
+            CliMsg::ColCurrent.get(locale).to_string(),
+        ]
+    } else {
+        vec!["Namespace".to_string(), "Current".to_string()]
+    };
     let rows: Vec<Vec<Value>> = namespaces
         .iter()
         .map(|ns| {
@@ -178,12 +187,22 @@ pub async fn handle_meta_objects(
         objects = collected;
     }
 
-    let headers = vec![
-        "Schema".to_string(),
-        "Name".to_string(),
-        "Type".to_string(),
-        "Remarks".to_string(),
-    ];
+    let locale = ctx.locale();
+    let headers = if ctx.format == OutputFormat::Table {
+        vec![
+            CliMsg::ColSchema.get(locale).to_string(),
+            CliMsg::ColName.get(locale).to_string(),
+            CliMsg::ColType.get(locale).to_string(),
+            CliMsg::ColRemarks.get(locale).to_string(),
+        ]
+    } else {
+        vec![
+            "Schema".to_string(),
+            "Name".to_string(),
+            "Type".to_string(),
+            "Remarks".to_string(),
+        ]
+    };
     let rows: Vec<Vec<Value>> = objects
         .iter()
         .map(|obj| {
@@ -234,14 +253,26 @@ pub async fn handle_meta_describe(
         return Ok(());
     }
 
-    let headers = vec![
-        "Column".to_string(),
-        "Type".to_string(),
-        "Nullable".to_string(),
-        "Key".to_string(),
-        "Default".to_string(),
-        "Remarks".to_string(),
-    ];
+    let locale = ctx.locale();
+    let headers = if ctx.format == OutputFormat::Table {
+        vec![
+            CliMsg::ColColumn.get(locale).to_string(),
+            CliMsg::ColType.get(locale).to_string(),
+            CliMsg::ColNullable.get(locale).to_string(),
+            CliMsg::ColKey.get(locale).to_string(),
+            CliMsg::ColDefault.get(locale).to_string(),
+            CliMsg::ColRemarks.get(locale).to_string(),
+        ]
+    } else {
+        vec![
+            "Column".to_string(),
+            "Type".to_string(),
+            "Nullable".to_string(),
+            "Key".to_string(),
+            "Default".to_string(),
+            "Remarks".to_string(),
+        ]
+    };
     let rows: Vec<Vec<Value>> = detail
         .columns
         .iter()
@@ -266,7 +297,7 @@ pub async fn handle_meta_describe(
 
     println!("{}", format_tabular(ctx.format, &headers, &rows, None));
     if ctx.format == OutputFormat::Table && !detail.indexes.is_empty() && !ctx.quiet {
-        println!("\nIndexes:");
+        println!("\n{}", CliMsg::MetaIndexesHeading.get(locale));
         for idx in &detail.indexes {
             let uniq = if idx.unique { "[UNIQUE] " } else { "" };
             println!("  {uniq}{} ({})", idx.name, idx.columns.join(", "));
@@ -330,13 +361,24 @@ pub async fn handle_meta_search(
         .await?;
     let items = resp.into_items();
 
-    let headers = vec![
-        "Schema".to_string(),
-        "Object".to_string(),
-        "Type".to_string(),
-        "Matched Column".to_string(),
-        "Remarks".to_string(),
-    ];
+    let locale = ctx.locale();
+    let headers = if ctx.format == OutputFormat::Table {
+        vec![
+            CliMsg::ColSchema.get(locale).to_string(),
+            CliMsg::ColObject.get(locale).to_string(),
+            CliMsg::ColType.get(locale).to_string(),
+            CliMsg::ColMatchedColumn.get(locale).to_string(),
+            CliMsg::ColRemarks.get(locale).to_string(),
+        ]
+    } else {
+        vec![
+            "Schema".to_string(),
+            "Object".to_string(),
+            "Type".to_string(),
+            "Matched Column".to_string(),
+            "Remarks".to_string(),
+        ]
+    };
     let rows: Vec<Vec<Value>> = items
         .iter()
         .map(|item| {

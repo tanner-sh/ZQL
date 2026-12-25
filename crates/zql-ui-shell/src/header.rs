@@ -1,28 +1,60 @@
 use crate::{
+    i18n::{
+        ShellMsg,
+        shell::{
+            format_auto_delimiter_label, format_conn_a11y_label, format_conn_switcher_tooltip,
+            format_fav_conns_heading, format_fav_conns_tooltip, format_toggle_fav_conn,
+        },
+    },
     primitives::{
         connection_avatar, connection_env_badge, inline_kbd_chip, is_staging_tags,
-        readonly_short_badge, tinted_badge,
+        readonly_short_badge,
     },
     state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
-        CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, ICON_XS, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
-        ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_2XS, SPACE_MD,
+        SPACE_SM, SPACE_XS, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
     },
 };
+pub use crate::state::DockBadgeTone;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Side, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection};
+
+/// Resolve the semantic accent color for `HeaderDockState::badge_text` using [`DockBadgeTone`].
+/// Falls back to checking the spinner glyph `'⟳'` when tone is [`DockBadgeTone::Default`] so
+/// callers that haven't migrated to `set_header_dock_with_tone` yet retain running-state styling.
+pub fn resolve_dock_badge_accent(
+    tone: DockBadgeTone,
+    badge: &str,
+    tokens: &ThemeTokens,
+) -> u32 {
+    match tone {
+        DockBadgeTone::Running => tokens.primary,
+        DockBadgeTone::Warning => tokens.warning,
+        DockBadgeTone::Danger => tokens.danger,
+        DockBadgeTone::Default => {
+            if badge.contains('⟳') {
+                tokens.primary
+            } else {
+                tokens.warning
+            }
+        }
+    }
+}
 
 /// Wide-screen contextual `HeaderDock` rendered at the right end of the main panel's tab row
 /// (`>= 1200px`, zero duplicate toolbars). The Winc shell has no standalone title bar: the
@@ -177,11 +209,22 @@ impl Render for HeaderDockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
-        let (tokens, header_dock, active_delim, default_delim_label, sql_run_sc, sql_fmt_sc) = {
+        let (
+            tokens,
+            locale,
+            header_dock,
+            badge_tone,
+            active_delim,
+            default_delim_label,
+            sql_run_sc,
+            sql_fmt_sc,
+        ) = {
             let state = self.app_state.read(cx);
             (
                 state.tokens(),
+                state.locale(),
                 state.header_dock.clone(),
+                state.header_dock_badge_tone,
                 normalize_delim_key(&state.active_sql_delimiter),
                 default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
                 state.effective_shortcut_display("sql.execute"),
@@ -199,14 +242,32 @@ impl Render for HeaderDockView {
         if is_wide && (!header_dock.actions.is_empty() || header_dock.badge_text.is_some()) {
             dock = dock.pl(px(SPACE_SM)).pr(px(SPACE_MD));
             if let Some(badge) = header_dock.badge_text {
-                let is_running_badge =
-                    badge.contains("运行") || badge.contains("执行") || badge.contains('⟳');
-                let accent = if is_running_badge {
-                    tokens.primary
-                } else {
-                    tokens.warning
-                };
-                dock = dock.child(tinted_badge(badge, accent, &tokens));
+                let accent = resolve_dock_badge_accent(badge_tone, &badge, &tokens);
+                let (fg, bg, border) = tokens.badge_tint(accent);
+                let badge_tip = badge.clone();
+                dock = dock.child(
+                    div()
+                        .id("header-dock-badge")
+                        .h(px(BADGE_HEIGHT))
+                        .max_w(px(220.0))
+                        .overflow_hidden()
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .text_size(px(FONT_XS))
+                        .line_height(px(BADGE_HEIGHT))
+                        .text_color(fg)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(badge_tip.clone()).build(window, cx)
+                        })
+                        .child(div().min_w_0().truncate().child(badge)),
+                );
             }
 
             let has_active_tx_pair = header_dock
@@ -346,7 +407,11 @@ impl Render for HeaderDockView {
                 if action_id == "sql.run" {
                     let st_exec_menu = self.app_state.clone();
                     let cur_delim = active_delim;
-                    let auto_label = format!("自动识别（默认 {default_delim_label}）");
+                    let auto_label = format_auto_delimiter_label(default_delim_label, locale);
+                    let run_cmd_label = ShellMsg::HeaderRunInCommandWindow.get(locale);
+                    let run_file_label = ShellMsg::HeaderRunLocalSqlFile.get(locale);
+                    let delim_heading = ShellMsg::HeaderDelimiterLabel.get(locale);
+                    let semicolon_label = ShellMsg::HeaderDelimiterSemicolon.get(locale);
                     let split_menu = Button::new("dock-act-sql-run-menu")
                         .primary()
                         .small()
@@ -354,7 +419,7 @@ impl Render for HeaderDockView {
                         .rounded_l_none()
                         .icon(IconName::ChevronDown)
                         .disabled(action.disabled)
-                        .tooltip("更多执行方式与语句分隔符")
+                        .tooltip(ShellMsg::HeaderRunMenuTooltip.get(locale))
                         .dropdown_menu(move |menu: PopupMenu, _, _| {
                             let s2 = st_exec_menu.clone();
                             let s3 = st_exec_menu.clone();
@@ -362,9 +427,9 @@ impl Render for HeaderDockView {
                             let d2 = st_exec_menu.clone();
                             let d3 = st_exec_menu.clone();
                             let d4 = st_exec_menu.clone();
-                            menu.min_w(px(210.0))
+                            menu.min_w(px(240.0))
                                 .item(
-                                    PopupMenuItem::new("在命令窗口执行")
+                                    PopupMenuItem::new(run_cmd_label)
                                         .icon(IconName::Terminal)
                                         .on_click(move |_, _, cx| {
                                             s2.update(cx, |_, cx| {
@@ -375,7 +440,7 @@ impl Render for HeaderDockView {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("执行本地 SQL 文件…")
+                                    PopupMenuItem::new(run_file_label)
                                         .icon(IconName::FolderOpen)
                                         .on_click(move |_, _, cx| {
                                             s3.update(cx, |_, cx| {
@@ -386,7 +451,7 @@ impl Render for HeaderDockView {
                                         }),
                                 )
                                 .separator()
-                                .label("语句分隔符")
+                                .label(delim_heading)
                                 .item(
                                     PopupMenuItem::new(auto_label.clone())
                                         .checked(cur_delim == "auto")
@@ -401,7 +466,7 @@ impl Render for HeaderDockView {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("分号 (;)")
+                                    PopupMenuItem::new(semicolon_label)
                                         .checked(cur_delim == "semicolon")
                                         .on_click(move |_, _, cx| {
                                             d2.update(cx, |s, cx| {
@@ -539,15 +604,15 @@ fn aligned_icon_menu_item(
     .accessibility_label(a11y)
 }
 
-/// Build a connection picker `PopupMenuItem` rendered with the database product vector icon avatar,
-/// connection name, dialect product label, and semantic `PROD` / `STAGING` / `TEST` / `RO` badges
-/// (without `[MY]` / `[OR]` text prefixes).
-pub fn connection_menu_item(
+/// Build a connection picker `PopupMenuItem` in the requested [`Locale`].
+pub fn connection_menu_item_for(
     conn: &zql_core::ConnectionProfile,
     is_favorite: bool,
     selected: bool,
+    locale: Locale,
 ) -> PopupMenuItem {
     let db_type = conn.db_type;
+    let db_label = db_type.label_for(locale);
     let env = conn.environment;
     let readonly = conn.readonly;
     let tags = conn.tags.clone();
@@ -562,8 +627,7 @@ pub fn connection_menu_item(
     } else {
         ""
     };
-    let ro_a11y = if readonly { " 只读" } else { "" };
-    let a11y_label = format!("{} · {}{}{}", name, db_type.label(), env_a11y, ro_a11y);
+    let a11y_label = format_conn_a11y_label(&name, db_label, env_a11y, readonly, locale);
 
     PopupMenuItem::element(move |_window, cx| {
         let tokens = tokens_from_app(cx);
@@ -609,7 +673,7 @@ pub fn connection_menu_item(
                 div()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(db_type.label()),
+                    .child(db_label),
             );
         if show_env_badge {
             right = right.child(connection_env_badge(env, &tags, &tokens));
@@ -634,14 +698,26 @@ pub fn connection_menu_item(
     .checked(selected)
 }
 
-/// Populate a grouped (收藏 / PROD / TEST / DEV) connection selection `PopupMenu`.
-pub fn populate_connection_menu(
+/// Build a connection picker `PopupMenuItem` rendered with the database product vector icon avatar,
+/// connection name, dialect product label, and semantic `PROD` / `STAGING` / `TEST` / `RO` badges
+/// (without `[MY]` / `[OR]` text prefixes).
+pub fn connection_menu_item(
+    conn: &zql_core::ConnectionProfile,
+    is_favorite: bool,
+    selected: bool,
+) -> PopupMenuItem {
+    connection_menu_item_for(conn, is_favorite, selected, current_locale())
+}
+
+/// Populate a grouped (Favorites / PROD / TEST / DEV) connection selection `PopupMenu` in `locale`.
+pub fn populate_connection_menu_for(
     mut menu: PopupMenu,
     sorted_conns: &[zql_core::ConnectionProfile],
     fav_conns: &std::collections::HashSet<i64>,
     selected_conn_id: Option<i64>,
     on_select: ConnectionSelectCallback,
     manage_state: Option<Entity<AppState>>,
+    locale: Locale,
 ) -> PopupMenu {
     menu = menu
         .min_w(px(304.0))
@@ -649,7 +725,9 @@ pub fn populate_connection_menu(
         .scrollable(true)
         .check_side(Side::Right);
     if sorted_conns.is_empty() {
-        menu = menu.item(PopupMenuItem::new("暂无连接 — 打开连接管理新建").disabled(true));
+        menu = menu.item(
+            PopupMenuItem::new(ShellMsg::HeaderNoConnections.get(locale)).disabled(true),
+        );
     } else {
         let append_group = |m: PopupMenu,
                             heading: &str,
@@ -667,7 +745,7 @@ pub fn populate_connection_menu(
                 let is_fav = fav_conns.contains(&cid);
                 let cb = on_select.clone();
                 m = m.item(
-                    connection_menu_item(c, is_fav, selected)
+                    connection_menu_item_for(c, is_fav, selected, locale)
                         .on_click(move |_, window, cx| cb(cid, window, cx)),
                 );
             }
@@ -693,46 +771,70 @@ pub fn populate_connection_menu(
 
         let mut wrote = false;
         if !fav_group.is_empty() {
-            menu = append_group(menu, "收藏连接", &fav_group, wrote);
+            menu = append_group(menu, ShellMsg::HeaderGroupFavorites.get(locale), &fav_group, wrote);
             wrote = true;
         }
         if !prod_group.is_empty() {
-            menu = append_group(menu, "生产环境 (PROD)", &prod_group, wrote);
+            menu = append_group(menu, ShellMsg::HeaderGroupProd.get(locale), &prod_group, wrote);
             wrote = true;
         }
         if !test_group.is_empty() {
-            menu = append_group(menu, "测试 / 预发环境 (TEST)", &test_group, wrote);
+            menu = append_group(menu, ShellMsg::HeaderGroupTest.get(locale), &test_group, wrote);
             wrote = true;
         }
         if !dev_group.is_empty() {
-            menu = append_group(menu, "开发环境 (DEV)", &dev_group, wrote);
+            menu = append_group(menu, ShellMsg::HeaderGroupDev.get(locale), &dev_group, wrote);
         }
     }
     if let Some(state_mgmt) = manage_state {
         menu = menu.separator().item(
-            aligned_icon_menu_item(IconName::Settings, false, "管理数据库连接…").on_click(
-                move |_, _, cx| {
-                    state_mgmt.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Connections, cx);
-                    });
-                },
-            ),
+            aligned_icon_menu_item(
+                IconName::Settings,
+                false,
+                ShellMsg::HeaderManageConnections.get(locale),
+            )
+            .on_click(move |_, _, cx| {
+                state_mgmt.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::Connections, cx);
+                });
+            }),
         );
     }
     menu
 }
 
+/// Populate a grouped (Favorites / PROD / TEST / DEV) connection selection `PopupMenu`.
+pub fn populate_connection_menu(
+    menu: PopupMenu,
+    sorted_conns: &[zql_core::ConnectionProfile],
+    fav_conns: &std::collections::HashSet<i64>,
+    selected_conn_id: Option<i64>,
+    on_select: ConnectionSelectCallback,
+    manage_state: Option<Entity<AppState>>,
+) -> PopupMenu {
+    populate_connection_menu_for(
+        menu,
+        sorted_conns,
+        fav_conns,
+        selected_conn_id,
+        on_select,
+        manage_state,
+        current_locale(),
+    )
+}
+
 /// Sidebar connection switcher: dialect product vector icon avatar + connection name + caret, opening
-/// the grouped (收藏 / PROD / TEST / DEV) connection menu.
+/// the grouped (Favorites / PROD / TEST / DEV) connection menu.
 pub fn connection_switcher(
     id: impl Into<gpui_kit::ElementId>,
     app_state: Entity<AppState>,
     tokens: &ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let (active_conn, sorted_conns, fav_conns) = {
+    let (locale, active_conn, sorted_conns, fav_conns) = {
         let state = app_state.read(cx);
         (
+            state.locale(),
             state.active_connection().cloned(),
             state
                 .sorted_connections()
@@ -747,7 +849,7 @@ pub fn connection_switcher(
     let conn_label = active_conn
         .as_ref()
         .map(|c| c.name.clone())
-        .unwrap_or_else(|| "选择连接".to_string());
+        .unwrap_or_else(|| ShellMsg::HeaderSelectConnection.get(locale).to_string());
     let conn_tooltip = match active_conn.as_ref() {
         Some(c) => {
             let env_tag = if c.environment == Environment::Prod {
@@ -759,16 +861,15 @@ pub fn connection_switcher(
             } else {
                 " · DEV"
             };
-            let ro_tag = if c.readonly { " · 只读" } else { "" };
-            format!(
-                "{}（{}{}{}）— 点击切换连接",
-                c.name,
-                c.db_type.label(),
+            format_conn_switcher_tooltip(
+                &c.name,
+                c.db_type.label_for(locale),
                 env_tag,
-                ro_tag
+                c.readonly,
+                locale,
             )
         }
-        None => "选择或管理数据库连接".to_string(),
+        None => ShellMsg::HeaderSelectConnectionTooltip.get(locale).to_string(),
     };
 
     let mut trigger = div()
@@ -824,13 +925,14 @@ pub fn connection_switcher(
                 std::rc::Rc::new(move |cid, _, cx| {
                     st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
                 });
-            populate_connection_menu(
+            populate_connection_menu_for(
                 menu,
                 &sorted_conns,
                 &fav_conns,
                 active_conn_id,
                 on_select,
                 Some(app_state_for_conn.clone()),
+                locale,
             )
         })
 }
@@ -843,7 +945,7 @@ pub fn favorite_connections_button(
     tokens: &ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let (active_conn, fav_list, fav_ids) = {
+    let (locale, active_conn, fav_list, fav_ids) = {
         let state = app_state.read(cx);
         let favs = state.favorite_connection_ids.clone();
         let list: Vec<zql_core::ConnectionProfile> = state
@@ -852,16 +954,12 @@ pub fn favorite_connections_button(
             .filter(|c| favs.contains(&c.id))
             .cloned()
             .collect();
-        (state.active_connection().cloned(), list, favs)
+        (state.locale(), state.active_connection().cloned(), list, favs)
     };
     let active_conn_id = active_conn.as_ref().map(|c| c.id);
     let active_is_fav = active_conn_id.is_some_and(|cid| fav_ids.contains(&cid));
     let fav_count = fav_list.len();
-    let tip = if fav_count > 0 {
-        format!("收藏的连接（{fav_count} 个）— 点击快速筛选切换或收藏当前连接")
-    } else {
-        "收藏的连接（暂无）— 点击收藏当前连接".to_string()
-    };
+    let tip = format_fav_conns_tooltip(fav_count, locale);
     let icon_color = if active_is_fav {
         tokens.warning
     } else if fav_count > 0 {
@@ -889,11 +987,7 @@ pub fn favorite_connections_button(
             if let Some(ref cur) = active_conn {
                 let cur_id = cur.id;
                 let st_toggle = app_state.clone();
-                let toggle_label = if active_is_fav {
-                    format!("取消收藏「{}」", cur.name)
-                } else {
-                    format!("收藏当前连接「{}」", cur.name)
-                };
+                let toggle_label = format_toggle_fav_conn(&cur.name, active_is_fav, locale);
                 menu = menu
                     .item(
                         aligned_icon_menu_item(IconName::Star, active_is_fav, toggle_label)
@@ -906,18 +1000,17 @@ pub fn favorite_connections_button(
                     .separator();
             }
 
-            menu = menu.label(format!("收藏连接 ({fav_count})"));
+            menu = menu.label(format_fav_conns_heading(fav_count, locale));
             if fav_list.is_empty() {
                 menu = menu.item(
-                    PopupMenuItem::new("暂无收藏连接 — 可先收藏当前连接或在连接管理中标星")
-                        .disabled(true),
+                    PopupMenuItem::new(ShellMsg::HeaderFavEmptyItem.get(locale)).disabled(true),
                 );
             } else {
                 for c in &fav_list {
                     let cid = c.id;
                     let selected = active_conn_id == Some(cid);
                     let st_sel = app_state.clone();
-                    menu = menu.item(connection_menu_item(c, true, selected).on_click(
+                    menu = menu.item(connection_menu_item_for(c, true, selected, locale).on_click(
                         move |_, _, cx| {
                             st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
                         },
@@ -927,13 +1020,16 @@ pub fn favorite_connections_button(
 
             let st_mgmt = app_state.clone();
             menu.separator().item(
-                aligned_icon_menu_item(IconName::Settings, false, "管理数据库连接…").on_click(
-                    move |_, _, cx| {
-                        st_mgmt.update(cx, |s, cx| {
-                            s.open_management(ManagementSection::Connections, cx);
-                        });
-                    },
-                ),
+                aligned_icon_menu_item(
+                    IconName::Settings,
+                    false,
+                    ShellMsg::HeaderManageConnections.get(locale),
+                )
+                .on_click(move |_, _, cx| {
+                    st_mgmt.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx);
+                    });
+                }),
             )
         })
 }

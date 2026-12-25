@@ -1,3 +1,7 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_mysql_connect_failed, format_mysql_exec_failed,
+    format_mysql_parse_url_failed, format_mysql_tls_connect_failed, format_sql_timeout,
+};
 use super::{
     parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
@@ -120,7 +124,7 @@ pub struct MySqlSession {
 impl MySqlSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("无法解析 MySQL 连接地址：{}", params.jdbc_url))
+            ZqlError::bad_request(format_mysql_parse_url_failed(&params.jdbc_url))
         })?;
         let ssl_pref = parse_mysql_ssl_preference(&ep.params);
         let mut base_builder = OptsBuilder::default()
@@ -138,33 +142,57 @@ impl MySqlSession {
             match tokio::time::timeout(timeout, Conn::new(tls_builder.clone())).await {
                 Ok(Ok(c)) => (c, tls_builder),
                 Ok(Err(tls_err)) if ssl_pref == MySqlSslPreference::Preferred => {
-                    tracing::debug!(error = %tls_err, "MySQL sslMode=PREFERRED TLS 握手失败，回退明文连接");
+                    tracing::debug!(error = %tls_err, "MySQL sslMode=PREFERRED TLS handshake failed; falling back to plaintext");
                     let plain = tokio::time::timeout(timeout, Conn::new(base_builder.clone()))
                         .await
-                        .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
-                        .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
+                        .map_err(|_| {
+                            ZqlError::new(
+                                504,
+                                ErrorCode::ConnectionTestFailed,
+                                DriverMsg::MySqlConnectTimeout.text(),
+                            )
+                        })?
+                        .map_err(|e| {
+                            ZqlError::new(
+                                502,
+                                ErrorCode::ConnectionTestFailed,
+                                format_mysql_connect_failed(e),
+                            )
+                        })?;
                     (plain, base_builder)
                 }
                 Ok(Err(e)) => {
                     return Err(ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format!("MySQL TLS 连接失败：{e}"),
+                        format_mysql_tls_connect_failed(e),
                     ));
                 }
                 Err(_) => {
                     return Err(ZqlError::new(
                         504,
                         ErrorCode::ConnectionTestFailed,
-                        "MySQL TLS 连接超时。",
+                        DriverMsg::MySqlTlsConnectTimeout.text(),
                     ));
                 }
             }
         } else {
             let c = tokio::time::timeout(timeout, Conn::new(base_builder.clone()))
                 .await
-                .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "MySQL 连接超时。"))?
-                .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("MySQL 连接失败：{e}")))?;
+                .map_err(|_| {
+                    ZqlError::new(
+                        504,
+                        ErrorCode::ConnectionTestFailed,
+                        DriverMsg::MySqlConnectTimeout.text(),
+                    )
+                })?
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format_mysql_connect_failed(e),
+                    )
+                })?;
             (c, base_builder)
         };
 
@@ -199,7 +227,7 @@ impl MySqlSession {
 }
 
 fn mysql_err(e: mysql_async::Error) -> ZqlError {
-    ZqlError::bad_request(format!("MySQL 执行失败：{e}"))
+    ZqlError::bad_request(format_mysql_exec_failed(e))
 }
 
 fn to_mysql_params(params: &[CellValue]) -> Params {
@@ -528,12 +556,12 @@ impl DbSession for MySqlSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
 
@@ -622,12 +650,12 @@ impl DbSession for MySqlSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill_query();
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
         let warnings = collect_mysql_warnings(&mut conn, sql).await;

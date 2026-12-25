@@ -4,6 +4,30 @@
 //! It does not mutate process-wide environment variables and never trusts a
 //! downloaded artifact without a pinned SHA-256 value from a trusted manifest.
 
+use crate::i18n::drivers::{
+    DriverMsg, format_cannot_read_component_file, format_cannot_read_jdbc_driver,
+    format_cannot_read_selected_driver, format_component_checksum_mismatch,
+    format_component_file_not_found, format_copy_component_file_failed,
+    format_create_component_dir_failed, format_create_component_staging_dir_failed,
+    format_create_download_staging_dir_failed, format_create_download_staging_file_failed,
+    format_create_java_dir_failed, format_create_java_staging_dir_failed,
+    format_create_temp_component_file_failed, format_download_component_failed,
+    format_download_component_http_failed, format_downloading_component,
+    format_downloading_component_progress, format_extension_label, format_fetch_java_info_failed,
+    format_flush_download_staging_failed, format_flush_temp_component_file_failed,
+    format_imported_jdbc_driver, format_install_java_failed, format_jre_create_dir_failed,
+    format_jre_create_extract_dir_failed, format_jre_create_parent_dir_failed,
+    format_jre_extract_file_failed, format_jre_invalid_zip, format_jre_open_archive_failed,
+    format_jre_read_path_failed, format_jre_read_tar_entry_failed, format_jre_read_tar_failed,
+    format_jre_read_zip_entry_failed, format_jre_write_file_failed,
+    format_labeled_sha256_mismatch, format_maven_charset_ext_installed,
+    format_maven_driver_installed, format_no_trusted_download_source,
+    format_open_component_file_failed, format_parse_java_info_failed,
+    format_persist_download_staging_failed, format_read_component_file_failed,
+    format_read_download_component_failed, format_read_jdbc_driver_failed,
+    format_sync_download_staging_failed, format_verifying_and_installing_component,
+    format_write_component_file_failed, format_write_download_staging_failed,
+};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -47,6 +71,15 @@ impl MavenArtifact {
     pub fn file_name(&self) -> String {
         format!("{}-{}.jar", self.artifact_id, self.version)
     }
+
+    fn matches_pinned(&self, other: &Self) -> bool {
+        self.component_id == other.component_id
+            && self.group_id == other.group_id
+            && self.artifact_id == other.artifact_id
+            && self.version == other.version
+            && self.sha256 == other.sha256
+            && self.db_type == other.db_type
+    }
 }
 
 /// 只安装随应用固定了版本与摘要的驱动，下载阶段无需另取校验文件。
@@ -73,14 +106,16 @@ async fn download_maven_with_progress(
     progress: Progress<'_>,
 ) -> ZqlResult<DriverComponentState> {
     let allowed = default_maven_artifacts(artifact.db_type);
-    if !allowed.contains(artifact) {
-        return Err(ZqlError::bad_request("该驱动与 ZQL 内置的版本或校验值不符"));
+    if !allowed.iter().any(|entry| entry.matches_pinned(artifact)) {
+        return Err(ZqlError::bad_request(DriverMsg::MavenArtifactMismatch.text()));
     }
-    let is_primary = default_maven_artifact(artifact.db_type).as_ref() == Some(artifact);
+    let is_primary = default_maven_artifact(artifact.db_type)
+        .as_ref()
+        .is_some_and(|primary| primary.matches_pinned(artifact));
     let download_label = if is_primary {
-        "JDBC 驱动".to_string()
+        DriverMsg::JdbcDriverLabel.text().to_string()
     } else {
-        format!("{} 扩展组件（{}）", artifact.db_type.label(), artifact.artifact_id)
+        format_extension_label(artifact.db_type, &artifact.artifact_id)
     };
     let destination = jdbc_driver_dir(drivers_root).join(artifact.file_name());
     let path = download_verified_with_label(
@@ -94,13 +129,9 @@ async fn download_maven_with_progress(
     )
     .await?;
     let detail = if is_primary {
-        format!("已从 Maven Central 安装 {} JDBC 驱动", artifact.db_type.label())
+        format_maven_driver_installed(artifact.db_type)
     } else {
-        format!(
-            "已从 Maven Central 安装 {} 字符集扩展（{}）",
-            artifact.db_type.label(),
-            artifact.artifact_id
-        )
+        format_maven_charset_ext_installed(artifact.db_type, &artifact.artifact_id)
     };
     Ok(DriverComponentState {
         component_id: artifact.component_id.clone(),
@@ -156,7 +187,7 @@ pub fn default_maven_artifact(db_type: DbType) -> Option<MavenArtifact> {
             "DmJdbcDriver18",
             "8.1.2.192",
             "afc60f332c8b79d514c1c19d2b58164c3e42112fea455eae68c9d56716834a97",
-            "厂商许可证",
+            DriverMsg::VendorLicense.text(),
         ),
         _ => return None,
     };
@@ -230,17 +261,14 @@ pub(super) async fn prepare_jdbc_components_with_progress(
             status: DriverComponentStatus::Ready,
             path: Some(path.display().to_string()),
             sha256: sha256_file(path).ok(),
-            detail: Some("已复用本地 JDBC 驱动".to_string()),
+            detail: Some(DriverMsg::ReusedLocalJdbcDriver.text().to_string()),
         });
     } else {
         let artifact = default_maven_artifact(db_type).ok_or_else(|| {
             ZqlError::new(
                 424,
                 ErrorCode::ArtifactFileMissing,
-                format!(
-                    "{} 暂无受信任的自动下载源，请导入厂商 JDBC 驱动或配置企业镜像",
-                    db_type.label()
-                ),
+                format_no_trusted_download_source(db_type),
             )
         })?;
         states.push(download_maven_with_progress(client, &artifact, drivers_root, progress).await?);
@@ -258,7 +286,7 @@ pub(super) async fn prepare_jdbc_components_with_progress(
                 status: DriverComponentStatus::Ready,
                 path: Some(path.display().to_string()),
                 sha256: sha256_file(path).ok(),
-                detail: Some("已复用本地字符集扩展组件".to_string()),
+                detail: Some(DriverMsg::ReusedLocalCharsetExt.text().to_string()),
             });
             continue;
         }
@@ -269,7 +297,7 @@ pub(super) async fn prepare_jdbc_components_with_progress(
                     db_type = %db_type.code(),
                     artifact = %companion.artifact_id,
                     error = %err.message,
-                    "准备 JDBC 扩展组件失败，将继续使用已安装的主驱动尝试连接"
+                    "failed to prepare JDBC companion component; continuing with installed primary driver"
                 );
             }
             Err(err) => return Err(err),
@@ -292,12 +320,12 @@ fn extract_jre_archive_file(
     destination: &Path,
 ) -> ZqlResult<()> {
     fs::create_dir_all(destination)
-        .map_err(|err| ZqlError::internal(format!("创建 JRE 解压目录失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_jre_create_extract_dir_failed(err)))?;
     let archive_file = File::open(archive_path).map_err(|err| {
         ZqlError::new(
             404,
             ErrorCode::ArtifactFileMissing,
-            format!("无法打开 JRE 压缩包 {}：{err}", archive_path.display()),
+            format_jre_open_archive_failed(archive_path.display(), err),
         )
     })?;
     if archive_name.ends_with(".zip") {
@@ -306,7 +334,7 @@ fn extract_jre_archive_file(
                 ZqlError::new(
                     422,
                     ErrorCode::ArtifactFileMissing,
-                    format!("JRE ZIP 无效：{err}"),
+                    format_jre_invalid_zip(err),
                 )
             })?;
         for index in 0..archive.len() {
@@ -314,36 +342,37 @@ fn extract_jre_archive_file(
                 ZqlError::new(
                     422,
                     ErrorCode::ArtifactFileMissing,
-                    format!("读取 JRE ZIP 条目失败：{err}"),
+                    format_jre_read_zip_entry_failed(err),
                 )
             })?;
             let Some(relative) = entry.enclosed_name() else {
                 return Err(ZqlError::new(
                     422,
                     ErrorCode::ArtifactAccessDenied,
-                    "JRE 压缩包包含不安全路径",
+                    DriverMsg::JreUnsafeArchivePath.text(),
                 ));
             };
             if !safe_archive_path(&relative) {
                 return Err(ZqlError::new(
                     422,
                     ErrorCode::ArtifactAccessDenied,
-                    "JRE 压缩包包含不安全路径",
+                    DriverMsg::JreUnsafeArchivePath.text(),
                 ));
             }
             let output = destination.join(relative);
             if entry.is_dir() {
                 fs::create_dir_all(&output)
-                    .map_err(|err| ZqlError::internal(format!("创建 JRE 目录失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_create_dir_failed(err)))?;
             } else {
                 if let Some(parent) = output.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| ZqlError::internal(format!("创建 JRE 父目录失败：{err}")))?;
+                    fs::create_dir_all(parent).map_err(|err| {
+                        ZqlError::internal(format_jre_create_parent_dir_failed(err))
+                    })?;
                 }
                 let mut file = File::create(&output)
-                    .map_err(|err| ZqlError::internal(format!("写入 JRE 文件失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
                 std::io::copy(&mut entry, &mut file)
-                    .map_err(|err| ZqlError::internal(format!("解压 JRE 文件失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
             }
         }
         return Ok(());
@@ -355,14 +384,14 @@ fn extract_jre_archive_file(
             ZqlError::new(
                 422,
                 ErrorCode::ArtifactFileMissing,
-                format!("读取 JRE TAR 失败：{err}"),
+                format_jre_read_tar_failed(err),
             )
         })? {
             let mut entry = entry.map_err(|err| {
                 ZqlError::new(
                     422,
                     ErrorCode::ArtifactFileMissing,
-                    format!("读取 JRE TAR 条目失败：{err}"),
+                    format_jre_read_tar_entry_failed(err),
                 )
             })?;
             let path = entry
@@ -371,7 +400,7 @@ fn extract_jre_archive_file(
                     ZqlError::new(
                         422,
                         ErrorCode::ArtifactAccessDenied,
-                        format!("读取 JRE 路径失败：{err}"),
+                        format_jre_read_path_failed(err),
                     )
                 })?
                 .to_path_buf();
@@ -379,26 +408,26 @@ fn extract_jre_archive_file(
                 return Err(ZqlError::new(
                     422,
                     ErrorCode::ArtifactAccessDenied,
-                    "JRE 压缩包包含不安全路径",
+                    DriverMsg::JreUnsafeArchivePath.text(),
                 ));
             }
             let output = destination.join(path);
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)
-                    .map_err(|err| ZqlError::internal(format!("创建 JRE 父目录失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_create_parent_dir_failed(err)))?;
             }
             if entry.header().entry_type().is_dir() {
                 fs::create_dir_all(&output)
-                    .map_err(|err| ZqlError::internal(format!("创建 JRE 目录失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_create_dir_failed(err)))?;
             } else if entry.header().entry_type().is_file() {
                 entry
                     .unpack(&output)
-                    .map_err(|err| ZqlError::internal(format!("解压 JRE 文件失败：{err}")))?;
+                    .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
             }
         }
         return Ok(());
     }
-    Err(ZqlError::bad_request("JRE 组件仅支持 ZIP 或 TAR.GZ 格式"))
+    Err(ZqlError::bad_request(DriverMsg::JreArchiveFormatUnsupported.text()))
 }
 
 fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
@@ -481,7 +510,7 @@ pub(super) async fn ensure_jre_with_progress(
     } else {
         "x64"
     };
-    report(progress, "正在获取 Java 17 运行时…");
+    report(progress, DriverMsg::FetchingJava17Runtime.text());
     let api = format!(
         "https://api.adoptium.net/v3/assets/latest/17/hotspot?architecture={architecture}&image_type=jre&os={os}&vendor=eclipse"
     );
@@ -493,7 +522,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                format!("获取 Java 运行时信息失败：{err}"),
+                format_fetch_java_info_failed(err),
             )
         })?
         .error_for_status()
@@ -501,7 +530,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                format!("获取 Java 运行时信息失败：{err}"),
+                format_fetch_java_info_failed(err),
             )
         })?
         .json()
@@ -510,7 +539,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                format!("解析 Java 运行时信息失败：{err}"),
+                format_parse_java_info_failed(err),
             )
         })?;
     let package = value
@@ -521,7 +550,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                "Java 运行时源没有返回安装包",
+                DriverMsg::JavaSourceMissingPackage.text(),
             )
         })?;
     let url = package
@@ -532,7 +561,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactAccessDenied,
-                "Java 运行时下载地址不在受信任域名",
+                DriverMsg::JavaDownloadUntrustedDomain.text(),
             )
         })?;
     let expected = package
@@ -542,7 +571,7 @@ pub(super) async fn ensure_jre_with_progress(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                "Java 运行时源没有返回 SHA-256",
+                DriverMsg::JavaSourceMissingSha256.text(),
             )
         })?;
     let name = package
@@ -560,11 +589,11 @@ pub(super) async fn ensure_jre_with_progress(
         .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
         || !version.starts_with("17")
     {
-        return Err(ZqlError::bad_request("Java 运行时版本无效"));
+        return Err(ZqlError::bad_request(DriverMsg::JavaVersionInvalid.text()));
     }
     let staging = staging_dir(drivers_root).join(format!("jre-{}", Uuid::new_v4()));
     fs::create_dir_all(&staging)
-        .map_err(|err| ZqlError::internal(format!("创建 Java 运行时暂存目录失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_create_java_staging_dir_failed(err)))?;
     let _cleanup = StagingDir(&staging);
     let archive_file_path = staging.join("jre-archive.part");
     download_to_file_verified(
@@ -572,11 +601,11 @@ pub(super) async fn ensure_jre_with_progress(
         url,
         expected,
         &archive_file_path,
-        "Java 运行时",
+        DriverMsg::JavaRuntimeLabel.text(),
         progress,
     )
     .await?;
-    report(progress, "正在校验并安装 Java 运行时…");
+    report(progress, DriverMsg::VerifyingAndInstallingJavaRuntime.text());
     let extracted = staging.join("extracted");
     extract_jre_archive_file(&archive_file_path, name, &extracted)?;
     // Remove downloaded archive immediately after extraction to reduce peak temporary disk footprint
@@ -585,7 +614,7 @@ pub(super) async fn ensure_jre_with_progress(
         ZqlError::new(
             422,
             ErrorCode::ArtifactFileMissing,
-            "Java 运行时包中没有找到 java 可执行文件",
+            DriverMsg::JavaArchiveMissingExecutable.text(),
         )
     })?;
     let jre_root = managed_jre_dir(drivers_root);
@@ -597,9 +626,9 @@ pub(super) async fn ensure_jre_with_progress(
         version_dir
     };
     fs::create_dir_all(&jre_root)
-        .map_err(|err| ZqlError::internal(format!("创建 Java 运行时目录失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_create_java_dir_failed(err)))?;
     fs::rename(&extracted, &version_dir)
-        .map_err(|err| ZqlError::internal(format!("安装 Java 运行时失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_install_java_failed(err)))?;
     prune_superseded_jre_dirs(&jre_root, &version_dir);
     super::summary::component_installed();
     let relative = java
@@ -607,7 +636,9 @@ pub(super) async fn ensure_jre_with_progress(
         .unwrap_or_else(|_| Path::new("bin/java"));
     let installed_java = version_dir.join(relative);
     if !installed_java.is_file() {
-        return Err(ZqlError::internal("Java 运行时安装后未找到可执行文件"));
+        return Err(ZqlError::internal(
+            DriverMsg::JavaExecutableMissingAfterInstall.text(),
+        ));
     }
     Ok(installed_java)
 }
@@ -638,14 +669,14 @@ pub fn sha256_file(path: &Path) -> ZqlResult<String> {
         ZqlError::new(
             404,
             ErrorCode::ArtifactFileMissing,
-            format!("无法读取组件文件 {}：{err}", path.display()),
+            format_cannot_read_component_file(path.display(), err),
         )
     })?;
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut buf).map_err(|err| {
-            ZqlError::internal(format!("读取组件文件 {} 失败：{err}", path.display()))
+            ZqlError::internal(format_read_component_file_failed(path.display(), err))
         })?;
         if read == 0 {
             break;
@@ -660,7 +691,7 @@ pub fn verify_component_file(path: &Path, expected_sha256: &str) -> ZqlResult<St
     let expected = expected_sha256.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ZqlError::bad_request(
-            "组件 SHA-256 必须是 64 位十六进制字符串",
+            DriverMsg::ComponentSha256InvalidFormat.text(),
         ));
     }
     let actual = sha256_file(path)?;
@@ -668,7 +699,7 @@ pub fn verify_component_file(path: &Path, expected_sha256: &str) -> ZqlResult<St
         return Err(ZqlError::new(
             422,
             ErrorCode::ArtifactFileMissing,
-            format!("组件校验失败：期望 SHA-256 {expected}，实际为 {actual}"),
+            format_component_checksum_mismatch(&expected, &actual),
         ));
     }
     Ok(actual)
@@ -677,9 +708,11 @@ pub fn verify_component_file(path: &Path, expected_sha256: &str) -> ZqlResult<St
 fn safe_file_name(source: &Path) -> ZqlResult<&std::ffi::OsStr> {
     let name = source
         .file_name()
-        .ok_or_else(|| ZqlError::bad_request("组件文件缺少文件名"))?;
+        .ok_or_else(|| ZqlError::bad_request(DriverMsg::ComponentMissingFileName.text()))?;
     if name.is_empty() || name == "." || name == ".." {
-        return Err(ZqlError::bad_request("组件文件名无效"));
+        return Err(ZqlError::bad_request(
+            DriverMsg::ComponentInvalidFileName.text(),
+        ));
     }
     Ok(name)
 }
@@ -687,9 +720,9 @@ fn safe_file_name(source: &Path) -> ZqlResult<&std::ffi::OsStr> {
 fn ensure_parent(path: &Path) -> ZqlResult<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| ZqlError::bad_request("组件目标路径缺少父目录"))?;
+        .ok_or_else(|| ZqlError::bad_request(DriverMsg::ComponentMissingParentDir.text()))?;
     fs::create_dir_all(parent)
-        .map_err(|err| ZqlError::internal(format!("创建组件目录 {} 失败：{err}", parent.display())))
+        .map_err(|err| ZqlError::internal(format_create_component_dir_failed(parent.display(), err)))
 }
 
 /// Copy a component into place through a same-directory temporary file.
@@ -704,7 +737,7 @@ pub fn install_file_atomically(
         return Err(ZqlError::new(
             404,
             ErrorCode::ArtifactFileMissing,
-            format!("组件文件不存在：{}", source.display()),
+            format_component_file_not_found(source.display()),
         ));
     }
     ensure_parent(destination)?;
@@ -712,15 +745,15 @@ pub fn install_file_atomically(
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     let temp = parent.join(format!(".zql-component-{}.part", Uuid::new_v4()));
     let mut input = File::open(source)
-        .map_err(|err| ZqlError::internal(format!("打开组件文件失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_open_component_file_failed(err)))?;
     let mut file = File::create_new(&temp)
-        .map_err(|err| ZqlError::internal(format!("创建临时组件文件失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_create_temp_component_file_failed(err)))?;
     let copy_result = (|| -> ZqlResult<()> {
         std::io::copy(&mut input, &mut file)
-            .map_err(|err| ZqlError::internal(format!("复制组件文件失败：{err}")))?;
+            .map_err(|err| ZqlError::internal(format_copy_component_file_failed(err)))?;
         verify_component_file(&temp, expected_sha256)?;
         file.sync_all().map_err(|err| {
-            ZqlError::internal(format!("刷新临时组件文件 {} 失败：{err}", temp.display()))
+            ZqlError::internal(format_flush_temp_component_file_failed(temp.display(), err))
         })?;
         Ok(())
     })();
@@ -733,9 +766,9 @@ pub fn install_file_atomically(
 
     if let Err(err) = fs::rename(&temp, destination) {
         let _ = fs::remove_file(&temp);
-        return Err(ZqlError::internal(format!(
-            "写入组件文件 {} 失败：{err}",
-            destination.display()
+        return Err(ZqlError::internal(format_write_component_file_failed(
+            destination.display(),
+            err,
         )));
     }
     super::summary::component_installed();
@@ -746,12 +779,12 @@ pub fn install_file_atomically(
 pub fn import_local_driver(source: &Path, drivers_root: &Path) -> ZqlResult<DbType> {
     let name = safe_file_name(source)?.to_string_lossy();
     if !name.to_ascii_lowercase().ends_with(".jar") || !source.is_file() {
-        return Err(ZqlError::bad_request("请选择 JDBC 驱动 JAR 文件"));
+        return Err(ZqlError::bad_request(DriverMsg::SelectJdbcJarFile.text()));
     }
     let file = File::open(source)
-        .map_err(|err| ZqlError::bad_request(format!("无法读取所选驱动：{err}")))?;
-    let archive =
-        ZipArchive::new(file).map_err(|_| ZqlError::bad_request("所选文件不是有效的 JAR 包"))?;
+        .map_err(|err| ZqlError::bad_request(format_cannot_read_selected_driver(err)))?;
+    let archive = ZipArchive::new(file)
+        .map_err(|_| ZqlError::bad_request(DriverMsg::SelectedFileNotValidJar.text()))?;
     let (db, _, prefix, companion_id) = [
         (DbType::H2, "org/h2/Driver.class", "h2", None),
         (DbType::Oracle, "oracle/jdbc/OracleDriver.class", "ojdbc", None),
@@ -825,7 +858,7 @@ pub fn import_local_driver(source: &Path, drivers_root: &Path) -> ZqlResult<DbTy
     ]
     .into_iter()
     .find(|(_, class, _, _)| archive.index_for_name(class).is_some())
-    .ok_or_else(|| ZqlError::bad_request("未找到支持的 JDBC 驱动类，请选择厂商发布的驱动 JAR"))?;
+    .ok_or_else(|| ZqlError::bad_request(DriverMsg::NoSupportedJdbcDriverClass.text()))?;
     let digest = sha256_file(source)?;
     let name_matches = match companion_id {
         Some(artifact_id) => super::registry::matches_companion_jdbc_jar(db, artifact_id, source),
@@ -854,21 +887,23 @@ pub fn import_jdbc_jar(
     let name = safe_file_name(source)?;
     let name_text = name.to_string_lossy();
     if !name_text.to_ascii_lowercase().ends_with(".jar") {
-        return Err(ZqlError::bad_request("JDBC 驱动文件必须是 .jar"));
+        return Err(ZqlError::bad_request(DriverMsg::JdbcDriverMustBeJar.text()));
     }
     let mut header = [0_u8; 4];
     let mut file = File::open(source).map_err(|err| {
         ZqlError::new(
             404,
             ErrorCode::ArtifactFileMissing,
-            format!("无法读取 JDBC 驱动 {}：{err}", source.display()),
+            format_cannot_read_jdbc_driver(source.display(), err),
         )
     })?;
     let read = file
         .read(&mut header)
-        .map_err(|err| ZqlError::internal(format!("读取 JDBC 驱动失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_read_jdbc_driver_failed(err)))?;
     if read < 4 || header != [b'P', b'K', 3, 4] && header != [b'P', b'K', 5, 6] {
-        return Err(ZqlError::bad_request("JDBC 驱动不是有效的 ZIP/JAR 文件"));
+        return Err(ZqlError::bad_request(
+            DriverMsg::JdbcDriverNotValidZipJar.text(),
+        ));
     }
     let digest = sha256_file(source)?;
     if let Some(expected) = expected_sha256 {
@@ -883,7 +918,7 @@ pub fn import_jdbc_jar(
         status: DriverComponentStatus::Ready,
         path: Some(destination.display().to_string()),
         sha256: Some(digest),
-        detail: Some(format!("已导入 {} JDBC 驱动", db_type.label())),
+        detail: Some(format_imported_jdbc_driver(db_type)),
     })
 }
 
@@ -892,7 +927,7 @@ pub fn inspect_component(spec: &DriverComponentSpec, path: &Path) -> DriverCompo
     let (status, detail, digest) = if !path.is_file() {
         (
             DriverComponentStatus::Missing,
-            Some("组件文件不存在".to_string()),
+            Some(DriverMsg::ComponentFileNotFoundShort.text().to_string()),
             None,
         )
     } else {
@@ -925,12 +960,12 @@ pub async fn download_component(
         .url
         .as_deref()
         .filter(|value| value.starts_with("https://"))
-        .ok_or_else(|| ZqlError::bad_request("组件下载地址必须使用 HTTPS"))?;
+        .ok_or_else(|| ZqlError::bad_request(DriverMsg::ComponentDownloadMustUseHttps.text()))?;
     if spec.sha256.trim().is_empty() || spec.manifest_signature.is_none() {
         return Err(ZqlError::new(
             412,
             ErrorCode::ArtifactAccessDenied,
-            "组件清单缺少 SHA-256 或签名，拒绝下载未认证组件",
+            DriverMsg::ComponentManifestUnverified.text(),
         ));
     }
     download_verified(client, url, &spec.sha256, drivers_root, destination, None).await
@@ -952,8 +987,16 @@ async fn download_verified(
     destination: &Path,
     progress: Progress<'_>,
 ) -> ZqlResult<PathBuf> {
-    download_verified_with_label(client, url, sha256, drivers_root, destination, "JDBC 驱动", progress)
-        .await
+    download_verified_with_label(
+        client,
+        url,
+        sha256,
+        drivers_root,
+        destination,
+        DriverMsg::JdbcDriverLabel.text(),
+        progress,
+    )
+    .await
 }
 
 async fn download_verified_with_label(
@@ -967,11 +1010,11 @@ async fn download_verified_with_label(
 ) -> ZqlResult<PathBuf> {
     let staging = staging_dir(drivers_root).join(Uuid::new_v4().to_string());
     fs::create_dir_all(&staging)
-        .map_err(|err| ZqlError::internal(format!("创建组件暂存目录失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_create_component_staging_dir_failed(err)))?;
     let _cleanup = StagingDir(&staging);
     let temp = staging.join(safe_file_name(destination)?);
     download_to_file_verified(client, url, sha256, &temp, label, progress).await?;
-    report(progress, format!("正在校验并安装{label}…"));
+    report(progress, format_verifying_and_installing_component(label));
     install_file_atomically(&temp, destination, sha256)
 }
 
@@ -986,30 +1029,30 @@ async fn download_to_file_verified(
     let expected = expected_sha256.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ZqlError::bad_request(
-            "组件 SHA-256 必须是 64 位十六进制字符串",
+            DriverMsg::ComponentSha256InvalidFormat.text(),
         ));
     }
-    report(progress, format!("正在下载{label}…"));
+    report(progress, format_downloading_component(label));
     let mut response = client.get(url).send().await.map_err(|err| {
         ZqlError::new(
             502,
             ErrorCode::ArtifactFileMissing,
-            format!("下载组件失败：{err}"),
+            format_download_component_failed(err),
         )
     })?;
     if !response.status().is_success() {
         return Err(ZqlError::new(
             502,
             ErrorCode::ArtifactFileMissing,
-            format!("下载组件失败，HTTP 状态 {}", response.status()),
+            format_download_component_http_failed(response.status()),
         ));
     }
     if let Some(parent) = temp_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| ZqlError::internal(format!("创建下载暂存目录失败：{err}")))?;
+            .map_err(|err| ZqlError::internal(format_create_download_staging_dir_failed(err)))?;
     }
     let file = File::create(temp_path)
-        .map_err(|err| ZqlError::internal(format!("创建下载暂存文件失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_create_download_staging_file_failed(err)))?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let total = response.content_length().filter(|n| *n > 0);
@@ -1021,17 +1064,19 @@ async fn download_to_file_verified(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                format!("读取{label}失败：{err}"),
+                format_read_download_component_failed(label, err),
             )
         })? {
             let next_len = written + chunk.len() as u64;
             if next_len > 128 * 1024 * 1024 {
-                return Err(ZqlError::bad_request("驱动组件超过 128 MiB 限制"));
+                return Err(ZqlError::bad_request(
+                    DriverMsg::DriverComponentExceeds128MiB.text(),
+                ));
             }
             hasher.update(&chunk);
             writer
                 .write_all(&chunk)
-                .map_err(|err| ZqlError::internal(format!("写入{label}暂存文件失败：{err}")))?;
+                .map_err(|err| ZqlError::internal(format_write_download_staging_failed(label, err)))?;
             written = next_len;
             if progress.is_some() && written - reported >= 128 * 1024 {
                 reported = written;
@@ -1039,23 +1084,23 @@ async fn download_to_file_verified(
                     Some(total) => format!("{}%", (reported * 100 / total).min(100)),
                     None => format!("{} KiB", reported / 1024),
                 };
-                report(progress, format!("正在下载{label} · {amount}"));
+                report(progress, format_downloading_component_progress(label, &amount));
             }
         }
         writer
             .flush()
-            .map_err(|err| ZqlError::internal(format!("刷新{label}暂存文件失败：{err}")))?;
+            .map_err(|err| ZqlError::internal(format_flush_download_staging_failed(label, err)))?;
         let file = writer
             .into_inner()
-            .map_err(|err| ZqlError::internal(format!("落盘{label}暂存文件失败：{err}")))?;
+            .map_err(|err| ZqlError::internal(format_persist_download_staging_failed(label, err)))?;
         file.sync_all()
-            .map_err(|err| ZqlError::internal(format!("同步{label}暂存文件失败：{err}")))?;
+            .map_err(|err| ZqlError::internal(format_sync_download_staging_failed(label, err)))?;
         let actual = format!("{:x}", hasher.finalize());
         if actual != expected {
             return Err(ZqlError::new(
                 422,
                 ErrorCode::ArtifactFileMissing,
-                format!("{label} SHA-256 校验失败：期望 {expected}，实际为 {actual}"),
+                format_labeled_sha256_mismatch(label, &expected, &actual),
             ));
         }
         Ok(written)
@@ -1207,12 +1252,20 @@ mod tests {
 
     #[test]
     fn desktop_import_rejects_jar_without_driver_even_if_named_like_one() {
+        use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
         let dir = tempdir();
         let source = dir.join("ojdbc11.jar");
         let jar = zip::ZipWriter::new(File::create(&source).unwrap());
         jar.finish().unwrap();
-        let err = import_local_driver(&source, &dir).unwrap_err();
-        assert!(err.message.contains("驱动类"));
+        for &loc in Locale::ALL {
+            let err = with_locale(loc, || import_local_driver(&source, &dir).unwrap_err());
+            assert_eq!(err.code, ErrorCode::BadRequest);
+            assert_eq!(err.message, DriverMsg::NoSupportedJdbcDriverClass.get(loc));
+            if loc == Locale::En {
+                assert!(!contains_cjk(&err.message));
+            }
+        }
         assert!(!dir.join("jdbc").exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1227,7 +1280,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status, 400);
-        assert!(err.message.contains("校验值"));
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            err.message,
+            DriverMsg::MavenArtifactMismatch.get(zql_core::i18n::Locale::ZhCn)
+        );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }

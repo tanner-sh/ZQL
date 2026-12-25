@@ -1,4 +1,5 @@
 use crate::db_icons::db_type_icon;
+use crate::i18n::{ShellMsg, is_connection_closed_message};
 use crate::theme::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
     ICON_LG, ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
@@ -18,6 +19,7 @@ use gpui_kit::{
     deferred, div, ease_out_quint, point, px,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{DbType, Environment, SchemaObjectKind};
 
 /// 顶层延迟渲染层级：工作区子视图抽屉与弹窗（高于编辑器补全浮层 `0`，低于全局面板与安全确认）。
@@ -228,8 +230,8 @@ pub fn connection_env_badge(env: Environment, tags: &[String], tokens: &ThemeTok
     }
 }
 
-/// Indigo-violet `只读` lock badge for read-only connections (zero color collision with `TEST` / `STAGING`).
-pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
+/// Indigo-violet read-only lock badge in the requested [`Locale`].
+pub fn readonly_badge_for(locale: Locale, tokens: &ThemeTokens) -> Div {
     let (fg, bg, border) = tokens.badge_tint(tokens.readonly_accent);
     badge_frame()
         .bg(bg)
@@ -238,7 +240,12 @@ pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
         .text_color(fg)
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .child(Icon::new(IconName::Lock).size(px(10.0)).flex_shrink_0())
-        .child("只读")
+        .child(ShellMsg::BadgeReadonly.get(locale))
+}
+
+/// Indigo-violet read-only lock badge using [`current_locale`] (zero color collision with `TEST` / `STAGING`).
+pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
+    readonly_badge_for(current_locale(), tokens)
 }
 
 /// Compact `RO` lock badge for status bars and dense headers.
@@ -672,6 +679,12 @@ impl PanelLoading {
     }
 }
 
+/// Detect whether an error message indicates a closed or dropped database connection
+/// across structured vendor/SQLSTATE error codes and trilingual (`zh-CN` / `zh-TW` / `en`) messages.
+pub fn is_connection_closed_error(message: &str) -> bool {
+    is_connection_closed_message(message)
+}
+
 /// Inline error alert strip with left danger rail, customizable title, and optional Retry action button.
 pub struct ErrorBanner;
 
@@ -682,16 +695,23 @@ impl ErrorBanner {
         on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
         tokens: &ThemeTokens,
     ) -> Div {
+        Self::render_for(id, message, on_retry, current_locale(), tokens)
+    }
+
+    pub fn render_for(
+        id: impl Into<ElementId>,
+        message: impl Into<SharedString>,
+        on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+        locale: Locale,
+        tokens: &ThemeTokens,
+    ) -> Div {
         let raw_message: SharedString = message.into();
-        let disconnected = raw_message.contains("ORA-17008")
-            || raw_message.contains("已关闭连接")
-            || raw_message.contains("Connection is closed");
-        let headline = if disconnected {
-            "数据库连接已断开"
+        let headline = if is_connection_closed_error(raw_message.as_ref()) {
+            ShellMsg::ErrorDbDisconnected.get(locale)
         } else {
-            "元数据加载失败"
+            ShellMsg::ErrorMetadataLoadFailed.get(locale)
         };
-        Self::render_with_title(id, headline, raw_message, on_retry, tokens)
+        Self::render_with_title_for(id, headline, raw_message, on_retry, locale, tokens)
     }
 
     pub fn render_with_title(
@@ -701,12 +721,21 @@ impl ErrorBanner {
         on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
         tokens: &ThemeTokens,
     ) -> Div {
+        Self::render_with_title_for(id, title, message, on_retry, current_locale(), tokens)
+    }
+
+    pub fn render_with_title_for(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+        locale: Locale,
+        tokens: &ThemeTokens,
+    ) -> Div {
         let raw_message: SharedString = message.into();
-        let disconnected = raw_message.contains("ORA-17008")
-            || raw_message.contains("已关闭连接")
-            || raw_message.contains("Connection is closed");
+        let disconnected = is_connection_closed_error(raw_message.as_ref());
         let headline: SharedString = if disconnected {
-            "数据库连接已断开".into()
+            ShellMsg::ErrorDbDisconnected.get(locale).into()
         } else {
             title.into()
         };
@@ -773,7 +802,7 @@ impl ErrorBanner {
                         .ghost()
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("重试")
+                        .label(ShellMsg::ActionRetry.get(locale))
                         .on_click(handler),
                 ),
             );

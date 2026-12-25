@@ -3,6 +3,7 @@ pub mod design;
 pub mod drivers;
 mod execution_policy;
 pub use execution_policy::validate_managed_statement;
+pub mod i18n;
 pub mod import;
 pub mod metadata;
 pub mod pool;
@@ -344,7 +345,10 @@ impl EngineHub {
             Ok(info) => ConnectionTestResponse {
                 ok: true,
                 elapsed_ms,
-                message: format!("连接成功：{} {}", info.product_name, info.product_version),
+                message: crate::i18n::drivers::format_connection_test_ok(
+                    &info.product_name,
+                    &info.product_version,
+                ),
                 server_info: Some(info),
             },
             Err(err) => ConnectionTestResponse {
@@ -369,7 +373,10 @@ impl EngineHub {
             Ok(info) => Ok(ConnectionTestResponse {
                 ok: true,
                 elapsed_ms,
-                message: format!("连接成功：{} {}", info.product_name, info.product_version),
+                message: crate::i18n::drivers::format_connection_test_ok(
+                    &info.product_name,
+                    &info.product_version,
+                ),
                 server_info: Some(info),
             }),
             Err(err) => Ok(ConnectionTestResponse {
@@ -1134,7 +1141,24 @@ mod tests {
             })
             .await;
         assert!(!dm_res.ok);
-        assert!(dm_res.message.contains("达梦"));
+        assert!(dm_res.message.contains("10.0.0.5:5236"));
+        assert!(dm_res.message.contains(DbType::Dameng.label()));
+
+        for &locale in zql_core::i18n::Locale::ALL {
+            let err = zql_core::i18n::with_locale(locale, || {
+                drivers::unsupported::proprietary_driver_diagnostic(
+                    DbType::Dameng,
+                    "jdbc:dm://10.0.0.5:5236",
+                )
+            });
+            assert_eq!(err.status, 501);
+            assert_eq!(err.code, ErrorCode::ConnectionTestFailed);
+            assert!(err.message.contains(DbType::Dameng.label_for(locale)));
+            assert!(err.message.contains("10.0.0.5:5236"));
+            if locale == zql_core::i18n::Locale::En {
+                assert!(!zql_core::i18n::contains_cjk(&err.message));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1151,8 +1175,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(missing_agent.status, 424);
+        assert_eq!(missing_agent.code, ErrorCode::ArtifactFileMissing);
         assert!(missing_agent.message.contains("JDBC Agent"));
-        assert!(missing_agent.message.contains("重新安装"));
+        assert_eq!(
+            missing_agent.message,
+            crate::i18n::DriverMsg::MissingBundledJdbcAgent.get(zql_core::i18n::Locale::ZhCn)
+        );
     }
 
     #[tokio::test]
@@ -1730,7 +1758,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(blob_err.status, 400);
-        assert!(blob_err.message.contains("BLOB") || blob_err.message.contains("二进制"));
+        assert_eq!(blob_err.code, ErrorCode::BadRequest);
+        assert!(blob_err.message.contains("raw_bin"));
+        assert!(blob_err.message.contains("BLOB"));
 
         let too_many = (0..=MAX_DATA_COMMIT_CHANGES)
             .map(|i| {
@@ -2050,7 +2080,12 @@ for raw in sys.stdin:
             })
             .await
             .unwrap();
-        assert!(exp.insights.iter().any(|i| i.title.contains("全表扫描")));
+        assert!(
+            exp.insights
+                .iter()
+                .any(|i| i.severity == "warning"
+                    && i.title == crate::i18n::SqlMsg::ExplainFullScanTitle.text())
+        );
         let ops_log = std::fs::read_to_string(&log_file).unwrap();
         assert!(ops_log.contains("UPDATE:EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_"), "log={ops_log}");
         assert!(ops_log.contains("QUERY:SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY"), "log={ops_log}");

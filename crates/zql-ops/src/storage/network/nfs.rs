@@ -23,16 +23,13 @@ impl Config {
         let (host, port) = endpoint(&p, 2049)?;
         let export = p.nfs_export_path.as_deref().unwrap_or_default().trim();
         if !export.starts_with('/') || export.len() > 1024 {
-            return Err(failure(
-                400,
-                "nfsExportPath 必须是 1024 字节以内的绝对路径。",
-            ));
+            return Err(failure(400, StorageMsg::NfsExportPathInvalid.text()));
         }
         let export = format!("/{}", directory(export)?);
         let base = directory(p.base_path.as_deref().unwrap_or_default())?.to_owned();
         let id = |v: Option<i32>| {
             u32::try_from(v.unwrap_or(65534))
-                .map_err(|_| failure(400, "NFS UID 和 GID 不能为负数。"))
+                .map_err(|_| failure(400, StorageMsg::NfsNegativeUidGid.text()))
         };
         let groups = p
             .nfs_groups
@@ -45,11 +42,12 @@ impl Config {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()
-            .map_err(|_| failure(400, "NFS 附加组必须为逗号分隔的非负整数。"))?
+            .map_err(|_| failure(400, StorageMsg::NfsInvalidGroups.text()))?
             .unwrap_or_default();
         let unix = auth_unix::new(0, b"zql", id(p.nfs_uid)?, id(p.nfs_gid)?, groups)
-            .map_err(|_| failure(400, "NFS 最多支持 16 个附加组。"))?;
-        let auth = opaque_auth::auth_unix(&unix).map_err(|_| failure(400, "NFS 身份参数无效。"))?;
+            .map_err(|_| failure(400, StorageMsg::NfsTooManyGroups.text()))?;
+        let auth = opaque_auth::auth_unix(&unix)
+            .map_err(|_| failure(400, StorageMsg::NfsInvalidAuth.text()))?;
         Ok(Self {
             host,
             port,
@@ -62,7 +60,7 @@ impl Config {
     pub(super) async fn connect(&self) -> ZqlResult<Box<dyn Session>> {
         let addresses = tokio::net::lookup_host((self.host.as_str(), self.port))
             .await
-            .map_err(|_| failure(502, "NFS 主机解析失败。"))?;
+            .map_err(|_| failure(502, StorageMsg::NfsHostLookupFailed.text()))?;
         for addr in addresses {
             let builder = || {
                 Nfs3ConnectionBuilder::new(TokioConnector, addr.ip().to_string(), &self.export)
@@ -79,10 +77,7 @@ impl Config {
             let conn = match mounted {
                 Ok(conn) => conn,
                 Err(ConnectError::Mount(MountError::Denied(_))) => {
-                    return Err(failure(
-                        403,
-                        "NFS 导出拒绝访问，请检查导出路径、客户端授权和源端口限制。",
-                    ));
+                    return Err(failure(403, StorageMsg::NfsMountDenied.text()));
                 }
                 Err(_) => continue,
             };
@@ -93,16 +88,13 @@ impl Config {
             for part in self.base.split('/').filter(|s| !s.is_empty()) {
                 let (dir, attr) = session.lookup(part).await?;
                 if attr.type_ != ftype3::NF3DIR {
-                    return Err(failure(400, "NFS 基础路径必须是普通目录。"));
+                    return Err(failure(400, StorageMsg::NfsBasePathNotDir.text()));
                 }
                 session.dir = dir;
             }
             return Ok(Box::new(session));
         }
-        Err(failure(
-            502,
-            "NFSv3 连接失败，请检查 TCP 端口、rpcbind 和 mountd 服务。",
-        ))
+        Err(failure(502, StorageMsg::NfsConnectFailed.text()))
     }
 }
 
@@ -112,13 +104,13 @@ struct Nfs {
 }
 
 async fn rpc<T, E>(
-    op: &str,
+    op: StorageMsg,
     future: impl Future<Output = Result<Nfs3Result<T, E>, RpcError>>,
 ) -> ZqlResult<T> {
     match timeout(IO_TIMEOUT, future)
         .await
-        .map_err(|_| failure(504, format!("NFS {op}超时。")))?
-        .map_err(|_| failure(502, format!("NFS {op}通信失败，请检查 NFSv3 服务和网络。")))?
+        .map_err(|_| failure(504, i18n::format_nfs_rpc_timeout(op)))?
+        .map_err(|_| failure(502, i18n::format_nfs_rpc_comm_failed(op)))?
     {
         Nfs3Result::Ok(value) => Ok(value),
         Nfs3Result::Err((code, _)) => {
@@ -130,7 +122,7 @@ async fn rpc<T, E>(
                 NFS3ERR_EXIST => 409,
                 _ => 502,
             };
-            Err(failure(status, format!("NFS {op}失败（{code:?}）。")))
+            Err(failure(status, i18n::format_nfs_rpc_failed(op, code)))
         }
     }
 }
@@ -146,13 +138,16 @@ impl Nfs {
         let args = LOOKUP3args {
             what: self.entry(name),
         };
-        let found = rpc("查找", self.conn.lookup(&args)).await?;
+        let found = rpc(StorageMsg::NfsOpLookup, self.conn.lookup(&args)).await?;
         let attr = match found.obj_attributes {
             Nfs3Option::Some(a) => a,
             Nfs3Option::None => {
-                rpc("读取属性", self.conn.getattr(&found.object.clone().into()))
-                    .await?
-                    .obj_attributes
+                rpc(
+                    StorageMsg::NfsOpGetAttr,
+                    self.conn.getattr(&found.object.clone().into()),
+                )
+                .await?
+                .obj_attributes
             }
         };
         Ok((found.object, attr))
@@ -160,13 +155,13 @@ impl Nfs {
     async fn file(&mut self, name: &str) -> ZqlResult<(nfs_fh3, u64)> {
         let (file, attr) = self.lookup(name).await?;
         if attr.type_ != ftype3::NF3REG {
-            return Err(failure(400, "NFS 只允许访问普通文件。"));
+            return Err(failure(400, StorageMsg::NfsOnlyRegularFile.text()));
         }
         Ok((file, attr.size))
     }
     async fn limits(&mut self) -> ZqlResult<FSINFO3resok> {
         rpc(
-            "获取传输限制",
+            StorageMsg::NfsOpFsInfo,
             self.conn.fsinfo(&FSINFO3args {
                 fsroot: self.dir.clone(),
             }),
@@ -177,7 +172,9 @@ impl Nfs {
         let args = REMOVE3args {
             object: self.entry(name),
         };
-        rpc("删除文件", self.conn.remove(&args)).await.map(|_| ())
+        rpc(StorageMsg::NfsOpRemove, self.conn.remove(&args))
+            .await
+            .map(|_| ())
     }
     async fn write(&mut self, mut src: File, file: nfs_fh3, chunk: usize) -> ZqlResult<()> {
         let expected = src.metadata().await.map_err(local_error)?.len();
@@ -197,17 +194,17 @@ impl Nfs {
                     stable: stable_how::FILE_SYNC,
                     data: Opaque::borrowed(data),
                 };
-                let written = rpc("写入", self.conn.write(&args)).await?;
+                let written = rpc(StorageMsg::NfsOpWrite, self.conn.write(&args)).await?;
                 let count = written.count as usize;
                 if count == 0 || count > data.len() || written.committed != stable_how::FILE_SYNC {
-                    return Err(failure(502, "NFS 未确认数据已持久化，未发布备份。"));
+                    return Err(failure(502, StorageMsg::NfsWriteNotSynced.text()));
                 }
                 data = &data[count..];
                 offset += count as u64;
             }
         }
         if offset != expected {
-            return Err(failure(502, "NFS 上传长度不符，未发布备份。"));
+            return Err(failure(502, StorageMsg::NfsUploadSizeMismatch.text()));
         }
         Ok(())
     }
@@ -222,12 +219,14 @@ impl Session for Nfs {
             cookieverf: cookieverf3::default(),
             count: 4096,
         };
-        rpc("读取目录", self.conn.readdir(&args)).await.map(|_| ())
+        rpc(StorageMsg::NfsOpReadDir, self.conn.readdir(&args))
+            .await
+            .map(|_| ())
     }
     async fn upload(&mut self, src: File, name: &str, tmp: &str) -> ZqlResult<()> {
         let chunk = (self.limits().await?.wtmax as usize).min(CHUNK);
         if chunk == 0 {
-            return Err(failure(502, "NFS 服务器不允许写入。"));
+            return Err(failure(502, StorageMsg::NfsWriteDisallowed.text()));
         }
         let args = CREATE3args {
             where_: self.entry(tmp),
@@ -236,7 +235,7 @@ impl Session for Nfs {
                 ..Default::default()
             }),
         };
-        let created = rpc("创建暂存文件", self.conn.create(&args)).await?;
+        let created = rpc(StorageMsg::NfsOpCreateTemp, self.conn.create(&args)).await?;
         let result = async {
             let file = match created.obj {
                 Nfs3Option::Some(f) => f,
@@ -247,7 +246,9 @@ impl Session for Nfs {
                 from: self.entry(tmp),
                 to: self.entry(name),
             };
-            rpc("原子改名", self.conn.rename(&rename)).await.map(|_| ())
+            rpc(StorageMsg::NfsOpRename, self.conn.rename(&rename))
+                .await
+                .map(|_| ())
         }
         .await;
         if result.is_err() {
@@ -262,7 +263,7 @@ impl Session for Nfs {
         while offset < size {
             let count = (size - offset).min(chunk.into()) as u32;
             let result = rpc(
-                "读取文件",
+                StorageMsg::NfsOpReadFile,
                 self.conn.read(&READ3args {
                     file: file.clone(),
                     offset,
@@ -274,12 +275,12 @@ impl Session for Nfs {
                 || result.count > count
                 || result.count as usize != result.data.len()
             {
-                return Err(failure(502, "NFS 返回的读取长度无效。"));
+                return Err(failure(502, StorageMsg::NfsInvalidReadLength.text()));
             }
             dst.write_all(&result.data).await.map_err(local_error)?;
             offset += u64::from(result.count);
             if result.eof && offset != size {
-                return Err(failure(502, "NFS 下载文件不完整。"));
+                return Err(failure(502, StorageMsg::NfsDownloadIncomplete.text()));
             }
         }
         Ok(offset)
@@ -302,7 +303,7 @@ impl Session for Nfs {
         };
         let mut seen = std::collections::HashSet::new();
         loop {
-            let page = rpc("列出目录", self.conn.readdir(&args)).await?;
+            let page = rpc(StorageMsg::NfsOpListDir, self.conn.readdir(&args)).await?;
             args.cookieverf = page.cookieverf;
             for item in page.reply.entries.0 {
                 args.cookie = item.cookie;
@@ -325,7 +326,7 @@ impl Session for Nfs {
                 return Ok(files);
             }
             if args.cookie == 0 || !seen.insert(args.cookie) {
-                return Err(failure(502, "NFS 目录分页未推进。"));
+                return Err(failure(502, StorageMsg::NfsReaddirNotAdvancing.text()));
             }
         }
     }

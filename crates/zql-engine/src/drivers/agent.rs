@@ -4,6 +4,14 @@
 //! and Tier 3 generic JDBC Agent (`zql-jdbc-agent.jar`). Keeps the ZQL core binary
 //! 100% pure Rust while isolating vendor C/JVM runtimes in managed child processes.
 
+use crate::i18n::drivers::{
+    DriverMsg, format_agent_build_open_params_failed, format_agent_channel_closed,
+    format_agent_exited_retry, format_agent_missing_stdin, format_agent_missing_stdout,
+    format_agent_parse_method_failed, format_agent_parse_open_failed,
+    format_agent_parse_ping_failed, format_agent_response_timeout, format_agent_send_failed,
+    format_agent_serialize_failed, format_agent_spawn_failed, format_agent_unexpected_exit,
+    format_sql_timeout,
+};
 use super::{
     AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
     DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
@@ -114,24 +122,25 @@ impl AgentProcess {
         for (k, v) in &spec.envs {
             cmd.env(k, v);
         }
+        // Provide ZQL_LANG as a startup fallback for frame-level parse diagnostics without
+        // embedding it into `spec.envs` (so switching UI/request locale reuses the pooled process).
+        if !spec.envs.iter().any(|(k, _)| k == "ZQL_LANG") {
+            cmd.env("ZQL_LANG", zql_core::i18n::current_locale().code());
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionTestFailed,
-                format!(
-                    "启动外部驱动代理 {} 失败（{}）：{e}",
-                    spec.driver_label,
-                    spec.program.display()
-                ),
+                format_agent_spawn_failed(&spec.driver_label, spec.program.display(), e),
             )
         })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
-            ZqlError::internal(format!("外部驱动代理 {} 缺少 stdin 管道", spec.driver_label))
+            ZqlError::internal(format_agent_missing_stdin(&spec.driver_label))
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            ZqlError::internal(format!("外部驱动代理 {} 缺少 stdout 管道", spec.driver_label))
+            ZqlError::internal(format_agent_missing_stdout(&spec.driver_label))
         })?;
         let stderr = child.stderr.take();
 
@@ -166,7 +175,7 @@ impl AgentProcess {
                         tracing::warn!(
                             agent = %label_reader,
                             error = %err,
-                            "外部驱动代理输出了非 JSON-RPC 2.0 帧，已忽略"
+                            "external driver agent emitted non-JSON-RPC 2.0 frame; ignored"
                         );
                     }
                 }
@@ -176,7 +185,7 @@ impl AgentProcess {
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(JsonRpcError {
                     code: -32099,
-                    message: format!("外部驱动代理 {label_reader} 进程意外退出"),
+                    message: String::new(),
                     data: None,
                 }));
             }
@@ -189,7 +198,7 @@ impl AgentProcess {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        tracing::debug!(agent = %label_err, message = %trimmed, "驱动代理 stderr");
+                        tracing::debug!(agent = %label_err, message = %trimmed, "driver agent stderr");
                     }
                 }
             });
@@ -233,7 +242,7 @@ impl AgentProcess {
             return Err(ZqlError::new(
                 502,
                 ErrorCode::ConnectionOperationFailed,
-                format!("外部驱动代理 {} 已退出，请重试以自动拉起。", self.driver_label),
+                format_agent_exited_retry(&self.driver_label),
             ));
         }
         self.touch();
@@ -241,10 +250,16 @@ impl AgentProcess {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req_id_str = id.to_string();
         let mut params_with_req = params;
-        if let Some(obj) = params_with_req.as_object_mut()
-            && !obj.contains_key("requestId")
-        {
-            obj.insert("requestId".into(), Value::String(req_id_str.clone()));
+        if let Some(obj) = params_with_req.as_object_mut() {
+            if !obj.contains_key("requestId") {
+                obj.insert("requestId".into(), Value::String(req_id_str.clone()));
+            }
+            if !obj.contains_key("locale") {
+                obj.insert(
+                    "locale".into(),
+                    Value::String(zql_core::i18n::current_locale().code().to_string()),
+                );
+            }
         }
 
         let payload = json!({
@@ -254,7 +269,7 @@ impl AgentProcess {
             "params": params_with_req,
         });
         let mut encoded = serde_json::to_string(&payload).map_err(|e| {
-            ZqlError::internal(format!("序列化驱动代理请求失败：{e}"))
+            ZqlError::internal(format_agent_serialize_failed(e))
         })?;
         encoded.push('\n');
 
@@ -273,7 +288,7 @@ impl AgentProcess {
                 return Err(ZqlError::new(
                     502,
                     ErrorCode::ConnectionOperationFailed,
-                    format!("向外部驱动代理 {} 发送请求失败：{e}", self.driver_label),
+                    format_agent_send_failed(&self.driver_label, e),
                 ));
             }
         }
@@ -285,7 +300,7 @@ impl AgentProcess {
                 _ = cancel_tok.cancelled() => {
                     self.pending.lock().await.remove(&id);
                     self.send_cancel_best_effort(session_id, &req_id_str).await;
-                    return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                    return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
                 }
                 _ = sleep => {
                     self.pending.lock().await.remove(&id);
@@ -293,7 +308,7 @@ impl AgentProcess {
                     return Err(ZqlError::new(
                         408,
                         ErrorCode::SqlTimeout,
-                        format!("SQL 执行超时（超过 {timeout_secs} 秒）。"),
+                        format_sql_timeout(timeout_secs),
                     ));
                 }
             }
@@ -305,7 +320,7 @@ impl AgentProcess {
                     return Err(ZqlError::new(
                         504,
                         ErrorCode::SqlTimeout,
-                        format!("外部驱动代理 {} 响应超时（超过 {timeout_secs} 秒）。", self.driver_label),
+                        format_agent_response_timeout(&self.driver_label, timeout_secs),
                     ));
                 }
             }
@@ -319,7 +334,7 @@ impl AgentProcess {
                 Err(ZqlError::new(
                     502,
                     ErrorCode::ConnectionOperationFailed,
-                    format!("外部驱动代理 {} 通道已关闭。", self.driver_label),
+                    format_agent_channel_closed(&self.driver_label),
                 ))
             }
         }
@@ -350,6 +365,13 @@ impl AgentProcess {
 }
 
 fn map_rpc_error(err: JsonRpcError, driver_label: &str) -> ZqlError {
+    if err.code == -32099 && err.message.is_empty() {
+        return ZqlError::new(
+            502,
+            ErrorCode::ConnectionOperationFailed,
+            format!("[{driver_label}] {}", format_agent_unexpected_exit(driver_label)),
+        );
+    }
     let status = err
         .data
         .as_ref()
@@ -429,7 +451,7 @@ pub async fn reap_idle_agents(max_idle: Duration) -> usize {
     for proc_arc in evicted {
         tracing::info!(
             agent = %proc_arc.driver_label,
-            "外部驱动代理空闲超时或已退出，正在回收子进程"
+            "external driver agent idle timeout or exited; reaping child process"
         );
         proc_arc.shutdown().await;
     }
@@ -845,7 +867,7 @@ impl AgentSession {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionTestFailed,
-                format!("解析外部驱动代理 session.ping 能力探测响应失败：{e}"),
+                format_agent_parse_ping_failed(e),
             )
         })
     }
@@ -879,7 +901,7 @@ impl AgentSession {
             connect_timeout_secs: params.connect_timeout_secs.max(1),
         };
         let open_val = serde_json::to_value(&open_payload)
-            .map_err(|e| ZqlError::internal(format!("构造会话参数失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(format_agent_build_open_params_failed(e)))?;
         let timeout = params.connect_timeout_secs.max(10) + 10;
         let res = match process
             .request_raw("session.open", open_val, timeout, None)
@@ -895,7 +917,7 @@ impl AgentSession {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionTestFailed,
-                format!("解析外部驱动代理 session.open 响应失败：{e}"),
+                format_agent_parse_open_failed(e),
             )
         })?;
 
@@ -934,7 +956,7 @@ impl AgentSession {
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionOperationFailed,
-                format!("解析外部驱动代理 {method} 响应失败：{e}"),
+                format_agent_parse_method_failed(method, e),
             )
         })
     }
@@ -1736,6 +1758,115 @@ for raw in sys.stdin:
             "reaped agent process Arc must be dropped from pool"
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_forwards_locale_param_and_zql_lang_without_duplicating_process() {
+        use std::future::Future;
+        use std::os::unix::fs::PermissionsExt;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use zql_core::i18n::{Locale, with_locale};
+
+        struct WithLocaleFuture<F> {
+            locale: Locale,
+            future: Pin<Box<F>>,
+        }
+        impl<F: Future> Future for WithLocaleFuture<F> {
+            type Output = F::Output;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let locale = self.locale;
+                with_locale(locale, || self.future.as_mut().poll(cx))
+            }
+        }
+        fn run_in_locale<F: Future>(locale: Locale, fut: F) -> WithLocaleFuture<F> {
+            WithLocaleFuture {
+                locale,
+                future: Box::pin(fut),
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zql-locale-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("locale-agent.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+pid = os.getpid()
+zql_lang = os.environ.get("ZQL_LANG", "")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params", {})
+    if m == "session.open":
+        res = {"sessionId": "locale-sess-1"}
+    elif m == "session.query":
+        res = {
+            "columns": [
+                {"key": "LOCALE", "label": "LOCALE", "typeName": "VARCHAR", "nullable": False, "sourceTable": None, "sourceColumn": None, "editable": False},
+                {"key": "ENV_LANG", "label": "ENV_LANG", "typeName": "VARCHAR", "nullable": False, "sourceTable": None, "sourceColumn": None, "editable": False},
+                {"key": "PID", "label": "PID", "typeName": "INT", "nullable": False, "sourceTable": None, "sourceColumn": None, "editable": False}
+            ],
+            "rows": [[p.get("locale", ""), zql_lang, pid]],
+            "affectedRows": 0,
+            "hasMore": False,
+            "warnings": []
+        }
+    else:
+        res = {"ok": True}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let params = ConnectParams {
+            db_type: DbType::H2,
+            jdbc_url: "jdbc:h2:mem:locale_test".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::ExternalAgent,
+            drivers_dir: Some(dir.clone()),
+        };
+
+        let sess = run_in_locale(Locale::ZhTw, AgentSession::connect_binary(&script_path, &params))
+            .await
+            .unwrap();
+        let mut observed_pids = Vec::new();
+        for &loc in Locale::ALL {
+            let res = run_in_locale(
+                loc,
+                sess.execute_query("SELECT 1", &[], 10, 5, CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.rows[0][0], CellValue::String(loc.code().into()));
+            assert_eq!(res.rows[0][1], CellValue::String("zh-TW".into()));
+            observed_pids.push(res.rows[0][2].clone());
+        }
+        assert!(observed_pids.iter().all(|p| p == &observed_pids[0]));
+
+        // Opening another session under a different locale must reuse the same pooled process
+        let sess_en = run_in_locale(Locale::En, AgentSession::connect_binary(&script_path, &params))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&sess.process, &sess_en.process));
+
+        let proc_arc = sess.process.clone();
+        drop(sess);
+        drop(sess_en);
+        proc_arc.shutdown().await;
+        evict_dead_process(&proc_arc).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }

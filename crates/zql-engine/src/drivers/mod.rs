@@ -431,6 +431,9 @@ async fn prepare_components_inner(
     progress: Option<&tokio::sync::watch::Sender<String>>,
     allow_companion_failure: bool,
 ) -> ZqlResult<Vec<DriverComponentState>> {
+    use crate::i18n::drivers::{
+        DriverMsg, format_create_download_client_failed,
+    };
     use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = INSTALL.lock().await;
@@ -438,7 +441,7 @@ async fn prepare_components_inner(
         return Err(ZqlError::new(
             424,
             ErrorCode::ArtifactFileMissing,
-            "缺少内置 JDBC Agent，请重新安装 ZQL",
+            DriverMsg::MissingBundledJdbcAgent.text(),
         ));
     }
     install_component_rustls_provider();
@@ -450,7 +453,7 @@ async fn prepare_components_inner(
             ZqlError::new(
                 502,
                 ErrorCode::ArtifactFileMissing,
-                format!("创建驱动组件下载客户端失败：{err}"),
+                format_create_download_client_failed(err),
             )
         })?;
     let mut states = Vec::new();
@@ -463,7 +466,7 @@ async fn prepare_components_inner(
             status: DriverComponentStatus::Ready,
             path: Some(java.display().to_string()),
             sha256: None,
-            detail: Some("已安装 ZQL 私有 Java 运行时".into()),
+            detail: Some(DriverMsg::InstalledPrivateJavaRuntime.text().into()),
         });
     }
     let jdbc_states = components::prepare_jdbc_components_with_progress(
@@ -504,16 +507,15 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
             .await
             .map_err(|err| {
                 let endpoint = parse_endpoint(params.db_type, &params.jdbc_url)
-                    .map(|ep| format!("（目标端点 {}:{}）", ep.host, ep.port))
+                    .map(|ep| crate::i18n::drivers::format_endpoint_note(&ep.host, ep.port))
                     .unwrap_or_default();
                 ZqlError::new(
                     err.status,
                     err.code,
-                    format!(
-                        "{}{} 连接组件准备失败：{}",
-                        params.db_type.label(),
-                        endpoint,
-                        err.message
+                    crate::i18n::drivers::format_component_prepare_failed(
+                        params.db_type,
+                        &endpoint,
+                        &err.message,
                     ),
                 )
             })?;
@@ -566,7 +568,7 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
                     ZqlError::new(
                         e.status,
                         zql_core::ErrorCode::ConnectionOperationFailed,
-                        format!("初始化 SQL 执行失败：{}", e.message),
+                        crate::i18n::drivers::format_init_sql_failed(&e.message),
                     )
                 })?;
         }

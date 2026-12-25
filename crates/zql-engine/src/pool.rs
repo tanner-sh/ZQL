@@ -1,6 +1,10 @@
 use crate::drivers::{
     open_session, parse_endpoint, rewrite_url_for_tunnel, ConnectParams, DbSession,
 };
+use crate::i18n::drivers::{
+    DriverMsg, format_max_active_pools_reached, format_pool_exhausted,
+    format_ssh_tunnel_parse_url_failed,
+};
 use crate::ssh::{SshTunnelGuard, SshTunnelManager};
 use chrono::Utc;
 use zql_core::{
@@ -334,10 +338,9 @@ impl PoolRegistry {
                 return Err(ZqlError::new(
                     503,
                     ErrorCode::RemotePoolExhausted,
-                    format!(
-                        "连接「{}」的连接池已满（上限 {}），请稍后重试或调大连接池上限。",
-                        entry.connection_name,
-                        entry.max_size.load(Ordering::Acquire)
+                    format_pool_exhausted(
+                        &entry.connection_name,
+                        entry.max_size.load(Ordering::Acquire),
                     ),
                 ));
             }
@@ -402,7 +405,7 @@ impl PoolRegistry {
         if &self.store.get_connection(expected.id)? != expected {
             return Err(ZqlError::conflict(
                 ErrorCode::ConnectionOperationFailed,
-                "连接配置已变更，请重新连接后再执行。",
+                DriverMsg::PoolConfigChangedReconnect.text(),
             ));
         }
         Ok(())
@@ -467,7 +470,7 @@ impl PoolRegistry {
                 return Err(ZqlError::new(
                     503,
                     ErrorCode::RemotePoolExhausted,
-                    format!("已达到最大活动连接池数量上限（{}）。", self.max_pools),
+                    format_max_active_pools_reached(self.max_pools),
                 ));
             }
         }
@@ -603,7 +606,7 @@ pub async fn build_connect_params(
 
     if profile.ssh.enabled {
         let ep = parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("启用 SSH 隧道时无法解析目标库地址：{}", profile.jdbc_url))
+            ZqlError::bad_request(format_ssh_tunnel_parse_url_failed(&profile.jdbc_url))
         })?;
         let ssh_cfg = SshTunnelConfig {
             enabled: true,

@@ -1,5 +1,7 @@
 use crate::backup::BackupFile;
 use crate::coordinator::{BackgroundTaskCoordinator, OperationGuard, OperationKind};
+use crate::i18n::backup_restore as i18n;
+use crate::i18n::backup_restore::BackupRestoreMsg;
 use crate::native_tools::{
     NativeToolKind, NativeToolLocator, OracleParfile, open_native_ssh_tunnel,
     parse_and_validate_extra_args, redact_secrets,
@@ -118,12 +120,15 @@ impl RestoreService {
             .or(history.staging_file_path.as_deref())
         {
             let path = std::fs::canonicalize(lp).map_err(|_| {
-                ZqlError::not_found(ErrorCode::ArtifactFileMissing, "备份文件已清理或不可访问。")
+                ZqlError::not_found(
+                    ErrorCode::ArtifactFileMissing,
+                    BackupRestoreMsg::BackupFileMissing.text(),
+                )
             })?;
             if !path.is_file() || !path.starts_with(backups_root.canonicalize().unwrap_or(backups_root)) {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    "备份文件超出允许范围。",
+                    BackupRestoreMsg::BackupFileOutOfScope.text(),
                 ));
             }
             return Ok(path);
@@ -131,12 +136,14 @@ impl RestoreService {
 
         let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref())
         else {
-            return Err(ZqlError::bad_request("备份历史没有可用文件。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::BackupHistoryNoFile.text(),
+            ));
         };
 
         let cache_dir = self.restore_cache_dir();
         std::fs::create_dir_all(&cache_dir)
-            .map_err(|e| ZqlError::internal(format!("创建恢复缓存目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_restore_create_cache_dir_failed(e)))?;
         let _ = self.cleanup_restore_cache(std::time::Duration::from_secs(RESTORE_CACHE_TTL_SECS));
 
         let ext = Path::new(rp)
@@ -183,7 +190,9 @@ impl RestoreService {
         }
         if let Err(e) = std::fs::rename(&part_path, &cached_path) {
             let _ = std::fs::remove_file(&part_path);
-            return Err(ZqlError::internal(format!("发布恢复缓存文件失败：{e}")));
+            return Err(ZqlError::internal(
+                i18n::format_restore_publish_cache_failed(e),
+            ));
         }
         Ok(cached_path)
     }
@@ -239,10 +248,10 @@ impl RestoreService {
     ) -> ZqlResult<RestoreUploadRecord> {
         let dir = self.store.home().backups_dir().join("restore-uploads");
         std::fs::create_dir_all(&dir)
-            .map_err(|e| ZqlError::internal(format!("创建恢复上传目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_restore_create_upload_dir_failed(e)))?;
         let dest = dir.join(format!("{}_{}", Uuid::new_v4(), sanitize_name(original_name)));
         std::fs::write(&dest, bytes)
-            .map_err(|e| ZqlError::internal(format!("保存恢复上传文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_restore_save_upload_failed(e)))?;
         let file_format = detect_restore_file_format(&dest, None);
         let checksum = format!("{:x}", Sha256::digest(bytes));
         let now = Utc::now();
@@ -304,21 +313,15 @@ impl RestoreService {
             if !conflicts.is_empty() {
                 let mode = conflict_mode.unwrap_or(RestoreConflictMode::Safe);
                 match mode {
-                    RestoreConflictMode::Safe => resp.warnings.push(format!(
-                        "目标库已存在 {} 张同名表（{}），SAFE 模式下建表将产生冲突，请切换为 APPEND 或 OVERWRITE 策略。",
-                        conflicts.len(),
-                        conflicts.iter().take(10).cloned().collect::<Vec<_>>().join("、")
-                    )),
-                    RestoreConflictMode::Append => resp.warnings.push(format!(
-                        "目标库已存在 {} 张同名表（{}），APPEND 模式将跳过建表 DDL 并追加数据。",
-                        conflicts.len(),
-                        conflicts.iter().take(10).cloned().collect::<Vec<_>>().join("、")
-                    )),
-                    RestoreConflictMode::Overwrite => resp.warnings.push(format!(
-                        "目标库已存在 {} 张同名表（{}），OVERWRITE 模式将在恢复前删除这些冲突表（须通过 ExecutionGuard 确认）。",
-                        conflicts.len(),
-                        conflicts.iter().take(10).cloned().collect::<Vec<_>>().join("、")
-                    )),
+                    RestoreConflictMode::Safe => resp
+                        .warnings
+                        .push(i18n::format_restore_conflict_safe(conflicts.len(), &conflicts)),
+                    RestoreConflictMode::Append => resp
+                        .warnings
+                        .push(i18n::format_restore_conflict_append(conflicts.len(), &conflicts)),
+                    RestoreConflictMode::Overwrite => resp.warnings.push(
+                        i18n::format_restore_conflict_overwrite(conflicts.len(), &conflicts),
+                    ),
                 }
                 resp.conflicting_tables = conflicts;
             }
@@ -344,15 +347,15 @@ impl RestoreService {
         if let Some(src) = source_db_type
             && !src.eq_ignore_ascii_case(profile.db_type.code())
         {
-            warnings.push(format!(
-                "源备份类型（{src}）与目标连接类型（{}）不同，建议跨库迁移使用「数据库转换」。",
-                profile.db_type.code()
+            warnings.push(i18n::format_restore_cross_db_warning(
+                src,
+                profile.db_type.code(),
             ));
         }
 
         if format == "PG_DUMP" || format == "ORACLE_DMP" {
             let meta = std::fs::metadata(source_file_path)
-                .map_err(|e| ZqlError::bad_request(format!("无法访问恢复文件：{e}")))?;
+                .map_err(|e| ZqlError::bad_request(i18n::format_restore_file_access_failed(e)))?;
             let (native_tool, expected_db_ok) = if format == "PG_DUMP" {
                 (
                     "pg_restore",
@@ -362,13 +365,14 @@ impl RestoreService {
                 ("imp", profile.db_type.is_oracle_family())
             };
             if !expected_db_ok {
-                warnings.push(format!(
-                    "备份格式 {format} 需要原生工具 {native_tool}，与目标连接类型（{}）不匹配。",
-                    profile.db_type.label()
+                warnings.push(i18n::format_restore_native_tool_mismatch(
+                    &format,
+                    native_tool,
+                    profile.db_type.label(),
                 ));
             }
             if format == "PG_DUMP" && !file_starts_with(source_file_path, b"PGDMP") {
-                warnings.push("未检测到 PGDMP 文件头，请确认该文件由 pg_dump --format=custom 生成。".into());
+                warnings.push(BackupRestoreMsg::RestorePgDumpHeaderMissing.text().into());
             }
             return Ok((RestorePreflightResponse {
                 valid: meta.len() > 0 && expected_db_ok,
@@ -393,14 +397,12 @@ impl RestoreService {
         let target_tables = tables.iter().map(|table| table.display.clone()).collect();
 
         if !dialect.supports_transactions() {
-            warnings.push(format!(
-                "{} 暂不支持跨语句手动事务：恢复过程将逐条执行，若中途失败或取消，已执行的建表与写入无法回滚。",
-                profile.db_type.label()
+            warnings.push(i18n::format_restore_no_transactions_warning(
+                profile.db_type.label(),
             ));
         } else if implicit_ddl {
-            warnings.push(format!(
-                "{} 的 DDL 语句会隐式提交事务：若恢复中途失败或取消，已执行的结构变更无法回滚。",
-                profile.db_type.label()
+            warnings.push(i18n::format_restore_implicit_ddl_warning(
+                profile.db_type.label(),
             ));
         }
 
@@ -470,7 +472,7 @@ impl RestoreService {
         let (job, guard, profile) = self.prepare(req, unscoped_confirmed, &native).await?;
         let service = self.clone();
         let pending = job.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn_with_current_locale(async move {
             let _ = service.run_prepared(pending, guard, file, native, profile).await;
         });
         Ok(job)
@@ -493,7 +495,7 @@ impl RestoreService {
 
         let path = Path::new(&req.source_file_path);
         let file_size = std::fs::metadata(path)
-            .map_err(|e| ZqlError::bad_request(format!("无法访问恢复文件：{e}")))?
+            .map_err(|e| ZqlError::bad_request(i18n::format_restore_file_access_failed(e)))?
             .len();
         let file_format = detect_restore_file_format(path, native.file_format.as_deref());
         let is_binary_native = matches!(file_format.as_str(), "PG_DUMP" | "ORACLE_DMP");
@@ -570,7 +572,7 @@ impl RestoreService {
                 format!("restore:{}", job.id),
                 OperationKind::Restore,
                 Some(profile.id),
-                format!("恢复 {}", req.source_name),
+                i18n::format_restore_op_title(&req.source_name),
                 file_size.max(1),
             )
             .await;
@@ -636,7 +638,7 @@ impl RestoreService {
             return Err(ZqlError::new(
                 409,
                 ErrorCode::SqlCancelled,
-                "恢复任务已取消。",
+                BackupRestoreMsg::RestoreCancelled.text(),
             ));
         }
         Ok(job)
@@ -658,7 +660,9 @@ impl RestoreService {
             .resolve_or_err(kind, native.tool_path.as_deref())
             .await?;
         let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("无法解析原生恢复连接地址：{}", profile.jdbc_url))
+            ZqlError::bad_request(i18n::format_restore_parse_endpoint_failed(
+                &profile.jdbc_url,
+            ))
         })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
@@ -703,7 +707,7 @@ impl RestoreService {
                     cmd.arg(db_name);
                 }
                 let in_file = std::fs::File::open(source_path)
-                    .map_err(|e| ZqlError::bad_request(format!("打开恢复 SQL 文件失败：{e}")))?;
+                    .map_err(|e| ZqlError::bad_request(i18n::format_restore_open_sql_failed(e)))?;
                 cmd.stdin(std::process::Stdio::from(in_file));
             }
             NativeToolKind::PgRestore => {
@@ -784,31 +788,43 @@ impl RestoreService {
                 _oracle_parfile = Some(parfile);
             }
             _ => {
-                return Err(ZqlError::bad_request(format!(
-                    "不支持的原生恢复工具：{}",
-                    kind.display_name()
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_restore_unsupported_native_tool(kind.display_name()),
+                ));
             }
         }
 
         self.engine.pools.ensure_current(profile)?;
         let mut child = cmd.spawn().map_err(|e| {
-            ZqlError::internal(format!("启动原生恢复工具 {} 失败：{e}", kind.display_name()))
+            ZqlError::internal(i18n::format_restore_spawn_native_failed(
+                kind.display_name(),
+                e,
+            ))
         })?;
         let stderr_handle = child.stderr.take();
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "原生恢复任务已被取消。"));
+                return Err(ZqlError::new(
+                    409,
+                    ErrorCode::SqlCancelled,
+                    BackupRestoreMsg::RestoreNativeCancelled.text(),
+                ));
             }
             res = tokio::time::timeout(std::time::Duration::from_secs(3600), child.wait()) => {
                 match res {
                     Ok(Ok(st)) => st,
-                    Ok(Err(e)) => return Err(ZqlError::internal(format!("等待原生恢复进程失败：{e}"))),
+                    Ok(Err(e)) => {
+                        return Err(ZqlError::internal(i18n::format_restore_wait_native_failed(e)));
+                    }
                     Err(_) => {
                         let _ = child.kill().await;
-                        return Err(ZqlError::new(408, ErrorCode::SqlTimeout, "原生恢复执行超时（超过 1 小时）。"));
+                        return Err(ZqlError::new(
+                            408,
+                            ErrorCode::SqlTimeout,
+                            BackupRestoreMsg::RestoreNativeTimeout.text(),
+                        ));
                     }
                 }
             }
@@ -830,17 +846,16 @@ impl RestoreService {
             .filter(|s| !s.is_empty())
             .collect();
             let detail = redact_secrets(err_text.trim(), &secret_refs);
-            return Err(ZqlError::internal(format!(
-                "原生恢复工具 {} 执行失败（exit={:?}）：{}",
+            return Err(ZqlError::internal(i18n::format_restore_native_exit_failed(
                 kind.display_name(),
                 status.code(),
-                if detail.is_empty() { "无错误输出" } else { &detail }
+                &detail,
             )));
         }
 
         job.status = "SUCCESS".into();
         job.progress_current = job.progress_total.max(1);
-        job.message = Some(format!("原生恢复工具 {} 执行成功", kind.display_name()));
+        job.message = Some(i18n::format_restore_native_success(kind.display_name()));
         op_guard
             .update_progress(
                 Some("FINISHED"),
@@ -904,14 +919,14 @@ impl RestoreService {
         let mut failure_msg: Option<String> = None;
         for drop_sql in &overwrite_drops {
             if cancel.is_cancelled() {
-                failure_msg = Some("恢复任务已被取消。".into());
+                failure_msg = Some(BackupRestoreMsg::RestoreSqlCancelled.text().into());
                 break;
             }
             if let Err(err) = session
                 .execute_update(drop_sql, &[], 300, cancel.clone())
                 .await
             {
-                failure_msg = Some(format!("OVERWRITE 模式清理冲突表失败：{}", err.message));
+                failure_msg = Some(i18n::format_restore_overwrite_drop_failed(&err.message));
                 break;
             }
         }
@@ -927,7 +942,7 @@ impl RestoreService {
             };
             total_seen += 1;
             if cancel.is_cancelled() {
-                failure_msg = Some("恢复任务已被取消。".into());
+                failure_msg = Some(BackupRestoreMsg::RestoreSqlCancelled.text().into());
                 break;
             }
             let effective_sql = apply_namespace_mapping(&stmt.sql, &ns_map);
@@ -945,9 +960,10 @@ impl RestoreService {
                     done += 1;
                     continue;
                 }
-                failure_msg = Some(format!(
-                    "第 {total_seen} 条语句（行 {}）失败：{}",
-                    stmt.start_line, err.message
+                failure_msg = Some(i18n::format_restore_stmt_failed(
+                    total_seen,
+                    stmt.start_line,
+                    &err.message,
                 ));
                 break;
             }
@@ -969,14 +985,16 @@ impl RestoreService {
             if use_tx {
                 let _ = session.rollback_transaction().await;
             }
-            return Err(ZqlError::bad_request("恢复文件中不包含可执行 SQL 语句。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::RestoreNoExecutableSql.text(),
+            ));
         }
 
         if use_tx {
             if cancel.is_cancelled() || failure_msg.is_some() {
                 let _ = session.rollback_transaction().await;
             } else if let Err(err) = session.commit_transaction().await {
-                failure_msg = Some(format!("提交恢复事务失败：{}", err.message));
+                failure_msg = Some(i18n::format_restore_commit_failed(&err.message));
             }
         }
 
@@ -992,9 +1010,12 @@ impl RestoreService {
         req.progress_total = total_seen as i64;
         req.message = failure_msg.or_else(|| {
             if skipped_ddl > 0 {
-                Some(format!("已成功执行 {done} 条语句（APPEND 模式跳过 {skipped_ddl} 条建表/结构 DDL）"))
+                Some(i18n::format_restore_executed_with_skipped_ddl(
+                    done,
+                    skipped_ddl,
+                ))
             } else {
-                Some(format!("已成功执行 {done} 条语句"))
+                Some(i18n::format_restore_executed(done))
             }
         });
         Ok(())
@@ -1049,20 +1070,18 @@ fn resolve_native_restore_kind(
             if zql_engine::uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url) {
                 Ok(NativeToolKind::PgRestore)
             } else {
-                Err(ZqlError::bad_request(format!(
-                    "PG_DUMP 格式仅支持恢复到 PostgreSQL 兼容连接（当前为 {}）。",
-                    profile.db_type.label()
-                )))
+                Err(ZqlError::bad_request(
+                    i18n::format_restore_pg_dump_target_mismatch(profile.db_type.label()),
+                ))
             }
         }
         "ORACLE_DMP" => {
             if profile.db_type.is_oracle_family() {
                 Ok(NativeToolKind::OracleImp)
             } else {
-                Err(ZqlError::bad_request(format!(
-                    "ORACLE_DMP 格式仅支持恢复到 Oracle 兼容连接（当前为 {}）。",
-                    profile.db_type.label()
-                )))
+                Err(ZqlError::bad_request(
+                    i18n::format_restore_oracle_dmp_target_mismatch(profile.db_type.label()),
+                ))
             }
         }
         "MYSQL" | "SQL" => {
@@ -1073,13 +1092,14 @@ fn resolve_native_restore_kind(
             } else if profile.db_type.is_oracle_family() {
                 Ok(NativeToolKind::OracleImp)
             } else {
-                Err(ZqlError::bad_request(format!(
-                    "{} 不支持原生命令行恢复，请使用 SQL 流式恢复。",
-                    profile.db_type.label()
-                )))
+                Err(ZqlError::bad_request(
+                    i18n::format_restore_native_cli_unsupported(profile.db_type.label()),
+                ))
             }
         }
-        other => Err(ZqlError::bad_request(format!("不支持的恢复文件格式：{other}"))),
+        other => Err(ZqlError::bad_request(
+            i18n::format_restore_unsupported_format(other),
+        )),
     }
 }
 
@@ -1103,7 +1123,7 @@ fn is_skippable_append_ddl(sql: &str) -> bool {
 }
 
 fn mysql_append_error() -> ZqlError {
-    ZqlError::bad_request("原生 MySQL 工具无法确保跳过结构变更，不支持 APPEND，请使用 SQL 流式恢复。")
+    ZqlError::bad_request(BackupRestoreMsg::RestoreMysqlAppendUnsupported.text())
 }
 
 #[derive(Debug)]
@@ -1176,9 +1196,9 @@ fn extract_sql_target_tables(
     while let Some(stmt) = reader.next_statement()? {
         statement_count += 1;
         let effective = apply_namespace_mapping(&stmt.sql, ns_map);
-        let invalid = || ZqlError::bad_request(format!(
-            "第 {} 行无法可靠确定恢复目标，已拒绝自动删表。", stmt.start_line
-        ));
+        let invalid = || {
+            ZqlError::bad_request(i18n::format_restore_unreliable_target(stmt.start_line))
+        };
         let parsed = match Parser::parse_sql(parser, &effective) {
             Ok(parsed) if parsed.len() == 1 => parsed,
             _ if overwrite => return Err(invalid()),

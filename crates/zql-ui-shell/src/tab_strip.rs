@@ -1,4 +1,5 @@
 use crate::{
+    i18n::{ShellMsg, shell::format_shortcut_tooltip},
     primitives::{icon_button, status_dot, window_drag_area},
     state::{AppState, DocumentTabId, WorkbenchEvent, WorkspaceToolKind},
     theme::{
@@ -128,6 +129,7 @@ impl Render for DocumentTabStripView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             tokens,
+            locale,
             tabs,
             active_id,
             pinned_ids,
@@ -136,6 +138,8 @@ impl Render for DocumentTabStripView {
             active_conn_id,
             conn_map,
             explorer_collapsed,
+            toggle_sidebar_sc,
+            new_tab_sc,
         ) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -145,6 +149,7 @@ impl Render for DocumentTabStripView {
                 .collect::<std::collections::HashMap<_, _>>();
             (
                 state.tokens(),
+                state.locale(),
                 state.tabs.clone(),
                 state.active_tab_id.clone(),
                 state.pinned_tab_ids.clone(),
@@ -153,6 +158,8 @@ impl Render for DocumentTabStripView {
                 state.active_connection_id,
                 conn_map,
                 state.explorer_collapsed,
+                state.effective_shortcut_display("view.toggle_explorer"),
+                state.effective_shortcut_display("view.new_sql_tab"),
             )
         };
 
@@ -198,8 +205,8 @@ impl Render for DocumentTabStripView {
             let tid_close = tab.id.clone();
             let tid_ctx = tab.id.clone();
             let display_title = match &tab.id {
-                DocumentTabId::Management => "系统设置".to_string(),
-                DocumentTabId::Tool(kind) => kind.label().to_string(),
+                DocumentTabId::Management => ShellMsg::SettingsTitle.get(locale).to_string(),
+                DocumentTabId::Tool(kind) => kind.label_for(locale).to_string(),
                 _ => tab.title.clone(),
             };
             let title_ctx = display_title.clone();
@@ -418,18 +425,22 @@ impl Render for DocumentTabStripView {
                 let s_pin = st_ctx.clone();
                 let t_pin = tid_ctx.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(if is_pinned { "取消固定标签" } else { "固定标签" })
-                        .icon(IconName::Pin)
-                        .on_click(move |_, _, cx| {
-                            s_pin.update(cx, |s, cx| s.toggle_pin_tab(&t_pin, cx));
-                        }),
+                    PopupMenuItem::new(if is_pinned {
+                        ShellMsg::TabUnpin.get(locale)
+                    } else {
+                        ShellMsg::TabPin.get(locale)
+                    })
+                    .icon(IconName::Pin)
+                    .on_click(move |_, _, cx| {
+                        s_pin.update(cx, |s, cx| s.toggle_pin_tab(&t_pin, cx));
+                    }),
                 );
 
                 if is_sql {
                     let s_dup = st_ctx.clone();
                     let t_dup = tid_ctx.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("复制为新 SQL 标签")
+                        PopupMenuItem::new(ShellMsg::TabDuplicateSql.get(locale))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
                                 s_dup.update(cx, |_, cx| {
@@ -441,7 +452,7 @@ impl Render for DocumentTabStripView {
 
                 let title_copy = title_ctx.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("复制标签标题")
+                    PopupMenuItem::new(ShellMsg::TabCopyTitle.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(title_copy.clone()));
@@ -453,7 +464,7 @@ impl Render for DocumentTabStripView {
                     let s_cl = st_ctx.clone();
                     let t_cl = tid_ctx.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("关闭当前标签")
+                        PopupMenuItem::new(ShellMsg::TabCloseCurrent.get(locale))
                             .icon(ComponentIconName::Close)
                             .on_click(move |_, _, cx| {
                                 s_cl.update(cx, |s, cx| s.request_close_tab(t_cl.clone(), cx));
@@ -463,24 +474,28 @@ impl Render for DocumentTabStripView {
                 if has_others {
                     let s_oth = st_ctx.clone();
                     let t_oth = tid_ctx.clone();
-                    menu = menu.item(PopupMenuItem::new("关闭其他未固定标签").on_click(
-                        move |_, _, cx| {
-                            s_oth.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::RequestCloseOtherTabs(t_oth.clone()));
-                            });
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(ShellMsg::TabCloseOthers.get(locale)).on_click(
+                            move |_, _, cx| {
+                                s_oth.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::RequestCloseOtherTabs(t_oth.clone()));
+                                });
+                            },
+                        ),
+                    );
                 }
                 if has_right {
                     let s_rt = st_ctx.clone();
                     let t_rt = tid_ctx.clone();
-                    menu = menu.item(PopupMenuItem::new("关闭右侧未固定标签").on_click(
-                        move |_, _, cx| {
-                            s_rt.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::RequestCloseRightTabs(t_rt.clone()));
-                            });
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(ShellMsg::TabCloseRight.get(locale)).on_click(
+                            move |_, _, cx| {
+                                s_rt.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::RequestCloseRightTabs(t_rt.clone()));
+                                });
+                            },
+                        ),
+                    );
                 }
                 menu
             })
@@ -497,6 +512,8 @@ impl Render for DocumentTabStripView {
 
         // Sidebar hidden: reserve the traffic-light safe area and surface the sidebar toggle here.
         if explorer_collapsed {
+            let show_sidebar_tip =
+                format_shortcut_tooltip(ShellMsg::TabShowSidebar.get(locale), &toggle_sidebar_sc);
             bar = bar.child(
                 window_drag_area("tab-strip-leading-drag", self.leading_drag_armed.clone())
                     .h_full()
@@ -507,7 +524,9 @@ impl Render for DocumentTabStripView {
                     .items_center()
                     .child(
                         icon_button("tab-strip-show-sidebar", IconName::PanelLeft, &tokens)
-                            .tooltip(|window, cx| Tooltip::new("展开侧栏 (⌘B)").build(window, cx))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(show_sidebar_tip.clone()).build(window, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.prevent_default()
                             })
@@ -524,7 +543,7 @@ impl Render for DocumentTabStripView {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronLeft)
-                    .tooltip("向左滚动标签")
+                    .tooltip(ShellMsg::TabScrollLeft.get(locale))
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
             );
         }
@@ -560,19 +579,12 @@ impl Render for DocumentTabStripView {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronRight)
-                    .tooltip("向右滚动标签")
+                    .tooltip(ShellMsg::TabScrollRight.get(locale))
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
             );
         }
 
-        let new_tab_tip = {
-            let sc = self.app_state.read(cx).effective_shortcut_display("view.new_sql_tab");
-            if sc.is_empty() {
-                "新建 SQL 标签页".to_string()
-            } else {
-                format!("新建 SQL 标签页 ({sc})")
-            }
-        };
+        let new_tab_tip = format_shortcut_tooltip(ShellMsg::TabNewSql.get(locale), &new_tab_sc);
         bar.child(
             icon_button("tab-new-sql", IconName::Plus, &tokens)
                 .tooltip(move |window, cx| Tooltip::new(new_tab_tip.clone()).build(window, cx))
@@ -596,20 +608,24 @@ impl Render for DocumentTabStripView {
                 .h(px(CONTROL_SM))
                 .w(px(CONTROL_SM))
                 .icon(IconName::ChevronDown)
-                .tooltip("全部标签页 / 恢复已关闭标签")
+                .tooltip(ShellMsg::TabListMenuTooltip.get(locale))
                 .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                     menu = menu.min_w(px(248.0)).max_h(px(360.0)).scrollable(true);
                     if tabs_for_menu.is_empty() {
-                        menu = menu.item(PopupMenuItem::new("暂无打开的标签页").disabled(true));
+                        menu = menu.item(
+                            PopupMenuItem::new(ShellMsg::TabNoneOpen.get(locale)).disabled(true),
+                        );
                     } else {
-                        menu = menu.label("已打开标签页");
+                        menu = menu.label(ShellMsg::TabOpenSection.get(locale));
                         for t in &tabs_for_menu {
                             let tid = t.id.clone();
                             let ic = Self::tab_icon(&t.id);
                             let st = state_for_menu.clone();
                             let menu_title = match &t.id {
-                                DocumentTabId::Management => "系统设置".to_string(),
-                                DocumentTabId::Tool(kind) => kind.label().to_string(),
+                                DocumentTabId::Management => {
+                                    ShellMsg::SettingsTitle.get(locale).to_string()
+                                }
+                                DocumentTabId::Tool(kind) => kind.label_for(locale).to_string(),
                                 _ => t.title.clone(),
                             };
                             menu = menu.item(
@@ -623,7 +639,9 @@ impl Render for DocumentTabStripView {
                         }
                     }
                     if !closed_for_menu.is_empty() {
-                        menu = menu.separator().label("最近关闭（点击恢复）");
+                        menu = menu
+                            .separator()
+                            .label(ShellMsg::TabRecentlyClosedSection.get(locale));
                         for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
                             let st = state_for_menu.clone();
                             menu = menu.item(

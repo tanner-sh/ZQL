@@ -1,4 +1,8 @@
 use crate::drivers::{uses_postgres_wire_protocol, DbSession};
+use crate::i18n::sql::{
+    SqlMsg, format_explain_unsupported, format_manual_tx_statement_rejected,
+    format_script_too_many_statements,
+};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::ssh::SshTunnelGuard;
@@ -192,7 +196,7 @@ impl SqlExecutionRegistry {
         if active.contains_key(id) {
             return Err(ZqlError::conflict(
                 ErrorCode::SqlFileAlreadyRunning,
-                "该执行编号正在使用。",
+                SqlMsg::ExecutionIdInUse.text(),
             ));
         }
         let token = CancellationToken::new();
@@ -392,7 +396,7 @@ impl ActiveTransaction {
         if current != self.profile {
             return Err(ZqlError::conflict(
                 ErrorCode::ConnectionOperationFailed,
-                "连接配置已变更，请回滚旧事务并重新开启。",
+                SqlMsg::TxConfigChanged.text(),
             ));
         }
         Ok(())
@@ -575,14 +579,14 @@ impl SqlService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
         if sql_trimmed.is_empty() {
-            return Err(ZqlError::bad_request("SQL 语句不能为空。"));
+            return Err(ZqlError::bad_request(SqlMsg::SqlStatementEmpty.text()));
         }
 
         let (classified, unscoped, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
         if readonly_only && (stmt_count != 1 || !classified.readonly_safe) {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "只读查询通道仅允许执行单条只读查询语句。",
+                SqlMsg::ReadonlyChannelSingleQueryOnly.text(),
             ));
         }
 
@@ -806,11 +810,13 @@ impl SqlService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
         if spans.is_empty() {
-            return Err(ZqlError::bad_request("脚本中不包含可执行的 SQL 语句。"));
+            return Err(ZqlError::bad_request(
+                SqlMsg::ScriptNoExecutableStatements.text(),
+            ));
         }
         if spans.len() > MAX_SCRIPT_STATEMENTS {
-            return Err(ZqlError::bad_request(format!(
-                "单次脚本最多允许 {MAX_SCRIPT_STATEMENTS} 条语句，大脚本请使用「大文件执行」。"
+            return Err(ZqlError::bad_request(format_script_too_many_statements(
+                MAX_SCRIPT_STATEMENTS,
             )));
         }
 
@@ -1027,7 +1033,7 @@ impl SqlService {
         lazy_locators: bool,
     ) -> ZqlResult<SqlResult> {
         if req.offset > 1_000_000 {
-            return Err(ZqlError::bad_request("分页偏移量不能超过 1000000。"));
+            return Err(ZqlError::bad_request(SqlMsg::PageOffsetExceeded.text()));
         }
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
@@ -1036,7 +1042,7 @@ impl SqlService {
         if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "分页查询仅支持只读 SELECT 语句。",
+                SqlMsg::PageQueryReadonlySelectOnly.text(),
             ));
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -1177,7 +1183,7 @@ impl SqlService {
         if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "执行计划仅支持只读查询语句。",
+                SqlMsg::ExplainReadonlyQueryOnly.text(),
             ));
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -1203,7 +1209,7 @@ impl SqlService {
             bound_source_sql
         } else {
             dialect.explain_sql(&bound_source_sql).ok_or_else(|| {
-                ZqlError::bad_request(format!("{} 暂不支持执行计划。", profile.db_type.label()))
+                ZqlError::bad_request(format_explain_unsupported(profile.db_type))
             })?
         };
 
@@ -1386,11 +1392,11 @@ impl SqlService {
             let mut owners = self
                 .tx_owners
                 .lock()
-                .map_err(|_| ZqlError::internal("事务状态锁异常。"))?;
+                .map_err(|_| ZqlError::internal(SqlMsg::TxStateLockError.text()))?;
             if owners.contains_key(&owner_key) {
                 return Err(ZqlError::conflict(
                     ErrorCode::TransactionAlreadyOpen,
-                    "当前连接上已有未结束的手动事务，请先提交或回滚。",
+                    SqlMsg::ActiveManualTxExists.text(),
                 ));
             }
             owners.insert(owner_key.clone(), TxOwnerEntry::Starting);
@@ -1511,27 +1517,36 @@ impl SqlService {
             .get(tx_id)
             .cloned()
             .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::TransactionNotFound, "手动事务不存在或已超时回滚。")
+                ZqlError::not_found(
+                    ErrorCode::TransactionNotFound,
+                    SqlMsg::ManualTxNotFoundOrTimedOut.text(),
+                )
             })?;
 
         let mut tx = tx_arc.try_lock().map_err(|_| {
-            ZqlError::conflict(ErrorCode::TransactionBusy, "该手动事务正在执行上一条语句。")
+            ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                SqlMsg::ManualTxBusyExecuting.text(),
+            )
         })?;
         if tx.actor != actor {
             return Err(ZqlError::forbidden(
                 ErrorCode::TransactionNotOwned,
-                "不能操作其他用户的手动事务。",
+                SqlMsg::ManualTxNotOwnedOperate.text(),
             ));
         }
 
         if tx.finishing {
-            return Err(ZqlError::conflict(ErrorCode::TransactionBusy, "事务正在结束。"));
+            return Err(ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                SqlMsg::ManualTxFinishing.text(),
+            ));
         }
         tx.check_configuration(&self.store)?;
         let profile = tx.profile.clone();
         let spans = SqlSplitter::split(sql, profile.db_type, None);
         if spans.is_empty() {
-            return Err(ZqlError::bad_request("SQL 语句不能为空。"));
+            return Err(ZqlError::bad_request(SqlMsg::SqlStatementEmpty.text()));
         }
 
         // Reject DDL, transaction control, and routine calls inside manual transaction!
@@ -1542,10 +1557,7 @@ impl SqlService {
                 return Err(ZqlError::new(
                     400,
                     ErrorCode::TransactionStatementUnsupported,
-                    format!(
-                        "手动事务内仅允许执行查询与普通 DML（已拒绝 {:?} 语句）。",
-                        c.detailed_kind
-                    ),
+                    format_manual_tx_statement_rejected(c.detailed_kind),
                 ));
             }
             unscoped.extend(span_unscoped);
@@ -1694,21 +1706,27 @@ impl SqlService {
             .get(tx_id)
             .cloned()
             .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::TransactionNotFound, "手动事务不存在或已结束。")
+                ZqlError::not_found(
+                    ErrorCode::TransactionNotFound,
+                    SqlMsg::ManualTxNotFoundOrEnded.text(),
+                )
             })?;
         let mut tx = tx_arc.try_lock().map_err(|_| {
-            ZqlError::conflict(ErrorCode::TransactionBusy, "事务正在执行语句或结束，请稍后重试。")
+            ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                SqlMsg::ManualTxBusyRetry.text(),
+            )
         })?;
         if tx.actor != actor {
             return Err(ZqlError::forbidden(
                 ErrorCode::TransactionNotOwned,
-                "不能提交或回滚其他用户的手动事务。",
+                SqlMsg::ManualTxNotOwnedFinish.text(),
             ));
         }
         if tx.finishing {
             return Err(ZqlError::conflict(
                 ErrorCode::TransactionBusy,
-                "该手动事务正在提交或回滚。",
+                SqlMsg::ManualTxAlreadyFinishing.text(),
             ));
         }
         if commit {
@@ -2434,8 +2452,8 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
     {
         insights.push(ExplainInsight {
             severity: "warning".into(),
-            title: "检测到全表扫描".into(),
-            detail: "执行计划包含全表扫描（Seq Scan / SCAN），大表场景下建议检查 WHERE 条件是否命中索引。".into(),
+            title: SqlMsg::ExplainFullScanTitle.text().into(),
+            detail: SqlMsg::ExplainFullScanDetail.text().into(),
         });
     }
     if upper.contains("USING TEMPORARY")
@@ -2445,22 +2463,22 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
     {
         insights.push(ExplainInsight {
             severity: "warning".into(),
-            title: "检测到临时表或外部排序".into(),
-            detail: "查询触发了临时表/文件排序，可考虑建立覆盖 ORDER BY / GROUP BY 的联合索引。".into(),
+            title: SqlMsg::ExplainTempSortTitle.text().into(),
+            detail: SqlMsg::ExplainTempSortDetail.text().into(),
         });
     }
     if upper.contains("<MISSINGINDEXES>") {
         insights.push(ExplainInsight {
             severity: "warning".into(),
-            title: "检测到缺失索引建议".into(),
-            detail: "SQL Server XML 执行计划包含 MissingIndexes 提示，建议评估补充对应索引。".into(),
+            title: SqlMsg::ExplainMissingIndexTitle.text().into(),
+            detail: SqlMsg::ExplainMissingIndexDetail.text().into(),
         });
     }
     if insights.is_empty() && !rows.is_empty() {
         insights.push(ExplainInsight {
             severity: "info".into(),
-            title: "执行计划已生成".into(),
-            detail: "未检测到明显的全表扫描或临时排序告警。".into(),
+            title: SqlMsg::ExplainGeneratedTitle.text().into(),
+            detail: SqlMsg::ExplainGeneratedDetail.text().into(),
         });
     }
     insights
@@ -2495,15 +2513,51 @@ mod tests {
                 </QueryPlan>
             </StmtSimple></Statements></Batch></BatchSequence>
         </ShowPlanXML>"#;
-        let insights = analyze_explain_rows(&[vec![CellValue::String(xml_plan.into())]]);
-        assert!(insights.iter().any(|i| i.title.contains("全表扫描")));
-        assert!(insights.iter().any(|i| i.title.contains("临时表或外部排序")));
-        assert!(insights.iter().any(|i| i.title.contains("缺失索引")));
+        use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
+        for &loc in Locale::ALL {
+            with_locale(loc, || {
+                let insights = analyze_explain_rows(&[vec![CellValue::String(xml_plan.into())]]);
+                assert_eq!(insights.len(), 3);
+                assert!(insights.iter().all(|i| i.severity == "warning"));
+                assert!(
+                    insights
+                        .iter()
+                        .any(|i| i.title == SqlMsg::ExplainFullScanTitle.get(loc))
+                );
+                assert!(
+                    insights
+                        .iter()
+                        .any(|i| i.title == SqlMsg::ExplainTempSortTitle.get(loc))
+                );
+                assert!(
+                    insights
+                        .iter()
+                        .any(|i| i.title == SqlMsg::ExplainMissingIndexTitle.get(loc))
+                );
+                if loc == Locale::En {
+                    for i in &insights {
+                        assert!(!contains_cjk(&i.title));
+                        assert!(!contains_cjk(&i.detail));
+                    }
+                }
+            });
+        }
 
         let seek_xml = r#"<ShowPlanXML><RelOp PhysicalOp="Clustered Index Seek"/></ShowPlanXML>"#;
-        let seek_insights = analyze_explain_rows(&[vec![CellValue::String(seek_xml.into())]]);
-        assert_eq!(seek_insights.len(), 1);
-        assert_eq!(seek_insights[0].severity, "info");
+        for &loc in Locale::ALL {
+            with_locale(loc, || {
+                let seek_insights =
+                    analyze_explain_rows(&[vec![CellValue::String(seek_xml.into())]]);
+                assert_eq!(seek_insights.len(), 1);
+                assert_eq!(seek_insights[0].severity, "info");
+                assert_eq!(seek_insights[0].title, SqlMsg::ExplainGeneratedTitle.get(loc));
+                if loc == Locale::En {
+                    assert!(!contains_cjk(&seek_insights[0].title));
+                    assert!(!contains_cjk(&seek_insights[0].detail));
+                }
+            });
+        }
     }
 
     #[test]

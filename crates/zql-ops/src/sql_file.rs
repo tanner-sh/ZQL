@@ -1,4 +1,6 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::i18n::coordinator as i18n;
+use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
 use zql_core::{
     CellValue, CompilationError, DbType, ExecutionGuard, ScriptEofAction, ScriptTransactionMode,
@@ -88,11 +90,11 @@ struct DecodedLineReader {
 impl DecodedLineReader {
     fn open(path: &Path) -> ZqlResult<(Self, String)> {
         let mut file = std::fs::File::open(path)
-            .map_err(|e| ZqlError::bad_request(format!("打开 SQL 文件失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_open_failed(e)))?;
         let mut bom = [0u8; 3];
         let n = file
             .read(&mut bom)
-            .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件头失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_header_failed(e)))?;
         let (encoding, charset, skip_bytes) = if n >= 3 && bom == [0xEF, 0xBB, 0xBF] {
             (FileEncoding::Utf8, "UTF-8-BOM".to_string(), 3u64)
         } else if n >= 2 && bom[0] == 0xFF && bom[1] == 0xFE {
@@ -104,7 +106,7 @@ impl DecodedLineReader {
         };
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(skip_bytes))
-            .map_err(|e| ZqlError::bad_request(format!("定位 SQL 文件失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_seek_failed(e)))?;
 
         Ok((
             Self {
@@ -125,7 +127,7 @@ impl DecodedLineReader {
                 let n = self
                     .reader
                     .read_line(&mut line)
-                    .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+                    .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_failed(e)))?;
                 if n == 0 {
                     return Ok(None);
                 }
@@ -144,7 +146,9 @@ impl DecodedLineReader {
                         let n = self
                             .reader
                             .read(&mut tmp)
-                            .map_err(|e| ZqlError::bad_request(format!("读取 UTF-16 SQL 文件失败：{e}")))?;
+                            .map_err(|e| {
+                                ZqlError::bad_request(i18n::format_sql_file_read_utf16_failed(e))
+                            })?;
                         if n == 0 {
                             self.utf16_eof = true;
                         } else {
@@ -612,8 +616,9 @@ impl SqlFileExecutionService {
             true,
         )?;
         let path = Path::new(&rec.file_path);
-        let meta = std::fs::metadata(path)
-            .map_err(|e| ZqlError::bad_request(format!("无法访问 SQL 文件「{}」：{e}", rec.file_path)))?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            ZqlError::bad_request(i18n::format_sql_file_access_failed(&rec.file_path, e))
+        })?;
         let file_size = meta.len() as i64;
         let tx_mode = parse_tx_mode(&rec.transaction_mode);
         self.preflight_file(
@@ -678,8 +683,9 @@ impl SqlFileExecutionService {
         )?;
 
         let path = Path::new(&req.file_path);
-        let meta = std::fs::metadata(path)
-            .map_err(|e| ZqlError::bad_request(format!("无法访问 SQL 文件「{}」：{e}", req.file_path)))?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            ZqlError::bad_request(i18n::format_sql_file_access_failed(&req.file_path, e))
+        })?;
         let file_size = meta.len() as i64;
         let (checksum, charset) = compute_file_checksum_and_charset(path)?;
 
@@ -862,7 +868,7 @@ impl SqlFileExecutionService {
                 rec.failed_start_line = Some(stmt.start_line);
                 rec.failed_end_line = Some(stmt.end_line);
                 rec.failed_sql = Some(stmt.sql.chars().take(500).collect());
-                rec.message = Some("检测到无 WHERE 的 UPDATE/DELETE，未获得二次确认。".into());
+                rec.message = Some(CoordMsg::SqlFileUnscopedMutation.text().into());
                 break;
             }
 
@@ -931,7 +937,7 @@ impl SqlFileExecutionService {
                 }
             } else if let Err(err) = session.commit_transaction().await {
                 failed = true;
-                rec.message = Some(format!("提交 SQL 文件事务失败：{}", err.message));
+                rec.message = Some(i18n::format_sql_file_commit_failed(&err.message));
                 rec.transaction_outcome = Some("COMMIT_FAILED".into());
             } else {
                 rec.commit_count += 1;
@@ -958,7 +964,7 @@ impl SqlFileExecutionService {
             "SUCCESS".into()
         };
         if rec.message.is_none() && rec.status == "SUCCESS" {
-            rec.message = Some(format!("已成功执行 {stmt_done} 条语句"));
+            rec.message = Some(i18n::format_sql_file_executed_statements(stmt_done));
         }
 
         self.store.update_sql_file_execution(&rec)?;
@@ -987,7 +993,9 @@ impl SqlFileExecutionService {
         let profile = self.store.get_connection(req.connection_id)?;
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
         if spans.is_empty() {
-            return Err(ZqlError::bad_request("命令窗口脚本文本不能为空。"));
+            return Err(ZqlError::bad_request(
+                CoordMsg::CommandWindowEmptyScript.text(),
+            ));
         }
 
         let mut unscoped = Vec::new();
@@ -1067,7 +1075,7 @@ impl SqlFileExecutionService {
                 &op_id,
                 OperationKind::CommandWindow,
                 Some(profile.id),
-                "命令窗口",
+                CoordMsg::CommandWindowTitle.text(),
                 spans.len() as u64,
             )
             .await
@@ -1115,7 +1123,7 @@ impl SqlFileExecutionService {
                     Some(span.start_line as i64),
                     Some(span.end_line as i64),
                     None,
-                    "执行已被用户取消",
+                    CoordMsg::CommandWindowCancelled.text(),
                 );
                 break;
             }
@@ -1125,12 +1133,12 @@ impl SqlFileExecutionService {
                 session
                     .execute_query(&span.sql, &[], 200, 300, cancel.clone())
                     .await
-                    .map(|r| format!("返回 {} 行", r.rows.len()))
+                    .map(|r| i18n::format_cmd_returned_rows(r.rows.len()))
             } else {
                 session
                     .execute_update(&span.sql, &[], 300, cancel.clone())
                     .await
-                    .map(|n| format!("影响 {n} 行"))
+                    .map(i18n::format_cmd_affected_rows)
             };
             let ms = st.elapsed().as_millis() as i64;
             match res {
@@ -1143,7 +1151,13 @@ impl SqlFileExecutionService {
                         Some(span.start_line as i64),
                         Some(span.end_line as i64),
                         Some(ms),
-                        &format!("[#{} 行 {}-{}] OK ({ms}ms): {msg}", span.index + 1, span.start_line, span.end_line),
+                        &i18n::format_cmd_log_ok(
+                            span.index + 1,
+                            span.start_line,
+                            span.end_line,
+                            ms,
+                            &msg,
+                        ),
                     );
                     if let Some(err_sql) = dialect.compilation_errors_sql() {
                         let errs = collect_oracle_compilation_errors(
@@ -1162,10 +1176,7 @@ impl SqlFileExecutionService {
                                     Some(span.start_line as i64),
                                     Some(span.end_line as i64),
                                     None,
-                                    &format!(
-                                        "编译错误 (行 {} 列 {}): {}",
-                                        ce.line, ce.position, ce.text
-                                    ),
+                                    &i18n::format_cmd_compile_error(ce.line, ce.position, &ce.text),
                                 );
                             }
                             collected_compile_errors.extend(errs);
@@ -1184,7 +1195,12 @@ impl SqlFileExecutionService {
                         Some(span.start_line as i64),
                         Some(span.end_line as i64),
                         Some(ms),
-                        &format!("[#{} 行 {}-{}] ERROR: {}", span.index + 1, span.start_line, span.end_line, err.message),
+                        &i18n::format_cmd_log_error(
+                            span.index + 1,
+                            span.start_line,
+                            span.end_line,
+                            &err.message,
+                        ),
                     );
                     if on_error == "STOP" {
                         rec.failed_start_line = Some(span.start_line as i64);
@@ -1249,7 +1265,7 @@ impl SqlFileExecutionService {
                  WHERE job_id = ?4",
                 rusqlite::params![failed_count, first_failed_index, log_count, job_id],
             )
-            .map_err(|e| ZqlError::internal(format!("更新命令窗口任务状态失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_cmd_sync_status_failed(e)))?;
             Ok(())
         })
     }
@@ -1276,8 +1292,11 @@ pub async fn rollback_script(
 ) -> ZqlResult<()> {
     if let Err(mut err) = session.rollback_transaction().await {
         rec.transaction_outcome = Some("ROLLBACK_FAILED".into());
-        let cause = rec.message.as_deref().unwrap_or("脚本请求回滚");
-        err.message = format!("{cause}。事务回滚失败：{}", err.message);
+        let cause = rec
+            .message
+            .as_deref()
+            .unwrap_or(CoordMsg::ScriptRequestedRollback.text());
+        err.message = i18n::format_tx_rollback_failed(cause, &err.message);
         return Err(err);
     }
     rec.rollback_count += 1;
@@ -1416,7 +1435,7 @@ fn has_unscoped_mutation_in_stmt(sql: &str, db_type: DbType) -> bool {
 
 pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {
     let mut file = std::fs::File::open(path)
-        .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+        .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_failed(e)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut first = true;
@@ -1424,7 +1443,7 @@ pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, Stri
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| ZqlError::bad_request(format!("读取 SQL 文件失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_failed(e)))?;
         if n == 0 {
             break;
         }

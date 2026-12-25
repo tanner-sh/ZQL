@@ -4,15 +4,18 @@ pub mod commands;
 pub mod config;
 pub mod errors;
 pub mod format;
+pub mod i18n;
 pub mod repl;
 pub mod types;
 
-use clap::{CommandFactory, Parser};
+use clap::FromArgMatches;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::time::Duration;
+use zql_core::i18n::Locale;
 
-use crate::cli::{Cli, Command, ConnCommand, ProfileCommand, ReplArgs};
+use crate::cli::{Cli, Command, ConnCommand, ProfileCommand, ReplArgs, localized_command};
 use crate::client::{ApiClient, ensure_rustls_provider};
 use crate::commands::CommandContext;
 use crate::commands::api::handle_api;
@@ -29,6 +32,7 @@ use crate::config::instance::{TargetOptions, resolve_instance};
 use crate::config::profiles::resolve_profiles_path_with;
 use crate::errors::{CliResult, ExitCode};
 use crate::format::{format_error_output, resolve_output_format};
+use crate::i18n::{prescan_locale_for_clap, resolve_cli_locale_with};
 use crate::repl::run_repl;
 use crate::types::OutputFormat;
 
@@ -36,11 +40,21 @@ use crate::types::OutputFormat;
 pub async fn run_from_args<I, T>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
+    T: Into<OsString> + Clone,
 {
     ensure_rustls_provider();
 
-    let cli = match Cli::try_parse_from(args) {
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let system_tags: Vec<String> = sys_locale::get_locales().collect();
+
+    let pre_locale = prescan_locale_for_clap(&raw_args, &env, &system_tags);
+    let mut cmd = localized_command(pre_locale);
+
+    let cli = match cmd
+        .try_get_matches_from_mut(&raw_args)
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(parsed) => parsed,
         Err(err) => {
             let exit_code = if err.exit_code() == 0 {
@@ -55,7 +69,6 @@ where
 
     let is_stdout_tty = std::io::stdout().is_terminal();
     let is_stdin_tty = std::io::stdin().is_terminal();
-    let env: HashMap<String, String> = std::env::vars().collect();
 
     let fallback_format = cli
         .format
@@ -63,7 +76,16 @@ where
         .and_then(|raw| OutputFormat::parse(raw).ok())
         .unwrap_or_else(|| resolve_output_format(None, is_stdout_tty));
 
-    match dispatch_cli(&cli, &env, is_stdout_tty, is_stdin_tty).await {
+    let locale = match resolve_cli_locale_with(cli.lang.as_deref(), &env, &system_tags) {
+        Ok(loc) => loc,
+        Err(err) => {
+            eprintln!("{}", format_error_output(&err, fallback_format));
+            return err.exit_code;
+        }
+    };
+    zql_core::i18n::set_default_locale(locale);
+
+    match dispatch_cli(&cli, &env, locale, is_stdout_tty, is_stdin_tty).await {
         Ok(()) => ExitCode::Ok,
         Err(err) => {
             eprintln!("{}", format_error_output(&err, fallback_format));
@@ -75,6 +97,7 @@ where
 async fn dispatch_cli(
     cli: &Cli,
     env: &HashMap<String, String>,
+    locale: Locale,
     is_stdout_tty: bool,
     is_stdin_tty: bool,
 ) -> CliResult<()> {
@@ -92,6 +115,7 @@ async fn dispatch_cli(
                 timeout,
                 cli.quiet,
                 env,
+                locale,
             )
             .await;
         }
@@ -112,7 +136,7 @@ async fn dispatch_cli(
             };
         }
         None if !(is_stdin_tty && is_stdout_tty) => {
-            let mut cmd = Cli::command();
+            let mut cmd = localized_command(locale);
             let _ = cmd.print_help();
             println!();
             return Ok(());
@@ -132,7 +156,7 @@ async fn dispatch_cli(
         server: cli.server.clone(),
     };
     let instance = resolve_instance(&target_opts, env, Some(&profiles_path))?;
-    let client = ApiClient::new(instance, timeout, cli.quiet, env.clone())?;
+    let client = ApiClient::new_with_locale(instance, timeout, cli.quiet, env.clone(), locale)?;
     let ctx = CommandContext {
         client,
         format,

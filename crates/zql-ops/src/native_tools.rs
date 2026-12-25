@@ -1,3 +1,5 @@
+use crate::i18n::backup_restore as i18n;
+use crate::i18n::backup_restore::BackupRestoreMsg;
 use chrono::Utc;
 use zql_core::{ConnectionProfile, SshTunnelConfig, ZqlError, ZqlResult};
 use zql_engine::{SshTunnelGuard, SshTunnelManager};
@@ -123,10 +125,9 @@ impl NativeToolLocator {
         {
             return Ok(PathBuf::from(p));
         }
-        Err(ZqlError::bad_request(format!(
-            "{} 不可用：{}",
+        Err(ZqlError::bad_request(i18n::format_native_tool_unavailable(
             kind.display_name(),
-            status.message
+            &status.message,
         )))
     }
 
@@ -149,7 +150,7 @@ impl NativeToolLocator {
                         resolved_path: Some(path.display().to_string()),
                         version: Some(version),
                         source,
-                        message: "可用".into(),
+                        message: BackupRestoreMsg::NativeToolAvailable.text().into(),
                     };
                 }
                 Err(msg) if override_path.is_some() => {
@@ -160,7 +161,7 @@ impl NativeToolLocator {
                         resolved_path: Some(path.display().to_string()),
                         version: None,
                         source,
-                        message: format!("指定路径无法执行：{msg}"),
+                        message: i18n::format_native_tool_override_failed(&msg),
                     };
                 }
                 Err(_) => continue,
@@ -173,7 +174,7 @@ impl NativeToolLocator {
             resolved_path: None,
             version: None,
             source: if override_path.is_some() { "override".into() } else { "PATH".into() },
-            message: format!("未找到可执行文件（已搜索 {}）", kind.file_names().join(" / ")),
+            message: i18n::format_native_tool_not_found(&kind.file_names().join(" / ")),
         }
     }
 
@@ -215,7 +216,7 @@ async fn run_version_probe(path: &Path, arg: &str) -> Result<String, String> {
         .stderr(Stdio::piped());
     let output = tokio::time::timeout(Duration::from_secs(NATIVE_PROBE_TIMEOUT_SECS), cmd.output())
         .await
-        .map_err(|_| format!("探测超时（>{NATIVE_PROBE_TIMEOUT_SECS}s）"))?
+        .map_err(|_| i18n::format_native_probe_timeout(NATIVE_PROBE_TIMEOUT_SECS))?
         .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -224,7 +225,7 @@ async fn run_version_probe(path: &Path, arg: &str) -> Result<String, String> {
     if output.status.success() || !first_line.is_empty() {
         Ok(first_line.chars().take(160).collect())
     } else {
-        Err(format!("退出码 {:?}", output.status.code()))
+        Err(i18n::format_native_probe_exit_code(output.status.code()))
     }
 }
 
@@ -270,7 +271,7 @@ impl OracleParfile {
         connect_target: &str,
     ) -> ZqlResult<Self> {
         std::fs::create_dir_all(dir)
-            .map_err(|e| ZqlError::internal(format!("创建 Oracle parfile 目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_oracle_parfile_dir_failed(e)))?;
         let path = dir.join(format!(".oracle-{}.par", uuid::Uuid::new_v4()));
 
         let mut opts = std::fs::OpenOptions::new();
@@ -282,12 +283,14 @@ impl OracleParfile {
         }
         let mut file = opts
             .open(&path)
-            .map_err(|e| ZqlError::internal(format!("创建 Oracle parfile 失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_oracle_parfile_create_failed(e)))?;
 
         let userid = format_oracle_userid(username, password, connect_target);
         if let Err(e) = writeln!(file, "userid={userid}").and_then(|_| file.flush()) {
             let _ = std::fs::remove_file(&path);
-            return Err(ZqlError::internal(format!("写入 Oracle parfile 失败：{e}")));
+            return Err(ZqlError::internal(i18n::format_oracle_parfile_write_failed(
+                e,
+            )));
         }
 
         #[cfg(unix)]
@@ -344,7 +347,7 @@ pub fn parse_and_validate_extra_args(
         || text.contains("$(")
     {
         return Err(ZqlError::bad_request(
-            "原生工具附加参数包含非法控制或管道字符，已拒绝执行。",
+            BackupRestoreMsg::NativeExtraArgsIllegalChars.text(),
         ));
     }
 
@@ -353,22 +356,21 @@ pub fn parse_and_validate_extra_args(
     while i < tokens.len() {
         let tok = &tokens[i];
         if !is_allowed_extra_arg(kind, tok) {
-            return Err(ZqlError::bad_request(format!(
-                "原生工具 {} 附加参数「{tok}」不在安全白名单内，已拒绝执行。",
-                kind.display_name()
-            )));
+            return Err(ZqlError::bad_request(
+                i18n::format_native_extra_arg_not_allowed(kind.display_name(), tok),
+            ));
         }
         // Check flags that accept a separate value token (e.g. `--format custom` or `-F c`)
         if expects_separate_value(kind, tok) {
             let Some(val) = tokens.get(i + 1) else {
-                return Err(ZqlError::bad_request(format!(
-                    "原生工具参数「{tok}」缺少对应的取值。"
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_native_extra_arg_missing_value(tok),
+                ));
             };
             if val.starts_with('-') || !is_safe_arg_value(val) {
-                return Err(ZqlError::bad_request(format!(
-                    "原生工具参数「{tok}」的取值「{val}」不合法。"
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_native_extra_arg_invalid_value(tok, val),
+                ));
             }
             i += 2;
         } else {

@@ -163,24 +163,33 @@ async fn backup_verify_and_restore_lifecycle() {
     let backup_path = hist.file_path.clone().expect("backup file path");
     assert!(std::path::Path::new(&backup_path).exists());
 
-    // Valid SHA-256 verification includes file-level disclaimer (does not claim restoreability)
-    let verify_ok = env
-        .services
-        .ops
-        .backup
-        .verify_history(&hist, "tester")
+    // Valid SHA-256 verification includes file-level disclaimer (does not claim restoreability) across all 3 locales
+    for &locale in zql_core::i18n::Locale::ALL {
+        let verify_ok = zql_ops::i18n::with_locale_async(
+            locale,
+            env.services.ops.backup.verify_history(&hist, "tester"),
+        )
         .await
         .expect("verify backup");
-    assert!(verify_ok.valid);
-    assert_eq!(
-        verify_ok.expected_checksum.as_deref(),
-        Some(verify_ok.actual_checksum.as_str())
-    );
-    assert!(
-        verify_ok.message.contains("不代表") || verify_ok.message.contains("文件"),
-        "verification should include file-level disclaimer: {}",
-        verify_ok.message
-    );
+        assert!(verify_ok.valid);
+        assert_eq!(
+            verify_ok.expected_checksum.as_deref(),
+            Some(verify_ok.actual_checksum.as_str())
+        );
+        assert_eq!(
+            verify_ok.message,
+            zql_ops::i18n::backup_restore::BackupRestoreMsg::BackupVerifyPassed.get(locale)
+        );
+        if locale == zql_core::i18n::Locale::En {
+            assert!(!zql_core::i18n::contains_cjk(&verify_ok.message));
+            assert!(
+                verify_ok
+                    .tail_hint
+                    .as_deref()
+                    .is_some_and(|h| !zql_core::i18n::contains_cjk(h))
+            );
+        }
+    }
 
     // Restore clean backup into fresh target database
     let bytes = std::fs::read(&backup_path).expect("read backup file");
@@ -677,36 +686,38 @@ async fn schema_export_fk_topological_order_and_data_search_limits() {
     assert!(!users_hit.truncated_rows);
 
     // Manual cancellation via CancellationToken stops cleanly without error
-    let cancel = zql_ops::CancellationToken::new();
-    cancel.cancel();
-    let cancelled = env
-        .services
-        .ops
-        .data_search
-        .search_with_cancel(
-            &DataSearchRequest {
-                connection_id: conn_id,
-                schema_name: Some("main".into()),
-                keyword: "needle".into(),
-                max_tables: None,
-                max_rows_per_table: None,
-                time_budget_secs: None,
-                production_confirmation: None,
-                actor: Some("tester".into()),
-            },
-            false,
-            cancel,
+    for &locale in zql_core::i18n::Locale::ALL {
+        let cancel = zql_ops::CancellationToken::new();
+        cancel.cancel();
+        let cancelled = zql_ops::i18n::with_locale_async(
+            locale,
+            env.services.ops.data_search.search_with_cancel(
+                &DataSearchRequest {
+                    connection_id: conn_id,
+                    schema_name: Some("main".into()),
+                    keyword: "needle".into(),
+                    max_tables: None,
+                    max_rows_per_table: None,
+                    time_budget_secs: None,
+                    production_confirmation: None,
+                    actor: Some("tester".into()),
+                },
+                false,
+                cancel,
+            ),
         )
         .await
         .expect("cancelled search returns partial response");
-    assert!(!cancelled.complete);
-    assert_eq!(cancelled.scanned_tables, 0);
-    assert!(
-        cancelled
-            .stop_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("手动停止"))
-    );
+        assert!(!cancelled.complete);
+        assert_eq!(cancelled.scanned_tables, 0);
+        let expected = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::diff_transfer::format_search_stopped_manually(0, cancelled.total_tables)
+        });
+        assert_eq!(cancelled.stop_reason.as_deref(), Some(expected.as_str()));
+        if locale == zql_core::i18n::Locale::En {
+            assert!(!zql_core::i18n::contains_cjk(&expected));
+        }
+    }
 }
 
 #[tokio::test]
@@ -897,15 +908,28 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
     assert_eq!(direct.job.verify_status.as_deref(), Some("PASSED"));
     assert!(direct.verification.as_ref().is_some_and(|v| v.passed));
 
-    let md = env
-        .services
-        .ops
-        .migration
-        .generate_markdown_report(direct.job.id)
-        .expect("markdown report");
-    assert!(md.contains("数据迁移报告"));
-    assert!(md.contains("L3_FULL_HASH"));
-    assert!(md.contains("parents"));
+    for (locale, heading) in [
+        (zql_core::i18n::Locale::ZhCn, "数据迁移报告"),
+        (zql_core::i18n::Locale::ZhTw, "資料遷移報告"),
+        (zql_core::i18n::Locale::En, "Data Migration Report"),
+    ] {
+        let md = zql_core::i18n::with_locale(locale, || {
+            env.services
+                .ops
+                .migration
+                .generate_markdown_report(direct.job.id)
+                .expect("markdown report")
+        });
+        assert!(md.contains(heading), "locale={locale}: {md}");
+        assert!(md.contains("L3_FULL_HASH"));
+        assert!(md.contains("parents"));
+        if locale == zql_core::i18n::Locale::En {
+            // Note: stored table verification message from direct migration run was recorded under default locale;
+            // verify the report headers/labels themselves contain the English heading and table headers.
+            assert!(md.contains("## Table Migration Details"));
+            assert!(md.contains("## Verification Details (L3_FULL_HASH)"));
+        }
+    }
 
     // Export to .zqlpkg archive -> verify checksums -> import into fresh target with L3_FULL_HASH
     let exported = env
@@ -1356,14 +1380,44 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
         .await
         .expect("run import");
     assert_eq!(imp.job.status, "FAILED");
-    assert!(
-        imp.items[0]
-            .error_message
-            .as_deref()
-            .is_some_and(|m| m.contains("非法十进制")),
+    assert_eq!(imp.job.failed_items, 1);
+    assert_eq!(imp.items[0].status, "FAILED");
+    let expected_dec_err = zql_ops::i18n::migration::format_invalid_decimal_literal(
+        "1); DROP TABLE t1;--",
+    );
+    assert_eq!(
+        imp.items[0].error_message.as_deref(),
+        Some(expected_dec_err.as_str()),
         "expected decimal validation error, got {:?}",
         imp.items[0].error_message
     );
+    for &locale in zql_core::i18n::Locale::ALL {
+        let loc_imp = zql_ops::i18n::with_locale_async(
+            locale,
+            env.services.ops.migration.import_from_artifact(ImportArtifactRequest {
+                artifact_id: art.id,
+                target_connection_id: dev_dst_id,
+                target_schema: Some("main".into()),
+                tables: vec![],
+                conflict_mode: MigrationConflictMode::Recreate,
+                options: MigrationOptions {
+                    verification_level: VerificationLevel::None,
+                    ..Default::default()
+                },
+                actor: "tester".into(),
+            }),
+        )
+        .await
+        .expect("run import");
+        assert_eq!(loc_imp.job.status, "FAILED");
+        let exp = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::migration::format_invalid_decimal_literal("1); DROP TABLE t1;--")
+        });
+        assert_eq!(loc_imp.items[0].error_message.as_deref(), Some(exp.as_str()));
+        if locale == zql_core::i18n::Locale::En {
+            assert!(!zql_core::i18n::contains_cjk(&exp));
+        }
+    }
     // Table t1 must still exist (injected DROP TABLE did not execute!)
     assert_eq!(
         env.query(dev_dst_id, "SELECT COUNT(*) FROM t1").await[0][0],
@@ -1604,13 +1658,21 @@ async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
     bomb_frame.extend_from_slice(&(bomb_gz.len() as u32).to_be_bytes());
     bomb_frame.extend_from_slice(&bomb_gz);
     bomb_frame.push(ROW_EOF);
-    let mut r2 = ZqlbPartReader::new(Cursor::new(bomb_frame)).unwrap();
-    let bomb_err = r2.next_row().unwrap_err();
-    assert!(
-        bomb_err.message.contains("压缩炸弹") || bomb_err.message.contains("超过安全上限"),
-        "unexpected bomb error: {}",
-        bomb_err.message
-    );
+    for &locale in zql_core::i18n::Locale::ALL {
+        let bomb_err = zql_core::i18n::with_locale(locale, || {
+            let mut r2 = ZqlbPartReader::new(Cursor::new(&bomb_frame)).unwrap();
+            r2.next_row().unwrap_err()
+        });
+        assert_eq!(bomb_err.status, 400);
+        assert_eq!(bomb_err.code, ErrorCode::BadRequest);
+        let expected = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::migration::format_zqlb_gzip_bomb(MAX_ZQLB_CELL_BYTES)
+        });
+        assert_eq!(bomb_err.message, expected);
+        if locale == zql_core::i18n::Locale::En {
+            assert!(!zql_core::i18n::contains_cjk(&bomb_err.message));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1675,20 +1737,36 @@ async fn f08_sqlite_trigger_execute_script_and_f06_clickhouse_restore_preflight(
         "CREATE TABLE t (id Int32) ENGINE = MergeTree() ORDER BY id;\nINSERT INTO t VALUES (1);\n",
     )
     .unwrap();
-    let preflight = env
-        .services
-        .ops
-        .restore
-        .preflight(&sql_path, ch_conn.id, Some("clickhouse"))
-        .expect("clickhouse preflight");
-    assert!(preflight.valid);
-    assert!(preflight.ddl_commits_implicitly);
-    assert_eq!(preflight.statement_count, 2);
-    assert!(
-        preflight.warnings.iter().any(|w| w.contains("不支持跨语句手动事务")),
-        "expected non-transactional warning, got: {:?}",
-        preflight.warnings
-    );
+    for &locale in zql_core::i18n::Locale::ALL {
+        let preflight = zql_core::i18n::with_locale(locale, || {
+            env.services
+                .ops
+                .restore
+                .preflight(&sql_path, ch_conn.id, Some("clickhouse"))
+                .expect("clickhouse preflight")
+        });
+        assert!(preflight.valid);
+        assert!(preflight.ddl_commits_implicitly);
+        assert_eq!(preflight.statement_count, 2);
+        let expected_warn = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::backup_restore::format_restore_no_transactions_warning(
+                DbType::ClickHouse.label(),
+            )
+        });
+        assert!(
+            preflight.warnings.contains(&expected_warn),
+            "expected non-transactional warning ({locale}), got: {:?}",
+            preflight.warnings
+        );
+        if locale == zql_core::i18n::Locale::En {
+            assert!(
+                preflight
+                    .warnings
+                    .iter()
+                    .all(|w| !zql_core::i18n::contains_cjk(w))
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2390,16 +2468,48 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
         .find(|i| i.table_name == "t_cfg")
         .unwrap();
     assert_eq!(cfg_item.status, "MODIFIED");
-    assert!(
-        cfg_item.column_diffs.iter().any(|d| d.contains("默认值变化")),
-        "expected default_value diff, got {:?}",
-        cfg_item.column_diffs
-    );
-    assert!(
-        cfg_item.index_diffs.iter().any(|d| d.contains("主键变化")),
-        "expected PK diff, got {:?}",
-        cfg_item.index_diffs
-    );
+    for &locale in zql_core::i18n::Locale::ALL {
+        let loc_diff = zql_ops::i18n::with_locale_async(
+            locale,
+            env.services.ops.schema_diff.compare(&SchemaDiffRequest {
+                source_connection_id: src_id,
+                source_schema: Some("main".into()),
+                target_connection_id: dst_id,
+                target_schema: Some("main".into()),
+                actor: Some("tester".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let item = loc_diff
+            .items
+            .iter()
+            .find(|i| i.table_name == "t_cfg")
+            .unwrap();
+        assert_eq!(item.status, "MODIFIED");
+        assert!(!item.column_diffs.is_empty());
+        assert!(!item.index_diffs.is_empty());
+        let expected_pk = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::diff_transfer::format_diff_pk_changed("id, code", "id")
+        });
+        let expected_def = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::diff_transfer::format_diff_column_default_changed("code", "'B'", "'A'")
+        });
+        assert!(
+            item.column_diffs.contains(&expected_def),
+            "expected default_value diff ({locale}), got {:?}",
+            item.column_diffs
+        );
+        assert!(
+            item.index_diffs.contains(&expected_pk),
+            "expected PK diff ({locale}), got {:?}",
+            item.index_diffs
+        );
+        if locale == zql_core::i18n::Locale::En {
+            assert!(item.column_diffs.iter().all(|d| !zql_core::i18n::contains_cjk(d)));
+            assert!(item.index_diffs.iter().all(|d| !zql_core::i18n::contains_cjk(d)));
+        }
+    }
 
     let diff_with_drops = env
         .services
@@ -2486,7 +2596,42 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
     assert_eq!(dd.changes.len(), zql_ops::DATA_DIFF_MAX_DIFFERENCES);
     assert!(dd.warnings.iter().any(|w| w.contains("src_only_col")));
     assert!(dd.warnings.iter().any(|w| w.contains("dst_only_col")));
-    assert!(dd.warnings.iter().any(|w| w.contains("截断")));
+    assert!(dd.warnings.contains(&zql_ops::i18n::diff_transfer::format_data_diff_truncated(
+        zql_ops::DATA_DIFF_MAX_DIFFERENCES
+    )));
+    for &locale in &[zql_core::i18n::Locale::ZhTw, zql_core::i18n::Locale::En] {
+        let loc_dd = zql_ops::i18n::with_locale_async(
+            locale,
+            env.services.ops.data_diff.compare_data(&DataDiffRequest {
+                source_connection_id: src_id,
+                source_schema: Some("main".into()),
+                source_table: "big_diff".into(),
+                target_connection_id: dst_id,
+                target_schema: Some("main".into()),
+                target_table: "big_diff".into(),
+                include_delete: false,
+                max_rows: Some(5000),
+                actor: Some("tester".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(loc_dd.truncated);
+        let expected_trunc = zql_core::i18n::with_locale(locale, || {
+            zql_ops::i18n::diff_transfer::format_data_diff_truncated(
+                zql_ops::DATA_DIFF_MAX_DIFFERENCES,
+            )
+        });
+        assert!(loc_dd.warnings.contains(&expected_trunc));
+        if locale == zql_core::i18n::Locale::En {
+            assert!(
+                loc_dd
+                    .warnings
+                    .iter()
+                    .all(|w| !zql_core::i18n::contains_cjk(w))
+            );
+        }
+    }
 
     // 3. Data search: keyword length cap, non-binary projection (no SELECT *), sample truncation
     let too_long_kw = "x".repeat(300);

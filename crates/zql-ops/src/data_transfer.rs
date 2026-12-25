@@ -1,5 +1,7 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::diff::is_binary_or_lob;
+use crate::i18n::diff_transfer as i18n;
+use crate::i18n::diff_transfer::DiffTransferMsg;
 use chrono::Utc;
 use zql_core::{
     CellValue, ErrorCode, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
@@ -98,7 +100,7 @@ impl DataTransferService {
             if !SqlClassifier::is_readonly_query(trimmed, src_db_type) {
                 return Err(ZqlError::forbidden(
                     ErrorCode::ReadonlyQueryRequired,
-                    "跨连接传输源 SQL 必须是单条只读查询语句。",
+                    DiffTransferMsg::TransferSourceReadonlyRequired.text(),
                 ));
             }
             Ok(trimmed.to_string())
@@ -106,7 +108,9 @@ impl DataTransferService {
             let q = src_dialect.qualified_name(req.source_schema.as_deref(), tbl);
             Ok(format!("SELECT * FROM {q}"))
         } else {
-            Err(ZqlError::bad_request("必须指定源表或源查询 SQL。"))
+            Err(ZqlError::bad_request(
+                DiffTransferMsg::TransferSourceMissing.text(),
+            ))
         }
     }
 
@@ -116,10 +120,9 @@ impl DataTransferService {
     ) -> ZqlResult<ColumnMatch> {
         for col in raw_columns {
             if col.type_name.as_deref().is_some_and(is_binary_or_lob) {
-                return Err(ZqlError::bad_request(format!(
-                    "跨连接数据传输暂不支持二进制/大对象列「{}」（请改用「数据库转换」）。",
-                    col.label
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_transfer_binary_col_unsupported(&col.label),
+                ));
             }
         }
         let dst_col_set: HashSet<String> = dst_detail
@@ -140,7 +143,7 @@ impl DataTransferService {
         }
         if matched_columns.is_empty() {
             return Err(ZqlError::bad_request(
-                "源结果集与目标表没有任何同名列，请在源 SQL 中使用 AS 对齐列名。",
+                DiffTransferMsg::TransferNoMatchingColumns.text(),
             ));
         }
         Ok(ColumnMatch {
@@ -239,7 +242,7 @@ impl DataTransferService {
                 &op_id,
                 OperationKind::DataTransfer,
                 Some(dst_profile.id),
-                format!("准备传输到 {}", req.target_table),
+                i18n::format_transfer_prepare_title(&req.target_table),
                 100,
             )
             .await?;
@@ -248,7 +251,7 @@ impl DataTransferService {
 
         let sql_dir = self.store.home().sql_files_dir();
         std::fs::create_dir_all(&sql_dir)
-            .map_err(|e| ZqlError::internal(format!("创建传输脚本目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_transfer_create_dir_failed(e)))?;
         let file_name = format!(
             "transfer_{}_to_{}_{}.sql",
             src_profile.id,
@@ -260,7 +263,7 @@ impl DataTransferService {
 
         let stage_res: ZqlResult<(usize, i64, i64, String, ColumnMatch)> = async {
             let file = std::fs::File::create(&part_path)
-                .map_err(|e| ZqlError::internal(format!("创建传输暂存脚本失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_transfer_create_staging_failed(e)))?;
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
             let mut hasher = Sha256::new();
             let mut total_bytes: i64 = 0;
@@ -269,7 +272,7 @@ impl DataTransferService {
                 let bytes = s.as_bytes();
                 writer
                     .write_all(bytes)
-                    .map_err(|e| ZqlError::internal(format!("写入传输脚本失败：{e}")))?;
+                    .map_err(|e| ZqlError::internal(i18n::format_transfer_write_script_failed(e)))?;
                 hasher.update(bytes);
                 total_bytes += bytes.len() as i64;
                 Ok(())
@@ -304,7 +307,7 @@ impl DataTransferService {
                     return Err(ZqlError::new(
                         409,
                         ErrorCode::SqlCancelled,
-                        "数据传输准备已取消。",
+                        DiffTransferMsg::TransferPrepareCancelled.text(),
                     ));
                 }
                 let paged_sql =
@@ -323,10 +326,9 @@ impl DataTransferService {
                             &dst_detail.primary_keys,
                         )
                         .ok_or_else(|| {
-                            ZqlError::bad_request(format!(
-                                "{} 不支持导入冲突策略 {:?}。",
+                            ZqlError::bad_request(i18n::format_transfer_conflict_mode_unsupported(
                                 dst_profile.db_type.label(),
-                                req.conflict_mode
+                                req.conflict_mode,
                             ))
                         })?;
                     col_list = matched
@@ -370,10 +372,10 @@ impl DataTransferService {
 
             writer
                 .flush()
-                .map_err(|e| ZqlError::internal(format!("刷新传输脚本失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_transfer_flush_script_failed(e)))?;
             drop(writer);
             std::fs::rename(&part_path, &final_path)
-                .map_err(|e| ZqlError::internal(format!("发布传输脚本失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_transfer_publish_script_failed(e)))?;
 
             let matched = col_match.unwrap_or(ColumnMatch {
                 matched_indices: Vec::new(),
@@ -430,7 +432,10 @@ impl DataTransferService {
             failed_end_line: None,
             failed_sql: None,
             compilation_errors: None,
-            message: Some(format!("已流式生成传输脚本（{rows_staged} 行，{stmt_count} 条语句），等待执行")),
+            message: Some(i18n::format_transfer_prepared_message(
+                rows_staged,
+                stmt_count,
+            )),
             cancel_requested: false,
             actor: actor.into(),
             owner_agent_id: None,
@@ -522,7 +527,7 @@ impl DataTransferService {
                 &op_id,
                 OperationKind::DataTransfer,
                 Some(dst_profile.id),
-                format!("传输到 {}", req.target_table),
+                i18n::format_transfer_title(&req.target_table),
                 100,
             )
             .await?;
@@ -553,7 +558,7 @@ impl DataTransferService {
                     return Err(ZqlError::new(
                         409,
                         ErrorCode::SqlCancelled,
-                        "数据传输已取消。",
+                        DiffTransferMsg::TransferCancelled.text(),
                     ));
                 }
                 let paged_sql =
@@ -572,10 +577,9 @@ impl DataTransferService {
                             &dst_detail.primary_keys,
                         )
                         .ok_or_else(|| {
-                            ZqlError::bad_request(format!(
-                                "{} 不支持导入冲突策略 {:?}。",
+                            ZqlError::bad_request(i18n::format_transfer_conflict_mode_unsupported(
                                 dst_profile.db_type.label(),
-                                req.conflict_mode
+                                req.conflict_mode,
                             ))
                         })?;
                     col_list = matched
@@ -599,7 +603,7 @@ impl DataTransferService {
                         return Err(ZqlError::new(
                             409,
                             ErrorCode::SqlCancelled,
-                            "数据传输已取消。",
+                            DiffTransferMsg::TransferCancelled.text(),
                         ));
                     }
                     let stmt = Self::format_insert_batch(

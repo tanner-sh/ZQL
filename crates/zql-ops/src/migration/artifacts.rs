@@ -19,8 +19,8 @@ impl Drop for TempPackage {
 }
 
 pub(super) fn file_digest(path: &Path) -> ZqlResult<(String, i64)> {
-    let mut file =
-        std::fs::File::open(path).map_err(|_| ZqlError::bad_request("迁移包不可读。"))?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| ZqlError::bad_request(MigrationMsg::PackageUnreadable.text()))?;
     let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut buf = [0u8; 65536];
@@ -37,7 +37,9 @@ pub(super) fn file_digest(path: &Path) -> ZqlResult<(String, i64)> {
 pub(super) fn check_digest(item: &MigrationArtifactRecord) -> ZqlResult<()> {
     let (digest, len) = file_digest(Path::new(&item.file_path))?;
     if digest != item.checksum || len != item.file_size {
-        return Err(ZqlError::bad_request("迁移包已变化，请重新上传。"));
+        return Err(ZqlError::bad_request(
+            MigrationMsg::PackageChangedReupload.text(),
+        ));
     }
     Ok(())
 }
@@ -54,7 +56,7 @@ impl MigrationEngine {
             || !name.to_ascii_lowercase().ends_with(".zqlpkg")
             || name.contains(['/', '\\', '\0', '\r', '\n'])
         {
-            return Err(ZqlError::bad_request("请选择 .zqlpkg 迁移包。"));
+            return Err(ZqlError::bad_request(MigrationMsg::SelectZqlpkgFile.text()));
         }
         let dir = self.store.home().migrations_dir();
         tokio::fs::create_dir_all(&dir).await.map_err(io_err)?;
@@ -71,54 +73,67 @@ impl MigrationEngine {
             (None, Some(data)) => {
                 tokio::fs::write(&path, data).await.map_err(io_err)?;
             }
-            _ => return Err(ZqlError::bad_request("迁移包来源无效。")),
+            _ => {
+                return Err(ZqlError::bad_request(
+                    MigrationMsg::PackageSourceInvalid.text(),
+                ));
+            }
         }
         let service = self.clone();
+        let locale = zql_core::i18n::current_locale();
         tokio::task::spawn_blocking(move || {
-            let mut reader = ZqlPackageReader::open(&path)
-                .map_err(|_| ZqlError::bad_request("无法打开迁移包，请检查文件内容和格式版本。"))?;
-            reader.verify_checksums()?;
-            let manifest = reader.manifest;
-            if manifest.table_count == 0
-                || manifest.table_count != reader.schema.tables.len()
-                || manifest
-                    .tables
-                    .iter()
-                    .any(|t| !reader.schema.tables.iter().any(|d| d.name == t.name))
-            {
-                return Err(ZqlError::bad_request("迁移包未包含匹配的数据表定义。"));
-            }
-            let (checksum, file_size) = file_digest(&path)?;
-            let saved = service
-                .store
-                .insert_migration_artifact(&MigrationArtifactRecord {
-                    id: 0,
-                    name,
-                    file_path: path.display().to_string(),
-                    storage_profile_id: storage.as_ref().map(|v| v.0),
-                    remote_path: storage.map(|v| v.1),
-                    file_size,
-                    checksum,
-                    source_db_type: manifest.source_db_type.code().to_string(),
-                    source_version: manifest.source_version.clone(),
-                    source_schema: manifest.source_schema.clone(),
-                    format_version: manifest.format_version,
-                    table_count: manifest.table_count as i64,
-                    total_rows: i64::try_from(manifest.total_rows)
-                        .map_err(|_| ZqlError::bad_request("迁移包记录数无效。"))?,
-                    total_bytes: i64::try_from(manifest.total_bytes)
-                        .map_err(|_| ZqlError::bad_request("迁移包大小无效。"))?,
-                    manifest_json: serde_json::to_string(&manifest)
-                        .map_err(|_| ZqlError::bad_request("清单无法编码。"))?,
-                    owner_user_id: user,
-                    created_at: Utc::now().to_rfc3339(),
-                    expires_at: None,
+            zql_core::i18n::with_locale(locale, || {
+                let mut reader = ZqlPackageReader::open(&path).map_err(|_| {
+                    ZqlError::bad_request(MigrationMsg::PackageOpenCheckFailed.text())
                 })?;
-            cleanup.keep();
-            Ok(saved)
+                reader.verify_checksums()?;
+                let manifest = reader.manifest;
+                if manifest.table_count == 0
+                    || manifest.table_count != reader.schema.tables.len()
+                    || manifest
+                        .tables
+                        .iter()
+                        .any(|t| !reader.schema.tables.iter().any(|d| d.name == t.name))
+                {
+                    return Err(ZqlError::bad_request(
+                        MigrationMsg::PackageMissingTableDefs.text(),
+                    ));
+                }
+                let (checksum, file_size) = file_digest(&path)?;
+                let saved = service
+                    .store
+                    .insert_migration_artifact(&MigrationArtifactRecord {
+                        id: 0,
+                        name,
+                        file_path: path.display().to_string(),
+                        storage_profile_id: storage.as_ref().map(|v| v.0),
+                        remote_path: storage.map(|v| v.1),
+                        file_size,
+                        checksum,
+                        source_db_type: manifest.source_db_type.code().to_string(),
+                        source_version: manifest.source_version.clone(),
+                        source_schema: manifest.source_schema.clone(),
+                        format_version: manifest.format_version,
+                        table_count: manifest.table_count as i64,
+                        total_rows: i64::try_from(manifest.total_rows).map_err(|_| {
+                            ZqlError::bad_request(MigrationMsg::PackageInvalidRowCount.text())
+                        })?,
+                        total_bytes: i64::try_from(manifest.total_bytes).map_err(|_| {
+                            ZqlError::bad_request(MigrationMsg::PackageInvalidSize.text())
+                        })?,
+                        manifest_json: serde_json::to_string(&manifest).map_err(|_| {
+                            ZqlError::bad_request(MigrationMsg::PackageManifestEncodeFailed.text())
+                        })?,
+                        owner_user_id: user,
+                        created_at: Utc::now().to_rfc3339(),
+                        expires_at: None,
+                    })?;
+                cleanup.keep();
+                Ok(saved)
+            })
         })
         .await
-        .map_err(|_| ZqlError::internal("迁移包校验任务失败。"))?
+        .map_err(|_| ZqlError::internal(MigrationMsg::PackageVerifyTaskFailed.text()))?
     }
 
     pub fn package_path(&self, item: &MigrationArtifactRecord) -> ZqlResult<PathBuf> {
@@ -126,19 +141,22 @@ impl MigrationEngine {
         if path.parent() != Some(self.store.home().migrations_dir().as_path())
             || !path.symlink_metadata().is_ok_and(|m| m.is_file())
         {
-            return Err(ZqlError::bad_request("迁移包路径无效。"));
+            return Err(ZqlError::bad_request(
+                MigrationMsg::PackageInvalidPath.text(),
+            ));
         }
         Ok(path)
     }
     pub async fn download_package(&self, id: i64) -> ZqlResult<tokio::fs::File> {
         let item = self.get_artifact(id)?;
         let path = self.package_path(&item)?;
-        tokio::task::spawn_blocking(move || check_digest(&item))
+        let locale = zql_core::i18n::current_locale();
+        tokio::task::spawn_blocking(move || zql_core::i18n::with_locale(locale, || check_digest(&item)))
             .await
-            .map_err(|_| ZqlError::internal("迁移包校验任务失败。"))??;
+            .map_err(|_| ZqlError::internal(MigrationMsg::PackageVerifyTaskFailed.text()))??;
         tokio::fs::File::open(path)
             .await
-            .map_err(|_| ZqlError::bad_request("无法读取迁移包。"))
+            .map_err(|_| ZqlError::bad_request(MigrationMsg::PackageReadFailed.text()))
     }
 
     pub fn remove_package(&self, id: i64) -> ZqlResult<()> {
@@ -147,7 +165,12 @@ impl MigrationEngine {
         self.store.with_conn(|conn|{
             let tx=conn.transaction().map_err(sqlite_err)?;
             let used:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM migration_job WHERE (source_artifact_id=?1 OR output_artifact_id=?1) AND status IN ('RUNNING','PENDING','QUEUED'))",params![id],|r|r.get(0)).map_err(sqlite_err)?;
-            if used{return Err(ZqlError::conflict(ErrorCode::ArtifactInUse,"迁移任务正在使用此文件。"));}
+            if used {
+                return Err(ZqlError::conflict(
+                    ErrorCode::ArtifactInUse,
+                    MigrationMsg::PackageInUse.text(),
+                ));
+            }
             tx.execute("DELETE FROM migration_artifact WHERE id=?1",params![id]).map_err(sqlite_err)?;
             let shared:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM migration_artifact WHERE file_path=?1)",params![item.file_path],|r|r.get(0)).map_err(sqlite_err)?;
             if !shared{std::fs::remove_file(&path).map_err(io_err)?;}

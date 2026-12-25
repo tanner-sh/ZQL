@@ -1,4 +1,6 @@
 use crate::diff::is_binary_or_lob;
+use crate::i18n::diff_transfer as i18n;
+use crate::i18n::diff_transfer::DiffTransferMsg;
 use zql_core::{CellValue, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_engine::{uses_postgres_wire_protocol, EngineHub};
@@ -100,12 +102,14 @@ impl DataSearchService {
     ) -> ZqlResult<DataSearchResponse> {
         let needle = req.keyword.trim();
         if needle.is_empty() {
-            return Err(ZqlError::bad_request("检索关键字不能为空。"));
+            return Err(ZqlError::bad_request(
+                DiffTransferMsg::SearchKeywordEmpty.text(),
+            ));
         }
         if needle.chars().count() > MAX_SEARCH_KEYWORD_CHARS {
-            return Err(ZqlError::bad_request(format!(
-                "检索关键字长度不能超过 {MAX_SEARCH_KEYWORD_CHARS} 个字符。"
-            )));
+            return Err(ZqlError::bad_request(
+                i18n::format_search_keyword_too_long(MAX_SEARCH_KEYWORD_CHARS),
+            ));
         }
         let profile = self.store.get_connection(req.connection_id)?;
         // Full-schema search scans many tables; require production confirmation!
@@ -145,8 +149,9 @@ impl DataSearchService {
         for table in base_tables {
             if cancel.is_cancelled() {
                 complete = false;
-                stop_reason = Some(format!(
-                    "检索已手动停止（已扫描 {scanned_tables}/{total_tables} 张表），结果不完整。"
+                stop_reason = Some(i18n::format_search_stopped_manually(
+                    scanned_tables,
+                    total_tables,
                 ));
                 break;
             }
@@ -154,18 +159,17 @@ impl DataSearchService {
                 && scanned_tables >= limit
             {
                 complete = false;
-                stop_reason = Some(format!(
-                    "已达到单次检索表数上限（{limit}/{total_tables} 张表），结果不完整。"
-                ));
+                stop_reason = Some(i18n::format_search_table_limit(limit, total_tables));
                 break;
             }
             if let Some(b) = budget
                 && started.elapsed() >= b
             {
                 complete = false;
-                stop_reason = Some(format!(
-                    "已达到总时间预算（{} 秒），已扫描 {scanned_tables}/{total_tables} 张表，结果不完整。",
-                    b.as_secs()
+                stop_reason = Some(i18n::format_search_time_budget(
+                    b.as_secs(),
+                    scanned_tables,
+                    total_tables,
                 ));
                 break;
             }
@@ -181,7 +185,7 @@ impl DataSearchService {
                 Err(e) => {
                     failed_tables += 1;
                     complete = false;
-                    warnings.push(format!("跳过表「{}」：{}", table.name, e.message));
+                    warnings.push(i18n::format_search_table_skipped(&table.name, &e.message));
                     continue;
                 }
             };
@@ -189,7 +193,10 @@ impl DataSearchService {
             let mut searchable_cols = Vec::new();
             for col in &detail.columns {
                 if is_binary_or_lob(&col.type_name) {
-                    warnings.push(format!("跳过二进制/大对象列 {}.{}", table.name, col.name));
+                    warnings.push(i18n::format_search_binary_col_skipped(
+                        &table.name,
+                        &col.name,
+                    ));
                 } else {
                     searchable_cols.push(col.name.clone());
                 }
@@ -262,9 +269,7 @@ impl DataSearchService {
                             Some(limit) if raw.rows.len() > limit => {
                                 complete = false;
                                 if stop_reason.is_none() {
-                                    stop_reason = Some(format!(
-                                        "部分命中表超过每表取样行数上限（{limit} 行），请点开查询查看完整结果。"
-                                    ));
+                                    stop_reason = Some(i18n::format_search_sample_limit(limit));
                                 }
                                 raw.rows.truncate(limit);
                                 true
@@ -307,21 +312,23 @@ impl DataSearchService {
                 Err(e) => {
                     if cancel.is_cancelled() || e.code == ErrorCode::SqlCancelled {
                         complete = false;
-                        stop_reason = Some(format!(
-                            "检索已手动停止（已扫描 {scanned_tables}/{total_tables} 张表），结果不完整。"
+                        stop_reason = Some(i18n::format_search_stopped_manually(
+                            scanned_tables,
+                            total_tables,
                         ));
                         break;
                     }
                     failed_tables += 1;
                     complete = false;
-                    warnings.push(format!("检索表「{}」失败：{}", table.name, e.message));
+                    warnings.push(i18n::format_search_table_failed(&table.name, &e.message));
                 }
             }
         }
 
         if failed_tables > 0 && stop_reason.is_none() {
-            stop_reason = Some(format!(
-                "有 {failed_tables}/{total_tables} 张表因元数据或查询错误被跳过，结果不完整。"
+            stop_reason = Some(i18n::format_search_partial_failures(
+                failed_tables,
+                total_tables,
             ));
         }
 
