@@ -167,6 +167,7 @@ fn perf_sql_keystroke(cx: &mut TestAppContext) {
                         comment: None,
                     }],
                     total_count: 1,
+                    objects_loaded: true,
                     ..Default::default()
                 },
             );

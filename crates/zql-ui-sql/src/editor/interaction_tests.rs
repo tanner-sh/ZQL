@@ -255,7 +255,7 @@ fn late_metadata_opens_only_at_the_requested_caret(cx: &mut TestAppContext) {
         editor.dispatch(cx, |_, cx| {
             editor.view.update(cx, |view, cx| {
                 view.known_columns_map.insert(
-                    "example_a".into(),
+                    ("main".into(), "example_a".into()),
                     (
                         "example_a".into(),
                         vec![super::JoinColumn {
@@ -586,6 +586,205 @@ fn set_connection_switches_pure_rust_highlighter_dialect_and_preserves_status_co
             editor.view.read(cx).highlight_handle.db_type(),
             Some(DbType::MySql),
             "切换连接后 SQL 编辑器高亮方言应同步更新为 MySQL"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tab_schema_is_isolated_from_sidebar_supports_cross_schema_dot_and_recovers_on_activate(
+    cx: &mut TestAppContext,
+) {
+    use std::time::Instant;
+    use zql_ui_shell::DocumentTabId;
+
+    cx.update(gpui_kit::init);
+    cx.update(zql_ui_shell::register_keybindings);
+
+    let cat_with_schemas = |active: &str, tables: &[&str]| {
+        let mut cat = sample_catalog(active, tables);
+        cat.schemas = vec!["s1".into(), "s2".into()];
+        cat
+    };
+
+    let mut view_slot = None;
+    let mut state_slot = None;
+    let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("editor-schema-isolation-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+        let state = cx.new(|_| AppState::new(None));
+        state.update(cx, |s, cx| {
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("s1".into());
+            s.set_connection_namespaces(1, vec!["s1".into(), "s2".into()], cx);
+            s.set_catalog(1, cat_with_schemas("s1", &["sidebar_only_tbl"]), cx);
+            s.set_schema_catalog(
+                1,
+                Some("s2".into()),
+                Arc::new(cat_with_schemas("s2", &["tab_s2_orders"])),
+                cx,
+            );
+        });
+        let editor = cx.new(|cx| {
+            SqlEditorView::new(
+                1,
+                Some("s2".into()),
+                engine,
+                state.clone(),
+                None,
+                window,
+                cx,
+            )
+            .with_tab_id(DocumentTabId::Sql("tab-s2".into()))
+        });
+        view_slot = Some(editor.clone());
+        state_slot = Some(state);
+        Root::new(editor, window, cx)
+    });
+    let editor = EditorWindow {
+        window,
+        view: view_slot.unwrap(),
+    };
+    let state = state_slot.unwrap();
+    editor.dispatch(cx, |window, _| window.activate_window());
+    editor.dispatch(cx, |window, cx| {
+        window.click(("input", editor.view.read(cx).editor_state.entity_id()), cx);
+    });
+
+    // 1. Tab on S2 completes S2 tables even though sidebar is on S1
+    editor.input(cx, "SELECT * FROM tab_s2");
+    editor.assert_state(cx, "SELECT * FROM tab_s2", 20, Some("tab_s2_orders"));
+
+    // 2. F12 object lookup must NOT fall back to sidebar's S1 catalog
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(view.find_catalog_object(None, "tab_s2_orders", cx).is_some());
+        assert!(
+            view.find_catalog_object(None, "sidebar_only_tbl", cx)
+                .is_none(),
+            "F12 跳转定义绝不能回退到左侧栏不同 Schema 的目录"
+        );
+    });
+
+    // 3. Switching sidebar schema does NOT drift the tab's schema or completions
+    editor.dispatch(cx, |_, cx| {
+        state.update(cx, |s, cx| {
+            s.explorer_schema = Some("s1".into());
+            s.set_catalog(1, cat_with_schemas("s1", &["sidebar_refreshed_tbl"]), cx);
+        });
+    });
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert_eq!(view.metadata_schema.as_deref(), Some("s2"));
+        assert!(
+            view.completions.iter().any(|c| c.label == "tab_s2_orders")
+                && !view
+                    .completions
+                    .iter()
+                    .any(|c| c.label == "sidebar_refreshed_tbl")
+        );
+    });
+
+    // 4. Cross-schema dot completion (`s1.sidebar_`) resolves from shared `schema_catalogs`
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |v, cx| v.set_sql("", window, cx));
+    });
+    editor.input(cx, "SELECT * FROM s1.sidebar_");
+    editor.assert_state(
+        cx,
+        "SELECT * FROM s1.sidebar_",
+        "SELECT * FROM s1.sidebar_".len(),
+        Some("sidebar_refreshed_tbl"),
+    );
+
+    // 5. `on_tab_activated` clears failed fetch cooldown immediately
+    editor.dispatch(cx, |_, cx| {
+        editor.view.update(cx, |v, cx| {
+            v.catalog_fetch_failed_at = Some(Instant::now());
+            v.on_tab_activated(cx);
+            assert!(v.catalog_fetch_failed_at.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn unset_execution_schema_does_not_drift_to_sidebar_schema(cx: &mut TestAppContext) {
+    use zql_core::{ConnectionProfile, DbType, DriverMode, Environment, SshTunnelSummary};
+
+    cx.update(gpui_kit::init);
+    cx.update(zql_ui_shell::register_keybindings);
+
+    let mut view_slot = None;
+    let mut state_slot = None;
+    let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("editor-unset-schema-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+        let state = cx.new(|_| AppState::new(None));
+        state.update(cx, |s, cx| {
+            s.connections = vec![ConnectionProfile {
+                id: 1,
+                name: "pg-dev".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql://localhost:5432/demo".into(),
+                username: "postgres".into(),
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: Vec::new(),
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: SshTunnelSummary::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }];
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("analytics".into());
+            let mut analytics = sample_catalog("analytics", &["sidebar_analytics_tbl"]);
+            analytics.schemas = vec!["public".into(), "analytics".into()];
+            s.set_catalog(1, analytics, cx);
+            let mut public_cat = sample_catalog("public", &["default_public_tbl"]);
+            public_cat.schemas = vec!["public".into(), "analytics".into()];
+            s.set_schema_catalog(1, Some("public".into()), Arc::new(public_cat), cx);
+        });
+        let editor = cx.new(|cx| {
+            SqlEditorView::new(1, None, engine, state.clone(), None, window, cx)
+        });
+        view_slot = Some(editor.clone());
+        state_slot = Some(state);
+        Root::new(editor, window, cx)
+    });
+    let editor = EditorWindow {
+        window,
+        view: view_slot.unwrap(),
+    };
+    let _state = state_slot.unwrap();
+    editor.dispatch(cx, |window, _| window.activate_window());
+    editor.dispatch(cx, |window, cx| {
+        window.click(("input", editor.view.read(cx).editor_state.entity_id()), cx);
+    });
+
+    // Even with `execution_schema == None` and sidebar browsing `analytics`, tab resolves the
+    // connection's own default (`public`), NOT sidebar's `analytics`.
+    editor.input(cx, "SELECT * FROM default_p");
+    editor.assert_state(
+        cx,
+        "SELECT * FROM default_p",
+        "SELECT * FROM default_p".len(),
+        Some("default_public_tbl"),
+    );
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert_eq!(view.metadata_schema.as_deref(), Some("public"));
+        assert!(
+            !view
+                .completions
+                .iter()
+                .any(|c| c.label == "sidebar_analytics_tbl")
         );
     });
 }

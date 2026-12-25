@@ -24,7 +24,7 @@ use zql_core::{
     CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
     WorkspaceStatus,
 };
-use zql_dialects::{SqlParameters, SqlSplitter};
+use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlParameters, SqlSplitter};
 use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
@@ -57,6 +57,24 @@ fn delimiter_code(delim: Option<&str>) -> &'static str {
         Some("/") => "slash",
         _ => "auto",
     }
+}
+
+/// Detect whether a single-statement (or multi-statement batch) SQL string contains any DDL
+/// statement that mutates schema metadata, so `ExecOutcome::Single` emits `MetadataInvalidated`
+/// symmetrically with `ExecOutcome::Script`.
+pub(crate) fn sql_contains_ddl(sql: &str, db_type: DbType, delimiter: Option<&str>) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let spans = SqlSplitter::split(trimmed, db_type, delimiter);
+    if spans.is_empty() {
+        return SqlClassifier::classify(trimmed, db_type).detailed_kind
+            == DetailedStatementKind::Ddl;
+    }
+    spans.iter().any(|span| {
+        SqlClassifier::classify(&span.sql, db_type).detailed_kind == DetailedStatementKind::Ddl
+    })
 }
 
 const MANUAL_TX_PENDING_OUTCOME: &str = "MANUAL_TX_OPEN";
@@ -180,6 +198,7 @@ impl SqlWorkspaceView {
                 window,
                 cx,
             )
+            .with_tab_id(tab_id.clone())
         });
         let results =
             cx.new(|cx| ResultGridView::new(engine.clone(), app_state.clone(), window, cx));
@@ -306,7 +325,7 @@ impl SqlWorkspaceView {
                     this.sync_header_dock(cx);
                     this.sync_status_bar_tx(cx);
                     this.editor.update(cx, |ed, cx| {
-                        ed.recompute_intelligence(false, cx);
+                        ed.on_tab_activated(cx);
                         ed.sync_cursor_to_status_bar(cx);
                     });
                     cx.notify();
@@ -863,6 +882,8 @@ impl SqlWorkspaceView {
         let conn_id = self.connection_id;
         let schema = self.execution_schema.clone();
         let delimiter = self.editor.read(cx).delimiter.clone();
+        let delimiter_for_ddl = delimiter.clone();
+        let db_type_for_ddl = self.db_type(cx);
         let active_tx_id = self.active_tx.as_ref().map(|t| t.id.clone());
         let conn_name = app_state
             .read(cx)
@@ -954,6 +975,8 @@ impl SqlWorkspaceView {
                 Ok(ExecOutcome::Single(multi)) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
+                        let ddl_changed =
+                            sql_contains_ddl(&sql, db_type_for_ddl, delimiter_for_ddl.as_deref());
                         this.last_executed_sql = sql.clone();
                         this.last_params = params.unwrap_or_default();
                         let rows = multi.primary.rows.len();
@@ -968,6 +991,15 @@ impl SqlWorkspaceView {
                                 cx,
                             );
                         });
+                        if ddl_changed {
+                            app_state.update(cx, |s, cx| {
+                                s.apply_invalidate_schema_catalog(conn_id, schema.as_deref());
+                                cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                    connection_id: conn_id,
+                                    schema: schema.clone(),
+                                });
+                            });
+                        }
                         let status_text = if extra_cnt > 0 {
                             i18n_ws::format_query_completed_multi(1 + extra_cnt, rows, ms, locale)
                         } else {
@@ -1003,7 +1035,8 @@ impl SqlWorkspaceView {
                             r.set_script_results(conn_id, schema.clone(), resp.results, cx);
                         });
                         if resp.metadata_changed {
-                            app_state.update(cx, |_, cx| {
+                            app_state.update(cx, |s, cx| {
+                                s.apply_invalidate_schema_catalog(conn_id, schema.as_deref());
                                 cx.emit(WorkbenchEvent::MetadataInvalidated {
                                     connection_id: conn_id,
                                     schema: schema.clone(),
@@ -2287,5 +2320,45 @@ mod tests {
                 StatusKind::Success
             );
         }
+    }
+
+    #[test]
+    fn sql_contains_ddl_detects_single_and_batch_ddl_statements() {
+        assert!(sql_contains_ddl(
+            "CREATE TABLE demo_users (id INT PRIMARY KEY)",
+            DbType::PostgreSql,
+            None
+        ));
+        assert!(sql_contains_ddl(
+            "ALTER TABLE demo_users ADD COLUMN email TEXT",
+            DbType::MySql,
+            None
+        ));
+        assert!(sql_contains_ddl(
+            "DROP VIEW IF EXISTS v_active_users",
+            DbType::Sqlite,
+            None
+        ));
+        assert!(sql_contains_ddl(
+            "SELECT 1; CREATE INDEX idx_demo ON demo_users(id);",
+            DbType::PostgreSql,
+            None
+        ));
+        assert!(!sql_contains_ddl(
+            "SELECT * FROM demo_users",
+            DbType::PostgreSql,
+            None
+        ));
+        assert!(!sql_contains_ddl(
+            "INSERT INTO demo_users (id) VALUES (1)",
+            DbType::MySql,
+            None
+        ));
+        assert!(!sql_contains_ddl(
+            "UPDATE demo_users SET email = 'a@b.c' WHERE id = 1",
+            DbType::PostgreSql,
+            None
+        ));
+        assert!(!sql_contains_ddl("   ", DbType::Sqlite, None));
     }
 }

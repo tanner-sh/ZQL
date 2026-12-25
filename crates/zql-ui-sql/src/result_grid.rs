@@ -11,8 +11,8 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, IndexPath,
-        Sizable as _,
+        ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName as ComponentIconName,
+        IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -38,12 +38,12 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConflictCellDisplay, ConflictColumnRow,
-    ConflictModalSpec, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG, FONT_SM, FONT_XS,
-    ICON_LG, ICON_SM, ICON_XS, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption,
-    SegmentedTone, ThemeTokens, WorkbenchEvent, classify_conflict_column, hairline_v, null_pill,
-    render_conflict_modal_for, status_dot, sub_toolbar, tinted_badge, workspace_footer_bar,
-    zql_icon_button,
+    ConflictModalSpec, ConfirmationPrompt, DropdownOption, DropdownSelect, DropdownTone,
+    ErrorBanner, FONT_GRID, FONT_LG, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
+    OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
+    WorkbenchEvent, classify_conflict_column, hairline_v, null_pill, render_conflict_modal_for,
+    status_dot, sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -5263,12 +5263,13 @@ impl Render for ResultGridView {
                         .gap(px(SPACE_SM))
                         .flex_wrap()
                         .child(
-                            SegmentedControl::new("res-cf-logic-seg")
+                            DropdownSelect::new("res-cf-logic-seg")
                                 .sm()
+                                .locale(locale)
                                 .item(
-                                    SegmentedOption::new("res-cf-logic-and", "AND")
+                                    DropdownOption::new("res-cf-logic-and", "AND")
                                         .selected(col_filter_logic == FilterLogic::And)
-                                        .tone(SegmentedTone::Tinted(tokens.primary))
+                                        .tone(DropdownTone::Tinted(tokens.primary))
                                         .on_select(move |window, cx| {
                                             let _ = weak_and.update(cx, |this, cx| {
                                                 let can_push = this
@@ -5299,9 +5300,9 @@ impl Render for ResultGridView {
                                         }),
                                 )
                                 .item(
-                                    SegmentedOption::new("res-cf-logic-or", "OR")
+                                    DropdownOption::new("res-cf-logic-or", "OR")
                                         .selected(col_filter_logic == FilterLogic::Or)
-                                        .tone(SegmentedTone::Tinted(tokens.warning))
+                                        .tone(DropdownTone::Tinted(tokens.warning))
                                         .on_select(move |window, cx| {
                                             let _ = weak_or.update(cx, |this, cx| {
                                                 let can_push = this
@@ -5509,7 +5510,8 @@ impl Render for ResultGridView {
                         .focus_handle(cx)
                         .is_focused(window)
                     || this.app_state.read(cx).cell_viewer.is_some()
-                    || this.conflict_modal.is_some();
+                    || this.conflict_modal.is_some()
+                    || GlobalState::is_in_deferred_context(cx);
                 if text_entry_focused || this.sub_tab != ResultSubTab::Grid {
                     return;
                 }

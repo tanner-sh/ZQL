@@ -27,6 +27,7 @@ use gpui_kit::{
     px,
 };
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use zql_core::i18n::{Locale, current_locale, with_locale};
@@ -43,13 +44,13 @@ use zql_core::{
     },
 };
 use zql_dialects::{SqlFormatter, SqlSplitter};
-use zql_engine::EngineHub;
+use zql_engine::{CompleteSchemaCatalog, EngineHub};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
     DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD,
     SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font,
-    connection_avatar, connection_env_badge, is_staging_tags, populate_connection_menu_for,
-    readonly_badge_for,
+    connection_avatar, connection_env_badge, is_staging_tags, normalize_schema_key,
+    populate_connection_menu_for, readonly_badge_for, resolve_effective_default_schema,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
     status_beacon, tinted_badge,
 };
@@ -311,7 +312,11 @@ pub fn compute_sql_completions_rich(
         sql_before_cursor,
         sql_before_cursor,
         catalog,
+        &[],
+        None,
         table_columns,
+        None,
+        None,
         table_primary_keys,
         knowledge,
         db_type,
@@ -406,12 +411,18 @@ fn rank_completions(out: &mut Vec<CompletionItem>, needle: &str) {
     out.truncate(COMPLETION_LIMIT);
 }
 
+type QualifiedColumnsMap = HashMap<(String, String), (String, Vec<JoinColumn>)>;
+
 #[allow(clippy::too_many_arguments)]
 fn statement_completions(
     statement: &str,
     sql_before_cursor: &str,
     catalog: Option<&SchemaCatalog>,
+    known_schemas: &[String],
+    dot_schema_catalog: Option<&SchemaCatalog>,
     table_columns: &[(String, Vec<JoinColumn>)],
+    qualified_columns: Option<&QualifiedColumnsMap>,
+    default_schema: Option<&str>,
     table_primary_keys: &HashMap<String, Vec<String>>,
     knowledge: Option<&RelationKnowledge>,
     db_type: DbType,
@@ -437,12 +448,16 @@ fn statement_completions(
     let qualifier_before_dot = qualifier_before_cursor_dot(sql_before_cursor, prefix);
     if let Some(qual) = qualifier_before_dot {
         let aliases = extract_table_aliases(statement);
-        let resolved_table = aliases
-            .get(&qual.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_else(|| qual.clone());
-        for (tbl, cols) in table_columns {
-            if tbl.eq_ignore_ascii_case(&resolved_table) {
+        let qual_low = qual.to_ascii_lowercase();
+        let mut emitted_cols = false;
+        if let Some(ref_tbl) = aliases.get(&qual_low) {
+            let target_sc = ref_tbl.schema.as_deref().or(default_schema);
+            let col_key = (
+                normalize_schema_key(target_sc),
+                ref_tbl.table.to_ascii_lowercase(),
+            );
+            if let Some((tbl, cols)) = qualified_columns.and_then(|map| map.get(&col_key)) {
+                emitted_cols = true;
                 for c in cols {
                     if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
                         push_unique(CompletionItem {
@@ -454,11 +469,65 @@ fn statement_completions(
                     }
                 }
             }
+            if !emitted_cols {
+                for (tbl, cols) in table_columns {
+                    if tbl.eq_ignore_ascii_case(&ref_tbl.table) {
+                        for c in cols {
+                            if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
+                                push_unique(CompletionItem {
+                                    label: c.name.clone(),
+                                    insert_text: c.name.clone(),
+                                    kind: "COL",
+                                    detail: Some(format!(
+                                        "{tbl}.{}",
+                                        c.col_type.as_deref().unwrap_or("")
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let col_key = (normalize_schema_key(default_schema), qual_low.clone());
+            if let Some((tbl, cols)) = qualified_columns.and_then(|map| map.get(&col_key)) {
+                emitted_cols = true;
+                for c in cols {
+                    if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
+                        push_unique(CompletionItem {
+                            label: c.name.clone(),
+                            insert_text: c.name.clone(),
+                            kind: "COL",
+                            detail: Some(format!("{tbl}.{}", c.col_type.as_deref().unwrap_or(""))),
+                        });
+                    }
+                }
+            }
+            if !emitted_cols {
+                for (tbl, cols) in table_columns {
+                    if tbl.eq_ignore_ascii_case(&qual) {
+                        for c in cols {
+                            if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
+                                push_unique(CompletionItem {
+                                    label: c.name.clone(),
+                                    insert_text: c.name.clone(),
+                                    kind: "COL",
+                                    detail: Some(format!(
+                                        "{tbl}.{}",
+                                        c.col_type.as_deref().unwrap_or("")
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
-        // Also check schema.<object>
-        if let Some(cat) = catalog
-            && cat.matches_schema(Some(&qual))
-            && !aliases.contains_key(&qual.to_ascii_lowercase())
+        // Also check `schema.<object>` (explicit cross-schema catalog or current tab catalog)
+        if !aliases.contains_key(&qual_low)
+            && let Some(cat) = dot_schema_catalog
+                .filter(|c| c.matches_schema(Some(&qual)))
+                .or_else(|| catalog.filter(|c| c.matches_schema(Some(&qual))))
         {
             suggest_objects(
                 cat,
@@ -548,18 +617,23 @@ fn statement_completions(
         }
     }
 
-    // 4. Schema catalog objects & schemas
+    // 4. Schema catalog objects & live schema names
     if let Some(cat) = catalog {
         suggest_objects(cat, &needle, object_context, &mut push_unique);
-        for sc in &cat.schemas {
-            if needle.is_empty() || sc.to_ascii_lowercase().contains(&needle) {
-                push_unique(CompletionItem {
-                    label: sc.clone(),
-                    insert_text: sc.clone(),
-                    kind: "SCHEMA",
-                    detail: Some("Schema".to_string()),
-                });
-            }
+    }
+    let schema_names: &[String] = if !known_schemas.is_empty() {
+        known_schemas
+    } else {
+        catalog.map(|c| c.schemas.as_slice()).unwrap_or(&[])
+    };
+    for sc in schema_names {
+        if needle.is_empty() || sc.to_ascii_lowercase().contains(&needle) {
+            push_unique(CompletionItem {
+                label: sc.clone(),
+                insert_text: sc.clone(),
+                kind: "SCHEMA",
+                detail: Some("Schema".to_string()),
+            });
         }
     }
 
@@ -613,7 +687,33 @@ fn qualifier_before_cursor_dot(sql_before_cursor: &str, prefix: &str) -> Option<
     (!qual.is_empty()).then_some(qual)
 }
 
-fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
+/// Table reference extracted from SQL (`FROM` / `JOIN` / `UPDATE` / `INTO`), preserving any
+/// explicit `schema.` qualifier so cross-schema column lookup targets the right schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferencedTable {
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+fn strip_ident_quotes(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))
+}
+
+fn split_qualified_ident(raw: &str) -> (Option<String>, String) {
+    let parts: Vec<&str> = raw
+        .split('.')
+        .map(strip_ident_quotes)
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.len() {
+        0 => (None, String::new()),
+        1 => (None, parts[0].to_string()),
+        n => (Some(parts[n - 2].to_string()), parts[n - 1].to_string()),
+    }
+}
+
+fn extract_table_aliases(sql: &str) -> HashMap<String, ReferencedTable> {
     let mut map = HashMap::new();
     let tokens = tokenize_simple(sql);
     let mut i = 0;
@@ -622,9 +722,13 @@ fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
         if matches!(up.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO")
             && let Some(raw_tbl) = tokens.get(i + 1)
         {
-            let bare = bare_ident(raw_tbl);
-            if !bare.is_empty() {
-                map.insert(bare.to_ascii_lowercase(), bare.to_string());
+            let (schema, table) = split_qualified_ident(raw_tbl);
+            if !table.is_empty() && !is_clause_keyword(&table) {
+                let ref_tbl = ReferencedTable {
+                    schema,
+                    table: table.clone(),
+                };
+                map.insert(table.to_ascii_lowercase(), ref_tbl.clone());
                 let mut next_idx = i + 2;
                 if tokens
                     .get(next_idx)
@@ -635,7 +739,7 @@ fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
                 if let Some(alias) = tokens.get(next_idx) {
                     let alias_bare = bare_ident(alias);
                     if !alias_bare.is_empty() && !is_clause_keyword(alias_bare) {
-                        map.insert(alias_bare.to_ascii_lowercase(), bare.to_string());
+                        map.insert(alias_bare.to_ascii_lowercase(), ref_tbl);
                     }
                 }
             }
@@ -873,21 +977,21 @@ fn tokenize_simple(sql: &str) -> Vec<String> {
     tokens
 }
 
-/// Extract referenced table names (after `FROM`, `JOIN`, `UPDATE`, `INTO`) in order of appearance,
-/// deduplicated case-insensitively while preserving the final occurrence order so the newly joined
-/// table sits last for `infer_join_conditions`.
-pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
+/// Extract referenced `(explicit_schema, table)` pairs (after `FROM`, `JOIN`, `UPDATE`, `INTO`)
+/// in order of appearance, deduplicated case-insensitively by `(schema, table)` while preserving
+/// the final occurrence order so the newly joined table sits last for `infer_join_conditions`.
+pub fn extract_referenced_table_refs(sql: &str) -> Vec<ReferencedTable> {
     let tokens = tokenize_simple(sql);
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<ReferencedTable> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let up = tokens[i].to_ascii_uppercase();
         if matches!(up.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO")
             && let Some(raw_tbl) = tokens.get(i + 1)
         {
-            let bare = bare_ident(raw_tbl);
-            let bare_up = bare.to_ascii_uppercase();
-            if !bare.is_empty()
+            let (schema, table) = split_qualified_ident(raw_tbl);
+            let bare_up = table.to_ascii_uppercase();
+            if !table.is_empty()
                 && !matches!(
                     bare_up.as_str(),
                     "SELECT"
@@ -903,14 +1007,33 @@ pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
                         | "LATERAL"
                 )
             {
-                let low = bare.to_ascii_lowercase();
-                if let Some(pos) = out.iter().position(|t| t.to_ascii_lowercase() == low) {
+                let sc_key = normalize_schema_key(schema.as_deref());
+                let tbl_low = table.to_ascii_lowercase();
+                if let Some(pos) = out.iter().position(|t| {
+                    normalize_schema_key(t.schema.as_deref()) == sc_key
+                        && t.table.to_ascii_lowercase() == tbl_low
+                }) {
                     out.remove(pos);
                 }
-                out.push(bare.to_string());
+                out.push(ReferencedTable { schema, table });
             }
         }
         i += 1;
+    }
+    out
+}
+
+/// Extract referenced table names (after `FROM`, `JOIN`, `UPDATE`, `INTO`) in order of appearance,
+/// deduplicated case-insensitively while preserving the final occurrence order so the newly joined
+/// table sits last for `infer_join_conditions`.
+pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in extract_referenced_table_refs(sql) {
+        let low = item.table.to_ascii_lowercase();
+        if let Some(pos) = out.iter().position(|t| t.to_ascii_lowercase() == low) {
+            out.remove(pos);
+        }
+        out.push(item.table);
     }
     out
 }
@@ -994,32 +1117,53 @@ pub fn apply_completion_to_text(
 }
 
 /// Pick the catalog whose loaded objects match this SQL tab's `execution_schema`.
-/// Never falls back to an explorer catalog loaded for a different schema (prevents false
-/// "unknown object" diagnostics when explorer and SQL tab target different schemas).
+/// Never accepts an empty namespace-only shell (`objects_loaded == false`) and never falls back
+/// to an explorer catalog loaded for a different schema (prevents empty completions and false
+/// "unknown object" diagnostics when explorer and SQL tab target different connections/schemas).
 pub fn resolve_editor_catalog<'a>(
     execution_schema: Option<&str>,
     explorer_catalog: Option<&'a SchemaCatalog>,
     tab_catalog: Option<&'a SchemaCatalog>,
 ) -> Option<&'a SchemaCatalog> {
-    let schema =
-        execution_schema.or_else(|| explorer_catalog.and_then(|c| c.active_schema.as_deref()));
-    let explorer = explorer_catalog.filter(|c| c.matches_schema(schema));
-    let local = tab_catalog.filter(|c| c.matches_schema(schema));
-    explorer
-        .filter(|c| complete_catalog(c))
-        .or_else(|| local.filter(|c| complete_catalog(c)))
-        .or(explorer)
-        .or(local)
+    let target_schema = execution_schema.map(str::trim).filter(|s| !s.is_empty());
+    let explorer = explorer_catalog
+        .filter(|c| c.objects_loaded && c.matches_schema(target_schema));
+    let local = tab_catalog
+        .filter(|c| c.objects_loaded && c.matches_schema(target_schema));
+    match (
+        explorer.filter(|c| complete_catalog(c)),
+        local.filter(|c| complete_catalog(c)),
+    ) {
+        (Some(exp), Some(loc)) => {
+            if loc.revision > exp.revision {
+                Some(loc)
+            } else {
+                Some(exp)
+            }
+        }
+        (Some(exp), None) => Some(exp),
+        (None, Some(loc)) => Some(loc),
+        (None, None) => local.or(explorer),
+    }
 }
 
-fn complete_catalog(cat: &SchemaCatalog) -> bool {
-    !cat.has_more && !cat.loading && cat.error.is_none() && cat.loaded_keyword.trim().is_empty()
+pub(crate) fn complete_catalog(cat: &SchemaCatalog) -> bool {
+    cat.objects_loaded
+        && !cat.has_more
+        && !cat.loading
+        && cat.error.is_none()
+        && cat.loaded_keyword.trim().is_empty()
 }
 
 const LARGE_SQL_DEBOUNCE_BYTES: usize = 64 * 1024;
 const LARGE_SQL_DEBOUNCE_MS: u64 = 100;
+const CATALOG_FETCH_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const MAX_SHARED_EDITOR_CATALOGS: usize = 32;
 const MAX_SHARED_EDITOR_TABLES: usize = 512;
+
+fn can_retry_after(failed_at: Option<Instant>, now: Instant) -> bool {
+    failed_at.is_none_or(|t| now.saturating_duration_since(t) >= CATALOG_FETCH_RETRY_COOLDOWN)
+}
 
 #[derive(Clone)]
 struct SharedTableColumns {
@@ -1036,14 +1180,13 @@ struct SharedEditorMetadataStore {
 }
 
 impl SharedEditorMetadataStore {
-    fn get_catalog(&self, conn_id: i64, schema: &str) -> Option<Arc<SchemaCatalog>> {
-        self.catalogs
-            .get(&(conn_id, schema.to_ascii_lowercase()))
-            .cloned()
+    fn get_catalog(&self, conn_id: i64, schema: Option<&str>) -> Option<Arc<SchemaCatalog>> {
+        let key = (conn_id, normalize_schema_key(schema));
+        self.catalogs.get(&key).cloned()
     }
 
-    fn put_catalog(&mut self, conn_id: i64, schema: &str, catalog: Arc<SchemaCatalog>) {
-        let key = (conn_id, schema.to_ascii_lowercase());
+    fn put_catalog(&mut self, conn_id: i64, schema: Option<&str>, catalog: Arc<SchemaCatalog>) {
+        let key = (conn_id, normalize_schema_key(schema));
         if self.catalogs.len() >= MAX_SHARED_EDITOR_CATALOGS
             && !self.catalogs.contains_key(&key)
             && let Some(evict) = self.catalogs.keys().next().cloned()
@@ -1059,7 +1202,7 @@ impl SharedEditorMetadataStore {
         schema: Option<&str>,
         table_lower: &str,
     ) -> Option<Arc<SharedTableColumns>> {
-        let sc = schema.unwrap_or_default().to_ascii_lowercase();
+        let sc = normalize_schema_key(schema);
         self.tables
             .get(&(conn_id, sc, table_lower.to_string()))
             .cloned()
@@ -1072,7 +1215,7 @@ impl SharedEditorMetadataStore {
         table_lower: String,
         entry: Arc<SharedTableColumns>,
     ) {
-        let sc = schema.unwrap_or_default().to_ascii_lowercase();
+        let sc = normalize_schema_key(schema);
         let key = (conn_id, sc, table_lower);
         if self.tables.len() >= MAX_SHARED_EDITOR_TABLES
             && !self.tables.contains_key(&key)
@@ -1084,17 +1227,15 @@ impl SharedEditorMetadataStore {
     }
 
     fn invalidate(&mut self, conn_id: i64, schema: Option<&str>) {
-        match schema {
-            Some(sc) => {
-                let sc_low = sc.to_ascii_lowercase();
-                self.catalogs.remove(&(conn_id, sc_low.clone()));
-                self.tables
-                    .retain(|(cid, s, _), _| *cid != conn_id || s != &sc_low);
-            }
-            None => {
-                self.catalogs.retain(|(cid, _), _| *cid != conn_id);
-                self.tables.retain(|(cid, _, _), _| *cid != conn_id);
-            }
+        let norm = normalize_schema_key(schema);
+        if norm.is_empty() {
+            self.catalogs.retain(|(cid, _), _| *cid != conn_id);
+            self.tables.retain(|(cid, _, _), _| *cid != conn_id);
+        } else {
+            self.catalogs.remove(&(conn_id, norm.clone()));
+            self.catalogs.remove(&(conn_id, String::new()));
+            self.tables
+                .retain(|(cid, s, _), _| *cid != conn_id || (s != &norm && !s.is_empty()));
         }
     }
 }
@@ -1102,21 +1243,54 @@ impl SharedEditorMetadataStore {
 static SHARED_EDITOR_METADATA: LazyLock<Mutex<SharedEditorMetadataStore>> =
     LazyLock::new(|| Mutex::new(SharedEditorMetadataStore::default()));
 
-fn full_catalog(
+fn build_schema_catalog_from_complete(
     conn_id: i64,
-    exec_sc: String,
+    exec_sc: Option<String>,
     known_schemas: Vec<String>,
-    raw_objects: &[zql_engine::RawObjectSummary],
+    complete: &CompleteSchemaCatalog,
 ) -> SchemaCatalog {
+    let resolved_schema = exec_sc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            complete
+                .schema_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            complete
+                .objects
+                .first()
+                .and_then(|o| o.schema_name.clone())
+        })
+        .or_else(|| {
+            complete
+                .schema_objects
+                .first()
+                .and_then(|o| o.schema_name.clone())
+        });
+
     let mut cat = SchemaCatalog {
-        active_schema: Some(exec_sc.clone()),
+        active_schema: resolved_schema.clone(),
         schemas: known_schemas,
+        objects_loaded: true,
+        truncated: false,
         loading: false,
+        loading_more: false,
         error: None,
+        has_more: false,
+        loaded_keyword: String::new(),
         ..Default::default()
     };
-    for obj in raw_objects {
-        let schema = obj.schema_name.clone().or_else(|| Some(exec_sc.clone()));
+
+    let mut items = Vec::with_capacity(complete.objects.len() + complete.schema_objects.len());
+    for obj in complete.objects.iter() {
+        let schema = obj.schema_name.clone().or_else(|| resolved_schema.clone());
         let upper = obj.object_type.to_ascii_uppercase();
         let kind = match upper.as_str() {
             "VIEW" => Some(SchemaObjectKind::View),
@@ -1127,25 +1301,34 @@ fn full_catalog(
             "FUNCTION" => Some(SchemaObjectKind::Function),
             _ => None,
         };
-        let item = CatalogObjectItem {
+        items.push(CatalogObjectItem {
             connection_id: conn_id,
             schema,
             name: obj.name.clone(),
             object_type: obj.object_type.clone(),
             kind,
             comment: obj.remarks.clone(),
-        };
-        let group = match item.kind {
-            None => &mut cat.tables,
-            Some(SchemaObjectKind::View) => &mut cat.views,
-            Some(SchemaObjectKind::MaterializedView) => &mut cat.materialized_views,
-            Some(SchemaObjectKind::Sequence) => &mut cat.sequences,
-            Some(SchemaObjectKind::Trigger) => &mut cat.triggers,
-            Some(SchemaObjectKind::Procedure) => &mut cat.procedures,
-            Some(SchemaObjectKind::Function) => &mut cat.functions,
-        };
-        group.push(item);
+        });
     }
+    for sobj in complete.schema_objects.iter() {
+        let obj_type = match sobj.kind {
+            SchemaObjectKind::View => "VIEW",
+            SchemaObjectKind::MaterializedView => "MATERIALIZED_VIEW",
+            SchemaObjectKind::Sequence => "SEQUENCE",
+            SchemaObjectKind::Trigger => "TRIGGER",
+            SchemaObjectKind::Procedure => "PROCEDURE",
+            SchemaObjectKind::Function => "FUNCTION",
+        };
+        items.push(CatalogObjectItem {
+            connection_id: conn_id,
+            schema: sobj.schema_name.clone().or_else(|| resolved_schema.clone()),
+            name: sobj.name.clone(),
+            object_type: obj_type.to_string(),
+            kind: Some(sobj.kind),
+            comment: sobj.subtype.clone(),
+        });
+    }
+    cat.push_items_dedup(items);
     cat.total_count = cat.loaded_count();
     cat
 }
@@ -1157,17 +1340,34 @@ type KnownObjectsCacheKey = (u64, String, usize);
 type StmtCountCacheKey = (u64, DbType, Option<String>);
 type CursorSyncKey = (u64, usize, usize, usize, DbType, Option<String>);
 
-/// 只有这些共享状态参与补全和诊断。加载开始可能直接修改目录的完整性。
+/// 只有这些共享状态参与补全和诊断。仅追踪当前连接的命名空间与当前页签目标 Schema 目录，
+/// 避免无关连接更新触发当前编辑器重算与重绘。
 #[derive(PartialEq, Eq)]
 struct AnalysisInputs {
     dialect: DbType,
+    connection_namespaces_hash: u64,
     catalog: Option<(u64, bool)>,
+}
+
+fn hash_connection_namespaces(state: &AppState, connection_id: i64) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let schemas = state.connection_schema_names(connection_id);
+    schemas.len().hash(&mut hasher);
+    for sc in schemas {
+        sc.hash(&mut hasher);
+    }
+    if let Some(ns) = state.connection_namespaces(connection_id) {
+        ns.loading.hash(&mut hasher);
+        ns.error.is_some().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// GPUI SQL Editor wrapping `gpui-kit`'s `Editor` with pure-Rust dialect-aware incremental SQL highlighting,
 /// interactive autocomplete popup, real in-editor squiggly unknown-object diagnostics, relation-backed JOIN inference,
 /// cursor-aware Go-to-Definition, statement-at-cursor extraction, delimiter picker, and formatter.
 pub struct SqlEditorView {
+    tab_id: Option<DocumentTabId>,
     connection_id: i64,
     execution_schema: Option<String>,
     engine: Arc<EngineHub>,
@@ -1189,17 +1389,20 @@ pub struct SqlEditorView {
     diagnostic_cycle_idx: usize,
     pub completions: Vec<CompletionItem>,
     pub known_columns: Vec<(String, Vec<JoinColumn>)>,
-    known_columns_map: HashMap<String, (String, Vec<JoinColumn>)>,
+    known_columns_map: QualifiedColumnsMap,
     known_primary_keys: HashMap<String, Vec<String>>,
     known_fk_pairs: Vec<TableRelationPair>,
     relation_knowledge: RelationKnowledge,
-    loaded_column_tables: HashSet<String>,
-    pending_column_tables: HashSet<String>,
+    loaded_column_tables: HashSet<(String, String)>,
+    pending_column_tables: HashSet<(String, String)>,
     tab_schema_catalog: Option<Arc<SchemaCatalog>>,
+    cross_schema_catalogs: HashMap<String, Arc<SchemaCatalog>>,
+    pending_cross_schemas: HashSet<String>,
+    cross_schema_failed_at: HashMap<String, Instant>,
     metadata_schema: Option<String>,
     metadata_generation: u64,
     last_analysis_inputs: Option<AnalysisInputs>,
-    catalog_fetch_failed: bool,
+    catalog_fetch_failed_at: Option<Instant>,
     tab_schema_catalog_loading: bool,
     buffer_revision: u64,
     cached_sql: Option<Arc<String>>,
@@ -1315,19 +1518,36 @@ impl SqlEditorView {
                 WorkbenchEvent::MetadataInvalidated {
                     connection_id,
                     schema,
-                } if *connection_id == this.connection_id
-                    && schema.as_ref().is_none_or(|s| {
-                        this.metadata_schema
-                            .as_ref()
-                            .is_none_or(|current| current.eq_ignore_ascii_case(s))
-                    }) =>
-                {
+                } if *connection_id == this.connection_id => {
                     if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
                         shared.invalidate(*connection_id, schema.as_deref());
                     }
-                    this.invalidate_metadata();
-                    this.recompute_intelligence(false, cx);
-                    cx.notify();
+                    let norm = normalize_schema_key(schema.as_deref());
+                    if norm.is_empty() {
+                        this.invalidate_metadata();
+                        this.recompute_intelligence(false, cx);
+                        cx.notify();
+                    } else {
+                        this.cross_schema_catalogs.remove(&norm);
+                        this.cross_schema_catalogs.remove("");
+                        this.pending_cross_schemas.remove(&norm);
+                        this.cross_schema_failed_at.remove(&norm);
+                        this.loaded_column_tables
+                            .retain(|(sc, _)| sc != &norm && !sc.is_empty());
+                        this.pending_column_tables
+                            .retain(|(sc, _)| sc != &norm && !sc.is_empty());
+                        this.known_columns_map
+                            .retain(|(sc, _), _| sc != &norm && !sc.is_empty());
+                        let matches_current = this
+                            .metadata_schema
+                            .as_deref()
+                            .is_none_or(|cur| normalize_schema_key(Some(cur)) == norm);
+                        if matches_current {
+                            this.invalidate_metadata();
+                        }
+                        this.recompute_intelligence(false, cx);
+                        cx.notify();
+                    }
                 }
                 WorkbenchEvent::LanguageChanged(_) => {
                     let sql = this.sql_arc(cx);
@@ -1339,6 +1559,7 @@ impl SqlEditorView {
             },
         );
         let mut view = Self {
+            tab_id: None,
             connection_id,
             execution_schema,
             engine,
@@ -1367,10 +1588,13 @@ impl SqlEditorView {
             loaded_column_tables: HashSet::new(),
             pending_column_tables: HashSet::new(),
             tab_schema_catalog: None,
+            cross_schema_catalogs: HashMap::new(),
+            pending_cross_schemas: HashSet::new(),
+            cross_schema_failed_at: HashMap::new(),
             metadata_schema: None,
             metadata_generation: 0,
             last_analysis_inputs: None,
-            catalog_fetch_failed: false,
+            catalog_fetch_failed_at: None,
             tab_schema_catalog_loading: false,
             buffer_revision: 1,
             cached_sql: None,
@@ -1386,6 +1610,26 @@ impl SqlEditorView {
         view
     }
 
+    /// Bind this editor to its owning [`DocumentTabId`] so connection/schema breadcrumb dropdowns
+    /// target this tab directly instead of relying on `AppState::active_tab_id`.
+    pub fn set_tab_id(&mut self, tab_id: DocumentTabId) {
+        self.tab_id = Some(tab_id);
+    }
+
+    /// Builder companion to [`Self::set_tab_id`] keeping [`Self::new`] backwards-compatible.
+    pub fn with_tab_id(mut self, tab_id: DocumentTabId) -> Self {
+        self.tab_id = Some(tab_id);
+        self
+    }
+
+    /// Called when the owning SQL tab becomes active again: clears retry cooldowns so transient
+    /// metadata failures recover immediately on tab switch, then refreshes intelligence.
+    pub fn on_tab_activated(&mut self, cx: &mut Context<Self>) {
+        self.catalog_fetch_failed_at = None;
+        self.cross_schema_failed_at.clear();
+        self.recompute_intelligence(false, cx);
+    }
+
     fn db_type(&self, cx: &gpui_kit::App) -> DbType {
         self.app_state
             .read(cx)
@@ -1394,15 +1638,61 @@ impl SqlEditorView {
             .unwrap_or(DbType::PostgreSql)
     }
 
+    /// Resolve this tab's target schema strictly from the tab's own `execution_schema` (or, when
+    /// unset, the connection's own default schema — never drifting with the sidebar's
+    /// `explorer_schema`).
+    fn resolve_target_schema(&self, state: &AppState) -> Option<String> {
+        if let Some(sc) = self
+            .execution_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(sc.to_string());
+        }
+        if let Some(conn) = state.connection_by_id(self.connection_id) {
+            let schemas = state.connection_schema_names(self.connection_id);
+            return resolve_effective_default_schema(conn, schemas);
+        }
+        if self.metadata_schema.is_some() {
+            return self.metadata_schema.clone();
+        }
+        // Fallback only for minimal test harnesses without a ConnectionProfile:
+        // lock onto the connection's loaded catalog active_schema once.
+        state
+            .schema_catalog_ref(self.connection_id, None)
+            .and_then(|c| c.active_schema.clone())
+    }
+
+    fn resolve_effective_catalog<'a>(
+        &'a self,
+        target_schema: Option<&str>,
+        state: &'a AppState,
+    ) -> Option<&'a SchemaCatalog> {
+        let shared = if target_schema.is_none() && state.connection_by_id(self.connection_id).is_some() {
+            // When the tab has no resolved schema yet on a real connection, never adopt the
+            // sidebar's arbitrary `catalogs[cid]` schema as the tab's catalog.
+            None
+        } else {
+            state.schema_catalog_ref(self.connection_id, target_schema)
+        };
+        resolve_editor_catalog(target_schema, shared, self.tab_schema_catalog.as_deref())
+    }
+
     fn analysis_inputs(&self, cx: &gpui_kit::App) -> AnalysisInputs {
+        let state = self.app_state.read(cx);
+        let dialect = state
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type)
+            .unwrap_or(DbType::PostgreSql);
+        let target_schema = self.resolve_target_schema(state);
+        let catalog = state
+            .schema_catalog_ref(self.connection_id, target_schema.as_deref())
+            .map(|cat| (cat.revision, complete_catalog(cat)));
         AnalysisInputs {
-            dialect: self.db_type(cx),
-            catalog: self
-                .app_state
-                .read(cx)
-                .catalogs
-                .get(&self.connection_id)
-                .map(|cat| (cat.revision, complete_catalog(cat))),
+            dialect,
+            connection_namespaces_hash: hash_connection_namespaces(state, self.connection_id),
+            catalog,
         }
     }
 
@@ -1429,6 +1719,7 @@ impl SqlEditorView {
     pub fn set_execution_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
         if self.execution_schema != schema {
             self.execution_schema = schema;
+            self.catalog_fetch_failed_at = None;
             self.dismiss_completions(cx);
         }
         self.recompute_intelligence(false, cx);
@@ -1486,8 +1777,11 @@ impl SqlEditorView {
         self.loaded_column_tables.clear();
         self.pending_column_tables.clear();
         self.tab_schema_catalog = None;
+        self.cross_schema_catalogs.clear();
+        self.pending_cross_schemas.clear();
+        self.cross_schema_failed_at.clear();
         self.cached_known_objects = None;
-        self.catalog_fetch_failed = false;
+        self.catalog_fetch_failed_at = None;
         self.tab_schema_catalog_loading = false;
         self.relation_knowledge = build_relation_knowledge(&[]);
     }
@@ -1554,7 +1848,8 @@ impl SqlEditorView {
 
     /// Manually trigger autocomplete popup (`Ctrl+Space` or toolbar button).
     pub fn trigger_completion_popup(&mut self, cx: &mut Context<Self>) {
-        self.catalog_fetch_failed = false;
+        self.catalog_fetch_failed_at = None;
+        self.cross_schema_failed_at.clear();
         self.completion_anchor = Some(self.editor_state.read(cx).cursor());
         self.selected_completion_idx = 0;
         self.recompute_intelligence(false, cx);
@@ -1697,13 +1992,17 @@ impl SqlEditorView {
         });
     }
 
-    fn rebuild_known_columns_order(&mut self, referenced_tables: &[String]) {
+    fn rebuild_known_columns_order(&mut self, referenced_tables: &[ReferencedTable]) {
         let mut ordered = Vec::new();
         let mut seen = HashSet::new();
-        for tbl in referenced_tables {
-            let low = tbl.to_ascii_lowercase();
-            if let Some((orig, cols)) = self.known_columns_map.get(&low)
-                && seen.insert(low)
+        for ref_tbl in referenced_tables {
+            let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+            let key = (
+                normalize_schema_key(target_sc),
+                ref_tbl.table.to_ascii_lowercase(),
+            );
+            if let Some((orig, cols)) = self.known_columns_map.get(&key)
+                && seen.insert(key)
             {
                 ordered.push((orig.clone(), cols.clone()));
             }
@@ -1733,14 +2032,19 @@ impl SqlEditorView {
         built
     }
 
-    fn apply_shared_table_columns(&mut self, low: String, shared: &SharedTableColumns) {
-        self.loaded_column_tables.insert(low.clone());
+    fn apply_shared_table_columns(
+        &mut self,
+        key: (String, String),
+        shared: &SharedTableColumns,
+    ) {
+        let tbl_low = key.1.clone();
+        self.loaded_column_tables.insert(key.clone());
         self.known_primary_keys
-            .insert(low.clone(), shared.primary_keys.clone());
+            .insert(tbl_low, shared.primary_keys.clone());
         self.known_fk_pairs.extend(shared.fk_pairs.iter().cloned());
         self.relation_knowledge = build_relation_knowledge(&self.known_fk_pairs);
         self.known_columns_map
-            .insert(low, (shared.table_name.clone(), shared.columns.clone()));
+            .insert(key, (shared.table_name.clone(), shared.columns.clone()));
     }
 
     pub fn recompute_intelligence(&mut self, from_user_edit: bool, cx: &mut Context<Self>) {
@@ -1760,26 +2064,30 @@ impl SqlEditorView {
         self.highlight_handle
             .set_db_type(Some(db_type), &self.editor_state, cx);
         self.last_analysis_inputs = Some(inputs);
-        let schema = self.execution_schema.clone().or_else(|| {
-            self.app_state
-                .read(cx)
-                .catalogs
-                .get(&self.connection_id)
-                .and_then(|cat| cat.active_schema.clone())
-        });
+        let schema = self.resolve_target_schema(self.app_state.read(cx));
         if schema != self.metadata_schema {
             self.invalidate_metadata();
             self.metadata_schema = schema;
         }
-        if self.tab_schema_catalog.is_none()
-            && let Some(ref sc) = self.metadata_schema
-            && !sc.trim().is_empty()
-            && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
-            && let Some(cached_cat) = shared.get_catalog(self.connection_id, sc)
-        {
-            self.tab_schema_catalog = Some(cached_cat);
+        if self.tab_schema_catalog.is_none() {
+            let from_app = self
+                .app_state
+                .read(cx)
+                .schema_catalog(self.connection_id, self.metadata_schema.as_deref())
+                .filter(|c| complete_catalog(c));
+            if let Some(cached) = from_app {
+                self.tab_schema_catalog = Some(cached);
+            } else if let Some(ref sc) = self.metadata_schema
+                && !sc.trim().is_empty()
+                && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+                && let Some(cached_cat) = shared.get_catalog(self.connection_id, Some(sc.as_str()))
+                && complete_catalog(&cached_cat)
+            {
+                self.tab_schema_catalog = Some(cached_cat);
+            }
         }
         let generation = self.metadata_generation;
+        let now = Instant::now();
         let is_large_script = sql.len() > LARGE_SQL_DEBOUNCE_BYTES;
         let context = if is_large_script {
             let safe_cursor = sql.floor_char_boundary(cursor.min(sql.len()));
@@ -1799,45 +2107,91 @@ impl SqlEditorView {
         let prefix_src = &statement[..offset];
         let prefix = trailing_identifier(prefix_src);
         self.completion_prefix = prefix.clone();
-        let mut referenced = extract_referenced_tables(&statement);
+        let mut referenced = extract_referenced_table_refs(&statement);
+        let aliases = extract_table_aliases(&statement);
         let qualifier = qualifier_before_cursor_dot(prefix_src, &prefix);
+        let mut cross_schema_to_fetch: Option<String> = None;
+        let mut dot_schema_key: Option<String> = None;
+
         if let Some(qual) = &qualifier
-            && !extract_table_aliases(&statement).contains_key(&qual.to_ascii_lowercase())
-            && let Some(cat) = resolve_editor_catalog(
-                self.metadata_schema.as_deref(),
-                self.app_state.read(cx).catalogs.get(&self.connection_id),
-                self.tab_schema_catalog.as_deref(),
-            )
-            && cat
-                .tables
-                .iter()
-                .chain(&cat.views)
-                .chain(&cat.materialized_views)
-                .any(|t| t.name.eq_ignore_ascii_case(qual))
+            && !aliases.contains_key(&qual.to_ascii_lowercase())
         {
-            referenced.push(qual.clone());
+            let state = self.app_state.read(cx);
+            if let Some(cat) = self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
+                && cat
+                    .tables
+                    .iter()
+                    .chain(&cat.views)
+                    .chain(&cat.materialized_views)
+                    .any(|t| t.name.eq_ignore_ascii_case(qual))
+            {
+                referenced.push(ReferencedTable {
+                    schema: None,
+                    table: qual.clone(),
+                });
+            }
+
+            // Detect cross-schema dot completion (`other_schema.<prefix>`)
+            let matched_other_schema = state
+                .connection_schema_names(self.connection_id)
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(qual))
+                .cloned()
+                .or_else(|| {
+                    state
+                        .schema_catalog_ref(self.connection_id, Some(qual))
+                        .filter(|c| c.objects_loaded && c.matches_schema(Some(qual)))
+                        .and_then(|c| c.active_schema.clone())
+                });
+            if let Some(matched_sc) = matched_other_schema
+                && self
+                    .metadata_schema
+                    .as_deref()
+                    .is_none_or(|cur| !cur.eq_ignore_ascii_case(&matched_sc))
+            {
+                let norm_other = normalize_schema_key(Some(&matched_sc));
+                dot_schema_key = Some(norm_other.clone());
+                let app_has = state
+                    .schema_catalog_ref(self.connection_id, Some(&matched_sc))
+                    .is_some_and(complete_catalog);
+                if !app_has && !self.cross_schema_catalogs.contains_key(&norm_other) {
+                    if let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+                        && let Some(cached) =
+                            shared.get_catalog(self.connection_id, Some(&matched_sc))
+                        && complete_catalog(&cached)
+                    {
+                        drop(shared);
+                        self.cross_schema_catalogs.insert(norm_other.clone(), cached);
+                    } else if !self.pending_cross_schemas.contains(&norm_other)
+                        && can_retry_after(
+                            self.cross_schema_failed_at.get(&norm_other).copied(),
+                            now,
+                        )
+                    {
+                        cross_schema_to_fetch = Some(matched_sc);
+                    }
+                }
+            }
         }
 
         // Hydrate any already-cached table column metadata across tabs synchronously before completion
-        let mut hydrated_from_shared = false;
-        for tbl in &referenced {
-            let low = tbl.to_ascii_lowercase();
-            if !self.loaded_column_tables.contains(&low)
-                && !self.known_columns_map.contains_key(&low)
+        for ref_tbl in &referenced {
+            let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+            let tbl_low = ref_tbl.table.to_ascii_lowercase();
+            let col_key = (normalize_schema_key(target_sc), tbl_low.clone());
+            if !self.loaded_column_tables.contains(&col_key)
+                && !self.known_columns_map.contains_key(&col_key)
                 && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
-                && let Some(entry) =
-                    shared.get_table(self.connection_id, self.metadata_schema.as_deref(), &low)
+                && let Some(entry) = shared.get_table(self.connection_id, target_sc, &tbl_low)
             {
                 drop(shared);
-                self.apply_shared_table_columns(low, &entry);
-                hydrated_from_shared = true;
+                self.apply_shared_table_columns(col_key, &entry);
             }
         }
-        let _ = hydrated_from_shared;
         self.rebuild_known_columns_order(&referenced);
 
-        let mut tables_to_fetch: Vec<String> = Vec::new();
-        let mut schema_to_fetch: Option<(String, Vec<String>)> = None;
+        let mut tables_to_fetch: Vec<ReferencedTable> = Vec::new();
+        let mut schema_to_fetch: Option<Option<String>> = None;
         let defer_large_diagnostics = is_large_script && from_user_edit && !force_full_scan;
         let old_marks = if defer_large_diagnostics {
             self.diagnostics.clone()
@@ -1847,14 +2201,10 @@ impl SqlEditorView {
 
         let complete_known = {
             let state = self.app_state.read(cx);
-            let explorer_cat = state.catalogs.get(&self.connection_id);
-            let effective_cat = resolve_editor_catalog(
-                self.metadata_schema.as_deref(),
-                explorer_cat,
-                self.tab_schema_catalog.as_deref(),
-            );
+            let effective_cat =
+                self.resolve_effective_catalog(self.metadata_schema.as_deref(), state);
             if let Some(cat) = effective_cat.filter(|c| complete_catalog(c)) {
-                (!sql.trim().is_empty() && cat.loaded_count() > 0).then(|| {
+                (!cat.truncated && !sql.trim().is_empty() && cat.loaded_count() > 0).then(|| {
                     (
                         cat.revision,
                         self.metadata_schema.clone().unwrap_or_default(),
@@ -1862,17 +2212,16 @@ impl SqlEditorView {
                     )
                 })
             } else {
-                if let Some(sc) = self
+                let has_target_or_conn = self
                     .metadata_schema
-                    .as_ref()
-                    .filter(|sc| !sc.trim().is_empty())
+                    .as_deref()
+                    .is_some_and(|sc| !sc.trim().is_empty())
+                    || state.connection_by_id(self.connection_id).is_some();
+                if has_target_or_conn
                     && !self.tab_schema_catalog_loading
-                    && !self.catalog_fetch_failed
+                    && can_retry_after(self.catalog_fetch_failed_at, now)
                 {
-                    schema_to_fetch = Some((
-                        sc.clone(),
-                        explorer_cat.map(|c| c.schemas.clone()).unwrap_or_default(),
-                    ));
+                    schema_to_fetch = Some(self.metadata_schema.clone());
                 }
                 None
             }
@@ -1881,15 +2230,9 @@ impl SqlEditorView {
         if !defer_large_diagnostics && complete_known.is_some() {
             let known_opt = {
                 let state = self.app_state.read(cx);
-                let explorer_cat = state.catalogs.get(&self.connection_id);
-                let tab_cat = self.tab_schema_catalog.clone();
-                resolve_editor_catalog(
-                    self.metadata_schema.as_deref(),
-                    explorer_cat,
-                    tab_cat.as_deref(),
-                )
-                .filter(|c| complete_catalog(c))
-                .cloned()
+                self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
+                    .filter(|c| complete_catalog(c) && !c.truncated)
+                    .cloned()
             };
             if let Some(ref cat_val) = known_opt {
                 let known = self.known_schema_objects_for(cat_val);
@@ -1916,12 +2259,25 @@ impl SqlEditorView {
 
         {
             let state = self.app_state.read(cx);
-            let explorer_cat = state.catalogs.get(&self.connection_id);
+            let shared_cat = if self.metadata_schema.is_none()
+                && state.connection_by_id(self.connection_id).is_some()
+            {
+                None
+            } else {
+                state.schema_catalog_ref(self.connection_id, self.metadata_schema.as_deref())
+            };
             let effective_cat = resolve_editor_catalog(
                 self.metadata_schema.as_deref(),
-                explorer_cat,
+                shared_cat,
                 self.tab_schema_catalog.as_deref(),
             );
+            let live_schemas = state.connection_schema_names(self.connection_id);
+            let dot_schema_cat = dot_schema_key.as_deref().and_then(|norm_key| {
+                state
+                    .schema_catalog_ref(self.connection_id, Some(norm_key))
+                    .filter(|c| c.objects_loaded)
+                    .or_else(|| self.cross_schema_catalogs.get(norm_key).map(Arc::as_ref))
+            });
 
             if !in_code {
                 self.completion_anchor = None;
@@ -1939,7 +2295,11 @@ impl SqlEditorView {
                     &statement,
                     prefix_src,
                     effective_cat,
+                    live_schemas,
+                    dot_schema_cat,
                     &self.known_columns,
+                    Some(&self.known_columns_map),
+                    self.metadata_schema.as_deref(),
                     &self.known_primary_keys,
                     Some(&self.relation_knowledge),
                     db_type,
@@ -1979,28 +2339,39 @@ impl SqlEditorView {
                 }
             }
 
-            // Queue metadata column/PK/FK fetch for referenced tables
-            for tbl in &referenced {
-                let low = tbl.to_ascii_lowercase();
-                if self.loaded_column_tables.contains(&low)
-                    || self.pending_column_tables.contains(&low)
+            // Queue metadata column/PK/FK fetch for referenced tables (honoring explicit `schema.table`)
+            for ref_tbl in &referenced {
+                let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+                let tbl_low = ref_tbl.table.to_ascii_lowercase();
+                let col_key = (normalize_schema_key(target_sc), tbl_low);
+                if self.loaded_column_tables.contains(&col_key)
+                    || self.pending_column_tables.contains(&col_key)
                 {
                     continue;
                 }
                 // 避免把用户尚未输入完的表名前缀当作真实表逐字查询。
                 let typing_table = !prefix.is_empty()
-                    && tbl.eq_ignore_ascii_case(&prefix)
+                    && ref_tbl.table.eq_ignore_ascii_case(&prefix)
                     && object_position(&prefix_src[..prefix_src.len() - prefix.len()]);
-                let known_in_cat = effective_cat.is_some_and(|cat| {
+                let target_cat = if let Some(explicit_sc) = ref_tbl.schema.as_deref() {
+                    let norm_sc = normalize_schema_key(Some(explicit_sc));
+                    state
+                        .schema_catalog_ref(self.connection_id, Some(explicit_sc))
+                        .filter(|c| c.objects_loaded)
+                        .or_else(|| self.cross_schema_catalogs.get(&norm_sc).map(Arc::as_ref))
+                } else {
+                    effective_cat
+                };
+                let known_in_cat = target_cat.is_some_and(|cat| {
                     cat.tables
                         .iter()
                         .chain(&cat.views)
                         .chain(&cat.materialized_views)
-                        .any(|item| item.name.eq_ignore_ascii_case(tbl))
+                        .any(|item| item.name.eq_ignore_ascii_case(&ref_tbl.table))
                 }) || (!typing_table
-                    && effective_cat.is_none_or(|cat| !complete_catalog(cat)));
+                    && target_cat.is_none_or(|cat| !complete_catalog(cat)));
                 if known_in_cat {
-                    tables_to_fetch.push(tbl.clone());
+                    tables_to_fetch.push(ref_tbl.clone());
                     if tables_to_fetch.len() >= 6 {
                         break;
                     }
@@ -2033,22 +2404,19 @@ impl SqlEditorView {
             self.sync_editor_diagnostics(&sql, cx);
         }
 
-        if let Some((exec_sc, known_schemas)) = schema_to_fetch
+        if let Some(exec_sc) = schema_to_fetch
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             self.tab_schema_catalog_loading = true;
             let conn_id = self.connection_id;
             let eng = self.engine.clone();
             cx.spawn(async move |this, cx| {
-                let sc_for_cache = exec_sc.clone();
+                let req_sc = exec_sc.clone();
                 let outcome = rt_handle
                     .spawn(async move {
                         eng.metadata
-                            .list_all_objects_shared(conn_id, Some(exec_sc.as_str()))
+                            .list_complete_schema_catalog(conn_id, req_sc.as_deref())
                             .await
-                            .map(|objects| {
-                                Arc::new(full_catalog(conn_id, exec_sc, known_schemas, &objects))
-                            })
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
@@ -2056,14 +2424,113 @@ impl SqlEditorView {
                         return;
                     }
                     this.tab_schema_catalog_loading = false;
-                    this.catalog_fetch_failed = !matches!(outcome, Ok(Ok(_)));
-                    if let Ok(Ok(cat)) = outcome {
-                        if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
-                            shared.put_catalog(conn_id, &sc_for_cache, Arc::clone(&cat));
+                    match outcome {
+                        Ok(Ok(complete)) => {
+                            this.catalog_fetch_failed_at = None;
+                            let live_schemas = this
+                                .app_state
+                                .read(cx)
+                                .connection_schema_names(conn_id)
+                                .to_vec();
+                            let built = build_schema_catalog_from_complete(
+                                conn_id,
+                                exec_sc.clone(),
+                                live_schemas,
+                                &complete,
+                            );
+                            let resolved_sc = built.active_schema.clone().or(exec_sc);
+                            let cat_arc = Arc::new(built);
+                            let published = this.app_state.update(cx, |s, cx| {
+                                s.set_schema_catalog(
+                                    conn_id,
+                                    resolved_sc.clone(),
+                                    Arc::clone(&cat_arc),
+                                    cx,
+                                );
+                                s.schema_catalog(conn_id, resolved_sc.as_deref())
+                                    .unwrap_or(cat_arc)
+                            });
+                            if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
+                                shared.put_catalog(
+                                    conn_id,
+                                    resolved_sc.as_deref(),
+                                    Arc::clone(&published),
+                                );
+                            }
+                            this.tab_schema_catalog = Some(published);
+                            this.recompute_intelligence(false, cx);
+                            cx.notify();
                         }
-                        this.tab_schema_catalog = Some(cat);
-                        this.recompute_intelligence(false, cx);
-                        cx.notify();
+                        _ => {
+                            this.catalog_fetch_failed_at = Some(Instant::now());
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+
+        if let Some(other_sc) = cross_schema_to_fetch
+            && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
+        {
+            let norm_other = normalize_schema_key(Some(&other_sc));
+            self.pending_cross_schemas.insert(norm_other.clone());
+            let conn_id = self.connection_id;
+            let eng = self.engine.clone();
+            cx.spawn(async move |this, cx| {
+                let sc_req = other_sc.clone();
+                let outcome = rt_handle
+                    .spawn(async move {
+                        eng.metadata
+                            .list_complete_schema_catalog(conn_id, Some(sc_req.as_str()))
+                            .await
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.metadata_generation != generation {
+                        return;
+                    }
+                    this.pending_cross_schemas.remove(&norm_other);
+                    match outcome {
+                        Ok(Ok(complete)) => {
+                            this.cross_schema_failed_at.remove(&norm_other);
+                            let live_schemas = this
+                                .app_state
+                                .read(cx)
+                                .connection_schema_names(conn_id)
+                                .to_vec();
+                            let built = build_schema_catalog_from_complete(
+                                conn_id,
+                                Some(other_sc.clone()),
+                                live_schemas,
+                                &complete,
+                            );
+                            let cat_arc = Arc::new(built);
+                            let published = this.app_state.update(cx, |s, cx| {
+                                s.set_schema_catalog(
+                                    conn_id,
+                                    Some(other_sc.clone()),
+                                    Arc::clone(&cat_arc),
+                                    cx,
+                                );
+                                s.schema_catalog(conn_id, Some(&other_sc))
+                                    .unwrap_or(cat_arc)
+                            });
+                            if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
+                                shared.put_catalog(
+                                    conn_id,
+                                    Some(&other_sc),
+                                    Arc::clone(&published),
+                                );
+                            }
+                            this.cross_schema_catalogs.insert(norm_other, published);
+                            this.recompute_intelligence(false, cx);
+                            cx.notify();
+                        }
+                        _ => {
+                            this.cross_schema_failed_at
+                                .insert(norm_other, Instant::now());
+                        }
                     }
                 });
             })
@@ -2074,17 +2541,19 @@ impl SqlEditorView {
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             let conn_id = self.connection_id;
-            let schema = self.metadata_schema.clone();
+            let default_schema = self.metadata_schema.clone();
             let engine = self.engine.clone();
-            for tbl in tables_to_fetch {
-                let low = tbl.to_ascii_lowercase();
-                self.pending_column_tables.insert(low.clone());
+            for ref_tbl in tables_to_fetch {
+                let target_sc = ref_tbl.schema.clone().or_else(|| default_schema.clone());
+                let tbl_low = ref_tbl.table.to_ascii_lowercase();
+                let col_key = (normalize_schema_key(target_sc.as_deref()), tbl_low.clone());
+                self.pending_column_tables.insert(col_key.clone());
                 let eng = engine.clone();
-                let sc = schema.clone();
-                let sc_cache = schema.clone();
+                let sc = target_sc.clone();
+                let sc_cache = target_sc;
                 let handle = rt_handle.clone();
                 cx.spawn(async move |this, cx| {
-                    let tbl_req = tbl.clone();
+                    let tbl_req = ref_tbl.table.clone();
                     let outcome = handle
                         .spawn(async move {
                             eng.metadata
@@ -2096,7 +2565,7 @@ impl SqlEditorView {
                         if this.metadata_generation != generation {
                             return;
                         }
-                        this.pending_column_tables.remove(&low);
+                        this.pending_column_tables.remove(&col_key);
                         if let Ok(Ok(detail)) = outcome {
                             let cols: Vec<JoinColumn> = detail
                                 .columns
@@ -2127,11 +2596,11 @@ impl SqlEditorView {
                                 shared.put_table(
                                     conn_id,
                                     sc_cache.as_deref(),
-                                    low.clone(),
+                                    tbl_low,
                                     Arc::clone(&entry),
                                 );
                             }
-                            this.apply_shared_table_columns(low, &entry);
+                            this.apply_shared_table_columns(col_key, &entry);
                             this.recompute_intelligence(false, cx);
                             cx.notify();
                         }
@@ -2212,7 +2681,6 @@ impl SqlEditorView {
         cx: &gpui_kit::App,
     ) -> Option<CatalogObjectItem> {
         let state = self.app_state.read(cx);
-        let explorer_cat = state.catalogs.get(&self.connection_id);
         let schema_matches = |item: &CatalogObjectItem, req: &str, case_insensitive: bool| {
             match item.schema.as_deref() {
                 Some(s) if case_insensitive => s.eq_ignore_ascii_case(req),
@@ -2220,22 +2688,41 @@ impl SqlEditorView {
                 None => false,
             }
         };
-        let mut candidates = Vec::new();
-        if let Some(cat) = self.tab_schema_catalog.as_deref() {
-            candidates.extend(cat.all_items().into_iter().cloned());
-        }
-        if let Some(cat) = explorer_cat {
-            for item in cat.all_items() {
-                if !candidates.iter().any(|c| {
-                    c.schema == item.schema
-                        && c.name == item.name
-                        && c.object_type == item.object_type
-                }) {
-                    candidates.push(item.clone());
-                }
-            }
-        }
         if let Some(req_sc) = requested_schema {
+            let norm_req = normalize_schema_key(Some(req_sc));
+            let mut candidates = Vec::new();
+            let mut collect = |cat: &SchemaCatalog| {
+                for item in cat.all_items() {
+                    if !candidates.iter().any(|c: &CatalogObjectItem| {
+                        c.schema == item.schema
+                            && c.name == item.name
+                            && c.object_type == item.object_type
+                    }) {
+                        candidates.push(item.clone());
+                    }
+                }
+            };
+            if let Some(cat) = state
+                .schema_catalog_ref(self.connection_id, Some(req_sc))
+                .filter(|c| c.objects_loaded)
+            {
+                collect(cat);
+            }
+            if let Some(cat) = self.cross_schema_catalogs.get(&norm_req) {
+                collect(cat);
+            }
+            if let Some(cat) = self
+                .tab_schema_catalog
+                .as_deref()
+                .filter(|c| c.objects_loaded && c.matches_schema(Some(req_sc)))
+            {
+                collect(cat);
+            }
+            if let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+                && let Some(cat) = shared.get_catalog(self.connection_id, Some(req_sc))
+            {
+                collect(&cat);
+            }
             if let Some(exact) = candidates
                 .iter()
                 .find(|i| i.name == name && schema_matches(i, req_sc, false))
@@ -2247,12 +2734,8 @@ impl SqlEditorView {
                 .find(|i| i.name.eq_ignore_ascii_case(name) && schema_matches(i, req_sc, true));
         }
 
-        let preferred_cat = resolve_editor_catalog(
-            self.execution_schema.as_deref(),
-            explorer_cat,
-            self.tab_schema_catalog.as_deref(),
-        )
-        .or(explorer_cat)?;
+        let target_schema = self.resolve_target_schema(state);
+        let preferred_cat = self.resolve_effective_catalog(target_schema.as_deref(), state)?;
         if let Some(exact) = preferred_cat.all_items().into_iter().find(|i| i.name == name) {
             return Some(exact.clone());
         }
@@ -2316,13 +2799,7 @@ impl SqlEditorView {
             .schema_name
             .clone()
             .or_else(|| self.execution_schema.clone())
-            .or_else(|| {
-                self.app_state
-                    .read(cx)
-                    .catalogs
-                    .get(&self.connection_id)
-                    .and_then(|c| c.active_schema.clone())
-            });
+            .or_else(|| self.metadata_schema.clone());
         let tab = DocumentTab {
             id: DocumentTabId::ObjectDetail {
                 connection_id: self.connection_id,
@@ -2461,7 +2938,7 @@ impl SqlEditorView {
 
 impl Render for SqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, conn_opt, sorted_conns, fav_conns, schemas, active_tab_id) = {
+        let (tokens, locale, conn_opt, sorted_conns, fav_conns, schemas, ns_state, effective_tab_id) = {
             let s = self.app_state.read(cx);
             let conn = s.connection_by_id(self.connection_id).cloned();
             let sorted_conns = s
@@ -2470,11 +2947,9 @@ impl Render for SqlEditorView {
                 .cloned()
                 .collect::<Vec<_>>();
             let fav_conns = s.favorite_connection_ids.clone();
-            let schemas = s
-                .catalogs
-                .get(&self.connection_id)
-                .map(|c| c.schemas.clone())
-                .unwrap_or_default();
+            let schemas = s.connection_schema_names(self.connection_id).to_vec();
+            let ns_state = s.connection_namespaces(self.connection_id).cloned();
+            let tab_id = self.tab_id.clone().or_else(|| s.active_tab_id.clone());
             (
                 s.tokens(),
                 s.locale(),
@@ -2482,7 +2957,8 @@ impl Render for SqlEditorView {
                 sorted_conns,
                 fav_conns,
                 schemas,
-                s.active_tab_id.clone(),
+                ns_state,
+                tab_id,
             )
         };
         let conn_name = conn_opt
@@ -2495,11 +2971,12 @@ impl Render for SqlEditorView {
         let schema_crumb = self
             .execution_schema
             .clone()
+            .or_else(|| self.metadata_schema.clone())
             .unwrap_or_else(|| "default".to_string());
 
         // Interactive connection switcher for this SQL tab (independent per tab).
         let conn_crumb_el: gpui_kit::AnyElement = if !sorted_conns.is_empty()
-            && let Some(tid_conn) = active_tab_id.clone()
+            && let Some(tid_conn) = effective_tab_id.clone()
         {
             let st_conn = self.app_state.clone();
             let cur_cid = self.connection_id;
@@ -2603,7 +3080,7 @@ impl Render for SqlEditorView {
             EditorMsg::SwitchSchemaTooltip.get(locale)
         };
         let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
-            && let Some(tid) = active_tab_id
+            && let Some(tid) = effective_tab_id
         {
             let st_sc = self.app_state.clone();
             let cur_sc = schema_crumb.clone();
@@ -2651,7 +3128,7 @@ impl Render for SqlEditorView {
                         let t = tid.clone();
                         menu = menu.item(
                             PopupMenuItem::new(sc.clone())
-                                .checked(sc == &cur_sc)
+                                .checked(sc.eq_ignore_ascii_case(&cur_sc))
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.set_tab_execution_schema(&t, Some(sc_val.clone()), cx);
@@ -2663,6 +3140,10 @@ impl Render for SqlEditorView {
                 })
                 .into_any_element()
         } else {
+            let ns_error_color = ns_state
+                .as_ref()
+                .and_then(|n| n.error.as_ref())
+                .map(|_| tokens.danger);
             div()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_XS))
@@ -2674,7 +3155,9 @@ impl Render for SqlEditorView {
                     Icon::new(schema_icon)
                         .size(px(ICON_XS))
                         .flex_shrink_0()
-                        .text_color(ThemeTokens::color(schema_icon_color)),
+                        .text_color(ThemeTokens::color(
+                            ns_error_color.unwrap_or(schema_icon_color),
+                        )),
                 )
                 .child(
                     div()
@@ -2682,7 +3165,9 @@ impl Render for SqlEditorView {
                         .max_w(px(150.0))
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .text_color(ThemeTokens::color(
+                            ns_error_color.unwrap_or(tokens.text_secondary),
+                        ))
                         .child(schema_crumb),
                 )
                 .into_any_element()
@@ -3099,6 +3584,7 @@ mod tests {
                     comment: None,
                 })
                 .collect(),
+            objects_loaded: true,
             ..Default::default()
         }
     }
@@ -3322,7 +3808,11 @@ mod tests {
             "SELECT o. FROM bd_org o",
             "SELECT o.",
             Some(&cat),
+            &[],
+            None,
             &cols,
+            None,
+            None,
             &pks,
             Some(&knowledge),
             DbType::PostgreSql,
@@ -3357,5 +3847,291 @@ mod tests {
         let pos = byte_offset_to_lsp_position(sql, offset);
         assert_eq!(pos.line, 1);
         assert_eq!(pos.character, 14);
+    }
+
+    #[test]
+    fn empty_namespace_shell_is_never_complete_and_cannot_shadow_tab_catalog() {
+        let shell = SchemaCatalog {
+            active_schema: Some("public".into()),
+            schemas: vec!["public".into(), "analytics".into()],
+            objects_loaded: false,
+            has_more: false,
+            loading: false,
+            error: None,
+            loaded_keyword: String::new(),
+            ..Default::default()
+        };
+        assert!(
+            !complete_catalog(&shell),
+            "空壳命名空间目录绝不能被 complete_catalog 误判为完整目录"
+        );
+        assert!(
+            resolve_editor_catalog(Some("public"), Some(&shell), None).is_none(),
+            "空壳目录必须返回 None 以触发异步拉取"
+        );
+
+        let tab_public = sample_catalog("public", &["users"]);
+        let resolved = resolve_editor_catalog(Some("public"), Some(&shell), Some(&tab_public))
+            .expect("已加载的页签目录不应被空壳目录覆盖");
+        assert_eq!(resolved.tables[0].name, "users");
+    }
+
+    #[test]
+    fn catalog_fetch_retry_respects_backoff_cooldown() {
+        let t0 = Instant::now();
+        assert!(can_retry_after(None, t0));
+        assert!(!can_retry_after(Some(t0), t0));
+        assert!(!can_retry_after(
+            Some(t0),
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(can_retry_after(
+            Some(t0),
+            t0 + CATALOG_FETCH_RETRY_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn extract_referenced_table_refs_and_aliases_preserve_explicit_schema() {
+        let sql = "SELECT * FROM analytics.orders o JOIN \"billing\".\"invoices\" AS inv ON o.id = inv.order_id JOIN users u ON u.id = o.user_id";
+        let refs = extract_referenced_table_refs(sql);
+        assert_eq!(
+            refs,
+            vec![
+                ReferencedTable {
+                    schema: Some("analytics".into()),
+                    table: "orders".into(),
+                },
+                ReferencedTable {
+                    schema: Some("billing".into()),
+                    table: "invoices".into(),
+                },
+                ReferencedTable {
+                    schema: None,
+                    table: "users".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            extract_referenced_tables(sql),
+            vec!["orders", "invoices", "users"]
+        );
+
+        let aliases = extract_table_aliases(sql);
+        assert_eq!(
+            aliases.get("o"),
+            Some(&ReferencedTable {
+                schema: Some("analytics".into()),
+                table: "orders".into(),
+            })
+        );
+        assert_eq!(
+            aliases.get("inv"),
+            Some(&ReferencedTable {
+                schema: Some("billing".into()),
+                table: "invoices".into(),
+            })
+        );
+        assert_eq!(
+            aliases.get("u"),
+            Some(&ReferencedTable {
+                schema: None,
+                table: "users".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn dot_completion_resolves_other_schema_and_cross_schema_table_columns() {
+        let cat_public = sample_catalog("public", &["orders"]);
+        let cat_analytics = sample_catalog("analytics", &["events", "orders"]);
+        let live_schemas = vec!["public".to_string(), "analytics".to_string()];
+
+        // 1. `analytics.ev` suggests objects from `dot_schema_catalog` (`analytics`)
+        let cross_objs = statement_completions(
+            "SELECT * FROM analytics.ev",
+            "SELECT * FROM analytics.ev",
+            Some(&cat_public),
+            &live_schemas,
+            Some(&cat_analytics),
+            &[],
+            None,
+            Some("public"),
+            &HashMap::new(),
+            None,
+            DbType::PostgreSql,
+            "ev",
+            Locale::ZhCn,
+        );
+        assert!(
+            cross_objs
+                .iter()
+                .any(|c| c.kind == "TABLE" && c.label == "events"),
+            "跨 schema 点号补全应命中 analytics.events，实际: {cross_objs:?}"
+        );
+
+        // 2. Same table name `orders` in two schemas keeps columns strictly separated by explicit schema
+        let mut qcols: HashMap<(String, String), (String, Vec<JoinColumn>)> = HashMap::new();
+        qcols.insert(
+            ("public".into(), "orders".into()),
+            (
+                "orders".into(),
+                vec![JoinColumn {
+                    name: "public_status".into(),
+                    col_type: Some("TEXT".into()),
+                }],
+            ),
+        );
+        qcols.insert(
+            ("analytics".into(), "orders".into()),
+            (
+                "orders".into(),
+                vec![JoinColumn {
+                    name: "analytics_revenue".into(),
+                    col_type: Some("NUMERIC".into()),
+                }],
+            ),
+        );
+        let stmt = "SELECT * FROM analytics.orders a JOIN public.orders p ON a.id = p.id WHERE a.";
+        let a_cols = statement_completions(
+            stmt,
+            stmt,
+            Some(&cat_public),
+            &live_schemas,
+            None,
+            &[],
+            Some(&qcols),
+            Some("public"),
+            &HashMap::new(),
+            None,
+            DbType::PostgreSql,
+            "",
+            Locale::ZhCn,
+        );
+        assert!(a_cols.iter().any(|c| c.label == "analytics_revenue"));
+        assert!(!a_cols.iter().any(|c| c.label == "public_status"));
+
+        let stmt_p =
+            "SELECT * FROM analytics.orders a JOIN public.orders p ON a.id = p.id WHERE p.";
+        let p_cols = statement_completions(
+            stmt_p,
+            stmt_p,
+            Some(&cat_public),
+            &live_schemas,
+            None,
+            &[],
+            Some(&qcols),
+            Some("public"),
+            &HashMap::new(),
+            None,
+            DbType::PostgreSql,
+            "",
+            Locale::ZhCn,
+        );
+        assert!(p_cols.iter().any(|c| c.label == "public_status"));
+        assert!(!p_cols.iter().any(|c| c.label == "analytics_revenue"));
+    }
+
+    #[test]
+    fn build_schema_catalog_from_complete_includes_programmable_objects_without_duplicate_views() {
+        let complete = CompleteSchemaCatalog {
+            schema_name: Some("sales".into()),
+            objects: Arc::new(vec![
+                zql_engine::RawObjectSummary {
+                    schema_name: Some("sales".into()),
+                    name: "orders".into(),
+                    object_type: "TABLE".into(),
+                    remarks: None,
+                },
+                zql_engine::RawObjectSummary {
+                    schema_name: Some("sales".into()),
+                    name: "v_orders".into(),
+                    object_type: "VIEW".into(),
+                    remarks: None,
+                },
+            ]),
+            schema_objects: Arc::new(vec![
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::View,
+                    schema_name: Some("sales".into()),
+                    name: "v_orders".into(),
+                    status: "VALID".into(),
+                    object_key: "View:sales:v_orders".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Function,
+                    schema_name: Some("sales".into()),
+                    name: "calc_tax".into(),
+                    status: "VALID".into(),
+                    object_key: "Function:sales:calc_tax".into(),
+                    subtype: Some("SCALAR".into()),
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Procedure,
+                    schema_name: Some("sales".into()),
+                    name: "sync_ledger".into(),
+                    status: "VALID".into(),
+                    object_key: "Procedure:sales:sync_ledger".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Sequence,
+                    schema_name: Some("sales".into()),
+                    name: "seq_order_id".into(),
+                    status: "VALID".into(),
+                    object_key: "Sequence:sales:seq_order_id".into(),
+                    subtype: None,
+                },
+            ]),
+        };
+        let cat = build_schema_catalog_from_complete(
+            7,
+            Some("sales".into()),
+            vec!["sales".into()],
+            &complete,
+        );
+        assert!(complete_catalog(&cat));
+        assert_eq!(cat.tables.len(), 1);
+        assert_eq!(cat.views.len(), 1, "重复 VIEW 必须去重");
+        assert_eq!(cat.functions.len(), 1);
+        assert_eq!(cat.procedures.len(), 1);
+        assert_eq!(cat.sequences.len(), 1);
+    }
+
+    #[test]
+    fn shared_editor_metadata_invalidate_normalizes_schema_and_clears_default_slot() {
+        let mut store = SharedEditorMetadataStore::default();
+        store.put_catalog(1, Some("Public"), Arc::new(sample_catalog("Public", &["a"])));
+        store.put_catalog(
+            1,
+            Some("analytics"),
+            Arc::new(sample_catalog("analytics", &["b"])),
+        );
+        store.put_catalog(1, None, Arc::new(sample_catalog("public", &["c"])));
+
+        let dummy_cols = Arc::new(SharedTableColumns {
+            table_name: "a".into(),
+            columns: Vec::new(),
+            primary_keys: Vec::new(),
+            fk_pairs: Vec::new(),
+        });
+        store.put_table(1, Some("Public"), "a".into(), Arc::clone(&dummy_cols));
+        store.put_table(1, None, "c".into(), Arc::clone(&dummy_cols));
+        store.put_table(1, Some("analytics"), "b".into(), dummy_cols);
+
+        // Named invalidation with mixed case/whitespace clears both normalized schema and "" default slot
+        store.invalidate(1, Some("  PUBLIC "));
+        assert!(store.get_catalog(1, Some("public")).is_none());
+        assert!(store.get_catalog(1, None).is_none());
+        assert!(store.get_catalog(1, Some("analytics")).is_some());
+        assert!(store.get_table(1, Some("public"), "a").is_none());
+        assert!(store.get_table(1, None, "c").is_none());
+        assert!(store.get_table(1, Some("analytics"), "b").is_some());
+
+        // `None` invalidates all remaining slots for connection 1
+        store.invalidate(1, None);
+        assert!(store.get_catalog(1, Some("analytics")).is_none());
+        assert!(store.get_table(1, Some("analytics"), "b").is_none());
     }
 }

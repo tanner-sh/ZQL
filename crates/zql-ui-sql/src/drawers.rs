@@ -4,11 +4,13 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{SelectEvent, SelectState},
     },
     div, px,
 };
@@ -21,12 +23,13 @@ use zql_store::{
     SqlSnippetRequest, crypto::CryptoService,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DrawerShell, FONT_MD, FONT_SM,
-    FONT_XL, FONT_XS, ICON_XS, OverlayCloseCallback, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens, WorkbenchEvent,
-    active_mono_font, connection_avatar, connection_env_badge, db_type_badge_for, form_row,
-    inline_feedback_banner, labeled_field, neutral_badge, progress_bar, readonly_badge_for,
-    status_beacon, status_dot, tinted_badge, zql_icon_button, zql_tool_button,
+    AppState, CONTROL_MD, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DrawerShell, DropdownOption,
+    DropdownSelect, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_XS, OverlayCloseCallback, PanelEmpty,
+    PlainSelectItem, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
+    connection_env_badge, db_type_badge_for, form_row, inline_feedback_banner, labeled_field,
+    neutral_badge, progress_bar, readonly_badge_for, status_beacon, status_dot, styled_form_select,
+    tinted_badge, zql_icon_button, zql_tool_button,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -607,7 +610,7 @@ impl Render for SqlHistoryDrawer {
             let active = self.status_filter.as_deref() == val;
             let next_val = val.map(ToString::to_string);
             let weak_f = cx.weak_entity();
-            SegmentedOption::new(id, lbl)
+            DropdownOption::new(id, lbl)
                 .selected(active)
                 .on_select(move |_, cx| {
                     let next = next_val.clone();
@@ -654,8 +657,9 @@ impl Render for SqlHistoryDrawer {
                                 .justify_end()
                                 .gap(px(SPACE_MD))
                                 .child(
-                                    SegmentedControl::new("sql-hist-status-filter")
+                                    DropdownSelect::new("sql-hist-status-filter")
                                         .sm()
+                                        .locale(locale)
                                         .items(status_filter_opts),
                                 )
                                 .child(
@@ -1344,6 +1348,8 @@ pub struct SqlFileExecutionDrawer {
     connection_id: i64,
     schema_name: Option<String>,
     file_path_input: Entity<InputState>,
+    tx_mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<ScriptTransactionMode>>>>,
+    eof_action_select: Entity<SelectState<SearchableVec<PlainSelectItem<ScriptEofAction>>>>,
     tx_mode: ScriptTransactionMode,
     eof_action: ScriptEofAction,
     running: bool,
@@ -1355,6 +1361,46 @@ pub struct SqlFileExecutionDrawer {
     /// (streaming large SQL files without the 500-statement interactive script cap).
     pub on_submit_file: Option<SqlFileSubmitHook>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn tx_mode_select_items(locale: Locale) -> Vec<PlainSelectItem<ScriptTransactionMode>> {
+    vec![
+        PlainSelectItem::new(
+            ScriptTransactionMode::Autocommit,
+            DrawerMsg::FileTxAutocommit.get(locale),
+        ),
+        PlainSelectItem::new(
+            ScriptTransactionMode::Script,
+            DrawerMsg::FileTxSingleScript.get(locale),
+        ),
+    ]
+}
+
+fn tx_mode_select_index(mode: ScriptTransactionMode) -> IndexPath {
+    match mode {
+        ScriptTransactionMode::Autocommit => IndexPath::new(0),
+        ScriptTransactionMode::Script => IndexPath::new(1),
+    }
+}
+
+fn eof_action_select_items(locale: Locale) -> Vec<PlainSelectItem<ScriptEofAction>> {
+    vec![
+        PlainSelectItem::new(
+            ScriptEofAction::Rollback,
+            DrawerMsg::FileEofRollback.get(locale),
+        ),
+        PlainSelectItem::new(
+            ScriptEofAction::Commit,
+            DrawerMsg::FileEofCommit.get(locale),
+        ),
+    ]
+}
+
+fn eof_action_select_index(action: ScriptEofAction) -> IndexPath {
+    match action {
+        ScriptEofAction::Rollback => IndexPath::new(0),
+        ScriptEofAction::Commit => IndexPath::new(1),
+    }
 }
 
 impl SqlFileExecutionDrawer {
@@ -1369,6 +1415,60 @@ impl SqlFileExecutionDrawer {
             InputState::new(window, cx)
                 .placeholder(DrawerMsg::FilePathPlaceholder.get(initial_locale))
         });
+        let tx_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(tx_mode_select_items(initial_locale)),
+                Some(tx_mode_select_index(ScriptTransactionMode::Autocommit)),
+                window,
+                cx,
+            )
+        });
+        let eof_action_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(eof_action_select_items(initial_locale)),
+                Some(eof_action_select_index(ScriptEofAction::Rollback)),
+                window,
+                cx,
+            )
+        });
+        let tx_sub = cx.subscribe_in(
+            &tx_mode_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptTransactionMode>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(mode)) = ev {
+                    if this.running {
+                        let locked = this.tx_mode;
+                        this.tx_mode_select.update(cx, |st, cx| {
+                            st.set_selected_index(Some(tx_mode_select_index(locked)), window, cx);
+                        });
+                    } else if this.tx_mode != *mode {
+                        this.tx_mode = *mode;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let eof_sub = cx.subscribe_in(
+            &eof_action_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptEofAction>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(action)) = ev {
+                    if this.running {
+                        let locked = this.eof_action;
+                        this.eof_action_select.update(cx, |st, cx| {
+                            st.set_selected_index(
+                                Some(eof_action_select_index(locked)),
+                                window,
+                                cx,
+                            );
+                        });
+                    } else if this.eof_action != *action {
+                        this.eof_action = *action;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -1380,6 +1480,24 @@ impl SqlFileExecutionDrawer {
                             window,
                             cx,
                         );
+                    });
+                    let cur_tx = this.tx_mode;
+                    this.tx_mode_select.update(cx, |st, cx| {
+                        st.set_items(
+                            SearchableVec::new(tx_mode_select_items(*locale)),
+                            window,
+                            cx,
+                        );
+                        st.set_selected_index(Some(tx_mode_select_index(cur_tx)), window, cx);
+                    });
+                    let cur_eof = this.eof_action;
+                    this.eof_action_select.update(cx, |st, cx| {
+                        st.set_items(
+                            SearchableVec::new(eof_action_select_items(*locale)),
+                            window,
+                            cx,
+                        );
+                        st.set_selected_index(Some(eof_action_select_index(cur_eof)), window, cx);
                     });
                     cx.notify();
                 }
@@ -1395,6 +1513,8 @@ impl SqlFileExecutionDrawer {
             connection_id: 0,
             schema_name: None,
             file_path_input,
+            tx_mode_select,
+            eof_action_select,
             tx_mode: ScriptTransactionMode::Autocommit,
             eof_action: ScriptEofAction::Rollback,
             running: false,
@@ -1403,7 +1523,7 @@ impl SqlFileExecutionDrawer {
             recent_jobs: Vec::new(),
             status_notice: None,
             on_submit_file: None,
-            _subscriptions: vec![lang_sub, app_obs],
+            _subscriptions: vec![tx_sub, eof_sub, lang_sub, app_obs],
         }
     }
 
@@ -2033,10 +2153,6 @@ impl Render for SqlFileExecutionDrawer {
                     .child(schema),
             );
 
-        let weak_tx_auto = cx.weak_entity();
-        let weak_tx_script = cx.weak_entity();
-        let weak_eof_rb = cx.weak_entity();
-        let weak_eof_cm = cx.weak_entity();
         let browse_prompt = DrawerMsg::FileBrowsePrompt.get(locale);
 
         let controls = div()
@@ -2090,74 +2206,18 @@ impl Render for SqlFileExecutionDrawer {
                 form_row()
                     .child(labeled_field(
                         DrawerMsg::FileFieldTxMode.get(locale),
-                        SegmentedControl::new("sqlfile-tx-mode")
-                            .md()
-                            .full_width()
-                            .item(
-                                SegmentedOption::new(
-                                    "sqlfile-tx-auto",
-                                    DrawerMsg::FileTxAutocommit.get(locale),
-                                )
-                                .selected(self.tx_mode == ScriptTransactionMode::Autocommit)
-                                .disabled(self.running)
-                                .on_select(move |_, cx| {
-                                    let _ = weak_tx_auto.update(cx, |this, cx| {
-                                        this.tx_mode = ScriptTransactionMode::Autocommit;
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .item(
-                                SegmentedOption::new(
-                                    "sqlfile-tx-script",
-                                    DrawerMsg::FileTxSingleScript.get(locale),
-                                )
-                                .selected(self.tx_mode == ScriptTransactionMode::Script)
-                                .disabled(self.running)
-                                .on_select(move |_, cx| {
-                                    let _ = weak_tx_script.update(cx, |this, cx| {
-                                        this.tx_mode = ScriptTransactionMode::Script;
-                                        cx.notify();
-                                    });
-                                }),
-                            )
+                        styled_form_select(&self.tx_mode_select, &tokens, false)
+                            .id("sqlfile-tx-mode")
+                            .disabled(self.running)
                             .into_any_element(),
                         None,
                         &tokens,
                     ))
                     .child(labeled_field(
                         DrawerMsg::FileFieldEofAction.get(locale),
-                        SegmentedControl::new("sqlfile-eof-action")
-                            .md()
-                            .full_width()
-                            .item(
-                                SegmentedOption::new(
-                                    "sqlfile-eof-rollback",
-                                    DrawerMsg::FileEofRollback.get(locale),
-                                )
-                                .selected(self.eof_action == ScriptEofAction::Rollback)
-                                .disabled(self.running)
-                                .on_select(move |_, cx| {
-                                    let _ = weak_eof_rb.update(cx, |this, cx| {
-                                        this.eof_action = ScriptEofAction::Rollback;
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .item(
-                                SegmentedOption::new(
-                                    "sqlfile-eof-commit",
-                                    DrawerMsg::FileEofCommit.get(locale),
-                                )
-                                .selected(self.eof_action == ScriptEofAction::Commit)
-                                .disabled(self.running)
-                                .on_select(move |_, cx| {
-                                    let _ = weak_eof_cm.update(cx, |this, cx| {
-                                        this.eof_action = ScriptEofAction::Commit;
-                                        cx.notify();
-                                    });
-                                }),
-                            )
+                        styled_form_select(&self.eof_action_select, &tokens, false)
+                            .id("sqlfile-eof-action")
+                            .disabled(self.running)
                             .into_any_element(),
                         None,
                         &tokens,

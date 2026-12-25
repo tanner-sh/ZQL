@@ -61,15 +61,6 @@ impl ParamValueType {
         }
     }
 
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::String => Self::Int,
-            Self::Int => Self::Float,
-            Self::Float => Self::Bool,
-            Self::Bool => Self::String,
-        }
-    }
-
     pub fn parse(&self, raw: &str, is_null: bool) -> CellValue {
         if is_null {
             return CellValue::Null;

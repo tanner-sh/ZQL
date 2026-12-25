@@ -18,13 +18,14 @@ use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DockBadgeTone, DocumentTabId, FONT_SM,
-    HeaderDockAction, HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET,
-    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
-    SegmentedOption, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, connection_avatar, connection_env_badge, db_type_badge_for, hairline_v,
-    readonly_badge_for, status_beacon, tinted_badge, workspace_toolbar, zql_tool_button,
+    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
+    DropdownSelect, FONT_SM, HeaderDockAction, HeaderDockMenuItem, HeaderDockState, ICON_SM,
+    ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    connection_avatar, connection_env_badge, db_type_badge_for, hairline_v, readonly_badge_for,
+    status_beacon, tinted_badge, workspace_toolbar, zql_tool_button,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -109,9 +110,8 @@ impl CommandConsoleView {
                 match action_id.as_str() {
                     "cmd.run" => this.run_script(cx),
                     "cmd.cancel" => this.cancel_script(cx),
-                    "cmd.on_error" => {
-                        this.toggle_on_error(cx);
-                    }
+                    "cmd.on_error.stop" => this.set_on_error(CommandOnError::Stop, cx),
+                    "cmd.on_error.continue" => this.set_on_error(CommandOnError::Continue, cx),
                     "cmd.clear" => {
                         this.logs.clear();
                         this.located_line = None;
@@ -150,13 +150,16 @@ impl CommandConsoleView {
         self.editor_state.read(cx).value().to_string()
     }
 
-    fn toggle_on_error(&mut self, cx: &mut Context<Self>) {
-        self.on_error = match self.on_error {
-            CommandOnError::Stop => CommandOnError::Continue,
-            CommandOnError::Continue => CommandOnError::Stop,
-        };
-        self.sync_header_dock(cx);
-        cx.notify();
+    pub fn on_error(&self) -> CommandOnError {
+        self.on_error
+    }
+
+    pub fn set_on_error(&mut self, next: CommandOnError, cx: &mut Context<Self>) {
+        if self.on_error != next {
+            self.on_error = next;
+            self.sync_header_dock(cx);
+            cx.notify();
+        }
     }
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
@@ -214,13 +217,27 @@ impl CommandConsoleView {
         } else {
             DockBadgeTone::Default
         };
+        let mut menus = HashMap::new();
+        menus.insert(
+            "cmd.on_error".to_string(),
+            vec![
+                HeaderDockMenuItem::new("cmd.on_error.stop", ConsoleMsg::OnErrorStop.get(locale))
+                    .checked(self.on_error == CommandOnError::Stop),
+                HeaderDockMenuItem::new(
+                    "cmd.on_error.continue",
+                    ConsoleMsg::OnErrorContinue.get(locale),
+                )
+                .checked(self.on_error == CommandOnError::Continue),
+            ],
+        );
         self.app_state.update(cx, |s, cx| {
-            s.set_header_dock_with_tone(
+            s.set_header_dock_with_menus(
                 HeaderDockState {
                     actions,
                     badge_text,
                 },
                 badge_tone,
+                menus,
                 cx,
             );
         });
@@ -524,37 +541,30 @@ impl Render for CommandConsoleView {
                     .gap(px(SPACE_SM))
                     .min_w_0()
                     .child(
-                        SegmentedControl::new("cmd-on-error-seg")
+                        DropdownSelect::new("cmd-on-error-seg")
                             .sm()
+                            .locale(locale)
                             .item(
-                                SegmentedOption::new(
+                                DropdownOption::new(
                                     "cmd-err-stop",
-                                    ConsoleMsg::OnErrorStopShort.get(locale),
+                                    ConsoleMsg::OnErrorStop.get(locale),
                                 )
                                 .selected(self.on_error == CommandOnError::Stop)
                                 .on_select(move |_, cx| {
                                     let _ = weak_stop.update(cx, |this, cx| {
-                                        if this.on_error != CommandOnError::Stop {
-                                            this.on_error = CommandOnError::Stop;
-                                            this.sync_header_dock(cx);
-                                            cx.notify();
-                                        }
+                                        this.set_on_error(CommandOnError::Stop, cx);
                                     });
                                 }),
                             )
                             .item(
-                                SegmentedOption::new(
+                                DropdownOption::new(
                                     "cmd-err-cont",
-                                    ConsoleMsg::OnErrorContinueShort.get(locale),
+                                    ConsoleMsg::OnErrorContinue.get(locale),
                                 )
                                 .selected(self.on_error == CommandOnError::Continue)
                                 .on_select(move |_, cx| {
                                     let _ = weak_cont.update(cx, |this, cx| {
-                                        if this.on_error != CommandOnError::Continue {
-                                            this.on_error = CommandOnError::Continue;
-                                            this.sync_header_dock(cx);
-                                            cx.notify();
-                                        }
+                                        this.set_on_error(CommandOnError::Continue, cx);
                                     });
                                 }),
                             ),
@@ -1059,5 +1069,117 @@ impl Render for CommandConsoleView {
             ))
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(log_panel))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, base::Root, px, size, test::TestWindowExt as _};
+    use zql_dialects::DialectRegistry;
+    use zql_store::Store;
+
+    #[gpui_kit::test]
+    fn command_console_syncs_on_error_dropdown_between_wide_dock_and_narrow_toolbar(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("cmd-console-on-error-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+        let tab_id = DocumentTabId::CommandWindow("cmd-policy-sync".into());
+        let mut cmd_slot = None;
+        let mut state_slot = None;
+
+        let window = cx.open_window(size(px(960.), px(620.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.active_tab_id = Some(tab_id.clone());
+                s
+            });
+            let cmd = cx.new(|cx| {
+                CommandConsoleView::new(
+                    tab_id.clone(),
+                    1,
+                    Some("main".into()),
+                    Some("SELECT 1;".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            cmd_slot = Some(cmd.clone());
+            state_slot = Some(state);
+            Root::new(cmd, window, cx)
+        });
+        let cmd = cmd_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        // Initial state: Stop on Error, wide dock menu has 2 explicit items with checked marker
+        cx.update(|cx| {
+            assert_eq!(cmd.read(cx).on_error(), CommandOnError::Stop);
+            let s = state.read(cx);
+            let items = s
+                .header_dock_menus
+                .get("cmd.on_error")
+                .expect("宽屏 HeaderDock 必须挂载 cmd.on_error 下拉菜单");
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].id, "cmd.on_error.stop");
+            assert!(items[0].checked);
+            assert_eq!(items[1].id, "cmd.on_error.continue");
+            assert!(!items[1].checked);
+        });
+
+        // Wide dock menu explicit selection -> Continue
+        cx.update(|cx| {
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                    "cmd.on_error.continue".into(),
+                ));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cmd.read(cx).on_error(), CommandOnError::Continue);
+            let s = state.read(cx);
+            let items = s.header_dock_menus.get("cmd.on_error").unwrap();
+            assert!(!items[0].checked);
+            assert!(items[1].checked);
+        });
+
+        // Repeated Continue is idempotent (no blind toggle!)
+        cx.update(|cx| {
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                    "cmd.on_error.continue".into(),
+                ));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cmd.read(cx).on_error(), CommandOnError::Continue);
+        });
+
+        // Narrow toolbar render + explicit switch back to Stop
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            cmd.update(cx, |c, cx| c.set_on_error(CommandOnError::Stop, cx));
+            window.render_frame(cx);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cmd.read(cx).on_error(), CommandOnError::Stop);
+            let s = state.read(cx);
+            let items = s.header_dock_menus.get("cmd.on_error").unwrap();
+            assert!(items[0].checked);
+            assert!(!items[1].checked);
+        });
     }
 }
