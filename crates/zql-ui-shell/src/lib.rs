@@ -55,10 +55,9 @@ pub use primitives::{
     SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel, animate_modal_card,
     animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
     db_type_badge, db_type_monogram, env_badge, hairline_h, hairline_h_subtle, hairline_v,
-    icon_button, inline_feedback_banner, inline_kbd_chip, is_staging_tags, kbd_chip, key_badge,
-    matched_text, mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge,
-    readonly_badge, readonly_short_badge, segmented_icon_item, segmented_item, segmented_text_item,
-    segmented_trough, staging_badge, status_beacon, status_dot, task_kind_badge, tinted_badge,
+    inline_feedback_banner, inline_kbd_chip, is_staging_tags, kbd_chip, key_badge, matched_text,
+    mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge, readonly_badge,
+    readonly_short_badge, staging_badge, status_beacon, status_dot, task_kind_badge, tinted_badge,
     type_chip, window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button,
     zql_tool_button,
 };
@@ -1261,16 +1260,19 @@ mod tests {
         );
     }
 
-    /// 禁止链式双 `.border_color()` 覆盖守卫：GPUI 单元素仅保存一个 `border_color`，
-    /// 连续调用 `.border_color(a)...border_color(b)` 会把四边全染成后者的颜色。
-    /// 注：当前覆盖 `zql-ui-shell` / `zql-ui-sql` / `zql-ui-mgmt` / `zql-app`；
-    /// 待 Wave 2 修复 `zql-ui-table` 遗留 3 处后，将其并入本守卫清单。
+    /// 禁止链式双 `.border_color()` 覆盖守卫（覆盖全仓 5 个 UI crate）：GPUI 单元素仅保存一个
+    /// `border_color`，连续调用 `.border_color(a)...border_color(b)` 会把四边全染成后者的颜色。
     #[test]
     fn ui_crates_do_not_chain_duplicate_border_color_calls() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut offenders = Vec::new();
-        // Wave 2 清理完 `zql-ui-table` 中 3 处（query_builder.rs / routine_invoke.rs ×2）后追加 `"zql-ui-table"`
-        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-mgmt", "zql-app"] {
+        for krate in [
+            "zql-ui-shell",
+            "zql-ui-sql",
+            "zql-ui-table",
+            "zql-ui-mgmt",
+            "zql-app",
+        ] {
             let mut stack = vec![root.join(krate).join("src")];
             while let Some(dir) = stack.pop() {
                 for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
@@ -1312,6 +1314,79 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "chained duplicate .border_color() found (use an absolute inner rail instead):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// 全仓单轨浮层与统一规范控件守卫：
+    /// 1. 严禁引入 `open_dialog(` / `open_sheet_at(` / `open_alert_dialog(`（防止与单轨
+    ///    `window_overlay` 及 `TypedConfirmationModal` 安全门禁产生 z-order/焦点死锁）；
+    /// 2. 禁止回流已淘汰的旧壳层原语（`segmented_text_item(`、`segmented_icon_item(`、旧裸
+    ///    `icon_button(`；业务代码一律用 `SegmentedControl` 与 `zql_icon_button`/`zql_tool_button`）。
+    #[test]
+    fn ui_crates_enforce_single_track_window_overlay_and_canonical_controls() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let forbidden_overlay = [
+            ["open_", "dialog("].concat(),
+            ["open_", "sheet_at("].concat(),
+            ["open_", "alert_dialog("].concat(),
+        ];
+        let forbidden_retired = [
+            ["segmented_", "text_item("].concat(),
+            ["segmented_", "icon_item("].concat(),
+        ];
+        let legacy_icon_btn = ["icon_", "button("].concat();
+        let canonical_icon_btn = ["zql_icon_", "button("].concat();
+        let mut offenders = Vec::new();
+
+        for krate in [
+            "zql-ui-shell",
+            "zql-ui-sql",
+            "zql-ui-table",
+            "zql-ui-mgmt",
+            "zql-app",
+        ] {
+            let mut stack = vec![root.join(krate).join("src")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).expect("read source");
+                        // Strip `#[cfg(test)]` tail so guard tests referencing forbidden needles don't self-match.
+                        let prod_text = text.split("#[cfg(test)]").next().unwrap_or(&text);
+                        for (i, line) in prod_text.lines().enumerate() {
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("//") {
+                                continue;
+                            }
+                            for pat in forbidden_overlay.iter().chain(forbidden_retired.iter()) {
+                                if line.contains(pat.as_str()) {
+                                    offenders.push(format!(
+                                        "{}:{}: forbidden `{pat}`",
+                                        path.display(),
+                                        i + 1
+                                    ));
+                                }
+                            }
+                            if line.contains(legacy_icon_btn.as_str())
+                                && !line.contains(canonical_icon_btn.as_str())
+                            {
+                                offenders.push(format!(
+                                    "{}:{}: retired `{legacy_icon_btn}` (use `zql_icon_button`)",
+                                    path.display(),
+                                    i + 1
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "single-track overlay or canonical control guard violations:\n{}",
             offenders.join("\n")
         );
     }

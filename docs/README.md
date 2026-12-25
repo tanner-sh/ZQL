@@ -14,7 +14,7 @@
 
 ## 开发与验收规范（`docs/agents/`）
 
-- [GPUI 开发、API 避坑与视觉验收规范](agents/gpui.md)：`gpui-kit 1.0.0`（`gpui 0.3.0`）高频 API 备忘、版本破坏性变更、`ThemeTokens` 约束、Taffy 布局陷阱与可量测视觉验收清单。
+- [GPUI 开发、API 避坑与视觉验收规范](agents/gpui.md)：`gpui-kit 1.1.0`（`gpui 0.3.0`）高频 API 备忘、版本破坏性变更、`zql-ui-shell` 统一规范组件层与单轨浮层规则、`ThemeTokens` 约束、Taffy 布局陷阱与可量测视觉验收清单。
 - [验证矩阵与交付规范](agents/verification.md)：按改动分层的最小验证起点、隔离测试环境约定、桌面冒烟方法与交付报告格式。
 
 ## 审查与历史基线
