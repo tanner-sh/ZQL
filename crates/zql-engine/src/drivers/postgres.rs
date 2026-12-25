@@ -3,10 +3,12 @@ use crate::i18n::drivers::{
     format_pg_connect_failed, format_pg_db_error, format_pg_exec_failed,
     format_pg_int_out_of_range, format_pg_numeric_invalid_exp, format_pg_numeric_invalid_value,
     format_pg_param_adapt_failed, format_pg_parse_type_failed, format_pg_parse_type_with_err,
-    format_pg_parse_url_failed, format_pg_tls_connect_failed, format_sql_timeout,
+    format_pg_parse_url_failed, format_pg_timestamptz_missing_tz, format_pg_tls_connect_failed,
+    format_sql_timeout,
 };
 use super::{
-    parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
+    RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -80,22 +82,16 @@ trait PipeOk: Sized {
 }
 impl PipeOk for rustls::ClientConfig {}
 
+enum PgTlsConnectError {
+    TlsInit(ZqlError),
+    Connect(tokio_postgres::Error, bool),
+}
+
 async fn connect_pg_tls(
     cfg: &Config,
     notices: Arc<Mutex<Vec<String>>>,
-) -> Result<(Client, rustls::ClientConfig), (tokio_postgres::Error, bool)> {
-    let tls_cfg = match build_pg_tls_config() {
-        Ok(c) => c,
-        Err(_) => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("safe default TLS versions")
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth()
-        }
-    };
+) -> Result<(Client, rustls::ClientConfig), PgTlsConnectError> {
+    let tls_cfg = build_pg_tls_config().map_err(PgTlsConnectError::TlsInit)?;
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
     match cfg.connect(tls).await {
         Ok((client, mut conn)) => {
@@ -112,7 +108,7 @@ async fn connect_pg_tls(
         }
         Err(err) => {
             let is_db_error = err.as_db_error().is_some();
-            Err((err, is_db_error))
+            Err(PgTlsConnectError::Connect(err, is_db_error))
         }
     }
 }
@@ -144,7 +140,9 @@ async fn connect_pg_plain(
 impl PostgresSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_pg_parse_url_failed(&params.jdbc_url))
+            ZqlError::bad_request(format_pg_parse_url_failed(
+                &sanitize_jdbc_url_for_display(&params.jdbc_url),
+            ))
         })?;
         let mut cfg = Config::new();
         cfg.host(&ep.host);
@@ -173,18 +171,20 @@ impl PostgresSession {
 
         let (client, tls_config) = match ssl_mode {
             PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
-                let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|(e, _)| {
-                    ZqlError::new(
+                let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|e| match e {
+                    PgTlsConnectError::TlsInit(zerr) => zerr,
+                    PgTlsConnectError::Connect(err, _) => ZqlError::new(
                         502,
                         ErrorCode::ConnectionTestFailed,
-                        format_pg_tls_connect_failed(e),
-                    )
+                        format_pg_tls_connect_failed(err),
+                    ),
                 })?;
                 (client, Some(tls_cfg))
             }
             PgSslMode::Prefer => match connect_pg_tls(&cfg, notices.clone()).await {
                 Ok((client, tls_cfg)) => (client, Some(tls_cfg)),
-                Err((tls_err, true)) => {
+                Err(PgTlsConnectError::TlsInit(zerr)) => return Err(zerr),
+                Err(PgTlsConnectError::Connect(tls_err, true)) => {
                     // TLS succeeded and Postgres rejected credentials/database; do not retry plaintext
                     return Err(ZqlError::new(
                         502,
@@ -192,7 +192,7 @@ impl PostgresSession {
                         format_pg_tls_connect_failed(tls_err),
                     ));
                 }
-                Err((tls_err, false)) => {
+                Err(PgTlsConnectError::Connect(tls_err, false)) => {
                     tracing::debug!(error = %tls_err, "PostgreSQL sslmode=prefer TLS handshake failed; falling back to plaintext");
                     let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
                         ZqlError::new(
@@ -214,12 +214,13 @@ impl PostgresSession {
                     ));
                 }
                 Err((_, false)) => {
-                    let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|(e, _)| {
-                        ZqlError::new(
+                    let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|e| match e {
+                        PgTlsConnectError::TlsInit(zerr) => zerr,
+                        PgTlsConnectError::Connect(err, _) => ZqlError::new(
                             502,
                             ErrorCode::ConnectionTestFailed,
-                            format_pg_tls_connect_failed(e),
-                        )
+                            format_pg_tls_connect_failed(err),
+                        ),
                     })?;
                     (client, Some(tls_cfg))
                 }
@@ -253,11 +254,12 @@ impl PostgresSession {
     }
 
     async fn send_cancel(&self, cancel_tok: CancelToken) {
+        let cancel_timeout = std::time::Duration::from_secs(5);
         if let Some(ref tls_cfg) = self.tls_config {
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
-            let _ = cancel_tok.cancel_query(tls).await;
+            let _ = tokio::time::timeout(cancel_timeout, cancel_tok.cancel_query(tls)).await;
         } else {
-            let _ = cancel_tok.cancel_query(NoTls).await;
+            let _ = tokio::time::timeout(cancel_timeout, cancel_tok.cancel_query(NoTls)).await;
         }
     }
 
@@ -344,7 +346,11 @@ impl PgNumeric {
         let mut digits = Vec::with_capacity(ndigits);
         for i in 0..ndigits {
             let off = 8 + i * 2;
-            digits.push(u16::from_be_bytes([raw[off], raw[off + 1]]));
+            let d = u16::from_be_bytes([raw[off], raw[off + 1]]);
+            if d > 9999 {
+                return Err(format!("invalid PostgreSQL numeric base-10000 digit {d}").into());
+            }
+            digits.push(d);
         }
 
         let mut out = String::new();
@@ -422,10 +428,13 @@ impl PgNumeric {
             return Err(DriverMsg::PgNumericEmpty.text().into());
         }
 
-        // Expand scientific notation if present (e.g. "1.5e-3")
-        let (mantissa, exp10): (&str, i32) =
+        // Expand scientific notation safely with strict bounds BEFORE zero-fill to prevent OOM & overflow (P1-11)
+        const MAX_PG_NUMERIC_SCALE: usize = 16_383;
+        const MAX_PG_NUMERIC_INT_DIGITS: usize = 40_000;
+
+        let (mantissa, exp10): (&str, i64) =
             if let Some(pos) = body.find(['e', 'E']) {
-                let exp: i32 = body[pos + 1..]
+                let exp: i64 = body[pos + 1..]
                     .parse()
                     .map_err(|_| format_pg_numeric_invalid_exp(trimmed))?;
                 (&body[..pos], exp)
@@ -447,27 +456,66 @@ impl PgNumeric {
         let mut all_digits = String::with_capacity(int_raw.len() + frac_raw.len());
         all_digits.push_str(int_raw);
         all_digits.push_str(frac_raw);
-        // Decimal point position measured from the left of all_digits
-        let dec_pos: i32 = int_raw.len() as i32 + exp10;
+
+        // Compute decimal point position using checked i64 arithmetic (avoids i32 overflow on e.g. `.1e-2147483648`)
+        let int_len = i64::try_from(int_raw.len())
+            .map_err(|_| DriverMsg::PgNumericWeightOutOfRange.text().to_string())?;
+        let dec_pos = int_len
+            .checked_add(exp10)
+            .ok_or_else(|| DriverMsg::PgNumericWeightOutOfRange.text().to_string())?;
 
         let (int_part, frac_part) = if dec_pos <= 0 {
-            let zeros = (-dec_pos) as usize;
-            let mut f = String::with_capacity(zeros + all_digits.len());
+            let zeros = dec_pos
+                .checked_neg()
+                .and_then(|z| usize::try_from(z).ok())
+                .ok_or_else(|| DriverMsg::PgNumericScaleTooLong.text().to_string())?;
+            let total_scale = zeros
+                .checked_add(all_digits.len())
+                .ok_or_else(|| DriverMsg::PgNumericScaleTooLong.text().to_string())?;
+            if total_scale > MAX_PG_NUMERIC_SCALE {
+                return Err(DriverMsg::PgNumericScaleTooLong.text().to_string());
+            }
+            let mut f = String::with_capacity(total_scale);
             for _ in 0..zeros {
                 f.push('0');
             }
             f.push_str(&all_digits);
             (String::new(), f)
-        } else if (dec_pos as usize) >= all_digits.len() {
-            let zeros = (dec_pos as usize) - all_digits.len();
-            let mut i_s = all_digits;
-            for _ in 0..zeros {
-                i_s.push('0');
-            }
-            (i_s, String::new())
         } else {
-            let split = dec_pos as usize;
-            (all_digits[..split].to_string(), all_digits[split..].to_string())
+            let dec_usize = usize::try_from(dec_pos)
+                .map_err(|_| DriverMsg::PgNumericWeightOutOfRange.text().to_string())?;
+            if dec_usize >= all_digits.len() {
+                let first_nz = all_digits.bytes().position(|b| b != b'0');
+                let sig_int_digits = match first_nz {
+                    None => 0,
+                    Some(idx) => dec_usize.saturating_sub(idx),
+                };
+                if sig_int_digits > MAX_PG_NUMERIC_INT_DIGITS {
+                    return Err(DriverMsg::PgNumericWeightOutOfRange.text().to_string());
+                }
+                if first_nz.is_none() {
+                    (String::new(), String::new())
+                } else {
+                    let zeros = dec_usize - all_digits.len();
+                    let mut i_s = all_digits;
+                    i_s.reserve(zeros);
+                    for _ in 0..zeros {
+                        i_s.push('0');
+                    }
+                    (i_s, String::new())
+                }
+            } else {
+                let int_slice = &all_digits[..dec_usize];
+                let frac_slice = &all_digits[dec_usize..];
+                let sig_int = int_slice.trim_start_matches('0');
+                if sig_int.len() > MAX_PG_NUMERIC_INT_DIGITS {
+                    return Err(DriverMsg::PgNumericWeightOutOfRange.text().to_string());
+                }
+                if frac_slice.len() > MAX_PG_NUMERIC_SCALE {
+                    return Err(DriverMsg::PgNumericScaleTooLong.text().to_string());
+                }
+                (int_slice.to_string(), frac_slice.to_string())
+            }
         };
 
         let dscale = u16::try_from(frac_part.len())
@@ -480,11 +528,17 @@ impl PgNumeric {
             let rem = int_trimmed.len() % 4;
             let mut idx = 0;
             if rem > 0 {
-                int_groups.push(int_trimmed[..rem].parse::<u16>().unwrap());
+                let v = int_trimmed[..rem]
+                    .parse::<u16>()
+                    .map_err(|_| format_pg_numeric_invalid_value(trimmed))?;
+                int_groups.push(v);
                 idx = rem;
             }
             while idx < int_trimmed.len() {
-                int_groups.push(int_trimmed[idx..idx + 4].parse::<u16>().unwrap());
+                let v = int_trimmed[idx..idx + 4]
+                    .parse::<u16>()
+                    .map_err(|_| format_pg_numeric_invalid_value(trimmed))?;
+                int_groups.push(v);
                 idx += 4;
             }
         }
@@ -495,7 +549,9 @@ impl PgNumeric {
             while idx < frac_part.len() {
                 let end = (idx + 4).min(frac_part.len());
                 let chunk = &frac_part[idx..end];
-                let mut val = chunk.parse::<u16>().unwrap();
+                let mut val = chunk
+                    .parse::<u16>()
+                    .map_err(|_| format_pg_numeric_invalid_value(trimmed))?;
                 for _ in 0..(4 - chunk.len()) {
                     val *= 10;
                 }
@@ -613,23 +669,46 @@ impl<'a> FromSql<'a> for PgInet {
     }
 }
 
+fn read_be_i32(raw: &[u8], offset: usize) -> Option<i32> {
+    let bytes: [u8; 4] = raw.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_be_bytes(bytes))
+}
+
+fn read_be_u32(raw: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = raw.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn read_be_i64(raw: &[u8], offset: usize) -> Option<i64> {
+    let bytes: [u8; 8] = raw.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(i64::from_be_bytes(bytes))
+}
+
+fn read_be_f32(raw: &[u8], offset: usize) -> Option<f32> {
+    let bytes: [u8; 4] = raw.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(f32::from_be_bytes(bytes))
+}
+
+fn read_be_f64(raw: &[u8], offset: usize) -> Option<f64> {
+    let bytes: [u8; 8] = raw.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(f64::from_be_bytes(bytes))
+}
+
 /// Decodes PostgreSQL `TIMETZ` binary wire format (8-byte microsec + 4-byte tz offset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PgTimeTz(String);
 
 impl PgTimeTz {
     fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-        if raw.len() < 12 {
-            return Err("invalid PostgreSQL timetz length".into());
-        }
-        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        let pg_tz_secs = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        let micros = read_be_i64(raw, 0).ok_or("invalid PostgreSQL timetz length")?;
+        let pg_tz_secs = read_be_i32(raw, 8).ok_or("invalid PostgreSQL timetz length")?;
         let secs = (micros / 1_000_000).rem_euclid(86_400) as u32;
         let nanos = ((micros % 1_000_000).unsigned_abs() as u32) * 1_000;
         let time = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
             .ok_or("invalid PostgreSQL timetz time")?;
         // PG stores timezone offset as seconds WEST of UTC; ISO 8601 is EAST of UTC.
-        let iso_secs = -pg_tz_secs;
+        // Widen to i64 before negating to avoid i32::MIN overflow.
+        let iso_secs = -i64::from(pg_tz_secs);
         let sign = if iso_secs < 0 { '-' } else { '+' };
         let abs = iso_secs.unsigned_abs();
         let hh = abs / 3600;
@@ -659,27 +738,30 @@ struct PgInterval(String);
 
 impl PgInterval {
     fn decode_wire(raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
-        if raw.len() < 16 {
-            return Err("invalid PostgreSQL interval length".into());
-        }
-        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
-        let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
-        let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
+        let micros = read_be_i64(raw, 0).ok_or("invalid PostgreSQL interval length")?;
+        let days = read_be_i32(raw, 8).ok_or("invalid PostgreSQL interval length")?;
+        let months = read_be_i32(raw, 12).ok_or("invalid PostgreSQL interval length")?;
 
         let mut parts = Vec::new();
         let years = months / 12;
         let rem_months = months % 12;
         if years != 0 {
-            parts.push(format!("{years} {}", if years.abs() == 1 { "year" } else { "years" }));
+            parts.push(format!(
+                "{years} {}",
+                if years.unsigned_abs() == 1 { "year" } else { "years" }
+            ));
         }
         if rem_months != 0 {
             parts.push(format!(
                 "{rem_months} {}",
-                if rem_months.abs() == 1 { "mon" } else { "mons" }
+                if rem_months.unsigned_abs() == 1 { "mon" } else { "mons" }
             ));
         }
         if days != 0 {
-            parts.push(format!("{days} {}", if days.abs() == 1 { "day" } else { "days" }));
+            parts.push(format!(
+                "{days} {}",
+                if days.unsigned_abs() == 1 { "day" } else { "days" }
+            ));
         }
         if micros != 0 || parts.is_empty() {
             let sign = if micros < 0 { "-" } else { "" };
@@ -732,7 +814,7 @@ impl<'a> FromSql<'a> for PgMoney {
         if raw.len() != 8 {
             return Err("invalid PostgreSQL money length".into());
         }
-        let cents = i64::from_be_bytes(raw.try_into().unwrap());
+        let cents = read_be_i64(raw, 0).ok_or("invalid PostgreSQL money length")?;
         let sign = if cents < 0 { "-" } else { "" };
         let abs = cents.unsigned_abs();
         Ok(Self(format!("{sign}{}.{:02}", abs / 100, abs % 100)))
@@ -743,54 +825,112 @@ impl<'a> FromSql<'a> for PgMoney {
     }
 }
 
-/// Generic PostgreSQL binary array decoder supporting arbitrary element types (e.g. `_int4`, `_text`, `_numeric`, `_uuid`, `_inet`, etc.).
+fn format_pg_array_element(val: &str) -> String {
+    let needs_quotes = val.is_empty()
+        || val.eq_ignore_ascii_case("null")
+        || val.chars().any(|c| {
+            matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_ascii_whitespace()
+        });
+    if !needs_quotes {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for c in val.chars() {
+        if c == '\\' || c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn format_pg_array_dims(dims: &[usize], items: &[String], cursor: &mut usize, out: &mut String) {
+    out.push('{');
+    if let Some((&dim_len, rest)) = dims.split_first() {
+        for i in 0..dim_len {
+            if i > 0 {
+                out.push(',');
+            }
+            if rest.is_empty() {
+                if let Some(elem) = items.get(*cursor) {
+                    out.push_str(elem);
+                }
+                *cursor += 1;
+            } else {
+                format_pg_array_dims(rest, items, cursor, out);
+            }
+        }
+    }
+    out.push('}');
+}
+
+/// Generic PostgreSQL binary array decoder supporting arbitrary element types,
+/// multi-dimensional arrays, and proper PostgreSQL element quoting/escaping (P2-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PgGenericArray(String);
 
 impl PgGenericArray {
     fn decode_wire(elem_ty: &Type, raw: &[u8]) -> Result<String, Box<dyn StdError + Sync + Send>> {
+        let ndim = read_be_i32(raw, 0).ok_or("invalid PostgreSQL array header")?;
         if raw.len() < 12 {
             return Err("invalid PostgreSQL array header".into());
         }
-        let ndim = i32::from_be_bytes(raw[0..4].try_into().unwrap());
         if !(0..=64).contains(&ndim) {
             return Err(format!("invalid PostgreSQL array ndim={ndim}").into());
         }
         let mut pos = 12usize;
+        let mut dims: Vec<usize> = Vec::with_capacity(ndim as usize);
         let mut total_elems: usize = if ndim == 0 { 0 } else { 1 };
         for _ in 0..ndim {
+            let dim = read_be_i32(raw, pos).ok_or("truncated PostgreSQL array dimensions")?;
             if pos + 8 > raw.len() {
                 return Err("truncated PostgreSQL array dimensions".into());
             }
-            let dim = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
             if dim < 0 {
                 return Err("negative PostgreSQL array dimension".into());
             }
+            let udim = dim as usize;
+            dims.push(udim);
             total_elems = total_elems
-                .checked_mul(dim as usize)
+                .checked_mul(udim)
                 .ok_or("PostgreSQL array element count overflow")?;
             pos += 8;
         }
-        let mut items = Vec::with_capacity(total_elems.min(1024));
+        // Guard against forged huge dimensions before allocating `items`
+        let min_elem_bytes = total_elems
+            .checked_mul(4)
+            .ok_or("PostgreSQL array element count overflow")?;
+        if pos.saturating_add(min_elem_bytes) > raw.len() {
+            return Err("truncated PostgreSQL array elements".into());
+        }
+
+        let mut items = Vec::with_capacity(total_elems);
         for _ in 0..total_elems {
-            if pos + 4 > raw.len() {
-                return Err("truncated PostgreSQL array element length".into());
-            }
-            let len = i32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap());
+            let len = read_be_i32(raw, pos).ok_or("truncated PostgreSQL array element length")?;
             pos += 4;
             if len < 0 {
                 items.push("NULL".to_string());
                 continue;
             }
             let ulen = len as usize;
-            if pos + ulen > raw.len() {
-                return Err("truncated PostgreSQL array element bytes".into());
-            }
-            let slice = &raw[pos..pos + ulen];
-            pos += ulen;
-            items.push(decode_single_wire_value(elem_ty, slice));
+            let end = pos
+                .checked_add(ulen)
+                .filter(|&e| e <= raw.len())
+                .ok_or("truncated PostgreSQL array element bytes")?;
+            let slice = &raw[pos..end];
+            pos = end;
+            let decoded = decode_single_wire_value(elem_ty, slice);
+            items.push(format_pg_array_element(&decoded));
         }
-        Ok(format!("{{{}}}", items.join(",")))
+        if dims.is_empty() {
+            return Ok("{}".into());
+        }
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        format_pg_array_dims(&dims, &items, &mut cursor, &mut out);
+        Ok(out)
     }
 }
 
@@ -832,28 +972,74 @@ fn decode_single_wire_value(ty: &Type, raw: &[u8]) -> String {
             }
         }
         Type::INT2 if raw.len() == 2 => i16::from_be_bytes([raw[0], raw[1]]).to_string(),
-        Type::INT4 if raw.len() == 4 => i32::from_be_bytes(raw.try_into().unwrap()).to_string(),
-        Type::INT8 if raw.len() == 8 => i64::from_be_bytes(raw.try_into().unwrap()).to_string(),
-        Type::OID if raw.len() == 4 => u32::from_be_bytes(raw.try_into().unwrap()).to_string(),
-        Type::FLOAT4 if raw.len() == 4 => f32::from_be_bytes(raw.try_into().unwrap()).to_string(),
-        Type::FLOAT8 if raw.len() == 8 => f64::from_be_bytes(raw.try_into().unwrap()).to_string(),
+        Type::INT4 if raw.len() == 4 => read_be_i32(raw, 0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| format_pg_hex(raw)),
+        Type::INT8 if raw.len() == 8 => read_be_i64(raw, 0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| format_pg_hex(raw)),
+        Type::OID if raw.len() == 4 => read_be_u32(raw, 0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| format_pg_hex(raw)),
+        Type::FLOAT4 if raw.len() == 4 => read_be_f32(raw, 0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| format_pg_hex(raw)),
+        Type::FLOAT8 if raw.len() == 8 => read_be_f64(raw, 0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| format_pg_hex(raw)),
         Type::NUMERIC => PgNumeric::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
         Type::UUID if raw.len() == 16 => Uuid::from_slice(raw)
             .map(|u| u.to_string())
             .unwrap_or_else(|_| format_pg_hex(raw)),
-        Type::DATE => NaiveDate::from_sql(ty, raw)
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::DATE => {
+            if let Some(days) = read_be_i32(raw, 0)
+                && raw.len() == 4
+            {
+                if days == i32::MAX {
+                    return "infinity".into();
+                }
+                if days == i32::MIN {
+                    return "-infinity".into();
+                }
+            }
+            NaiveDate::from_sql(ty, raw)
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| format_pg_hex(raw))
+        }
         Type::TIME => NaiveTime::from_sql(ty, raw)
             .map(|t| t.to_string())
             .unwrap_or_else(|_| format_pg_hex(raw)),
         Type::TIMETZ => PgTimeTz::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
-        Type::TIMESTAMP => NaiveDateTime::from_sql(ty, raw)
-            .map(|dt| dt.to_string())
-            .unwrap_or_else(|_| format_pg_hex(raw)),
-        Type::TIMESTAMPTZ => DateTime::<Utc>::from_sql(ty, raw)
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|_| format_pg_hex(raw)),
+        Type::TIMESTAMP => {
+            if let Some(us) = read_be_i64(raw, 0)
+                && raw.len() == 8
+            {
+                if us == i64::MAX {
+                    return "infinity".into();
+                }
+                if us == i64::MIN {
+                    return "-infinity".into();
+                }
+            }
+            NaiveDateTime::from_sql(ty, raw)
+                .map(|dt| dt.to_string())
+                .unwrap_or_else(|_| format_pg_hex(raw))
+        }
+        Type::TIMESTAMPTZ => {
+            if let Some(us) = read_be_i64(raw, 0)
+                && raw.len() == 8
+            {
+                if us == i64::MAX {
+                    return "infinity".into();
+                }
+                if us == i64::MIN {
+                    return "-infinity".into();
+                }
+            }
+            DateTime::<Utc>::from_sql(ty, raw)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|_| format_pg_hex(raw))
+        }
         Type::INET | Type::CIDR => PgInet::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
         Type::INTERVAL => PgInterval::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
         Type::JSONB => {
@@ -885,6 +1071,7 @@ fn format_pg_hex(bytes: &[u8]) -> String {
 
 // ── Type-aware Parameter Binding (BUG-06) ────────────────────────────────────
 
+#[derive(Debug)]
 enum PgBind {
     Null(PgNull),
     Bool(bool),
@@ -1010,7 +1197,13 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
                 .ok_or_else(|| bad(format_pg_parse_type_failed(s, "TIMESTAMP"))),
             Some(ty) if *ty == Type::TIMESTAMPTZ => parse_pg_timestamptz(s.trim())
                 .map(PgBind::Timestamptz)
-                .ok_or_else(|| bad(format_pg_parse_type_failed(s, "TIMESTAMPTZ"))),
+                .ok_or_else(|| {
+                    if parse_pg_timestamp(s.trim()).is_some() {
+                        bad(format_pg_timestamptz_missing_tz(s))
+                    } else {
+                        bad(format_pg_parse_type_failed(s, "TIMESTAMPTZ"))
+                    }
+                }),
             Some(ty) if matches!(*ty, Type::JSON | Type::JSONB) => serde_json::from_str(s)
                 .map(PgBind::Json)
                 .map_err(|e| bad(format_pg_parse_type_with_err(s, "JSON", e))),
@@ -1046,16 +1239,24 @@ fn parse_pg_timestamp(s: &str) -> Option<NaiveDateTime> {
     None
 }
 
+/// Parse a PostgreSQL `TIMESTAMPTZ` literal strictly requiring an explicit timezone offset
+/// (e.g. `Z`, `+08:00`, `-05:00`, `+0800`, `+08`). Naive timestamps without timezone are rejected
+/// instead of silently assuming UTC (`and_utc()`) (P-02).
 fn parse_pg_timestamptz(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::<FixedOffset>::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&Utc));
     }
-    for fmt in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%#z"] {
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+    ] {
         if let Ok(dt) = DateTime::<FixedOffset>::parse_from_str(s, fmt) {
             return Some(dt.with_timezone(&Utc));
         }
     }
-    parse_pg_timestamp(s).map(|dt| dt.and_utc())
+    None
 }
 
 fn decode_pg_bytea_param(s: &str) -> Vec<u8> {
@@ -1135,143 +1336,69 @@ fn build_result_columns(pg_cols: &[Column]) -> Vec<ResultColumn> {
     columns
 }
 
+/// Decode a typed PostgreSQL cell while strictly preserving non-NULL values:
+/// genuine SQL `NULL` (`Ok(None)`) returns `CellValue::Null`, whereas a `FromSql` decoding
+/// error on a non-NULL value (such as `'infinity'` / `'-infinity'` dates/timestamps) falls back
+/// to `PgFallbackValue` rather than silently corrupting the value into `NULL` (P1-11).
+fn get_pg_or_fallback<'a, T, F>(row: &'a Row, idx: usize, map: F) -> CellValue
+where
+    T: FromSql<'a>,
+    F: FnOnce(T) -> CellValue,
+{
+    match row.try_get::<_, Option<T>>(idx) {
+        Ok(Some(v)) => map(v),
+        Ok(None) => CellValue::Null,
+        Err(_) => row
+            .try_get::<_, Option<PgFallbackValue>>(idx)
+            .ok()
+            .flatten()
+            .map(|v| CellValue::String(v.0))
+            .unwrap_or(CellValue::Null),
+    }
+}
+
 fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
     match *ty {
-        Type::BOOL => row
-            .try_get::<_, Option<bool>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Bool)
-            .unwrap_or(CellValue::Null),
-        Type::INT2 => row
-            .try_get::<_, Option<i16>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Int(i64::from(v)))
-            .unwrap_or(CellValue::Null),
-        Type::INT4 => row
-            .try_get::<_, Option<i32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Int(i64::from(v)))
-            .unwrap_or(CellValue::Null),
-        Type::INT8 => row
-            .try_get::<_, Option<i64>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Int)
-            .unwrap_or(CellValue::Null),
-        Type::OID => row
-            .try_get::<_, Option<u32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Int(i64::from(v)))
-            .unwrap_or(CellValue::Null),
-        Type::FLOAT4 => row
-            .try_get::<_, Option<f32>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::Float(f64::from(v)))
-            .unwrap_or(CellValue::Null),
-        Type::FLOAT8 => row
-            .try_get::<_, Option<f64>>(idx)
-            .ok()
-            .flatten()
-            .map(CellValue::Float)
-            .unwrap_or(CellValue::Null),
-        Type::NUMERIC => row
-            .try_get::<_, Option<PgNumeric>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.0))
-            .unwrap_or(CellValue::Null),
-        Type::DATE => row
-            .try_get::<_, Option<NaiveDate>>(idx)
-            .ok()
-            .flatten()
-            .map(|d| CellValue::String(d.format("%Y-%m-%d").to_string()))
-            .unwrap_or(CellValue::Null),
-        Type::TIME => row
-            .try_get::<_, Option<NaiveTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| CellValue::String(t.to_string()))
-            .unwrap_or(CellValue::Null),
-        Type::TIMETZ => row
-            .try_get::<_, Option<PgTimeTz>>(idx)
-            .ok()
-            .flatten()
-            .map(|t| CellValue::String(t.0))
-            .unwrap_or(CellValue::Null),
-        Type::TIMESTAMP => row
-            .try_get::<_, Option<NaiveDateTime>>(idx)
-            .ok()
-            .flatten()
-            .map(|dt| CellValue::String(dt.to_string()))
-            .unwrap_or(CellValue::Null),
-        Type::TIMESTAMPTZ => row
-            .try_get::<_, Option<DateTime<Utc>>>(idx)
-            .ok()
-            .flatten()
-            .map(|dt| CellValue::String(dt.to_rfc3339()))
-            .unwrap_or(CellValue::Null),
-        Type::UUID => row
-            .try_get::<_, Option<Uuid>>(idx)
-            .ok()
-            .flatten()
-            .map(|u| CellValue::String(u.to_string()))
-            .unwrap_or(CellValue::Null),
-        Type::INET | Type::CIDR => row
-            .try_get::<_, Option<PgInet>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.0))
-            .unwrap_or(CellValue::Null),
-        Type::INTERVAL => row
-            .try_get::<_, Option<PgInterval>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.0))
-            .unwrap_or(CellValue::Null),
-        Type::MACADDR | Type::MACADDR8 => row
-            .try_get::<_, Option<PgMacAddr>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.0))
-            .unwrap_or(CellValue::Null),
-        Type::MONEY => row
-            .try_get::<_, Option<PgMoney>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.0))
-            .unwrap_or(CellValue::Null),
-        Type::JSON | Type::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)
-            .ok()
-            .flatten()
-            .map(|v| CellValue::String(v.to_string()))
-            .unwrap_or(CellValue::Null),
-        Type::BYTEA => row
-            .try_get::<_, Option<Vec<u8>>>(idx)
-            .ok()
-            .flatten()
-            .map(|bytes| CellValue::String(format_pg_hex(&bytes)))
-            .unwrap_or(CellValue::Null),
-        _ if matches!(ty.kind(), Kind::Array(_)) => row
-            .try_get::<_, Option<PgGenericArray>>(idx)
-            .ok()
-            .flatten()
-            .map(|arr| CellValue::String(arr.0))
-            .unwrap_or(CellValue::Null),
-        _ => match row.try_get::<_, Option<String>>(idx) {
-            Ok(opt) => opt.map(CellValue::String).unwrap_or(CellValue::Null),
-            Err(_) => row
-                .try_get::<_, Option<PgFallbackValue>>(idx)
-                .ok()
-                .flatten()
-                .map(|v| CellValue::String(v.0))
-                .unwrap_or(CellValue::Null),
-        },
+        Type::BOOL => get_pg_or_fallback(row, idx, CellValue::Bool),
+        Type::INT2 => get_pg_or_fallback::<i16, _>(row, idx, |v| CellValue::Int(i64::from(v))),
+        Type::INT4 => get_pg_or_fallback::<i32, _>(row, idx, |v| CellValue::Int(i64::from(v))),
+        Type::INT8 => get_pg_or_fallback::<i64, _>(row, idx, CellValue::Int),
+        Type::OID => get_pg_or_fallback::<u32, _>(row, idx, |v| CellValue::Int(i64::from(v))),
+        Type::FLOAT4 => get_pg_or_fallback::<f32, _>(row, idx, |v| CellValue::Float(f64::from(v))),
+        Type::FLOAT8 => get_pg_or_fallback::<f64, _>(row, idx, CellValue::Float),
+        Type::NUMERIC => get_pg_or_fallback::<PgNumeric, _>(row, idx, |v| CellValue::String(v.0)),
+        Type::DATE => get_pg_or_fallback::<NaiveDate, _>(row, idx, |d| {
+            CellValue::String(d.format("%Y-%m-%d").to_string())
+        }),
+        Type::TIME => get_pg_or_fallback::<NaiveTime, _>(row, idx, |t| CellValue::String(t.to_string())),
+        Type::TIMETZ => get_pg_or_fallback::<PgTimeTz, _>(row, idx, |t| CellValue::String(t.0)),
+        Type::TIMESTAMP => {
+            get_pg_or_fallback::<NaiveDateTime, _>(row, idx, |dt| CellValue::String(dt.to_string()))
+        }
+        Type::TIMESTAMPTZ => {
+            get_pg_or_fallback::<DateTime<Utc>, _>(row, idx, |dt| CellValue::String(dt.to_rfc3339()))
+        }
+        Type::UUID => get_pg_or_fallback::<Uuid, _>(row, idx, |u| CellValue::String(u.to_string())),
+        Type::INET | Type::CIDR => {
+            get_pg_or_fallback::<PgInet, _>(row, idx, |v| CellValue::String(v.0))
+        }
+        Type::INTERVAL => {
+            get_pg_or_fallback::<PgInterval, _>(row, idx, |v| CellValue::String(v.0))
+        }
+        Type::MACADDR | Type::MACADDR8 => {
+            get_pg_or_fallback::<PgMacAddr, _>(row, idx, |v| CellValue::String(v.0))
+        }
+        Type::MONEY => get_pg_or_fallback::<PgMoney, _>(row, idx, |v| CellValue::String(v.0)),
+        Type::JSON | Type::JSONB => {
+            get_pg_or_fallback::<serde_json::Value, _>(row, idx, |v| CellValue::String(v.to_string()))
+        }
+        Type::BYTEA => {
+            get_pg_or_fallback::<Vec<u8>, _>(row, idx, |bytes| CellValue::String(format_pg_hex(&bytes)))
+        }
+        _ if matches!(ty.kind(), Kind::Array(_)) => {
+            get_pg_or_fallback::<PgGenericArray, _>(row, idx, |arr| CellValue::String(arr.0))
+        }
+        _ => get_pg_or_fallback::<String, _>(row, idx, CellValue::String),
     }
 }
 
@@ -1574,7 +1701,8 @@ impl DbSession for PostgresSession {
                 "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
                  pg_get_expr(ad.adbin, ad.adrelid), \
                  EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)), \
-                 col_description(c.oid, a.attnum) \
+                 col_description(c.oid, a.attnum), \
+                 a.attidentity::text, a.attgenerated::text \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1589,18 +1717,28 @@ impl DbSession for PostgresSession {
             .into_iter()
             .map(|r| {
                 let dflt: Option<String> = r.get(3);
-                let auto_inc = dflt.as_deref().is_some_and(|d| d.starts_with("nextval("));
+                let identity: Option<String> = r.get(6);
+                let generated: Option<String> = r.get(7);
+                let is_generated = generated.as_deref() == Some("s");
+                let auto_inc = matches!(identity.as_deref(), Some("a" | "d"))
+                    || (!is_generated && dflt.as_deref().is_some_and(|d| d.starts_with("nextval(")));
+                let extra = match (identity.as_deref(), generated.as_deref()) {
+                    (Some("a"), _) => Some("GENERATED ALWAYS AS IDENTITY".into()),
+                    (Some("d"), _) => Some("GENERATED BY DEFAULT AS IDENTITY".into()),
+                    (_, Some("s")) => Some("GENERATED ALWAYS AS STORED".into()),
+                    _ => None,
+                };
                 ColumnInfo {
                     name: r.get(0),
                     type_name: r.get(1),
                     column_size: None,
                     decimal_digits: None,
                     nullable: r.get(2),
-                    default_value: dflt,
+                    default_value: if is_generated { None } else { dflt },
                     primary_key: r.get(4),
                     auto_increment: auto_inc,
                     remarks: r.get(5),
-                    extra: None,
+                    extra,
                 }
             })
             .collect())
@@ -1615,11 +1753,15 @@ impl DbSession for PostgresSession {
             .client
             .query(
                 "SELECT ic.relname, i.indisunique, i.indisprimary, \
-                 ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-                       JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum ORDER BY k.ord) \
+                 ARRAY(SELECT CASE WHEN k.attnum > 0 THEN a.attname ELSE pg_get_indexdef(i.indexrelid, k.ord::int, true) END \
+                       FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+                       LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+                       ORDER BY k.ord), \
+                 UPPER(am.amname) \
                  FROM pg_index i \
                  JOIN pg_class t ON t.oid = i.indrelid \
                  JOIN pg_class ic ON ic.oid = i.indexrelid \
+                 JOIN pg_am am ON am.oid = ic.relam \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  WHERE n.nspname = COALESCE($1, current_schema()) AND t.relname = $2",
                 &[&namespace, &table],
@@ -1628,12 +1770,15 @@ impl DbSession for PostgresSession {
             .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
             .into_iter()
-            .map(|r| IndexInfo {
-                name: r.get(0),
-                unique: r.get(1),
-                primary_key_backing: r.get(2),
-                columns: r.get(3),
-                index_type: Some("BTREE".into()),
+            .map(|r| {
+                let am_name: Option<String> = r.get(4);
+                IndexInfo {
+                    name: r.get(0),
+                    unique: r.get(1),
+                    primary_key_backing: r.get(2),
+                    columns: r.get(3),
+                    index_type: am_name.filter(|s| !s.is_empty()).or_else(|| Some("BTREE".into())),
+                }
             })
             .collect())
     }
@@ -1772,7 +1917,8 @@ impl DbSession for PostgresSession {
                     .client
                     .query(
                         "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
-                         pg_get_expr(ad.adbin, ad.adrelid), a.attidentity::text, col_description(a.attrelid, a.attnum) \
+                         pg_get_expr(ad.adbin, ad.adrelid), a.attidentity::text, a.attgenerated::text, \
+                         col_description(a.attrelid, a.attnum) \
                          FROM pg_attribute a \
                          LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
                          WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped \
@@ -1790,12 +1936,18 @@ impl DbSession for PostgresSession {
                     let not_null: bool = cr.get(2);
                     let default_expr: Option<String> = cr.get(3);
                     let identity: Option<String> = cr.get(4);
-                    let col_comment: Option<String> = cr.get(5);
+                    let generated: Option<String> = cr.get(5);
+                    let col_comment: Option<String> = cr.get(6);
 
                     let mut line = format!("  {} {}", q_ident(&col_name), col_type);
-                    match identity.as_deref() {
-                        Some("a") => line.push_str(" GENERATED ALWAYS AS IDENTITY"),
-                        Some("d") => line.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+                    match (identity.as_deref(), generated.as_deref()) {
+                        (Some("a"), _) => line.push_str(" GENERATED ALWAYS AS IDENTITY"),
+                        (Some("d"), _) => line.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+                        (_, Some("s")) => {
+                            if let Some(expr) = default_expr.as_deref().filter(|s| !s.is_empty()) {
+                                line.push_str(&format!(" GENERATED ALWAYS AS ({expr}) STORED"));
+                            }
+                        }
                         _ => {
                             if let Some(dflt) = default_expr.as_deref().filter(|s| !s.is_empty()) {
                                 line.push_str(&format!(" DEFAULT {dflt}"));
@@ -1990,5 +2142,95 @@ mod tests {
         assert!(PG_LIST_OBJECTS_SQL.contains("pg_class"));
         assert!(PG_LIST_OBJECTS_SQL.contains("MATERIALIZED_VIEW"));
         assert!(PG_LIST_OBJECT_REMARKS_SQL.contains("pg_description"));
+    }
+
+    #[test]
+    fn pg_numeric_rejects_oom_exponents_and_integer_overflows() {
+        // Huge positive exponent must fail cleanly before zero expansion (P1-11)
+        assert!(PgNumeric::encode_wire("1e1000000000").is_err());
+        // Extreme negative exponent must not overflow `-dec_pos`
+        assert!(PgNumeric::encode_wire(".1e-2147483648").is_err());
+        assert!(PgNumeric::encode_wire("1e-20000").is_err());
+        // Zero with huge exponent still encodes safely without allocating
+        let encoded_zero = PgNumeric::encode_wire("0e1000000000").unwrap();
+        assert_eq!(PgNumeric::decode_wire(&encoded_zero).unwrap(), "0");
+        // Corrupt base-10000 digit (> 9999) rejected cleanly
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&1u16.to_be_bytes());
+        corrupt.extend_from_slice(&0i16.to_be_bytes());
+        corrupt.extend_from_slice(&0u16.to_be_bytes());
+        corrupt.extend_from_slice(&0u16.to_be_bytes());
+        corrupt.extend_from_slice(&10_000u16.to_be_bytes());
+        assert!(PgNumeric::decode_wire(&corrupt).is_err());
+    }
+
+    #[test]
+    fn pg_multidim_array_escaping_and_special_date_infinity_wire_decoding() {
+        // 2x2 TEXT array with elements requiring quotes/escaping: [["a,b", "NULL"], ["x\"y", NULL]]
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&2i32.to_be_bytes()); // ndim = 2
+        arr.extend_from_slice(&1i32.to_be_bytes()); // has_null
+        arr.extend_from_slice(&25u32.to_be_bytes()); // text oid
+        arr.extend_from_slice(&2i32.to_be_bytes()); // dim[0] = 2
+        arr.extend_from_slice(&1i32.to_be_bytes()); // lbound[0]
+        arr.extend_from_slice(&2i32.to_be_bytes()); // dim[1] = 2
+        arr.extend_from_slice(&1i32.to_be_bytes()); // lbound[1]
+        for elem in [Some("a,b"), Some("NULL"), Some("x\"y"), None] {
+            match elem {
+                Some(s) => {
+                    arr.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                    arr.extend_from_slice(s.as_bytes());
+                }
+                None => arr.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        assert_eq!(
+            PgGenericArray::decode_wire(&Type::TEXT, &arr).unwrap(),
+            r#"{{"a,b","NULL"},{"x\"y",NULL}}"#
+        );
+
+        // Forged huge dimension must fail immediately without OOM
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&1i32.to_be_bytes());
+        forged.extend_from_slice(&0i32.to_be_bytes());
+        forged.extend_from_slice(&23u32.to_be_bytes());
+        forged.extend_from_slice(&1_000_000_000i32.to_be_bytes());
+        forged.extend_from_slice(&1i32.to_be_bytes());
+        assert!(PgGenericArray::decode_wire(&Type::INT4, &forged).is_err());
+
+        // Binary DATE / TIMESTAMP / TIMESTAMPTZ infinity & -infinity decode cleanly via fallback (P1-11)
+        assert_eq!(
+            decode_single_wire_value(&Type::DATE, &i32::MAX.to_be_bytes()),
+            "infinity"
+        );
+        assert_eq!(
+            decode_single_wire_value(&Type::DATE, &i32::MIN.to_be_bytes()),
+            "-infinity"
+        );
+        assert_eq!(
+            decode_single_wire_value(&Type::TIMESTAMP, &i64::MAX.to_be_bytes()),
+            "infinity"
+        );
+        assert_eq!(
+            decode_single_wire_value(&Type::TIMESTAMPTZ, &i64::MIN.to_be_bytes()),
+            "-infinity"
+        );
+    }
+
+    #[test]
+    fn pg_timestamptz_requires_explicit_timezone_offset() {
+        assert!(parse_pg_timestamptz("2026-03-15T10:20:30Z").is_some());
+        assert!(parse_pg_timestamptz("2026-03-15 10:20:30+08:00").is_some());
+        assert!(parse_pg_timestamptz("2026-03-15 10:20:30.123456-05:00").is_some());
+        // Naive timestamp without timezone offset must be rejected rather than silently assuming UTC (P-02)
+        assert!(parse_pg_timestamptz("2026-03-15 10:20:30").is_none());
+        assert!(parse_pg_timestamptz("2026-03-15").is_none());
+        let err = adapt_pg_param(
+            &CellValue::String("2026-03-15 10:20:30".into()),
+            Some(&Type::TIMESTAMPTZ),
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
     }
 }

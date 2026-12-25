@@ -2,10 +2,12 @@ use crate::i18n::drivers::{
     DriverMsg, format_clickhouse_http_failed, format_clickhouse_http_status,
     format_clickhouse_missing_param, format_clickhouse_parse_json_failed,
     format_clickhouse_parse_url_failed, format_clickhouse_read_failed,
-    format_clickhouse_read_timeout, format_clickhouse_sql_timeout, format_init_http_client_failed,
+    format_clickhouse_read_timeout, format_clickhouse_response_too_large,
+    format_clickhouse_sql_timeout, format_init_http_client_failed,
 };
 use super::{
-    parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    clickhouse_endpoint_uses_tls, parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams,
+    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use zql_core::{
@@ -13,9 +15,13 @@ use zql_core::{
     ResultColumn,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const MAX_CLICKHOUSE_RESPONSE_MIB: usize = 128;
+const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = MAX_CLICKHOUSE_RESPONSE_MIB * 1024 * 1024;
 
 pub struct ClickHouseSession {
     http: reqwest::Client,
@@ -38,15 +44,26 @@ struct ChMeta {
     col_type: String,
 }
 
+pub(crate) fn format_clickhouse_base_url(ep: &crate::drivers::ParsedEndpoint) -> String {
+    let proto = if clickhouse_endpoint_uses_tls(ep) { "https" } else { "http" };
+    let host = if ep.host.contains(':') && !ep.host.starts_with('[') {
+        format!("[{}]", ep.host)
+    } else {
+        ep.host.clone()
+    };
+    format!("{proto}://{host}:{}", ep.port)
+}
+
 impl ClickHouseSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_clickhouse_parse_url_failed(&params.jdbc_url))
+            ZqlError::bad_request(format_clickhouse_parse_url_failed(
+                &sanitize_jdbc_url_for_display(&params.jdbc_url),
+            ))
         })?;
-        let proto = if ep.scheme == "https" || ep.port == 8443 { "https" } else { "http" };
-        let base_url = format!("{proto}://{}:{}", ep.host, ep.port);
+        let base_url = format_clickhouse_base_url(&ep);
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(1)))
             .build()
@@ -68,11 +85,32 @@ impl ClickHouseSession {
         self.database.lock().map(|g| g.clone()).unwrap_or_else(|_| "default".into())
     }
 
-    fn build_request(&self, query_id: Option<&str>, sql: String, timeout_secs: u64) -> reqwest::RequestBuilder {
+    fn build_request(
+        &self,
+        query_id: Option<&str>,
+        max_result_rows: Option<usize>,
+        sql: String,
+        timeout_secs: u64,
+    ) -> reqwest::RequestBuilder {
         let db = self.current_db();
-        let url = match query_id {
-            Some(qid) => format!("{}/?query_id={qid}", self.base_url.trim_end_matches('/')),
-            None => self.base_url.clone(),
+        let mut query_params: Vec<String> = Vec::new();
+        if let Some(qid) = query_id {
+            query_params.push(format!("query_id={qid}"));
+        }
+        if let Some(limit) = max_result_rows
+            && limit > 0
+        {
+            query_params.push(format!("max_result_rows={limit}"));
+            query_params.push("result_overflow_mode=break".into());
+        }
+        let url = if query_params.is_empty() {
+            self.base_url.clone()
+        } else {
+            format!(
+                "{}/?{}",
+                self.base_url.trim_end_matches('/'),
+                query_params.join("&")
+            )
         };
         let mut req = self
             .http
@@ -94,16 +132,26 @@ impl ClickHouseSession {
 
     fn spawn_kill_query(&self, query_id: String) {
         let kill_sql = format!("KILL QUERY WHERE query_id = '{}'", escape_clickhouse_string(&query_id));
-        let req = self.build_request(None, kill_sql, 3);
+        let req = self.build_request(None, None, kill_sql, 3);
         tokio::spawn(async move {
             let _ = req.send().await;
         });
     }
 
     async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+        self.post_sql_with_limit(sql, None, timeout_secs, cancel).await
+    }
+
+    async fn post_sql_with_limit(
+        &self,
+        sql: &str,
+        max_result_rows: Option<usize>,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<String> {
         let query_id = format!("zql_{}", Uuid::new_v4().simple());
-        let req = self.build_request(Some(&query_id), sql.to_string(), timeout_secs);
-        let resp = tokio::select! {
+        let req = self.build_request(Some(&query_id), max_result_rows, sql.to_string(), timeout_secs);
+        let mut resp = tokio::select! {
             res = req.send() => res.map_err(|e| {
                 if e.is_timeout() {
                     self.spawn_kill_query(query_id.clone());
@@ -126,28 +174,43 @@ impl ClickHouseSession {
             }
         };
         let status = resp.status();
-        let body = tokio::select! {
-            res = resp.text() => res.map_err(|e| {
-                if e.is_timeout() {
-                    self.spawn_kill_query(query_id.clone());
-                    ZqlError::new(
-                        408,
-                        ErrorCode::SqlTimeout,
-                        format_clickhouse_read_timeout(timeout_secs),
-                    )
-                } else {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::ConnectionTestFailed,
-                        format_clickhouse_read_failed(e),
-                    )
+        // Stream response chunks with a strict byte ceiling so unbounded queries cannot OOM (P2-6)
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let chunk_res = tokio::select! {
+                res = resp.chunk() => res.map_err(|e| {
+                    if e.is_timeout() {
+                        self.spawn_kill_query(query_id.clone());
+                        ZqlError::new(
+                            408,
+                            ErrorCode::SqlTimeout,
+                            format_clickhouse_read_timeout(timeout_secs),
+                        )
+                    } else {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::ConnectionTestFailed,
+                            format_clickhouse_read_failed(e),
+                        )
+                    }
+                })?,
+                _ = cancel.cancelled() => {
+                    self.spawn_kill_query(query_id);
+                    return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
                 }
-            })?,
-            _ = cancel.cancelled() => {
+            };
+            let Some(chunk) = chunk_res else {
+                break;
+            };
+            if buf.len().saturating_add(chunk.len()) > MAX_CLICKHOUSE_RESPONSE_BYTES {
                 self.spawn_kill_query(query_id);
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+                return Err(ZqlError::bad_request(format_clickhouse_response_too_large(
+                    MAX_CLICKHOUSE_RESPONSE_MIB,
+                )));
             }
-        };
+            buf.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&buf).into_owned();
         if !status.is_success() {
             return Err(ZqlError::bad_request(format_clickhouse_http_status(status, &body)));
         }
@@ -190,14 +253,14 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
         if ch == b'\'' {
             out.push('\'');
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
-                if c == '\\' && i < len {
-                    let next = sql[i..].chars().next().unwrap();
-                    out.push(next);
-                    i += next.len_utf8();
+                if c == '\\' {
+                    if let Some(next) = sql[i..].chars().next() {
+                        out.push(next);
+                        i += next.len_utf8();
+                    }
                 } else if c == '\'' {
                     if i < len && bytes[i] == b'\'' {
                         out.push('\'');
@@ -214,8 +277,7 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
             let quote = ch;
             out.push(quote as char);
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c as u32 == quote as u32 {
@@ -231,8 +293,7 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
         }
         // Line comment --
         if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\n' {
@@ -241,19 +302,26 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
             }
             continue;
         }
-        // Block comment /* ... */
+        // Nested block comment /* ... */ (ClickHouse supports nested block comments)
         if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             out.push_str("/*");
             i += 2;
-            while i < len {
-                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    out.push_str("/*");
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                     out.push_str("*/");
                     i += 2;
+                    depth -= 1;
+                } else if let Some(c) = sql[i..].chars().next() {
+                    out.push(c);
+                    i += c.len_utf8();
+                } else {
                     break;
                 }
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
             }
             continue;
         }
@@ -269,9 +337,12 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
             i += 1;
             continue;
         }
-        let c = sql[i..].chars().next().unwrap();
-        out.push(c);
-        i += c.len_utf8();
+        if let Some(c) = sql[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
     }
     Ok(out)
 }
@@ -284,10 +355,20 @@ fn format_clickhouse_literal(val: &CellValue) -> String {
     match val {
         CellValue::Null => "NULL".into(),
         CellValue::Bool(b) => if *b { "true" } else { "false" }.into(),
-        CellValue::Int(n) => n.to_string(),
+        CellValue::Int(n) => {
+            if *n < 0 {
+                format!("({n})")
+            } else {
+                n.to_string()
+            }
+        }
         CellValue::Float(f) => {
             if f.is_finite() {
-                f.to_string()
+                if *f < 0.0 || f.is_sign_negative() {
+                    format!("({f})")
+                } else {
+                    f.to_string()
+                }
             } else {
                 "NULL".into()
             }
@@ -309,12 +390,12 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
         // Single-quoted string literal ('...')
         if ch == b'\'' {
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 i += c.len_utf8();
-                if c == '\\' && i < len {
-                    let next = sql[i..].chars().next().unwrap();
-                    i += next.len_utf8();
+                if c == '\\' {
+                    if let Some(next) = sql[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
                 } else if c == '\'' {
                     if i < len && bytes[i] == b'\'' {
                         i += 1;
@@ -329,8 +410,7 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
         if ch == b'"' || ch == b'`' {
             let q = ch;
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 i += c.len_utf8();
                 if c as u32 == q as u32 {
                     if i < len && bytes[i] == q {
@@ -349,13 +429,21 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
             }
             continue;
         }
-        // Block comment /* ... */
+        // Nested block comment /* ... */
         if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    i += sql[i..].chars().next().map_or(1, char::len_utf8);
+                }
             }
-            i = (i + 2).min(len);
             continue;
         }
         if ch == b'(' {
@@ -387,10 +475,169 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
             }
             continue;
         }
-        let c = sql[i..].chars().next().unwrap();
-        i += c.len_utf8();
+        i += sql[i..].chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+/// Strip trailing top-level semicolons and ensure trailing `--` line comments end with a newline
+/// before appending `FORMAT JSONCompact` (mirrors Wave 1 `prepare_appendable_sql`, P2-6).
+pub(crate) fn prepare_clickhouse_appendable_sql(sql: &str) -> String {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut trailing_semis: Vec<usize> = Vec::new();
+    let mut ends_with_line_comment = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                ends_with_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i == len {
+                ends_with_line_comment = true;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            ends_with_line_comment = false;
+            continue;
+        }
+
+        ends_with_line_comment = false;
+        if b == b';' && paren_depth == 0 {
+            trailing_semis.push(i);
+            i += 1;
+            continue;
+        }
+        trailing_semis.clear();
+
+        if b == b'\'' {
+            i += 1;
+            while let Some(c) = trimmed[i..].chars().next() {
+                i += c.len_utf8();
+                if c == '\\' {
+                    if let Some(next) = trimmed[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
+                } else if c == '\'' {
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while let Some(c) = trimmed[i..].chars().next() {
+                i += c.len_utf8();
+                if c as u32 == q as u32 {
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    if !trailing_semis.is_empty() {
+        let mut buf = String::with_capacity(trimmed.len());
+        let mut cursor = 0usize;
+        for pos in trailing_semis {
+            buf.push_str(&trimmed[cursor..pos]);
+            cursor = pos + 1;
+        }
+        buf.push_str(&trimmed[cursor..]);
+        return prepare_clickhouse_appendable_sql(buf.trim_end());
+    }
+
+    let mut out = trimmed.to_string();
+    if ends_with_line_comment && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) fn wrap_clickhouse_json_compact(sql: &str) -> String {
+    let clean = prepare_clickhouse_appendable_sql(sql);
+    if has_top_level_format_clause(&clean) {
+        clean
+    } else if clean.ends_with('\n') {
+        format!("{clean}FORMAT JSONCompact")
+    } else {
+        format!("{clean}\nFORMAT JSONCompact")
+    }
+}
+
+fn build_clickhouse_columns(meta: Vec<ChMeta>) -> Vec<ResultColumn> {
+    let mut columns = Vec::with_capacity(meta.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for m in meta {
+        let label = m.name;
+        let entry = seen.entry(label.clone()).or_insert(0);
+        *entry += 1;
+        let key = if *entry == 1 {
+            label.clone()
+        } else {
+            format!("{label}_{}", *entry)
+        };
+        columns.push(ResultColumn {
+            key,
+            label,
+            type_name: Some(m.col_type),
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+            remarks: None,
+        });
+    }
+    columns
 }
 
 pub(crate) fn build_clickhouse_list_objects_sql(database: &str) -> String {
@@ -436,29 +683,14 @@ impl DbSession for ClickHouseSession {
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
         let bound = inline_clickhouse_params(sql, params)?;
-        let trimmed = bound.trim().trim_end_matches(';');
-        let wrapped = if has_top_level_format_clause(trimmed) {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed} FORMAT JSONCompact")
-        };
-        let body = self.post_sql(&wrapped, timeout_secs, cancel).await?;
+        let wrapped = wrap_clickhouse_json_compact(&bound);
+        let server_row_cap = (max_rows > 0).then(|| max_rows.saturating_add(1));
+        let body = self
+            .post_sql_with_limit(&wrapped, server_row_cap, timeout_secs, cancel)
+            .await?;
         let parsed: ChJsonCompact = serde_json::from_str(&body)
             .map_err(|e| ZqlError::bad_request(format_clickhouse_parse_json_failed(e)))?;
-        let columns: Vec<ResultColumn> = parsed
-            .meta
-            .into_iter()
-            .map(|m| ResultColumn {
-                key: m.name.clone(),
-                label: m.name,
-                type_name: Some(m.col_type),
-                nullable: true,
-                source_table: None,
-                source_column: None,
-                editable: false,
-                remarks: None,
-            })
-            .collect();
+        let columns = build_clickhouse_columns(parsed.meta);
         let has_more = max_rows > 0 && parsed.data.len() > max_rows;
         let limit = if max_rows > 0 { parsed.data.len().min(max_rows) } else { parsed.data.len() };
         let rows: Vec<Vec<CellValue>> = parsed
@@ -618,6 +850,29 @@ mod tests {
             out,
             "SELECT '?', `col?` FROM events WHERE id = 7 AND note = 'O\\'Reilly\\\\lab' AND active = true AND deleted_at IS NULL"
         );
+        // Negative numbers must be parenthesized so `-?` never forms a `--` line comment
+        let neg_out = inline_clickhouse_params(
+            "SELECT -? AS a, -? AS b WHERE tenant_id = 42",
+            &[CellValue::Int(-1), CellValue::Float(-2.5)],
+        )
+        .unwrap();
+        assert_eq!(neg_out, "SELECT -(-1) AS a, -(-2.5) AS b WHERE tenant_id = 42");
+    }
+
+    #[test]
+    fn clickhouse_base_url_wraps_ipv6_hosts_in_brackets() {
+        let ep_v6 = parse_endpoint(DbType::ClickHouse, "jdbc:clickhouse://[::1]:8123/default").unwrap();
+        assert_eq!(format_clickhouse_base_url(&ep_v6), "http://[::1]:8123");
+
+        let ep_v6_tls = parse_endpoint(
+            DbType::ClickHouse,
+            "jdbc:clickhouse:https://[2001:db8::1]/analytics",
+        )
+        .unwrap();
+        assert_eq!(format_clickhouse_base_url(&ep_v6_tls), "https://[2001:db8::1]:8443");
+
+        let ep_v4 = parse_endpoint(DbType::ClickHouse, "jdbc:clickhouse://127.0.0.1:8123/default").unwrap();
+        assert_eq!(format_clickhouse_base_url(&ep_v4), "http://127.0.0.1:8123");
     }
 
     #[test]
@@ -679,6 +934,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: zql_core::DriverMode::Native,
             drivers_dir: None,
+            readonly: false,
         };
         let sess = ClickHouseSession::connect(&params).await.unwrap();
 
@@ -719,5 +975,26 @@ mod tests {
         assert!(!sql.to_ascii_uppercase().contains("LIMIT "));
         assert!(!sql.contains("comment"));
         assert!(build_clickhouse_list_object_remarks_sql("analytics").contains("comment"));
+    }
+
+    #[test]
+    fn clickhouse_wraps_format_safely_with_trailing_line_comments_and_deduplicates_columns() {
+        let wrapped = wrap_clickhouse_json_compact("SELECT 1 -- trailing comment");
+        assert_eq!(wrapped, "SELECT 1 -- trailing comment\nFORMAT JSONCompact");
+
+        let wrapped_semi = wrap_clickhouse_json_compact("SELECT 1; -- trailing");
+        assert_eq!(wrapped_semi, "SELECT 1 -- trailing\nFORMAT JSONCompact");
+
+        let already = wrap_clickhouse_json_compact("SELECT 1 FORMAT TabSeparated;");
+        assert_eq!(already, "SELECT 1 FORMAT TabSeparated");
+
+        let cols = build_clickhouse_columns(vec![
+            ChMeta { name: "id".into(), col_type: "UInt64".into() },
+            ChMeta { name: "id".into(), col_type: "UInt64".into() },
+            ChMeta { name: "name".into(), col_type: "String".into() },
+            ChMeta { name: "id".into(), col_type: "String".into() },
+        ]);
+        let keys: Vec<&str> = cols.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, vec!["id", "id_2", "name", "id_3"]);
     }
 }

@@ -4,12 +4,13 @@ use crate::i18n::ops::{
 };
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
+use crate::sql::classify_sql_batch;
 use zql_core::{
-    CellValue, CompilationError, ErrorCode, ExecutionGuard, RoutineParameterMeta,
+    CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, RoutineParameterMeta,
     RoutineParameterMode, SchemaObjectKind, SchemaObjectOperation, StatementKind, ZqlError,
     ZqlResult,
 };
-use zql_dialects::DialectRegistry;
+use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlSplitter};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -24,7 +25,8 @@ pub struct SchemaObjectSummary {
     pub status: String,
     pub object_key: String,
     /// Optional object subtype / parent table name (for triggers, column 4 of `list_sql`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Always serialized explicitly (including `null`) for MCP and REST contract uniformity.
+    #[serde(default)]
     pub subtype: Option<String>,
 }
 
@@ -515,13 +517,8 @@ impl SchemaObjectService {
         actor: &str,
     ) -> ZqlResult<SchemaObjectLifecycleResponse> {
         let profile = self.store.get_connection(connection_id)?;
-        ExecutionGuard::check_execution(
-            &profile,
-            StatementKind::Ddl,
-            req.production_confirmation.as_deref(),
-            &[],
-            true,
-        )?;
+        ExecutionGuard::check_readonly(&profile, StatementKind::Ddl)?;
+        ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
         let mut resolved_table: Option<String> = target_table
             .map(str::trim)
@@ -573,23 +570,103 @@ impl SchemaObjectService {
             Err(err) => return Err(err),
         };
 
+        // P0-2: Classify every statement in `preview.statements` (especially raw user `req.ddl` for
+        // Create/Replace) to enforce ExecutionGuard unscoped mutation checks, pooled transaction
+        // control validation, and DDL-only semantics.
+        let is_create_or_replace = matches!(
+            req.operation,
+            SchemaObjectOperation::Create | SchemaObjectOperation::Replace
+        );
+        let mut unscoped: Vec<String> = Vec::new();
+        let mut worst_kind = StatementKind::Ddl;
+        let mut has_non_ddl = false;
+        let mut pooled_checks: Vec<String> = Vec::new();
+        let exec_statements = split_lifecycle_exec_batches(&preview.statements, profile.db_type)?;
+
+        for stmt in &exec_statements {
+            if profile.db_type == DbType::SqlServer {
+                if is_sqlserver_routine_or_trigger_ddl(stmt) {
+                    continue;
+                }
+                let (cls, batch_unscoped, _) = classify_sql_batch(stmt, DbType::SqlServer);
+                if cls.kind == StatementKind::Ddl {
+                    worst_kind = StatementKind::Ddl;
+                }
+                unscoped.extend(batch_unscoped);
+                if is_create_or_replace && cls.detailed_kind != DetailedStatementKind::Ddl {
+                    has_non_ddl = true;
+                }
+                pooled_checks.push(stmt.clone());
+            } else {
+                let (cls, stmt_unscoped, stmt_count) = classify_sql_batch(stmt, profile.db_type);
+                if stmt_count == 0 {
+                    return Err(ZqlError::bad_request(OpsMsg::ObjectDdlEmpty.text()));
+                }
+                unscoped.extend(stmt_unscoped);
+                if is_create_or_replace {
+                    for span in SqlSplitter::split_for_classification(stmt, profile.db_type) {
+                        let part = zql_dialects::SqlClassifier::classify(&span.sql, profile.db_type);
+                        if part.detailed_kind != DetailedStatementKind::Ddl {
+                            has_non_ddl = true;
+                        }
+                    }
+                    if cls.detailed_kind != DetailedStatementKind::Ddl {
+                        has_non_ddl = true;
+                    }
+                }
+                pooled_checks.push(stmt.clone());
+            }
+        }
+
+        // Enforce unscoped UPDATE/DELETE confirmation gate first (409), then pooled tx policy (400),
+        // then reject any non-DDL statement smuggled into Create/Replace (400).
+        ExecutionGuard::check_execution(
+            &profile,
+            worst_kind,
+            req.production_confirmation.as_deref(),
+            &unscoped,
+            false,
+        )?;
+        for check_sql in &pooled_checks {
+            crate::execution_policy::validate_pooled_statement(check_sql, profile.db_type)?;
+        }
+        if is_create_or_replace && has_non_ddl {
+            return Err(ZqlError::bad_request(
+                OpsMsg::ObjectLifecycleDdlRequired.text(),
+            ));
+        }
+
         let mut pooled = self.pools.borrow(connection_id).await?;
         self.pools.ensure_current(&profile)?;
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref().map(str::trim)).await?;
-        let exec_res: ZqlResult<()> = async {
-            for stmt in &preview.statements {
-                pooled
-                    .session()
-                    .execute_update(stmt, &[], 60, CancellationToken::new())
-                    .await?;
+        let mut executed_any = false;
+        let mut exec_res: ZqlResult<()> = Ok(());
+        for stmt in &exec_statements {
+            match pooled
+                .session()
+                .execute_update(stmt, &[], 60, CancellationToken::new())
+                .await
+            {
+                Ok(_) => {
+                    executed_any = true;
+                }
+                Err(err) => {
+                    if matches!(err.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout) {
+                        pooled.mark_broken();
+                    }
+                    exec_res = Err(err);
+                    break;
+                }
             }
-            Ok(())
         }
-        .await;
-        pooled.restore_namespace(orig_ns.as_deref()).await;
+        if !pooled.is_broken() {
+            pooled.restore_namespace(orig_ns.as_deref()).await;
+        }
+        drop(pooled);
+        if executed_any {
+            self.metadata.invalidate_connection(connection_id).await;
+        }
         exec_res?;
-
-        self.metadata.invalidate_connection(connection_id).await;
 
         let compilation_errors = if matches!(
             req.operation,
@@ -729,6 +806,78 @@ pub(crate) fn parse_routine_param_rows(rows: &[Vec<CellValue>]) -> Vec<RoutinePa
         .collect()
 }
 
+fn split_lifecycle_exec_batches(statements: &[String], db_type: DbType) -> ZqlResult<Vec<String>> {
+    let mut out = Vec::with_capacity(statements.len());
+    for stmt in statements {
+        if db_type == DbType::SqlServer {
+            let batches = SqlSplitter::split(stmt, DbType::SqlServer, None);
+            if batches.is_empty() {
+                return Err(ZqlError::bad_request(OpsMsg::ObjectDdlEmpty.text()));
+            }
+            out.extend(batches.into_iter().map(|b| b.sql));
+        } else {
+            out.push(stmt.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn is_sqlserver_routine_or_trigger_ddl(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::with_capacity(4);
+    while i < len && words.len() < 4 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(sql[start..i].to_ascii_uppercase());
+            continue;
+        }
+        break;
+    }
+    let is_body_obj = |w: &str| matches!(w, "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER");
+    match words.as_slice() {
+        [w0, w1, ..] if (w0 == "CREATE" || w0 == "ALTER") && is_body_obj(w1) => true,
+        [w0, w1, w2, w3, ..]
+            if w0 == "CREATE" && w1 == "OR" && w2 == "ALTER" && is_body_obj(w3) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Format `SchemaObjectKind` for Oracle `ALL_ERRORS.TYPE` (`MATERIALIZED VIEW` includes a space).
 pub fn oracle_object_type_name(kind: SchemaObjectKind) -> &'static str {
     match kind {
@@ -856,5 +1005,145 @@ mod tests {
             ms_preview.statements,
             vec!["ENABLE TRIGGER [dbo].[trg_orders] ON [dbo].[orders]"]
         );
+    }
+
+    #[tokio::test]
+    async fn execute_lifecycle_blocks_unscoped_mutations_tx_control_and_serializes_null_subtype() {
+        let store = Arc::new(Store::open_in_memory("schema-obj-guard-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let svc = SchemaObjectService::new(store.clone(), pools, dialects, metadata);
+
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "sqlite-guard".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        // Unscoped DELETE smuggled in req.ddl must trigger 409 UnscopedMutationConfirmationRequired (P0-2)
+        let unscoped_req = SchemaObjectLifecycleRequest {
+            kind: SchemaObjectKind::View,
+            operation: SchemaObjectOperation::Create,
+            schema_name: None,
+            name: "v_bad".into(),
+            ddl: Some("DELETE FROM orders".into()),
+            production_confirmation: None,
+        };
+        let err = svc.execute_lifecycle(conn.id, &unscoped_req, "tester").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
+
+        // Transaction control in req.ddl must trigger 400 TransactionStatementUnsupported (P0-2)
+        let tx_req = SchemaObjectLifecycleRequest {
+            kind: SchemaObjectKind::View,
+            operation: SchemaObjectOperation::Create,
+            schema_name: None,
+            name: "v_tx".into(),
+            ddl: Some("BEGIN TRANSACTION".into()),
+            production_confirmation: None,
+        };
+        let err = svc.execute_lifecycle(conn.id, &tx_req, "tester").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransactionStatementUnsupported);
+
+        // Scoped DML smuggled in Create/Replace must also be rejected
+        let dml_req = SchemaObjectLifecycleRequest {
+            kind: SchemaObjectKind::View,
+            operation: SchemaObjectOperation::Create,
+            schema_name: None,
+            name: "v_dml".into(),
+            ddl: Some("DELETE FROM orders WHERE id = 1".into()),
+            production_confirmation: None,
+        };
+        let err = svc.execute_lifecycle(conn.id, &dml_req, "tester").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // Legitimate VIEW DDL still succeeds
+        let ok_req = SchemaObjectLifecycleRequest {
+            kind: SchemaObjectKind::View,
+            operation: SchemaObjectOperation::Create,
+            schema_name: None,
+            name: "v_ok".into(),
+            ddl: Some("CREATE VIEW v_ok AS SELECT 1 AS id".into()),
+            production_confirmation: None,
+        };
+        let res = svc.execute_lifecycle(conn.id, &ok_req, "tester").await.unwrap();
+        assert!(res.executed);
+
+        // SQL Server routine DDL followed by GO + unscoped DELETE must block batch #2 (P0-2)
+        let ms_conn = store
+            .create_connection(&ConnectionRequest {
+                name: "ms-guard".into(),
+                db_type: DbType::SqlServer,
+                jdbc_url: "jdbc:sqlserver://localhost:1433;databaseName=demo".into(),
+                username: "sa".into(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let ms_smuggle = SchemaObjectLifecycleRequest {
+            kind: SchemaObjectKind::Procedure,
+            operation: SchemaObjectOperation::Create,
+            schema_name: Some("dbo".into()),
+            name: "p_smuggle".into(),
+            ddl: Some("CREATE PROCEDURE dbo.p_smuggle AS BEGIN SELECT 1 END\nGO\nDELETE FROM dbo.orders".into()),
+            production_confirmation: None,
+        };
+        let err = svc.execute_lifecycle(ms_conn.id, &ms_smuggle, "tester").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
+
+        // SQL Server execution splits GO batches identically to validation (no raw GO sent to TDS)
+        let split = split_lifecycle_exec_batches(
+            &["CREATE VIEW dbo.v1 AS SELECT 1\nGO\nCREATE VIEW dbo.v2 AS SELECT 2".into()],
+            DbType::SqlServer,
+        )
+        .unwrap();
+        assert_eq!(
+            split,
+            vec![
+                "CREATE VIEW dbo.v1 AS SELECT 1".to_string(),
+                "CREATE VIEW dbo.v2 AS SELECT 2".to_string(),
+            ]
+        );
+
+        // SchemaObjectSummary::subtype must serialize explicitly as `null` when None (MCP/REST contract)
+        let summary = SchemaObjectSummary {
+            kind: SchemaObjectKind::View,
+            schema_name: None,
+            name: "v_ok".into(),
+            status: "VALID".into(),
+            object_key: "View::v_ok".into(),
+            subtype: None,
+        };
+        let json_val = serde_json::to_value(&summary).unwrap();
+        assert!(
+            json_val.as_object().unwrap().contains_key("subtype"),
+            "subtype key must be explicitly present even when None: {json_val}"
+        );
+        assert!(json_val["subtype"].is_null());
     }
 }

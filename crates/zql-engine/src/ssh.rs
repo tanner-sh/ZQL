@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -43,11 +44,32 @@ impl client::Handler for TunnelHandler {
             .public_key()
             .fingerprint(HashAlg::Sha256)
             .to_string();
-        fn norm(s: &str) -> &str {
-            s.trim().trim_start_matches("SHA256:").trim_end_matches('=')
-        }
-        Ok(norm(&actual).eq_ignore_ascii_case(norm(expected)))
+        Ok(host_key_fingerprint_matches(&actual, expected))
     }
+}
+
+/// Compare two SSH SHA-256 Base64 fingerprints with case-insensitive `SHA256:` prefix stripping
+/// and exact case-sensitive constant-time Base64 comparison (P1-4).
+pub(crate) fn host_key_fingerprint_matches(actual: &str, expected: &str) -> bool {
+    fn normalize(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        let without_prefix = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+            &trimmed[7..]
+        } else {
+            trimmed
+        };
+        without_prefix.trim().trim_end_matches('=')
+    }
+    let a = normalize(actual).as_bytes();
+    let b = normalize(expected).as_bytes();
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Active SSH local port-forwarding tunnel bound to a connection pool's lifecycle.
@@ -206,6 +228,7 @@ impl SshTunnelManager {
         let dst_port = u32::from(target_port);
 
         tokio::spawn(async move {
+            let mut forwarders: JoinSet<()> = JoinSet::new();
             loop {
                 if bg_handle.is_closed() {
                     bg_alive.store(false, Ordering::Release);
@@ -216,6 +239,7 @@ impl SshTunnelManager {
                         bg_alive.store(false, Ordering::Release);
                         break;
                     }
+                    Some(_) = forwarders.join_next(), if !forwarders.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((mut inbound, peer)) = accepted else {
                             bg_alive.store(false, Ordering::Release);
@@ -224,19 +248,24 @@ impl SshTunnelManager {
                         let h = bg_handle.clone();
                         let alive_ref = bg_alive.clone();
                         let target = dst_host.clone();
-                        tokio::spawn(async move {
-                            match h
-                                .channel_open_direct_tcpip(
+                        let fwd_shutdown = bg_shutdown.clone();
+                        forwarders.spawn(async move {
+                            let chan_res = tokio::select! {
+                                _ = fwd_shutdown.cancelled() => return,
+                                res = h.channel_open_direct_tcpip(
                                     target,
                                     dst_port,
                                     peer.ip().to_string(),
                                     u32::from(peer.port()),
-                                )
-                                .await
-                            {
+                                ) => res,
+                            };
+                            match chan_res {
                                 Ok(channel) => {
                                     let mut ssh_stream = channel.into_stream();
-                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut ssh_stream).await;
+                                    tokio::select! {
+                                        _ = fwd_shutdown.cancelled() => {}
+                                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut ssh_stream) => {}
+                                    }
                                 }
                                 Err(_) => {
                                     if h.is_closed() {
@@ -249,6 +278,15 @@ impl SshTunnelManager {
                 }
             }
             bg_alive.store(false, Ordering::Release);
+            forwarders.abort_all();
+            while forwarders.join_next().await.is_some() {}
+            if !bg_handle.is_closed() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    bg_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+            }
         });
 
         Ok(SshTunnelGuard {
@@ -257,5 +295,39 @@ impl SshTunnelManager {
             alive,
             handle: shared_handle,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_key_fingerprint_is_case_sensitive_on_base64_and_accepts_lowercase_prefix() {
+        let actual = "SHA256:AbCdEf0123456789+/GhIjKlMnOpQrStUvWxYz12345";
+        assert!(host_key_fingerprint_matches(actual, actual));
+        assert!(host_key_fingerprint_matches(
+            actual,
+            "sha256:AbCdEf0123456789+/GhIjKlMnOpQrStUvWxYz12345"
+        ));
+        assert!(host_key_fingerprint_matches(
+            actual,
+            "  SHA256:AbCdEf0123456789+/GhIjKlMnOpQrStUvWxYz12345=  "
+        ));
+        assert!(host_key_fingerprint_matches(
+            actual,
+            "AbCdEf0123456789+/GhIjKlMnOpQrStUvWxYz12345"
+        ));
+        // Differing case in Base64 payload must NOT match (Base64 is case-sensitive)
+        assert!(!host_key_fingerprint_matches(
+            actual,
+            "SHA256:abcdef0123456789+/ghijklmnopqrstuvwxyz12345"
+        ));
+        assert!(!host_key_fingerprint_matches(
+            actual,
+            "sha256:abCdEf0123456789+/GhIjKlMnOpQrStUvWxYz12345"
+        ));
+        assert!(!host_key_fingerprint_matches(actual, ""));
+        assert!(!host_key_fingerprint_matches(actual, "sha256:"));
     }
 }

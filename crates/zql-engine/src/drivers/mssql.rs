@@ -3,7 +3,8 @@ use crate::i18n::drivers::{
     format_mssql_tds_handshake_failed, format_sql_timeout,
 };
 use super::{
-    parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
+    RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use zql_core::{
@@ -58,19 +59,28 @@ pub struct MsSqlSession {
     broken: AtomicBool,
 }
 
+pub(crate) fn parse_mssql_tls_flags(params: &HashMap<String, String>) -> (bool, bool) {
+    let get_ci = |target: &str| -> Option<&str> {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.trim())
+    };
+    let trust_cert = get_ci("trustServerCertificate")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let encrypt_disabled = get_ci("encrypt")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("no"));
+    (trust_cert, encrypt_disabled)
+}
+
 impl MsSqlSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_mssql_parse_url_failed(&params.jdbc_url))
+            ZqlError::bad_request(format_mssql_parse_url_failed(
+                &sanitize_jdbc_url_for_display(&params.jdbc_url),
+            ))
         })?;
-        let trust_cert = ep
-            .params
-            .get("trustServerCertificate")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let encrypt_disabled = ep
-            .params
-            .get("encrypt")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        let (trust_cert, encrypt_disabled) = parse_mssql_tls_flags(&ep.params);
         let kill_target = MsSqlKillTarget {
             host: ep.host,
             port: ep.port,
@@ -81,30 +91,35 @@ impl MsSqlSession {
             encrypt_disabled,
         };
         let config = kill_target.to_config();
+        let connect_timeout = std::time::Duration::from_secs(params.connect_timeout_secs.max(1));
 
-        let tcp = tokio::time::timeout(
-            std::time::Duration::from_secs(params.connect_timeout_secs.max(1)),
-            TcpStream::connect(config.get_addr()),
-        )
-        .await
-        .map_err(|_| {
-            ZqlError::new(
-                504,
-                ErrorCode::ConnectionTestFailed,
-                DriverMsg::MsSqlConnectTimeout.text(),
-            )
-        })?
-        .map_err(|e| {
-            ZqlError::new(
-                502,
-                ErrorCode::ConnectionTestFailed,
-                format_mssql_tcp_failed(e),
-            )
-        })?;
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(config.get_addr()))
+            .await
+            .map_err(|_| {
+                ZqlError::new(
+                    504,
+                    ErrorCode::ConnectionTestFailed,
+                    DriverMsg::MsSqlConnectTimeout.text(),
+                )
+            })?
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionTestFailed,
+                    format_mssql_tcp_failed(e),
+                )
+            })?;
         tcp.set_nodelay(true).ok();
 
-        let mut client = Client::connect(config, tcp.compat_write())
+        let mut client = tokio::time::timeout(connect_timeout, Client::connect(config, tcp.compat_write()))
             .await
+            .map_err(|_| {
+                ZqlError::new(
+                    504,
+                    ErrorCode::ConnectionTestFailed,
+                    DriverMsg::MsSqlHandshakeTimeout.text(),
+                )
+            })?
             .map_err(|e| {
                 ZqlError::new(
                     502,
@@ -113,7 +128,8 @@ impl MsSqlSession {
                 )
             })?;
 
-        let spid = if let Ok(stream) = client.simple_query("SELECT CAST(@@SPID AS INT)").await {
+        let spid_fut = async {
+            let stream = client.simple_query("SELECT CAST(@@SPID AS INT)").await.ok()?;
             stream
                 .into_row()
                 .await
@@ -121,9 +137,11 @@ impl MsSqlSession {
                 .flatten()
                 .and_then(|r| r.get::<i32, usize>(0))
                 .filter(|&id| id > 0)
-        } else {
-            None
         };
+        let spid = tokio::time::timeout(std::time::Duration::from_secs(5), spid_fut)
+            .await
+            .ok()
+            .flatten();
 
         Ok(Self {
             client: Mutex::new(client),
@@ -171,8 +189,7 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
         if ch == b'\'' {
             out.push('\'');
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\'' {
@@ -190,8 +207,7 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
         if ch == b'"' {
             out.push('"');
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c == '"' {
@@ -209,8 +225,7 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
         if ch == b'[' {
             out.push('[');
             i += 1;
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c == ']' {
@@ -226,8 +241,7 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
         }
         // Line comment --
         if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len {
-                let c = sql[i..].chars().next().unwrap();
+            while let Some(c) = sql[i..].chars().next() {
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\n' {
@@ -236,19 +250,26 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
             }
             continue;
         }
-        // Block comment /* ... */
+        // Nested T-SQL block comment /* ... */
         if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             out.push_str("/*");
             i += 2;
-            while i < len {
-                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    out.push_str("/*");
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                     out.push_str("*/");
                     i += 2;
+                    depth -= 1;
+                } else if let Some(c) = sql[i..].chars().next() {
+                    out.push(c);
+                    i += c.len_utf8();
+                } else {
                     break;
                 }
-                let c = sql[i..].chars().next().unwrap();
-                out.push(c);
-                i += c.len_utf8();
             }
             continue;
         }
@@ -258,9 +279,12 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
             i += 1;
             continue;
         }
-        let c = sql[i..].chars().next().unwrap();
-        out.push(c);
-        i += c.len_utf8();
+        if let Some(c) = sql[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
     }
     out
 }
@@ -294,12 +318,17 @@ fn is_mssql_batch_first_ddl(sql: &str) -> bool {
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     i += 2;
-                    break;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
             continue;
         }
@@ -509,19 +538,42 @@ pub(crate) const MSSQL_LIST_OBJECT_REMARKS_SQL: &str =
 impl DbSession for MsSqlSession {
     async fn ping(&self) -> ZqlResult<()> {
         let mut client = self.client.lock().await;
-        client.simple_query("SELECT 1").await.map_err(mssql_err)?.into_results().await.map_err(mssql_err)?;
-        Ok(())
+        let fut = async {
+            client.simple_query("SELECT 1").await?.into_results().await?;
+            Ok::<(), tiberius::error::Error>(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.broken.store(true, Ordering::Release);
+                Err(mssql_err(e))
+            }
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(10)))
+            }
+        }
     }
 
     async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
         let mut client = self.client.lock().await;
-        let row = client
-            .simple_query("SELECT @@VERSION, SCHEMA_NAME(), SUSER_SNAME()")
-            .await
-            .map_err(mssql_err)?
-            .into_row()
-            .await
-            .map_err(mssql_err)?;
+        let fut = async {
+            client
+                .simple_query("SELECT @@VERSION, SCHEMA_NAME(), SUSER_SNAME()")
+                .await?
+                .into_row()
+                .await
+        };
+        let row = match tokio::time::timeout(std::time::Duration::from_secs(10), fut).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(mssql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(10)));
+            }
+        };
         let (ver, ns, user) = row
             .map(|r| {
                 (
@@ -770,40 +822,46 @@ impl DbSession for MsSqlSession {
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
-        let mut client = self.client.lock().await;
-        client
-            .simple_query("BEGIN TRANSACTION")
-            .await
-            .map_err(mssql_err)?
-            .into_results()
-            .await
-            .map_err(mssql_err)?;
-        Ok(())
+        self.execute_session_batch("BEGIN TRANSACTION").await
     }
     async fn commit_transaction(&self) -> ZqlResult<()> {
         let mut client = self.client.lock().await;
-        client
-            .simple_query("COMMIT TRANSACTION")
-            .await
-            .map_err(mssql_err)?
-            .into_results()
-            .await
-            .map_err(mssql_err)?;
-        Ok(())
+        let fut = async {
+            client
+                .simple_query("COMMIT TRANSACTION")
+                .await?
+                .into_results()
+                .await?;
+            Ok::<(), tiberius::error::Error>(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(mssql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(30)))
+            }
+        }
     }
     async fn rollback_transaction(&self) -> ZqlResult<()> {
         self.execute_session_batch("ROLLBACK TRANSACTION").await
     }
     async fn execute_session_batch(&self, sql: &str) -> ZqlResult<()> {
         let mut client = self.client.lock().await;
-        client
-            .simple_query(sql)
-            .await
-            .map_err(mssql_err)?
-            .into_results()
-            .await
-            .map_err(mssql_err)?;
-        Ok(())
+        let fut = async {
+            client.simple_query(sql).await?.into_results().await?;
+            Ok::<(), tiberius::error::Error>(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(mssql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                self.spawn_server_kill();
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+            }
+        }
     }
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
         let res = self.execute_query("SELECT SCHEMA_NAME()", &[], 1, 15, CancellationToken::new()).await?;
@@ -1199,5 +1257,24 @@ mod tests {
         assert!(!MSSQL_LIST_OBJECTS_SQL.to_ascii_uppercase().contains("TOP "));
         assert!(MSSQL_LIST_OBJECTS_SQL.contains("sys.objects"));
         assert!(MSSQL_LIST_OBJECT_REMARKS_SQL.contains("sys.extended_properties"));
+    }
+
+    #[test]
+    fn mssql_tls_flags_are_case_insensitive_and_nested_comments_do_not_break_translation() {
+        let mut p = HashMap::new();
+        p.insert("TrustServerCertificate".into(), "TRUE".into());
+        p.insert("Encrypt".into(), "False".into());
+        assert_eq!(parse_mssql_tls_flags(&p), (true, true));
+
+        let mut p2 = HashMap::new();
+        p2.insert("TRUSTSERVERCERTIFICATE".into(), "1".into());
+        p2.insert("ENCRYPT".into(), "true".into());
+        assert_eq!(parse_mssql_tls_flags(&p2), (true, false));
+
+        assert_eq!(
+            translate_question_marks_to_mssql("SELECT /* outer /* ? */ ? */ ? FROM [col?name]"),
+            "SELECT /* outer /* ? */ ? */ @P1 FROM [col?name]"
+        );
+        assert!(is_mssql_batch_first_ddl("/* a /* b */ c */ CREATE VIEW dbo.v AS SELECT 1"));
     }
 }

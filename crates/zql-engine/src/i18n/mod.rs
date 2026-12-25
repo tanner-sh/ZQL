@@ -158,6 +158,11 @@ mod tests {
                     drivers::format_max_active_pools_reached(64),
                     drivers::format_ssh_tunnel_parse_url_failed("bad"),
                     drivers::format_connection_test_ok("SQLite", "3.45.0"),
+                    drivers::format_agent_send_timeout("zql-jdbc-agent", 5),
+                    drivers::format_clickhouse_response_too_large(128),
+                    drivers::format_oceanbase_mode_mismatch(DbType::OceanBaseMySql, "ORACLE"),
+                    drivers::format_oceanbase_mode_mismatch(DbType::OceanBaseOracle, "MYSQL"),
+                    drivers::format_pg_timestamptz_missing_tz("2026-01-01 00:00:00"),
                     // sql
                     sql::format_script_too_many_statements(500),
                     sql::format_explain_unsupported(DbType::ClickHouse),
@@ -211,6 +216,10 @@ mod tests {
                         DbType::Sqlite,
                         SchemaObjectKind::Function,
                     ),
+                    ops::format_invalid_mssql_param_name("@bad; DROP TABLE x"),
+                    ops::format_invalid_routine_identifier("empty"),
+                    ops::format_table_design_unsupported(DbType::ClickHouse),
+                    ops::format_empty_string_non_char_column("age", "INTEGER"),
                 ];
 
                 for s in samples {

@@ -220,6 +220,8 @@ impl DataImportService {
             });
         }
 
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let use_tx = dialect.supports_transactions();
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
         self.pools.ensure_current(&profile)?;
         if req.format == ImportFormat::Sql
@@ -227,17 +229,27 @@ impl DataImportService {
         {
             session.activate_namespace(ns).await?;
         }
-        session.begin_transaction().await?;
+        if use_tx {
+            session.begin_transaction().await?;
+        }
         for stmt in &statements {
             if let Err(e) = session
                 .execute_update(stmt, &[], 120, CancellationToken::new())
                 .await
             {
-                let _ = session.rollback_transaction().await;
+                if use_tx && !session.is_broken() {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        session.rollback_transaction(),
+                    )
+                    .await;
+                }
                 return Err(e);
             }
         }
-        session.commit_transaction().await?;
+        if use_tx {
+            session.commit_transaction().await?;
+        }
 
         if has_ddl {
             self.metadata.invalidate_connection(profile.id).await;
@@ -458,5 +470,102 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[tokio::test]
+    async fn import_respects_dialect_transaction_capability_on_clickhouse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = captured.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = captured_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    cap.lock().await.push(req.clone());
+                    let body = if req.contains("system.columns") {
+                        r#"{"meta":[{"name":"name","type":"String"},{"name":"type","type":"String"},{"name":"is_in_primary_key","type":"UInt8"},{"name":"default_expression","type":"String"},{"name":"comment","type":"String"}],"data":[["id","Int64",1,"",""],["name","String",0,"",""]]}"#
+                    } else if req.contains("FORMAT JSONCompact") {
+                        r#"{"meta":[],"data":[]}"#
+                    } else {
+                        "1\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = Arc::new(Store::open_in_memory("import-ch-tx-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let svc = DataImportService::new(store.clone(), pools, dialects, metadata);
+        let ch = store
+            .create_connection(&ConnectionRequest {
+                name: "ch-import".into(),
+                db_type: DbType::ClickHouse,
+                jdbc_url: format!("jdbc:clickhouse://127.0.0.1:{port}/default"),
+                username: "default".into(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("default".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let result = svc
+            .execute_import(&ImportRequest {
+                connection_id: ch.id,
+                schema_name: Some("default".into()),
+                table_name: "events".into(),
+                format: ImportFormat::Csv,
+                conflict_mode: ImportConflictMode::default(),
+                payload: b"id,name\n1,alpha\n".to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(result.rows_imported, 1);
+        let reqs = captured.lock().await;
+        assert!(
+            reqs.iter().any(|r| r.contains("INSERT INTO")),
+            "expected INSERT to ClickHouse: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|r| {
+                let u = r.to_ascii_uppercase();
+                u.contains("BEGIN") || u.contains("COMMIT") || u.contains("ROLLBACK")
+            }),
+            "ClickHouse import must not emit BEGIN/COMMIT/ROLLBACK (P2-15): {reqs:?}"
+        );
     }
 }

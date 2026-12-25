@@ -1,8 +1,9 @@
 use crate::i18n::ops::{
     OpsMsg, format_binary_column_not_editable, format_commit_changes_exceeded,
-    format_filter_between_bounds, format_filter_in_requires_value, format_filter_parse_boolean,
-    format_filter_parse_decimal, format_filter_parse_float, format_filter_parse_integer,
-    format_unknown_column_in_change, format_update_conflict,
+    format_empty_string_non_char_column, format_filter_between_bounds,
+    format_filter_in_requires_value, format_filter_parse_boolean, format_filter_parse_decimal,
+    format_filter_parse_float, format_filter_parse_integer, format_unknown_column_in_change,
+    format_update_conflict,
 };
 use crate::i18n::sql::SqlMsg;
 use crate::drivers::uses_postgres_wire_protocol;
@@ -770,7 +771,13 @@ impl DataEditService {
                 })
             }
             Err(err) => {
-                let _ = session.rollback_transaction().await;
+                if !session.is_broken() {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        session.rollback_transaction(),
+                    )
+                    .await;
+                }
                 Err(err)
             }
         }
@@ -808,13 +815,37 @@ impl DataEditService {
             0,
         )?;
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let started = Instant::now();
 
-        let pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = self.pools.borrow(profile.id).await?;
         self.pools.ensure_current(&profile)?;
-        let raw = pooled
+        let raw_res = pooled
             .session()
             .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
-            .await?;
+            .await;
+        if matches!(
+            &raw_res,
+            Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+        ) {
+            pooled.mark_broken();
+        }
+        let raw = match raw_res {
+            Ok(r) => r,
+            Err(err) => {
+                // Record failed table export in sql_history (P-02)
+                let _ = self.store.insert_sql_history(
+                    profile.id,
+                    &base_sql,
+                    "Query",
+                    "FAILED",
+                    started.elapsed().as_millis() as i64,
+                    Some(&err.message),
+                    actor,
+                );
+                return Err(err);
+            }
+        };
 
         let bytes = export_result_with_dialect(
             req.format,
@@ -828,7 +859,6 @@ impl DataEditService {
             Some(profile.db_type),
         )?;
 
-        let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
@@ -885,13 +915,36 @@ impl DataEditService {
             0,
         )?;
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
+        let actor = req.actor.as_deref().unwrap_or("desktop");
+        let started = Instant::now();
 
-        let pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = self.pools.borrow(profile.id).await?;
         self.pools.ensure_current(&profile)?;
-        let raw = pooled
+        let raw_res = pooled
             .session()
             .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
-            .await?;
+            .await;
+        if matches!(
+            &raw_res,
+            Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+        ) {
+            pooled.mark_broken();
+        }
+        let raw = match raw_res {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self.store.insert_sql_history(
+                    profile.id,
+                    &base_sql,
+                    "Query",
+                    "FAILED",
+                    started.elapsed().as_millis() as i64,
+                    Some(&err.message),
+                    actor,
+                );
+                return Err(err);
+            }
+        };
 
         let byte_len = export_result_to_file_with_dialect(
             destination,
@@ -906,7 +959,6 @@ impl DataEditService {
             Some(profile.db_type),
         )?;
 
-        let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
@@ -927,6 +979,16 @@ impl DataEditService {
     /// Export a single read-only SQL query in any of the 6 formats.
     pub async fn export_query(&self, req: &QueryExportRequest) -> ZqlResult<ExportArtifact> {
         self.export_query_cancellable(req, CancellationToken::new()).await
+    }
+
+    /// Export a single read-only parameterized SQL query (`:param` bindings) in any of the 6 formats.
+    pub async fn export_query_with_params(
+        &self,
+        req: &QueryExportRequest,
+        params: Option<&HashMap<String, CellValue>>,
+    ) -> ZqlResult<ExportArtifact> {
+        self.export_bound_query(req, params, CancellationToken::new())
+            .await
     }
 
     pub async fn export_query_cancellable(
@@ -952,7 +1014,14 @@ impl DataEditService {
 
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let bound = params
-            .map(|p| zql_dialects::SqlParameters::bind(sql_trimmed, p, numbered))
+            .map(|p| {
+                zql_dialects::SqlParameters::bind_for_dialect(
+                    sql_trimmed,
+                    p,
+                    numbered,
+                    profile.db_type,
+                )
+            })
             .transpose()?;
         let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
@@ -966,7 +1035,14 @@ impl DataEditService {
             .session()
             .execute_query(sql, values, max_rows, 120, cancel)
             .await;
-        pooled.restore_namespace(orig_ns.as_deref()).await;
+        if matches!(
+            &raw_res,
+            Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+        ) {
+            pooled.mark_broken();
+        } else {
+            pooled.restore_namespace(orig_ns.as_deref()).await;
+        }
         let raw = match raw_res {
             Ok(r) => r,
             Err(err) => {
@@ -1025,8 +1101,9 @@ impl DataEditService {
         destination: &std::path::Path,
         reject_if_truncated: bool,
     ) -> ZqlResult<FileExportSummary> {
-        self.export_query_to_file_cancellable(
+        self.export_query_to_file_with_params(
             req,
+            None,
             destination,
             reject_if_truncated,
             CancellationToken::new(),
@@ -1037,6 +1114,19 @@ impl DataEditService {
     pub async fn export_query_to_file_cancellable(
         &self,
         req: &QueryExportRequest,
+        destination: &std::path::Path,
+        reject_if_truncated: bool,
+        cancel: CancellationToken,
+    ) -> ZqlResult<FileExportSummary> {
+        self.export_query_to_file_with_params(req, None, destination, reject_if_truncated, cancel)
+            .await
+    }
+
+    /// Parameterized streaming query export supporting `:param` bindings (compatible API for Wave 2B/3).
+    pub async fn export_query_to_file_with_params(
+        &self,
+        req: &QueryExportRequest,
+        params: Option<&HashMap<String, CellValue>>,
         destination: &std::path::Path,
         reject_if_truncated: bool,
         cancel: CancellationToken,
@@ -1052,6 +1142,20 @@ impl DataEditService {
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let bound = params
+            .map(|p| {
+                zql_dialects::SqlParameters::bind_for_dialect(
+                    sql_trimmed,
+                    p,
+                    numbered,
+                    profile.db_type,
+                )
+            })
+            .transpose()?;
+        let (sql, values) = bound
+            .as_ref()
+            .map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let started = Instant::now();
@@ -1061,13 +1165,20 @@ impl DataEditService {
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         let raw_res = pooled
             .session()
-            .execute_query(sql_trimmed, &[], max_rows, 120, cancel.clone())
+            .execute_query(sql, values, max_rows, 120, cancel.clone())
             .await;
-        pooled.restore_namespace(orig_ns.as_deref()).await;
+        if matches!(
+            &raw_res,
+            Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+        ) {
+            pooled.mark_broken();
+        } else {
+            pooled.restore_namespace(orig_ns.as_deref()).await;
+        }
         let raw = match raw_res {
             Ok(r) => r,
             Err(err) => {
-                let sanitized = sanitize_error_for_history(&err.message, None);
+                let sanitized = sanitize_error_for_history(&err.message, params);
                 let _ = self.store.insert_sql_history(
                     profile.id,
                     sql_trimmed,
@@ -1253,6 +1364,24 @@ fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> Zql
                 &meta.type_name,
             )));
         }
+        // Reject writing empty string `""` into non-character columns (P-02)
+        if matches!(val, CellValue::String(s) if s.is_empty()) {
+            let kind = classify_column_filter_kind(&meta.type_name);
+            if matches!(
+                kind,
+                ColumnFilterKind::Integer
+                    | ColumnFilterKind::Float
+                    | ColumnFilterKind::Decimal
+                    | ColumnFilterKind::Boolean
+                    | ColumnFilterKind::Date
+                    | ColumnFilterKind::DateTime
+            ) {
+                return Err(ZqlError::bad_request(format_empty_string_non_char_column(
+                    &meta.name,
+                    &meta.type_name,
+                )));
+            }
+        }
         Ok(())
     };
 
@@ -1267,6 +1396,40 @@ fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> Zql
         }
     }
     Ok(())
+}
+
+fn is_valid_decimal_literal(s: &str) -> bool {
+    let body = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    let (mantissa, exp) = match body.find(['e', 'E']) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if let Some(e) = exp {
+        let e_digits = e
+            .strip_prefix('+')
+            .or_else(|| e.strip_prefix('-'))
+            .unwrap_or(e);
+        if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_typed_filter_value(
@@ -1292,21 +1455,21 @@ fn parse_typed_filter_value(
             Ok(Some(CellValue::Float(f)))
         }
         ColumnFilterKind::Decimal => {
-            // Validate decimal syntax first
-            let parsed_f64 = trimmed
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| {
-                    ZqlError::bad_request(format_filter_parse_decimal(col_name, raw))
-                })?;
+            if !is_valid_decimal_literal(trimmed) {
+                return Err(ZqlError::bad_request(format_filter_parse_decimal(
+                    col_name, raw,
+                )));
+            }
             if numbered_pg {
                 // PostgreSQL driver's `adapt_pg_param` encodes `CellValue::String` directly as exact `PgNumeric`
                 Ok(Some(CellValue::String(trimmed.to_string())))
-            } else if let Ok(n) = trimmed.parse::<i64>() {
+            } else if !trimmed.contains(['.', 'e', 'E'])
+                && let Ok(n) = trimmed.parse::<i64>()
+            {
                 Ok(Some(CellValue::Int(n)))
             } else {
-                Ok(Some(CellValue::Float(parsed_f64)))
+                // Preserve full arbitrary-precision decimal text instead of lossy `f64` conversion (P2-15)
+                Ok(Some(CellValue::String(trimmed.to_string())))
             }
         }
         ColumnFilterKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
@@ -1783,5 +1946,83 @@ mod tests {
         assert!(is_non_editable_binary_type("varbinary(max)"));
         assert!(is_non_editable_binary_type("bytea"));
         assert!(!is_non_editable_binary_type("varchar(255)"));
+    }
+
+    #[test]
+    fn validate_change_batch_rejects_empty_string_on_non_character_columns_and_decimal_filter_keeps_precision() {
+        let cols = vec![
+            ColumnInfo {
+                name: "age".into(),
+                type_name: "INTEGER".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "amount".into(),
+                type_name: "DECIMAL(30,8)".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "note".into(),
+                type_name: "VARCHAR(100)".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+        ];
+
+        // Writing "" into integer/decimal column must be rejected (P-02)
+        let mut bad_ins = HashMap::new();
+        bad_ins.insert("age".into(), CellValue::String(String::new()));
+        let bad_batch = DataChangeBatch {
+            inserts: vec![bad_ins],
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_change_batch(&bad_batch, &cols).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+
+        // Writing "" into VARCHAR column and NULL into integer column are allowed
+        let mut ok_ins = HashMap::new();
+        ok_ins.insert("age".into(), CellValue::Null);
+        ok_ins.insert("note".into(), CellValue::String(String::new()));
+        let ok_batch = DataChangeBatch {
+            inserts: vec![ok_ins],
+            ..Default::default()
+        };
+        assert!(validate_change_batch(&ok_batch, &cols).is_ok());
+
+        // High-precision Decimal filter on non-PG must preserve exact digits without f64 rounding (P2-15)
+        let precise = "12345678901234567890.12345678";
+        assert_eq!(
+            parse_typed_filter_value("amount", ColumnFilterKind::Decimal, precise, false).unwrap(),
+            Some(CellValue::String(precise.into()))
+        );
+        assert_eq!(
+            parse_typed_filter_value("amount", ColumnFilterKind::Decimal, "42", false).unwrap(),
+            Some(CellValue::Int(42))
+        );
+        assert!(
+            parse_typed_filter_value("amount", ColumnFilterKind::Decimal, "NaN", false).is_err()
+        );
     }
 }

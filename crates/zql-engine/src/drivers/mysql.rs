@@ -3,7 +3,8 @@ use crate::i18n::drivers::{
     format_mysql_parse_url_failed, format_mysql_tls_connect_failed, format_sql_timeout,
 };
 use super::{
-    parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
+    RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use zql_core::{
@@ -124,7 +125,9 @@ pub struct MySqlSession {
 impl MySqlSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_mysql_parse_url_failed(&params.jdbc_url))
+            ZqlError::bad_request(format_mysql_parse_url_failed(
+                &sanitize_jdbc_url_for_display(&params.jdbc_url),
+            ))
         })?;
         let ssl_pref = parse_mysql_ssl_preference(&ep.params);
         let mut base_builder = OptsBuilder::default()
@@ -247,10 +250,58 @@ fn to_mysql_params(params: &[CellValue]) -> Params {
     Params::Positional(vals)
 }
 
+fn is_mysql_binary_column(
+    col_type: Option<ColumnType>,
+    charset: Option<u16>,
+    flags: Option<ColumnFlags>,
+) -> bool {
+    let is_binary_charset = charset == Some(63);
+    let flags = flags.unwrap_or_else(ColumnFlags::empty);
+    match col_type {
+        Some(ColumnType::MYSQL_TYPE_GEOMETRY) => true,
+        Some(
+            ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_BLOB
+            | ColumnType::MYSQL_TYPE_VARCHAR
+            | ColumnType::MYSQL_TYPE_VAR_STRING,
+        ) => is_binary_charset,
+        Some(ColumnType::MYSQL_TYPE_STRING) => {
+            is_binary_charset
+                && !flags.contains(ColumnFlags::ENUM_FLAG)
+                && !flags.contains(ColumnFlags::SET_FLAG)
+        }
+        _ => false,
+    }
+}
+
+fn encode_hex_0x(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(2 + bytes.len() * 2);
+    hex.push_str("0x");
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+fn format_mysql_fractional_us(us: u32, decimals: Option<u8>) -> String {
+    match decimals {
+        Some(d @ 1..=6) => {
+            let full = format!("{us:06}");
+            format!(".{}", &full[..(d as usize)])
+        }
+        _ if us > 0 => format!(".{us:06}"),
+        _ => String::new(),
+    }
+}
+
 fn from_mysql_bytes_typed(
     bytes: Vec<u8>,
     col_type: Option<ColumnType>,
     col_len: Option<u32>,
+    charset: Option<u16>,
+    flags: Option<ColumnFlags>,
 ) -> CellValue {
     match col_type {
         Some(
@@ -297,21 +348,25 @@ fn from_mysql_bytes_typed(
         _ => {}
     }
 
+    // Never turn BLOB / BINARY / VARBINARY (charset 63) into plain text even when bytes happen to be UTF-8 (P1-12)
+    if is_mysql_binary_column(col_type, charset, flags) {
+        return CellValue::String(encode_hex_0x(&bytes));
+    }
+
     match String::from_utf8(bytes) {
         Ok(s) => CellValue::String(s),
-        Err(err) => {
-            let raw = err.into_bytes();
-            let mut hex = String::with_capacity(2 + raw.len() * 2);
-            hex.push_str("0x");
-            for byte in raw {
-                hex.push_str(&format!("{byte:02x}"));
-            }
-            CellValue::String(hex)
-        }
+        Err(err) => CellValue::String(encode_hex_0x(&err.into_bytes())),
     }
 }
 
-fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
+fn from_mysql_value_with_meta(
+    val: MysqlValue,
+    col_type: Option<ColumnType>,
+    col_len: Option<u32>,
+    charset: Option<u16>,
+    flags: Option<ColumnFlags>,
+    decimals: Option<u8>,
+) -> CellValue {
     match val {
         MysqlValue::NULL => CellValue::Null,
         MysqlValue::Int(n) => CellValue::Int(n),
@@ -324,24 +379,46 @@ fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
         }
         MysqlValue::Float(f) => CellValue::Float(f as f64),
         MysqlValue::Double(d) => CellValue::Float(d),
-        MysqlValue::Bytes(b) => from_mysql_bytes_typed(
-            b,
-            col.map(Column::column_type),
-            col.map(Column::column_length),
-        ),
+        MysqlValue::Bytes(b) => from_mysql_bytes_typed(b, col_type, col_len, charset, flags),
         MysqlValue::Date(y, m, d, h, mi, s, us) => {
-            if h == 0 && mi == 0 && s == 0 && us == 0 {
+            let is_pure_date = matches!(
+                col_type,
+                Some(ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE)
+            );
+            let is_datetime_or_ts = matches!(
+                col_type,
+                Some(
+                    ColumnType::MYSQL_TYPE_DATETIME
+                        | ColumnType::MYSQL_TYPE_DATETIME2
+                        | ColumnType::MYSQL_TYPE_TIMESTAMP
+                        | ColumnType::MYSQL_TYPE_TIMESTAMP2
+                )
+            );
+            if is_pure_date || (!is_datetime_or_ts && h == 0 && mi == 0 && s == 0 && us == 0) {
                 CellValue::String(format!("{y:04}-{m:02}-{d:02}"))
             } else {
-                CellValue::String(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
+                let frac = format_mysql_fractional_us(us, decimals);
+                CellValue::String(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}{frac}"))
             }
         }
-        MysqlValue::Time(neg, d, h, m, s, _us) => {
+        MysqlValue::Time(neg, d, h, m, s, us) => {
             let sign = if neg { "-" } else { "" };
-            let total_h = d * 24 + u32::from(h);
-            CellValue::String(format!("{sign}{total_h:02}:{m:02}:{s:02}"))
+            let total_h = d.saturating_mul(24).saturating_add(u32::from(h));
+            let frac = format_mysql_fractional_us(us, decimals);
+            CellValue::String(format!("{sign}{total_h:02}:{m:02}:{s:02}{frac}"))
         }
     }
+}
+
+fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
+    from_mysql_value_with_meta(
+        val,
+        col.map(Column::column_type),
+        col.map(Column::column_length),
+        col.map(Column::character_set),
+        col.map(Column::flags),
+        col.map(Column::decimals),
+    )
 }
 
 pub(crate) fn format_mysql_wire_type(
@@ -476,15 +553,42 @@ pub(crate) const MYSQL_LIST_OBJECT_REMARKS_SQL: &str =
 impl DbSession for MySqlSession {
     async fn ping(&self) -> ZqlResult<()> {
         let mut conn = self.conn.lock().await;
-        conn.ping().await.map_err(mysql_err)
+        match tokio::time::timeout(std::time::Duration::from_secs(10), conn.ping()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.broken.store(true, Ordering::Release);
+                Err(mysql_err(e))
+            }
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(10),
+                ))
+            }
+        }
     }
 
     async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
         let mut conn = self.conn.lock().await;
-        let row: Option<(String, Option<String>, Option<String>)> = conn
-            .query_first("SELECT VERSION(), DATABASE(), CURRENT_USER()")
-            .await
-            .map_err(mysql_err)?;
+        let row: Option<(String, Option<String>, Option<String>)> = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            conn.query_first("SELECT VERSION(), DATABASE(), CURRENT_USER()"),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(mysql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                return Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(10),
+                ));
+            }
+        };
         let (ver, db, user) = row.unwrap_or(("unknown".into(), None, None));
         Ok(DatabaseServerInfo {
             db_type: self.db_type,
@@ -695,17 +799,56 @@ impl DbSession for MySqlSession {
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
         let mut conn = self.conn.lock().await;
-        conn.query_drop("START TRANSACTION").await.map_err(mysql_err)
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            conn.query_drop("START TRANSACTION"),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(mysql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+            }
+        }
     }
 
     async fn commit_transaction(&self) -> ZqlResult<()> {
         let mut conn = self.conn.lock().await;
-        conn.query_drop("COMMIT").await.map_err(mysql_err)
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            conn.query_drop("COMMIT"),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(mysql_err(e)),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(30)))
+            }
+        }
     }
 
     async fn rollback_transaction(&self) -> ZqlResult<()> {
         let mut conn = self.conn.lock().await;
-        conn.query_drop("ROLLBACK").await.map_err(mysql_err)
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            conn.query_drop("ROLLBACK"),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.broken.store(true, Ordering::Release);
+                Err(mysql_err(e))
+            }
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+            }
+        }
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
@@ -863,28 +1006,145 @@ mod tests {
     #[test]
     fn text_protocol_restores_mysql_ints_floats_bits_and_keeps_decimals_exact() {
         assert_eq!(
-            from_mysql_bytes_typed(b"42".to_vec(), Some(ColumnType::MYSQL_TYPE_LONG), None),
+            from_mysql_bytes_typed(b"42".to_vec(), Some(ColumnType::MYSQL_TYPE_LONG), None, Some(63), None),
             CellValue::Int(42)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"-9000000000".to_vec(), Some(ColumnType::MYSQL_TYPE_LONGLONG), None),
+            from_mysql_bytes_typed(b"-9000000000".to_vec(), Some(ColumnType::MYSQL_TYPE_LONGLONG), None, Some(63), None),
             CellValue::Int(-9_000_000_000)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"3.5".to_vec(), Some(ColumnType::MYSQL_TYPE_DOUBLE), None),
+            from_mysql_bytes_typed(b"3.5".to_vec(), Some(ColumnType::MYSQL_TYPE_DOUBLE), None, Some(63), None),
             CellValue::Float(3.5)
         );
         assert_eq!(
-            from_mysql_bytes_typed(vec![1u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1)),
+            from_mysql_bytes_typed(vec![1u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1), Some(63), None),
             CellValue::Bool(true)
         );
         assert_eq!(
-            from_mysql_bytes_typed(vec![0u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1)),
+            from_mysql_bytes_typed(vec![0u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1), Some(63), None),
             CellValue::Bool(false)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"123.45".to_vec(), Some(ColumnType::MYSQL_TYPE_NEWDECIMAL), None),
+            from_mysql_bytes_typed(b"123.45".to_vec(), Some(ColumnType::MYSQL_TYPE_NEWDECIMAL), None, Some(63), None),
             CellValue::String("123.45".into())
+        );
+    }
+
+    #[test]
+    fn mysql_binary_protocol_preserves_microseconds_midnight_datetime_and_binary_charset() {
+        // DATETIME(6) with microseconds
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Date(2026, 3, 15, 14, 5, 9, 123_456),
+                Some(ColumnType::MYSQL_TYPE_DATETIME),
+                None,
+                None,
+                None,
+                Some(6),
+            ),
+            CellValue::String("2026-03-15 14:05:09.123456".into())
+        );
+        // DATETIME(3) at midnight must NOT be truncated to date-only
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Date(2026, 3, 15, 0, 0, 0, 0),
+                Some(ColumnType::MYSQL_TYPE_DATETIME),
+                None,
+                None,
+                None,
+                Some(3),
+            ),
+            CellValue::String("2026-03-15 00:00:00.000".into())
+        );
+        // DATETIME(0) at midnight keeps 00:00:00
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Date(2026, 3, 15, 0, 0, 0, 0),
+                Some(ColumnType::MYSQL_TYPE_TIMESTAMP),
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            CellValue::String("2026-03-15 00:00:00".into())
+        );
+        // Pure DATE column formats as YYYY-MM-DD
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Date(2026, 3, 15, 0, 0, 0, 0),
+                Some(ColumnType::MYSQL_TYPE_DATE),
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            CellValue::String("2026-03-15".into())
+        );
+        // TIME with microseconds
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Time(true, 1, 2, 3, 4, 560_000),
+                Some(ColumnType::MYSQL_TYPE_TIME),
+                None,
+                None,
+                None,
+                Some(3),
+            ),
+            CellValue::String("-26:03:04.560".into())
+        );
+        assert_eq!(
+            from_mysql_value_with_meta(
+                MysqlValue::Time(false, 0, 1, 2, 3, 45),
+                Some(ColumnType::MYSQL_TYPE_TIME),
+                None,
+                None,
+                None,
+                None,
+            ),
+            CellValue::String("01:02:03.000045".into())
+        );
+        // BLOB / VARBINARY (charset 63) containing valid UTF-8 bytes must still emit 0x hex (P1-12)
+        assert_eq!(
+            from_mysql_bytes_typed(
+                b"hello".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_BLOB),
+                None,
+                Some(63),
+                Some(ColumnFlags::BLOB_FLAG | ColumnFlags::BINARY_FLAG),
+            ),
+            CellValue::String("0x68656c6c6f".into())
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(
+                b"abc".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_VAR_STRING),
+                None,
+                Some(63),
+                Some(ColumnFlags::BINARY_FLAG),
+            ),
+            CellValue::String("0x616263".into())
+        );
+        // TEXT (charset 45 utf8mb4) and JSON (charset 63) remain text
+        assert_eq!(
+            from_mysql_bytes_typed(
+                b"hello".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_BLOB),
+                None,
+                Some(45),
+                Some(ColumnFlags::BLOB_FLAG),
+            ),
+            CellValue::String("hello".into())
+        );
+        assert_eq!(
+            from_mysql_bytes_typed(
+                br#"{"a":1}"#.to_vec(),
+                Some(ColumnType::MYSQL_TYPE_JSON),
+                None,
+                Some(63),
+                Some(ColumnFlags::BINARY_FLAG),
+            ),
+            CellValue::String(r#"{"a":1}"#.into())
         );
     }
 

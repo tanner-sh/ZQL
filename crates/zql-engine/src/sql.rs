@@ -32,6 +32,7 @@ pub const DEFAULT_SQL_TIMEOUT_SECS: u64 = 60;
 pub const MAX_SCRIPT_STATEMENTS: usize = 500;
 pub const MANUAL_TX_IDLE_TIMEOUT_SECS: i64 = 300; // 5 minutes
 pub const MANUAL_TX_REAP_INTERVAL_SECS: u64 = 60; // background periodic reaper interval
+const MANUAL_TX_ROLLBACK_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -262,22 +263,10 @@ pub(crate) fn classify_sql_batch(
     sql: &str,
     db_type: DbType,
 ) -> (ClassifiedStatement, Vec<String>, usize) {
-    let initial_spans = SqlSplitter::split(sql, db_type, None);
-    let mut statements: Vec<String> = Vec::new();
-    if db_type == DbType::SqlServer {
-        for span in initial_spans {
-            let sub = SqlSplitter::split(&span.sql, db_type, Some(";"));
-            if sub.is_empty() {
-                statements.push(span.sql);
-            } else {
-                for s in sub {
-                    statements.push(s.sql);
-                }
-            }
-        }
-    } else {
-        statements.extend(initial_spans.into_iter().map(|s| s.sql));
-    }
+    let statements: Vec<String> = SqlSplitter::split_for_classification(sql, db_type)
+        .into_iter()
+        .map(|s| s.sql)
+        .collect();
 
     let whole = SqlClassifier::classify(sql, db_type);
     if statements.is_empty() {
@@ -289,12 +278,9 @@ pub(crate) fn classify_sql_batch(
         return (whole, unscoped, 0);
     }
 
-    let mut worst_detailed = whole.detailed_kind;
-    let mut worst_kind = whole.kind;
-    let mut readonly_safe = whole.readonly_safe && statements.len() == 1;
-    let mut unscoped = Vec::new();
-    let mut routine_header = whole.routine_header.clone();
-
+    // P1-1: Rank `Dml` BELOW `Other`, `RoutineCall`, `TransactionControl`, and `Ddl` so a
+    // SQL Server `;` batch like `COMMIT; INSERT ...` or `EXEC sp; INSERT ...` or `KILL 55; INSERT ...`
+    // can NEVER be downgraded to `Dml` and smuggled past manual transaction or policy gates.
     fn kind_rank(k: StatementKind) -> u8 {
         match k {
             StatementKind::Query => 0,
@@ -307,13 +293,23 @@ pub(crate) fn classify_sql_batch(
     fn detailed_rank(k: DetailedStatementKind) -> u8 {
         match k {
             DetailedStatementKind::Query => 0,
-            DetailedStatementKind::TransactionControl => 1,
-            DetailedStatementKind::RoutineCall => 2,
-            DetailedStatementKind::Other => 3,
-            DetailedStatementKind::Dml => 4,
+            DetailedStatementKind::Dml => 1,
+            DetailedStatementKind::Other => 2,
+            DetailedStatementKind::RoutineCall => 3,
+            DetailedStatementKind::TransactionControl => 4,
             DetailedStatementKind::Ddl => 5,
         }
     }
+
+    let mut worst_detailed = if statements.len() == 1 {
+        whole.detailed_kind
+    } else {
+        DetailedStatementKind::Query
+    };
+    let mut worst_kind = whole.kind;
+    let mut readonly_safe = whole.readonly_safe && statements.len() == 1;
+    let mut unscoped = Vec::new();
+    let mut routine_header = whole.routine_header.clone();
 
     for stmt in &statements {
         let c = SqlClassifier::classify(stmt, db_type);
@@ -434,36 +430,86 @@ impl Drop for SqlService {
     }
 }
 
+fn remove_tx_owner_if_matches(
+    tx_owners: &StdMutex<HashMap<(String, i64), TxOwnerEntry>>,
+    owner_key: &(String, i64),
+    tx_id: &str,
+) {
+    if let Ok(mut owners) = tx_owners.lock()
+        && matches!(
+            owners.get(owner_key),
+            Some(TxOwnerEntry::Active(info)) if info.id == tx_id
+        )
+    {
+        owners.remove(owner_key);
+    }
+}
+
 async fn reap_idle_transactions_inner(
     transactions: &RwLock<HashMap<String, Arc<Mutex<ActiveTransaction>>>>,
     tx_owners: &StdMutex<HashMap<(String, i64), TxOwnerEntry>>,
     store: &Store,
 ) {
     let now = Utc::now();
-    let expired_ids: Vec<String> = {
+    let candidates: Vec<(String, Arc<Mutex<ActiveTransaction>>)> = {
         let guard = transactions.read().await;
-        let mut ids = Vec::new();
+        let mut out = Vec::new();
         for (id, tx_arc) in guard.iter() {
             if let Ok(tx) = tx_arc.try_lock()
+                && !tx.finishing
                 && (now - tx.last_used_at).num_seconds() >= MANUAL_TX_IDLE_TIMEOUT_SECS
             {
-                ids.push(id.clone());
+                out.push((id.clone(), Arc::clone(tx_arc)));
             }
         }
-        ids
+        out
     };
-    for id in expired_ids {
-        if let Some(tx_arc) = transactions.write().await.remove(&id) {
-            let tx = tx_arc.lock().await;
-            if let Ok(mut owners) = tx_owners.lock() {
-                owners.remove(&(tx.actor.clone(), tx.connection_id));
+
+    for (id, candidate_arc) in candidates {
+        // Re-verify `last_used_at` and `finishing` under write lock + tx mutex to eliminate TOCTOU (P1-10 / R-05)
+        let expired_tx = {
+            let mut guard = transactions.write().await;
+            let Some(cur_arc) = guard.get(&id) else {
+                continue;
+            };
+            if !Arc::ptr_eq(cur_arc, &candidate_arc) {
+                continue;
             }
-            let _ = tx.session.rollback_transaction().await;
+            let Ok(mut tx) = candidate_arc.try_lock() else {
+                // Transaction became active concurrently; skip reaping
+                continue;
+            };
+            if tx.finishing
+                || (Utc::now() - tx.last_used_at).num_seconds() < MANUAL_TX_IDLE_TIMEOUT_SECS
+            {
+                continue;
+            }
+            tx.finishing = true;
+            let actor = tx.actor.clone();
+            let connection_id = tx.connection_id;
+            let session = Arc::clone(&tx.session);
+            let owner_key = (actor.clone(), connection_id);
+            guard.remove(&id);
+            remove_tx_owner_if_matches(tx_owners, &owner_key, &id);
+            drop(tx);
+            Some((actor, connection_id, session, candidate_arc))
+        };
+
+        if let Some((actor, connection_id, session, tx_arc)) = expired_tx {
+            if !session.is_broken() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(MANUAL_TX_ROLLBACK_TIMEOUT_SECS),
+                    session.rollback_transaction(),
+                )
+                .await;
+            }
+            drop(session);
+            drop(tx_arc);
             let _ = store.append_audit_log(&NewAuditEvent {
-                actor: tx.actor.clone(),
+                actor,
                 action: "SQL_TRANSACTION_TIMEOUT".into(),
-                connection_id: Some(tx.connection_id),
-                target: Some(format!("connection:{}", tx.connection_id)),
+                connection_id: Some(connection_id),
+                target: Some(format!("connection:{connection_id}")),
                 detail: Some(format!("tx={id}")),
                 ..Default::default()
             });
@@ -614,7 +660,12 @@ impl SqlService {
         // Bind `:param` if supplied
         let (exec_sql, bind_vals) = if let Some(ref param_map) = req.params {
             let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-            let bound = SqlParameters::bind(sql_trimmed, param_map, numbered)?;
+            let bound = SqlParameters::bind_for_dialect(
+                sql_trimmed,
+                param_map,
+                numbered,
+                profile.db_type,
+            )?;
             (bound.sql, bound.values)
         } else {
             (sql_trimmed.to_string(), vec![])
@@ -649,6 +700,24 @@ impl SqlService {
                 .session()
                 .execute_multi_query(&query_sql, &bind_vals, max_rows, timeout_secs, cancel)
                 .await
+        } else if classified.detailed_kind == DetailedStatementKind::RoutineCall {
+            // R-09: Route CALL / EXEC through `execute_multi_query` (without auto row-limit rewrite)
+            // so stored procedure result sets are preserved instead of discarded by `execute_update`.
+            let call_res = pooled
+                .session()
+                .execute_multi_query(&exec_sql, &bind_vals, max_rows, timeout_secs, cancel)
+                .await;
+            match call_res {
+                Ok(mut raw) => {
+                    for w in pooled.session().drain_session_warnings().await {
+                        if !w.trim().is_empty() && !raw.warnings.contains(&w) {
+                            raw.warnings.push(w);
+                        }
+                    }
+                    Ok(raw)
+                }
+                Err(e) => Err(e),
+            }
         } else {
             let upd = pooled
                 .session()
@@ -879,6 +948,11 @@ impl SqlService {
                 session
                     .execute_query(&query_sql, &[], max_rows, timeout_secs, cancel.clone())
                     .await
+            } else if c.detailed_kind == DetailedStatementKind::RoutineCall {
+                // R-09: Preserve result sets from CALL / EXEC statements inside scripts
+                session
+                    .execute_multi_query(&span.sql, &[], max_rows, timeout_secs, cancel.clone())
+                    .await
             } else {
                 session
                     .execute_update(&span.sql, &[], timeout_secs, cancel.clone())
@@ -948,8 +1022,47 @@ impl SqlService {
 
         let transaction_outcome = if use_tx {
             if failed || req.end_of_file_action == ScriptEofAction::Rollback {
-                session.rollback_transaction().await?;
-                Some("ROLLED_BACK".into())
+                // P2-5: Check `is_broken()`, guard rollback with timeout, and never swallow
+                // partial `results` if rollback fails after a statement already failed.
+                if session.is_broken() {
+                    Some("ROLLED_BACK".into())
+                } else {
+                    let rb = tokio::time::timeout(
+                        Duration::from_secs(MANUAL_TX_ROLLBACK_TIMEOUT_SECS),
+                        session.rollback_transaction(),
+                    )
+                    .await;
+                    match rb {
+                        Ok(Ok(())) => Some("ROLLED_BACK".into()),
+                        Ok(Err(rb_err)) => {
+                            tracing::warn!(
+                                connection_id = profile.id,
+                                error = %rb_err.message,
+                                "script transaction rollback failed; dropping dedicated session"
+                            );
+                            if !failed {
+                                return Err(rb_err);
+                            }
+                            Some("ROLLBACK_FAILED".into())
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                connection_id = profile.id,
+                                "script transaction rollback timed out; dropping dedicated session"
+                            );
+                            if !failed {
+                                return Err(ZqlError::new(
+                                    408,
+                                    ErrorCode::SqlTimeout,
+                                    crate::i18n::drivers::format_sql_timeout(
+                                        MANUAL_TX_ROLLBACK_TIMEOUT_SECS,
+                                    ),
+                                ));
+                            }
+                            Some("ROLLBACK_FAILED".into())
+                        }
+                    }
+                }
             } else {
                 session.commit_transaction().await?;
                 Some("COMMITTED".into())
@@ -1049,7 +1162,7 @@ impl SqlService {
 
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let (effective_base, mut bind_vals) = if let Some(ref pmap) = req.params {
-            let b = SqlParameters::bind(base_sql, pmap, numbered)?;
+            let b = SqlParameters::bind_for_dialect(base_sql, pmap, numbered, profile.db_type)?;
             (b.sql, b.values)
         } else {
             (base_sql.to_string(), vec![])
@@ -1194,7 +1307,12 @@ impl SqlService {
 
         let (bound_source_sql, bind_vals) = if let Some(ref param_map) = req.params {
             let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-            let bound = SqlParameters::bind(sql_trimmed, param_map, numbered)?;
+            let bound = SqlParameters::bind_for_dialect(
+                sql_trimmed,
+                param_map,
+                numbered,
+                profile.db_type,
+            )?;
             (bound.sql, bound.values)
         } else {
             (sql_trimmed.to_string(), vec![])
@@ -1246,22 +1364,24 @@ impl SqlService {
                             cancel,
                         )
                         .await;
-                    if let Some(ref cleanup_sql) = cleanup_plan_sql {
+                    let fetch_desynced = matches!(
+                        &fetch_res,
+                        Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                    );
+                    if fetch_desynced || pooled.is_broken() {
+                        pooled.mark_broken();
+                    } else if let Some(ref cleanup_sql) = cleanup_plan_sql {
                         let _ = pooled
                             .session()
                             .execute_update(cleanup_sql, &[], 10, CancellationToken::new())
                             .await;
                     }
-                    if matches!(
-                        &fetch_res,
-                        Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
-                    ) {
-                        pooled.mark_broken();
-                    }
                     fetch_res
                 }
                 Err(err) => {
-                    if matches!(err.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout) {
+                    if matches!(err.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                        || pooled.is_broken()
+                    {
                         pooled.mark_broken();
                     } else if let Some(ref cleanup_sql) = cleanup_plan_sql {
                         let _ = pooled
@@ -1273,7 +1393,20 @@ impl SqlService {
                 }
             }
         } else if let Some(setup) = setup_sql {
-            if let Err(err) = pooled.session().execute_session_batch(setup).await {
+            if let Err(err) = tokio::time::timeout(
+                Duration::from_secs(10),
+                pooled.session().execute_session_batch(setup),
+            )
+            .await
+            .map_err(|_| {
+                ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    crate::i18n::drivers::format_sql_timeout(10),
+                )
+            })
+            .and_then(|r| r)
+            {
                 pooled.mark_broken();
                 Err(err)
             } else {
@@ -1287,23 +1420,30 @@ impl SqlService {
                         cancel,
                     )
                     .await;
-                // Always reset session explain mode (e.g. SET SHOWPLAN_XML OFF).
-                // If teardown fails or is missing, mark session broken so a dirty SHOWPLAN session never returns to the pool.
-                match teardown_sql {
-                    Some(teardown) => {
-                        if pooled.session().execute_session_batch(teardown).await.is_err() {
+                let query_desynced = matches!(
+                    &query_res,
+                    Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                );
+                // P2-3: Never issue unbounded teardown batch on an already broken/timed-out session;
+                // wrap teardown in a short timeout and discard the session if teardown fails.
+                if query_desynced || pooled.is_broken() {
+                    pooled.mark_broken();
+                } else {
+                    match teardown_sql {
+                        Some(teardown) => {
+                            let td = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                pooled.session().execute_session_batch(teardown),
+                            )
+                            .await;
+                            if !matches!(td, Ok(Ok(()))) {
+                                pooled.mark_broken();
+                            }
+                        }
+                        None => {
                             pooled.mark_broken();
                         }
                     }
-                    None => {
-                        pooled.mark_broken();
-                    }
-                }
-                if matches!(
-                    &query_res,
-                    Err(e) if matches!(e.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
-                ) {
-                    pooled.mark_broken();
                 }
                 query_res
             }
@@ -1331,7 +1471,7 @@ impl SqlService {
         pooled.restore_namespace(orig_ns.as_deref()).await;
         let raw = raw_res?;
 
-        let insights = analyze_explain_rows(&raw.rows);
+        let insights = analyze_explain_rows(&raw.rows, profile.db_type);
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -1464,6 +1604,50 @@ impl SqlService {
         }
     }
 
+    /// Return all active manual transactions currently bound to `connection_id` across all actors (R-11).
+    pub async fn active_transactions_for_connection(
+        &self,
+        connection_id: i64,
+    ) -> Vec<SqlTransactionInfo> {
+        self.reap_idle_transactions().await;
+        let Ok(guard) = self.tx_owners.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter_map(|((_, cid), entry)| {
+                if *cid != connection_id {
+                    return None;
+                }
+                match entry {
+                    TxOwnerEntry::Active(info) => Some(info.clone()),
+                    TxOwnerEntry::Starting => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Check whether `connection_id` has any active or starting manual transaction (R-11).
+    pub async fn has_active_transaction_for_connection(&self, connection_id: i64) -> bool {
+        self.reap_idle_transactions().await;
+        let Ok(guard) = self.tx_owners.lock() else {
+            return false;
+        };
+        guard.keys().any(|(_, cid)| *cid == connection_id)
+    }
+
+    /// Guard that rejects connection mutation/deletion/pool eviction while any manual transaction
+    /// is open on `connection_id` (R-11).
+    pub async fn ensure_no_active_transaction(&self, connection_id: i64) -> ZqlResult<()> {
+        if self.has_active_transaction_for_connection(connection_id).await {
+            return Err(ZqlError::conflict(
+                ErrorCode::ConnectionTransactionOpen,
+                SqlMsg::ConnectionHasActiveManualTx.text(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn execute_in_transaction(
         &self,
         tx_id: &str,
@@ -1509,6 +1693,31 @@ impl SqlService {
         execution_id: Option<&str>,
         max_rows: Option<usize>,
     ) -> ZqlResult<SqlTransactionScriptResponse> {
+        self.execute_in_transaction_with_params(
+            tx_id,
+            sql,
+            None,
+            actor,
+            unscoped_mutation_confirmed,
+            execution_id,
+            max_rows,
+        )
+        .await
+    }
+
+    /// Execute one or more queries/DML statements inside an active manual transaction with optional
+    /// `:param` parameter bindings (compatible API for Wave 2B/3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_in_transaction_with_params(
+        &self,
+        tx_id: &str,
+        sql: &str,
+        params: Option<&HashMap<String, CellValue>>,
+        actor: &str,
+        unscoped_mutation_confirmed: bool,
+        execution_id: Option<&str>,
+        max_rows: Option<usize>,
+    ) -> ZqlResult<SqlTransactionScriptResponse> {
         self.reap_idle_transactions().await;
         let tx_arc = self
             .transactions
@@ -1542,6 +1751,12 @@ impl SqlService {
                 SqlMsg::ManualTxFinishing.text(),
             ));
         }
+        if tx.session.is_broken() {
+            return Err(ZqlError::conflict(
+                ErrorCode::ConnectionOperationFailed,
+                SqlMsg::ManualTxSessionBroken.text(),
+            ));
+        }
         tx.check_configuration(&self.store)?;
         let profile = tx.profile.clone();
         let spans = SqlSplitter::split(sql, profile.db_type, None);
@@ -1549,7 +1764,8 @@ impl SqlService {
             return Err(ZqlError::bad_request(SqlMsg::SqlStatementEmpty.text()));
         }
 
-        // Reject DDL, transaction control, and routine calls inside manual transaction!
+        // Reject DDL, transaction control, routine calls, and `Other` statements inside manual
+        // transaction — validating EVERY sub-statement in SQL Server `;` batches (P1-1).
         let mut unscoped = Vec::new();
         for span in &spans {
             let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
@@ -1560,9 +1776,42 @@ impl SqlService {
                     format_manual_tx_statement_rejected(c.detailed_kind),
                 ));
             }
+            for sub in SqlSplitter::split_for_classification(&span.sql, profile.db_type) {
+                let sub_c = SqlClassifier::classify(&sub.sql, profile.db_type);
+                if !matches!(
+                    sub_c.detailed_kind,
+                    DetailedStatementKind::Query | DetailedStatementKind::Dml
+                ) {
+                    return Err(ZqlError::new(
+                        400,
+                        ErrorCode::TransactionStatementUnsupported,
+                        format_manual_tx_statement_rejected(sub_c.detailed_kind),
+                    ));
+                }
+            }
+            crate::execution_policy::validate_pooled_statement(&span.sql, profile.db_type)?;
             unscoped.extend(span_unscoped);
         }
         ExecutionGuard::check_unscoped_mutations(&unscoped, unscoped_mutation_confirmed)?;
+
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let mut prepared_spans: Vec<(&zql_dialects::SqlStatementSpan, String, Vec<CellValue>, DetailedStatementKind)> =
+            Vec::with_capacity(spans.len());
+        for span in &spans {
+            let (exec_sql, bind_vals) = if let Some(param_map) = params {
+                let bound = SqlParameters::bind_for_dialect(
+                    &span.sql,
+                    param_map,
+                    numbered,
+                    profile.db_type,
+                )?;
+                (bound.sql, bound.values)
+            } else {
+                (span.sql.clone(), Vec::new())
+            };
+            let (c, _, _) = classify_sql_batch(&span.sql, profile.db_type);
+            prepared_spans.push((span, exec_sql, bind_vals, c.detailed_kind));
+        }
 
         let exec_key = execution_id.unwrap_or(tx_id).to_string();
         let lease = self.executions.acquire(&exec_key)?;
@@ -1575,19 +1824,18 @@ impl SqlService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let mut results = Vec::new();
         let mut failed = false;
-        for span in &spans {
+        for (span, exec_sql, bind_vals, detailed_kind) in prepared_spans {
             tx.check_configuration(&self.store)?;
-            let c = SqlClassifier::classify(&span.sql, profile.db_type);
-            let sql_type_label = format!("{:?}", c.detailed_kind);
+            let sql_type_label = format!("{detailed_kind:?}");
             let s_start = Instant::now();
-            let r = if c.detailed_kind == DetailedStatementKind::Query {
+            let r = if detailed_kind == DetailedStatementKind::Query {
                 let query_sql =
-                    apply_auto_row_limit(&span.sql, dialect.as_ref(), max_rows)
-                        .unwrap_or_else(|| span.sql.clone());
+                    apply_auto_row_limit(&exec_sql, dialect.as_ref(), max_rows)
+                        .unwrap_or_else(|| exec_sql.clone());
                 tx.session
                     .execute_query(
                         &query_sql,
-                        &[],
+                        &bind_vals,
                         max_rows,
                         DEFAULT_SQL_TIMEOUT_SECS,
                         cancel.clone(),
@@ -1595,7 +1843,7 @@ impl SqlService {
                     .await
             } else {
                 tx.session
-                    .execute_update(&span.sql, &[], DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
+                    .execute_update(&exec_sql, &bind_vals, DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
                     .await
                     .map(|aff| crate::drivers::RawQueryResult {
                         columns: vec![],
@@ -1636,7 +1884,7 @@ impl SqlService {
                             has_more: raw.has_more,
                             offset: 0,
                             page_size: max_rows,
-                            pageable: false,
+                            pageable: detailed_kind == DetailedStatementKind::Query,
                             editable: false,
                             edit_schema: None,
                             edit_table: None,
@@ -1648,13 +1896,14 @@ impl SqlService {
                 }
                 Err(e) => {
                     failed = true;
+                    let sanitized_err = sanitize_error_for_history(&e.message, params);
                     let _ = self.store.insert_sql_history(
                         profile.id,
                         &span.sql,
                         &sql_type_label,
                         "FAILED",
                         s_ms as i64,
-                        Some(&e.message),
+                        Some(&sanitized_err),
                         actor,
                     );
                     results.push(SqlStatementResult {
@@ -1690,15 +1939,218 @@ impl SqlService {
         })
     }
 
+    /// Execute a server-side paged/filtered/sorted query inside an active manual transaction so
+    /// uncommitted transaction writes remain visible during pagination/pushdown (Wave 2B/3, #13 P1-5).
+    pub async fn query_page_in_transaction(
+        &self,
+        tx_id: &str,
+        req: &SqlPageRequest,
+        actor: &str,
+    ) -> ZqlResult<SqlResult> {
+        self.query_page_in_transaction_inner(tx_id, req, actor, false)
+            .await
+    }
+
+    pub async fn query_page_in_transaction_lazy(
+        &self,
+        tx_id: &str,
+        req: &SqlPageRequest,
+        actor: &str,
+    ) -> ZqlResult<SqlResult> {
+        self.query_page_in_transaction_inner(tx_id, req, actor, true)
+            .await
+    }
+
+    async fn query_page_in_transaction_inner(
+        &self,
+        tx_id: &str,
+        req: &SqlPageRequest,
+        actor: &str,
+        lazy_locators: bool,
+    ) -> ZqlResult<SqlResult> {
+        if req.offset > 1_000_000 {
+            return Err(ZqlError::bad_request(SqlMsg::PageOffsetExceeded.text()));
+        }
+        self.reap_idle_transactions().await;
+        let tx_arc = self
+            .transactions
+            .read()
+            .await
+            .get(tx_id)
+            .cloned()
+            .ok_or_else(|| {
+                ZqlError::not_found(
+                    ErrorCode::TransactionNotFound,
+                    SqlMsg::ManualTxNotFoundOrTimedOut.text(),
+                )
+            })?;
+
+        let mut tx = tx_arc.try_lock().map_err(|_| {
+            ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                SqlMsg::ManualTxBusyExecuting.text(),
+            )
+        })?;
+        if tx.actor != actor {
+            return Err(ZqlError::forbidden(
+                ErrorCode::TransactionNotOwned,
+                SqlMsg::ManualTxNotOwnedOperate.text(),
+            ));
+        }
+        if tx.finishing {
+            return Err(ZqlError::conflict(
+                ErrorCode::TransactionBusy,
+                SqlMsg::ManualTxFinishing.text(),
+            ));
+        }
+        if tx.connection_id != req.connection_id {
+            return Err(ZqlError::bad_request(
+                SqlMsg::ManualTxConnectionMismatch.text(),
+            ));
+        }
+        if tx.session.is_broken() {
+            return Err(ZqlError::conflict(
+                ErrorCode::ConnectionOperationFailed,
+                SqlMsg::ManualTxSessionBroken.text(),
+            ));
+        }
+        tx.check_configuration(&self.store)?;
+
+        let profile = tx.profile.clone();
+        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let base_sql = req.sql.trim().trim_end_matches(';');
+        let (classified, _, stmt_count) = classify_sql_batch(base_sql, profile.db_type);
+        if stmt_count != 1 || !classified.readonly_safe {
+            return Err(ZqlError::forbidden(
+                ErrorCode::ReadonlyQueryRequired,
+                SqlMsg::PageQueryReadonlySelectOnly.text(),
+            ));
+        }
+
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let (effective_base, mut bind_vals) = if let Some(ref pmap) = req.params {
+            let b = SqlParameters::bind_for_dialect(base_sql, pmap, numbered, profile.db_type)?;
+            (b.sql, b.values)
+        } else {
+            (base_sql.to_string(), vec![])
+        };
+
+        let base_param_count = bind_vals.len();
+        let pushed = SqlResultPushdown::wrap_with_offset(
+            dialect.as_ref(),
+            &effective_base,
+            &req.query,
+            numbered,
+            base_param_count,
+        )?;
+        for s in pushed.bind_values {
+            bind_vals.push(CellValue::String(s));
+        }
+
+        let page_size = req.page_size.clamp(1, HARD_SQL_MAX_ROWS);
+        let paged_sql = dialect.page_query(&pushed.sql, page_size + 1, req.offset);
+
+        let exec_id = req
+            .execution_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let lease = self.executions.acquire(&exec_id)?;
+        let cancel = lease.token.clone();
+        let started = Instant::now();
+
+        let raw_res = tx
+            .session
+            .execute_query(
+                &paged_sql,
+                &bind_vals,
+                page_size + 1,
+                DEFAULT_SQL_TIMEOUT_SECS,
+                cancel,
+            )
+            .await;
+        drop(lease);
+
+        let mut raw = raw_res?;
+        tx.last_used_at = Utc::now();
+        let tx_schema = tx.schema_name.clone();
+        let info = tx.info();
+        if let Ok(mut owners) = self.tx_owners.lock() {
+            owners.insert(
+                (tx.actor.clone(), tx.connection_id),
+                TxOwnerEntry::Active(info),
+            );
+        }
+        drop(tx);
+
+        if let Some(helper) = dialect.pagination_helper_column()
+            && let Some(pos) = raw
+                .columns
+                .iter()
+                .position(|c| c.label.eq_ignore_ascii_case(helper))
+        {
+            raw.columns.remove(pos);
+            for row in &mut raw.rows {
+                if pos < row.len() {
+                    row.remove(pos);
+                }
+            }
+        }
+
+        let has_more = raw.rows.len() > page_size;
+        raw.rows.truncate(page_size);
+
+        if !raw.columns.is_empty() {
+            self.enrich_result_columns_metadata(
+                &profile,
+                req.schema_name.as_deref().or(tx_schema.as_deref()),
+                base_sql,
+                &mut raw.columns,
+            )
+            .await;
+        }
+
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "SQL_QUERY_PAGE".into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{}", profile.id)),
+            detail: Some(format!(
+                "tx={tx_id}, offset={}, pageSize={page_size}",
+                req.offset
+            )),
+            ..Default::default()
+        });
+
+        let row_count = raw.rows.len();
+        Ok(SqlResult {
+            columns: raw.columns,
+            rows: raw.rows,
+            row_locators: if lazy_locators {
+                Vec::new()
+            } else {
+                vec![None; row_count]
+            },
+            edit_pk_columns: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            has_more,
+            offset: req.offset,
+            page_size,
+            pageable: true,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: raw.warnings,
+            compilation_errors: vec![],
+        })
+    }
+
     pub async fn finish_transaction(
         &self,
         tx_id: &str,
         commit: bool,
         actor: &str,
     ) -> ZqlResult<SqlTransactionInfo> {
-        // Keep the transaction in the registry until COMMIT/ROLLBACK succeeds.
-        // Removing it first makes a transient database error irrecoverable and
-        // leaks the user's uncommitted work until the dedicated session drops.
         let tx_arc = self
             .transactions
             .read()
@@ -1736,22 +2188,59 @@ impl SqlService {
         let finish_result = if commit {
             tx.session.commit_transaction().await
         } else {
-            tx.session.rollback_transaction().await
+            match tokio::time::timeout(
+                Duration::from_secs(MANUAL_TX_ROLLBACK_TIMEOUT_SECS),
+                tx.session.rollback_transaction(),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    crate::i18n::drivers::format_sql_timeout(MANUAL_TX_ROLLBACK_TIMEOUT_SECS),
+                )),
+            }
         };
+
         if let Err(err) = finish_result {
-            tx.finishing = false;
+            if commit {
+                // Keep transaction open on commit failure so the user can still inspect or roll back.
+                tx.finishing = false;
+                return Err(err);
+            }
+            // P1-10: On rollback failure, STILL unregister `transactions` & `tx_owners` and drop
+            // the broken dedicated session (DB rolls back on disconnect) to prevent 5-minute 409 lockout.
+            let connection_id = tx.connection_id;
+            let statement_count = tx.statement_count;
+            let owner_key = (tx.actor.clone(), connection_id);
+            drop(tx);
+            self.transactions.write().await.remove(tx_id);
+            remove_tx_owner_if_matches(&self.tx_owners, &owner_key, tx_id);
+            drop(tx_arc);
+            if statement_count > 0 {
+                self.metadata.invalidate_connection(connection_id).await;
+            }
+            let _ = self.store.append_audit_log(&NewAuditEvent {
+                actor: actor.into(),
+                action: "SQL_TRANSACTION_ROLLBACK".into(),
+                connection_id: Some(connection_id),
+                target: Some(format!("connection:{connection_id}")),
+                detail: Some(format!(
+                    "tx={tx_id}, statements={statement_count}, forcedDiscard=true"
+                )),
+                ..Default::default()
+            });
             return Err(err);
         }
+
         let info = tx.info();
         let connection_id = tx.connection_id;
         let statement_count = tx.statement_count;
         let owner_key = (tx.actor.clone(), connection_id);
         drop(tx);
-        // Remove only after the database operation has completed successfully.
         self.transactions.write().await.remove(tx_id);
-        if let Ok(mut owners) = self.tx_owners.lock() {
-            owners.remove(&owner_key);
-        }
+        remove_tx_owner_if_matches(&self.tx_owners, &owner_key, tx_id);
         if statement_count > 0 {
             self.metadata.invalidate_connection(connection_id).await;
         }
@@ -2256,7 +2745,8 @@ pub(crate) fn apply_auto_row_limit(
     if max_rows == 0 || dialect.pagination_helper_column().is_some() {
         return None;
     }
-    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let cleaned = strip_trailing_semicolons_for_append(sql, dialect.db_type());
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -2291,13 +2781,233 @@ pub(crate) fn apply_auto_row_limit(
         if query.order_by.is_some() {
             Some(format!("{trimmed}\nOFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"))
         } else {
-            Some(format!(
-                "{trimmed}\nORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"
-            ))
+            // P2-4: Align with Wave 1 `SqlServerDialect`: SQL Server rejects `ORDER BY (SELECT NULL)`
+            // on `SELECT DISTINCT` (Error 145) and `UNION`/`INTERSECT`/`EXCEPT` (Error 104).
+            // Skip auto-rewrite and fall back to streaming row cap so queries never fail.
+            let is_distinct = matches!(
+                query.body.as_ref(),
+                SetExpr::Select(sel) if sel.distinct.is_some()
+            );
+            let is_set_op_or_nested = matches!(
+                query.body.as_ref(),
+                SetExpr::SetOperation { .. } | SetExpr::Query(_)
+            );
+            if is_distinct || is_set_op_or_nested {
+                None
+            } else {
+                Some(format!(
+                    "{trimmed}\nORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"
+                ))
+            }
         }
     } else {
         Some(format!("{trimmed}\nLIMIT {fetch}"))
     }
+}
+
+/// Remove trailing top-level `;` terminators even when followed by `--`, `#`, or `/* ... */`
+/// comments so appending `\nLIMIT ...` / `\nOFFSET ... FETCH ...` always produces valid SQL.
+fn strip_trailing_semicolons_for_append(sql: &str, db_type: DbType) -> String {
+    let trimmed = sql.trim();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let is_mysql_family = db_type.is_mysql_compatible();
+    let escape_backslash = is_mysql_family || db_type == DbType::ClickHouse;
+    let nested_comments = matches!(
+        db_type,
+        DbType::PostgreSql | DbType::SqlServer | DbType::ClickHouse
+    );
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut trailing_semis: Vec<usize> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // `--` line comment (MySQL requires whitespace/control/EOF after `--`)
+        if b == b'-'
+            && i + 1 < len
+            && bytes[i + 1] == b'-'
+            && (!is_mysql_family
+                || i + 2 >= len
+                || bytes[i + 2].is_ascii_whitespace()
+                || bytes[i + 2].is_ascii_control())
+        {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // MySQL `#` line comment
+        if is_mysql_family && b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */` (nested for PG/MSSQL/ClickHouse)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            // Do not skip MySQL executable conditional comments `/*!...*/` / `/*M!...*/`
+            let is_cond = is_mysql_family
+                && ((i + 2 < len && bytes[i + 2] == b'!')
+                    || (i + 3 < len && bytes[i + 2] == b'M' && bytes[i + 3] == b'!'));
+            if is_cond {
+                trailing_semis.clear();
+                i += 2;
+                continue;
+            }
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if nested_comments && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    i += 2;
+                    depth += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+
+        if b == b';' && paren_depth == 0 {
+            trailing_semis.push(i);
+            i += 1;
+            continue;
+        }
+        trailing_semis.clear();
+
+        // PostgreSQL `E'...'` / `e'...'` escape string
+        if db_type == DbType::PostgreSql
+            && matches!(b, b'E' | b'e')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if let Some(next) = trimmed[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if escape_backslash && bytes[i] == b'\\' {
+                    i += 1;
+                    if let Some(next) = trimmed[i..].chars().next() {
+                        i += next.len_utf8();
+                    }
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        // Quoted identifiers (`"`, `` ` ``, or SQL Server `[...]`)
+        if b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        if db_type == DbType::SqlServer && b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string `$tag$...$tag$`
+        if db_type == DbType::PostgreSql && b == b'$' {
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'$' {
+                let tag = &trimmed[i..=j];
+                i = j + 1;
+                if let Some(rel) = trimmed[i..].find(tag) {
+                    i += rel + tag.len();
+                } else {
+                    i = len;
+                }
+                continue;
+            }
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    if trailing_semis.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut cursor = 0usize;
+    for pos in trailing_semis {
+        out.push_str(&trimmed[cursor..pos]);
+        cursor = pos + 1;
+    }
+    out.push_str(&trimmed[cursor..]);
+    out
 }
 
 struct EditableProjection {
@@ -2432,7 +3142,7 @@ async fn fetch_compilation_errors(
         .collect()
 }
 
-fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
+fn analyze_explain_rows(rows: &[Vec<CellValue>], db_type: DbType) -> Vec<ExplainInsight> {
     let joined: String = rows
         .iter()
         .flat_map(|r| r.iter())
@@ -2441,15 +3151,52 @@ fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {
         .join("\n");
     let upper = joined.to_ascii_uppercase();
     let mut insights = Vec::new();
-    if upper.contains("SEQ SCAN")
-        || upper.contains("TABLE ACCESS FULL")
-        || upper.contains("SCAN TABLE")
-        || upper.contains("PHYSICALOP=\"TABLE SCAN\"")
-        || upper.contains("PHYSICALOP=\"CLUSTERED INDEX SCAN\"")
-        || upper.contains("PHYSICALOP=\"INDEX SCAN\"")
-        || upper.contains("SCAN ")
-            && !upper.contains("SEARCH ")
-    {
+
+    // R-04: Dialect-aware full-table-scan detection so healthy PostgreSQL `Index Scan` /
+    // `Bitmap Index Scan` / `Index Only Scan` are never misreported as full table scans.
+    let has_full_scan = match db_type {
+        DbType::PostgreSql => upper.contains("SEQ SCAN"),
+        DbType::Sqlite => {
+            upper.contains("SCAN TABLE")
+                || rows.iter().any(|r| {
+                    r.iter().any(|c| {
+                        let cell = c.as_display_string().to_ascii_uppercase();
+                        cell.contains("SCAN ")
+                            && !cell.contains("SEARCH ")
+                            && !cell.contains("USING INDEX")
+                            && !cell.contains("USING COVERING INDEX")
+                            && !cell.contains("SUBQUERY")
+                    })
+                })
+        }
+        DbType::SqlServer => {
+            upper.contains("PHYSICALOP=\"TABLE SCAN\"")
+                || upper.contains("PHYSICALOP=\"CLUSTERED INDEX SCAN\"")
+        }
+        db if db.is_oracle_family() => {
+            upper.contains("TABLE ACCESS FULL")
+                || upper.contains("TABLE FULL SCAN")
+                || upper.contains("CSCN2")
+        }
+        db if db.is_mysql_compatible() => {
+            upper.contains("TABLE SCAN")
+                || upper.contains("\"ACCESS_TYPE\": \"ALL\"")
+                || rows.iter().any(|r| {
+                    // Standard MySQL tabular EXPLAIN places access type in column index 4 (`type = ALL`)
+                    r.get(4).is_some_and(|c| {
+                        c.as_display_string().trim().eq_ignore_ascii_case("ALL")
+                    })
+                })
+        }
+        _ => {
+            upper.contains("SEQ SCAN")
+                || upper.contains("TABLE ACCESS FULL")
+                || upper.contains("SCAN TABLE")
+                || upper.contains("TABLE SCAN")
+        }
+    };
+
+    if has_full_scan {
         insights.push(ExplainInsight {
             severity: "warning".into(),
             title: SqlMsg::ExplainFullScanTitle.text().into(),
@@ -2517,7 +3264,10 @@ mod tests {
 
         for &loc in Locale::ALL {
             with_locale(loc, || {
-                let insights = analyze_explain_rows(&[vec![CellValue::String(xml_plan.into())]]);
+                let insights = analyze_explain_rows(
+                    &[vec![CellValue::String(xml_plan.into())]],
+                    DbType::SqlServer,
+                );
                 assert_eq!(insights.len(), 3);
                 assert!(insights.iter().all(|i| i.severity == "warning"));
                 assert!(
@@ -2547,8 +3297,10 @@ mod tests {
         let seek_xml = r#"<ShowPlanXML><RelOp PhysicalOp="Clustered Index Seek"/></ShowPlanXML>"#;
         for &loc in Locale::ALL {
             with_locale(loc, || {
-                let seek_insights =
-                    analyze_explain_rows(&[vec![CellValue::String(seek_xml.into())]]);
+                let seek_insights = analyze_explain_rows(
+                    &[vec![CellValue::String(seek_xml.into())]],
+                    DbType::SqlServer,
+                );
                 assert_eq!(seek_insights.len(), 1);
                 assert_eq!(seek_insights[0].severity, "info");
                 assert_eq!(seek_insights[0].title, SqlMsg::ExplainGeneratedTitle.get(loc));
@@ -2557,6 +3309,78 @@ mod tests {
                     assert!(!contains_cjk(&seek_insights[0].detail));
                 }
             });
+        }
+    }
+
+    #[test]
+    fn analyze_explain_rows_distinguishes_postgres_index_scans_from_seq_scans() {
+        // R-04: Healthy PostgreSQL Index Scan / Bitmap Index Scan must NOT trigger full table scan warning
+        for plan in [
+            "Index Scan using idx_orders_user on orders  (cost=0.42..8.44 rows=1 width=64)",
+            "Bitmap Index Scan on idx_orders_status  (cost=0.00..4.50 rows=20 width=0)",
+            "Index Only Scan using orders_pkey on orders  (cost=0.15..4.17 rows=1 width=8)",
+        ] {
+            let insights = analyze_explain_rows(
+                &[vec![CellValue::String(plan.into())]],
+                DbType::PostgreSql,
+            );
+            assert_eq!(insights.len(), 1, "plan={plan}, insights={insights:?}");
+            assert_eq!(insights[0].severity, "info", "plan={plan}");
+        }
+
+        // PostgreSQL Seq Scan MUST trigger full scan warning
+        let seq = analyze_explain_rows(
+            &[vec![CellValue::String(
+                "Seq Scan on orders  (cost=0.00..450.00 rows=20000 width=64)".into(),
+            )]],
+            DbType::PostgreSql,
+        );
+        assert!(seq.iter().any(|i| i.severity == "warning"));
+
+        // MySQL tabular EXPLAIN with type=ALL triggers full scan warning; type=ref does not
+        let mysql_all = analyze_explain_rows(
+            &[vec![
+                CellValue::Int(1),
+                CellValue::String("SIMPLE".into()),
+                CellValue::String("orders".into()),
+                CellValue::Null,
+                CellValue::String("ALL".into()),
+            ]],
+            DbType::MySql,
+        );
+        assert!(mysql_all.iter().any(|i| i.severity == "warning"));
+        let mysql_ref = analyze_explain_rows(
+            &[vec![
+                CellValue::Int(1),
+                CellValue::String("SIMPLE".into()),
+                CellValue::String("orders".into()),
+                CellValue::Null,
+                CellValue::String("ref".into()),
+            ]],
+            DbType::MySql,
+        );
+        assert!(mysql_ref.iter().all(|i| i.severity == "info"));
+    }
+
+    #[test]
+    fn classify_sql_batch_prevents_sqlserver_dml_from_masking_tx_control_routine_or_other() {
+        // P1-1: None of these SQL Server `;` batches may ever downgrade to `Dml`
+        for (batch, expected) in [
+            ("COMMIT; INSERT INTO t VALUES (1)", DetailedStatementKind::TransactionControl),
+            ("ROLLBACK; INSERT INTO t VALUES (1)", DetailedStatementKind::TransactionControl),
+            ("EXEC sp_evil; INSERT INTO t VALUES (1)", DetailedStatementKind::RoutineCall),
+            ("KILL 55; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
+            ("DBCC CHECKDB; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
+            ("DENY SELECT ON dbo.t TO u; INSERT INTO t VALUES (1)", DetailedStatementKind::Ddl),
+            ("SET NOCOUNT ON; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
+            ("PRINT 'hi'; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
+        ] {
+            let (cls, _, _) = classify_sql_batch(batch, DbType::SqlServer);
+            assert_eq!(cls.detailed_kind, expected, "batch={batch}");
+            assert!(
+                !matches!(cls.detailed_kind, DetailedStatementKind::Query | DetailedStatementKind::Dml),
+                "batch={batch} must never pass manual-tx Query|Dml gate"
+            );
         }
     }
 
@@ -2602,6 +3426,22 @@ mod tests {
                 .as_deref(),
             Some("SELECT * FROM bill_record -- trailing\nLIMIT 501")
         );
+        // Trailing semicolon before trailing `--` / `#` / `/* */` comment must be stripped
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM bill_record; -- note", mysql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT * FROM bill_record -- note\nLIMIT 501")
+        );
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM bill_record; /* note */", mysql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT * FROM bill_record /* note */\nLIMIT 501")
+        );
+        assert_eq!(
+            apply_auto_row_limit("SELECT * FROM bill_record; # note", mysql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT * FROM bill_record # note\nLIMIT 501")
+        );
         // JOIN with duplicate column names works without derived-table wrapping
         assert_eq!(
             apply_auto_row_limit("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id", mysql.as_ref(), 500)
@@ -2623,6 +3463,26 @@ mod tests {
         );
         // Existing TOP in MSSQL is left untouched
         assert!(apply_auto_row_limit("SELECT TOP 20 * FROM t", mssql.as_ref(), 500).is_none());
+        // P2-4: SQL Server DISTINCT and UNION/INTERSECT/EXCEPT without ORDER BY skip auto-rewrite
+        assert!(apply_auto_row_limit("SELECT DISTINCT status FROM t", mssql.as_ref(), 500).is_none());
+        assert!(
+            apply_auto_row_limit("SELECT id FROM t1 UNION SELECT id FROM t2", mssql.as_ref(), 500)
+                .is_none()
+        );
+        assert!(
+            apply_auto_row_limit("SELECT id FROM t1 INTERSECT SELECT id FROM t2", mssql.as_ref(), 500)
+                .is_none()
+        );
+        assert!(
+            apply_auto_row_limit("SELECT id FROM t1 EXCEPT SELECT id FROM t2", mssql.as_ref(), 500)
+                .is_none()
+        );
+        // SQL Server DISTINCT / UNION WITH explicit ORDER BY still accepts OFFSET/FETCH
+        assert_eq!(
+            apply_auto_row_limit("SELECT DISTINCT status FROM t ORDER BY status", mssql.as_ref(), 500)
+                .as_deref(),
+            Some("SELECT DISTINCT status FROM t ORDER BY status\nOFFSET 0 ROWS FETCH NEXT 501 ROWS ONLY")
+        );
         // Oracle keeps helper-based pagination / driver maxRows without rewriting
         assert!(apply_auto_row_limit("SELECT * FROM t", oracle.as_ref(), 500).is_none());
     }
@@ -2662,5 +3522,175 @@ mod tests {
             extra: None,
         };
         assert_eq!(format_column_info_full_type(&dec_col), "DECIMAL(12,2)");
+    }
+
+    #[tokio::test]
+    async fn broken_tx_rollback_failure_still_unregisters_tx_and_reaper_avoids_toctou() {
+        use async_trait::async_trait;
+        use zql_core::{
+            ColumnInfo, ConnectionRequest, DriverMode, Environment, ForeignKeyInfo, IndexInfo,
+        };
+        use crate::drivers::{DatabaseServerInfo, RawObjectSummary, RawQueryResult};
+
+        struct FailingRollbackSession {
+            broken: AtomicBool,
+        }
+
+        #[async_trait]
+        impl DbSession for FailingRollbackSession {
+            async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+            async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
+                Ok(DatabaseServerInfo {
+                    db_type: DbType::Sqlite,
+                    product_name: "Mock".into(),
+                    product_version: "1".into(),
+                    driver_name: "mock".into(),
+                    current_namespace: None,
+                    current_user: None,
+                })
+            }
+            async fn execute_query(
+                &self,
+                _sql: &str,
+                _params: &[CellValue],
+                _max_rows: usize,
+                _timeout_secs: u64,
+                _cancel: CancellationToken,
+            ) -> ZqlResult<RawQueryResult> {
+                Ok(RawQueryResult::default())
+            }
+            async fn execute_update(
+                &self,
+                _sql: &str,
+                _params: &[CellValue],
+                _timeout_secs: u64,
+                _cancel: CancellationToken,
+            ) -> ZqlResult<i64> {
+                Ok(0)
+            }
+            async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn rollback_transaction(&self) -> ZqlResult<()> {
+                Err(ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionOperationFailed,
+                    "simulated broken socket during rollback",
+                ))
+            }
+            async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
+            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> { Ok(()) }
+            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
+            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> { Ok(vec![]) }
+            async fn inspect_columns(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ColumnInfo>> { Ok(vec![]) }
+            async fn inspect_indexes(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<IndexInfo>> { Ok(vec![]) }
+            async fn inspect_foreign_keys(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ForeignKeyInfo>> { Ok(vec![]) }
+            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> { Ok(None) }
+            fn is_broken(&self) -> bool {
+                self.broken.load(Ordering::Acquire)
+            }
+        }
+
+        let store = Arc::new(Store::open_in_memory("tx-cleanup-test-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let executions = Arc::new(SqlExecutionRegistry::default());
+        let sql_svc = SqlService::new(store.clone(), pools, dialects, metadata, executions);
+
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "tx-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        // Inject an active transaction whose session fails on rollback (P1-10)
+        let broken_id = "tx-broken-1".to_string();
+        let now = Utc::now();
+        let active = ActiveTransaction {
+            profile: conn.clone(),
+            id: broken_id.clone(),
+            connection_id: conn.id,
+            schema_name: None,
+            actor: "alice".into(),
+            started_at: now,
+            last_used_at: now,
+            statement_count: 1,
+            finishing: false,
+            session: Arc::new(FailingRollbackSession {
+                broken: AtomicBool::new(false),
+            }),
+            _tunnel: None,
+        };
+        let info = active.info();
+        sql_svc
+            .transactions
+            .write()
+            .await
+            .insert(broken_id.clone(), Arc::new(Mutex::new(active)));
+        sql_svc
+            .tx_owners
+            .lock()
+            .unwrap()
+            .insert(("alice".into(), conn.id), TxOwnerEntry::Active(info));
+
+        // Rollback returns the driver error, yet MUST unregister transactions & tx_owners immediately
+        assert!(sql_svc.finish_transaction(&broken_id, false, "alice").await.is_err());
+        assert!(sql_svc.active_transaction(conn.id, "alice").await.is_none());
+        assert!(!sql_svc.has_active_transaction_for_connection(conn.id).await);
+        // Opening a fresh transaction immediately succeeds (no 5-minute 409 lockout!)
+        let fresh = sql_svc
+            .begin_transaction(conn.id, None, "alice", None)
+            .await
+            .unwrap();
+
+        // R-05 TOCTOU test: insert an old stale tx under the same (actor, conn.id) in `transactions`
+        // while `tx_owners` already points to `fresh.id`. Reaping the old tx must NOT evict `fresh`!
+        let stale_id = "tx-stale-old".to_string();
+        let old_ts = Utc::now() - chrono::Duration::seconds(MANUAL_TX_IDLE_TIMEOUT_SECS + 60);
+        let stale_tx = ActiveTransaction {
+            profile: conn.clone(),
+            id: stale_id.clone(),
+            connection_id: conn.id,
+            schema_name: None,
+            actor: "alice".into(),
+            started_at: old_ts,
+            last_used_at: old_ts,
+            statement_count: 0,
+            finishing: false,
+            session: Arc::new(FailingRollbackSession {
+                broken: AtomicBool::new(true),
+            }),
+            _tunnel: None,
+        };
+        sql_svc
+            .transactions
+            .write()
+            .await
+            .insert(stale_id.clone(), Arc::new(Mutex::new(stale_tx)));
+        sql_svc.reap_idle_transactions().await;
+        assert!(!sql_svc.transactions.read().await.contains_key(&stale_id));
+        assert_eq!(
+            sql_svc.active_transaction(conn.id, "alice").await.map(|t| t.id),
+            Some(fresh.id.clone()),
+            "reaper must not blindly delete tx_owners belonging to a newer tx_id"
+        );
+        sql_svc.finish_transaction(&fresh.id, false, "alice").await.unwrap();
     }
 }

@@ -29,16 +29,17 @@ pub use drivers::{
         DriverRoute, inspect_driver_overview, probe_external_agent, probe_jdbc_agent,
         resolve_driver_route,
     },
-    rewrite_url_for_tunnel, uses_postgres_wire_protocol, AgentProbeInfo, AgentRoutineInvokeParams,
-    AgentRoutineInvokeResult, AgentRoutineParam, ConnectParams, DatabaseServerInfo, DbSession,
-    ParsedEndpoint, RawObjectSummary, RawQueryResult,
+    rewrite_url_for_tunnel, sanitize_jdbc_url_for_display, uses_postgres_wire_protocol,
+    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, AgentRoutineParam,
+    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, RawObjectSummary, RawQueryResult,
 };
 pub use import::{
     join_import_script, DataImportService, ImportFormat, ImportRequest, ImportResult,
 };
 pub use metadata::{
     CompleteSchemaCatalog, CompletionCatalog, MetadataCacheService, MySqlTableProperties,
-    ObjectPage, ObjectSearchHit, OracleTablePartition, OracleTableStorage, normalize_schema_key,
+    ObjectPage, ObjectSearchHit, ObjectSearchResult, OracleTablePartition, OracleTableStorage,
+    normalize_schema_key,
 };
 pub use pool::{ConnectionPoolOverview, ConnectionPoolStats, PoolRegistry, PooledSession};
 pub use routines::{
@@ -215,6 +216,52 @@ impl EngineHub {
         Ok(profile)
     }
 
+    /// Check whether `connection_id` has any active manual transaction (R-11).
+    pub async fn has_active_transaction_for_connection(&self, connection_id: i64) -> bool {
+        self.sql
+            .has_active_transaction_for_connection(connection_id)
+            .await
+    }
+
+    /// Return all active manual transactions on `connection_id` (R-11).
+    pub async fn active_transactions_for_connection(
+        &self,
+        connection_id: i64,
+    ) -> Vec<SqlTransactionInfo> {
+        self.sql
+            .active_transactions_for_connection(connection_id)
+            .await
+    }
+
+    /// Reject connection mutation/deletion/pool eviction while any manual transaction is open (R-11).
+    pub async fn ensure_no_active_transaction(&self, connection_id: i64) -> ZqlResult<()> {
+        self.sql.ensure_no_active_transaction(connection_id).await
+    }
+
+    /// Update a connection only when no active manual transaction is open on it (R-11).
+    pub async fn update_connection_checked(
+        &self,
+        id: i64,
+        req: &ConnectionRequest,
+        actor: &str,
+    ) -> ZqlResult<ConnectionProfile> {
+        self.ensure_no_active_transaction(id).await?;
+        self.update_connection(id, req, actor).await
+    }
+
+    /// Delete a connection, rejecting when `!force` and an active manual transaction exists (R-11).
+    pub async fn delete_connection_checked(
+        &self,
+        id: i64,
+        force: bool,
+        actor: &str,
+    ) -> ZqlResult<()> {
+        if !force {
+            self.ensure_no_active_transaction(id).await?;
+        }
+        self.delete_connection(id, force, actor).await
+    }
+
     pub async fn update_connection(
         &self,
         id: i64,
@@ -242,6 +289,9 @@ impl EngineHub {
         force: bool,
         actor: &str,
     ) -> ZqlResult<()> {
+        if !force {
+            self.ensure_no_active_transaction(id).await?;
+        }
         let profile = self.store.get_connection(id)?;
         self.store.delete_connection(id, force)?;
         self.pools.evict(id).await;
@@ -432,6 +482,12 @@ impl EngineHub {
             ..Default::default()
         });
         Ok(closed)
+    }
+
+    /// Close a connection's pool only when no active manual transaction is open on it (R-11).
+    pub async fn close_pool_checked(&self, connection_id: i64, actor: &str) -> ZqlResult<bool> {
+        self.ensure_no_active_transaction(connection_id).await?;
+        self.close_pool(connection_id, actor).await
     }
 
     pub async fn update_pool_settings(
@@ -2266,5 +2322,454 @@ for raw in sys.stdin:
         assert!(paged.row_locators.iter().all(|l| l.is_some()));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn manual_tx_params_paging_connection_guard_and_export_params_work_end_to_end() {
+        let path = std::env::temp_dir().join(format!("zql-w2a-{}.db", uuid::Uuid::new_v4()));
+        let hub = make_hub();
+        let mut req = ConnectionRequest {
+            name: "w2a-sqlite".into(),
+            db_type: DbType::Sqlite,
+            jdbc_url: format!("jdbc:sqlite:{}", path.display()),
+            username: String::new(),
+            password: None,
+            environment: zql_core::Environment::Dev,
+            readonly: false,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: None,
+        };
+        let conn = hub.create_connection(&req, "tester").unwrap();
+        hub.sql
+            .execute(
+                &SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, tag TEXT, amount INTEGER)".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. Open manual tx -> R-11 guards block checked update/delete/pool-close and non-force delete
+        let tx = hub
+            .sql
+            .begin_transaction(conn.id, None, "tester", None)
+            .await
+            .unwrap();
+        assert!(hub.has_active_transaction_for_connection(conn.id).await);
+        assert_eq!(
+            hub.update_connection_checked(conn.id, &req, "tester")
+                .await
+                .unwrap_err()
+                .code,
+            zql_core::ErrorCode::ConnectionTransactionOpen
+        );
+        assert_eq!(
+            hub.delete_connection(conn.id, false, "tester")
+                .await
+                .unwrap_err()
+                .code,
+            zql_core::ErrorCode::ConnectionTransactionOpen
+        );
+        assert_eq!(
+            hub.close_pool_checked(conn.id, "tester")
+                .await
+                .unwrap_err()
+                .code,
+            zql_core::ErrorCode::ConnectionTransactionOpen
+        );
+
+        // 2. execute_in_transaction_with_params binds `:param` cleanly
+        let mut params = std::collections::HashMap::new();
+        params.insert("id".into(), zql_core::CellValue::Int(1));
+        params.insert("tag".into(), zql_core::CellValue::String("alpha".into()));
+        params.insert("amt".into(), zql_core::CellValue::Int(100));
+        let ins1 = hub
+            .sql
+            .execute_in_transaction_with_params(
+                &tx.id,
+                "INSERT INTO orders VALUES (:id, :tag, :amt)",
+                Some(&params),
+                "tester",
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ins1.status, "SUCCESS");
+
+        params.insert("id".into(), zql_core::CellValue::Int(2));
+        params.insert("tag".into(), zql_core::CellValue::String("beta".into()));
+        params.insert("amt".into(), zql_core::CellValue::Int(250));
+        let ins2 = hub
+            .sql
+            .execute_in_transaction_with_params(
+                &tx.id,
+                "INSERT INTO orders VALUES (:id, :tag, :amt)",
+                Some(&params),
+                "tester",
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ins2.status, "SUCCESS");
+
+        // 3. query_page_in_transaction sees uncommitted rows inside manual tx with paging + params
+        let mut page_params = std::collections::HashMap::new();
+        page_params.insert("min_amt".into(), zql_core::CellValue::Int(50));
+        let page = hub
+            .sql
+            .query_page_in_transaction(
+                &tx.id,
+                &SqlPageRequest {
+                    connection_id: conn.id,
+                    schema_name: None,
+                    sql: "SELECT id, tag, amount FROM orders WHERE amount >= :min_amt ORDER BY id".into(),
+                    offset: 0,
+                    page_size: 1,
+                    query: zql_core::TableQuery::default(),
+                    params: Some(page_params),
+                    execution_id: None,
+                    production_confirmation: None,
+                    actor: Some("tester".into()),
+                },
+                "tester",
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.has_more);
+        assert_eq!(page.rows[0][1], zql_core::CellValue::String("alpha".into()));
+
+        // Dialect-aware `:param` binding inside manual tx must not treat `\'` as escape on SQLite
+        let mut bs_params = std::collections::HashMap::new();
+        bs_params.insert("id".into(), zql_core::CellValue::Int(77));
+        let bs_res = hub
+            .sql
+            .execute_in_transaction_with_params(
+                &tx.id,
+                r"SELECT '\' AS bs, :id AS val",
+                Some(&bs_params),
+                "tester",
+                false,
+                None,
+                Some(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bs_res.status, "SUCCESS");
+        let bs_rows = &bs_res.results[0].result.as_ref().unwrap().rows;
+        assert_eq!(bs_rows[0][0], zql_core::CellValue::String("\\".into()));
+        assert_eq!(bs_rows[0][1], zql_core::CellValue::Int(77));
+
+        hub.sql.finish_transaction(&tx.id, true, "tester").await.unwrap();
+        assert!(!hub.has_active_transaction_for_connection(conn.id).await);
+
+        // Checked update & pool close now succeed
+        req.description = Some("updated".into());
+        hub.update_connection_checked(conn.id, &req, "tester").await.unwrap();
+
+        // 4. export_query_with_params & export_query_to_file_with_params bind `:param`
+        //    (including SQLite standard-SQL trailing backslash literal before `:t`)
+        let mut exp_params = std::collections::HashMap::new();
+        exp_params.insert("t".into(), zql_core::CellValue::String("beta".into()));
+        let exp_req = QueryExportRequest {
+            connection_id: conn.id,
+            schema_name: None,
+            sql: r"SELECT '\' AS bs, id, tag FROM orders WHERE tag = :t".into(),
+            format: zql_core::ExportFormat::Csv,
+            target_table: None,
+            csv_bom: false,
+            max_rows: Some(100),
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        };
+        let artifact = hub
+            .data_edit
+            .export_query_with_params(&exp_req, Some(&exp_params))
+            .await
+            .unwrap();
+        assert_eq!(artifact.row_count, 1);
+        assert!(String::from_utf8_lossy(&artifact.bytes).contains("beta"));
+
+        let out_file = std::env::temp_dir().join(format!("zql-exp-{}.csv", uuid::Uuid::new_v4()));
+        let summary = hub
+            .data_edit
+            .export_query_to_file_with_params(
+                &exp_req,
+                Some(&exp_params),
+                &out_file,
+                false,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.row_count, 1);
+        assert!(std::fs::read_to_string(&out_file).unwrap().contains("beta"));
+
+        // 5. export_table failure records FAILED sql_history (P-02)
+        let bad_export = hub
+            .data_edit
+            .export_table(&TableExportRequest {
+                connection_id: conn.id,
+                schema_name: None,
+                table_name: "nonexistent_tbl_xyz".into(),
+                format: zql_core::ExportFormat::Csv,
+                query: zql_core::TableQuery::default(),
+                csv_bom: false,
+                max_rows: Some(10),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await;
+        assert!(bad_export.is_err());
+        let history = hub
+            .store
+            .list_sql_history(&zql_store::SqlHistoryQuery {
+                connection_id: Some(conn.id),
+                limit: Some(20),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|h| h.status == "FAILED" && h.sql_text.contains("nonexistent_tbl_xyz")),
+            "failed export_table must record sql_history: {history:?}"
+        );
+
+        // 6. P2-14: proprietary & H2 diagnostics redact inline URL passwords
+        let ora_err = drivers::unsupported::proprietary_driver_diagnostic(
+            DbType::Oracle,
+            "jdbc:oracle:thin:scott/SuperSecret99@bad-tns",
+        );
+        assert!(!ora_err.message.contains("SuperSecret99"), "msg={}", ora_err.message);
+        let h2_err = drivers::unsupported::h2_embedded_diagnostic(
+            "jdbc:h2:mem:test;USER=sa;PASSWORD=TopSecret123",
+        );
+        assert!(!h2_err.message.contains("TopSecret123"), "msg={}", h2_err.message);
+
+        let _ = std::fs::remove_file(out_file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave2a_routine_call_result_sets_script_rollback_failure_explain_teardown_and_ssh_url_redaction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zql-w2a-agent-{}", Uuid::new_v4()));
+        let home = zql_store::AppHome::new(&dir);
+        home.ensure_dirs().unwrap();
+        let agents_dir = home.drivers_dir().join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let log_file = dir.join("w2a-agent-ops.log");
+
+        let agent_bin = agents_dir.join("zql-agent-oracle");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+LOG = {log_path:?}
+
+def record(line):
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params", {{}})
+    if m == "session.open":
+        res = {{"sessionId": "w2a-sess-1"}}
+    elif m == "session.ping":
+        res = {{"ok": True, "agent": "zql-agent-oracle", "protocolVersion": "2.0"}}
+    elif m == "session.current_namespace":
+        res = {{"namespace": "HR"}}
+    elif m == "session.activate_namespace":
+        res = {{"ok": True}}
+    elif m == "session.tx_begin":
+        record("TX_BEGIN")
+        res = {{"ok": True}}
+    elif m == "session.tx_rollback":
+        record("TX_ROLLBACK")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32002, "message": "socket dropped during rollback"}}}}) + "\n")
+        sys.stdout.flush()
+        continue
+    elif m == "session.update":
+        sql = p.get("sql", "")
+        record("UPDATE:" + sql)
+        if "FAIL_SECOND" in sql:
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32000, "message": "constraint violated"}}}}) + "\n")
+            sys.stdout.flush()
+            continue
+        res = {{"affectedRows": 1, "warnings": []}}
+    elif m in ("session.query", "session.multi_query"):
+        sql = p.get("sql", "")
+        record(m.upper() + ":" + sql)
+        if "DBMS_XPLAN.DISPLAY" in sql:
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32008, "message": "explain display timed out"}}}}) + "\n")
+            sys.stdout.flush()
+            continue
+        res = {{
+            "columns": [{{"key": "ORDER_ID", "label": "ORDER_ID", "typeName": "NUMBER", "nullable": False, "sourceTable": None, "sourceColumn": None, "editable": False}}],
+            "rows": [[42], [43]],
+            "affectedRows": 0, "hasMore": False, "warnings": [],
+            "extraResultSets": [{{
+                "name": "ResultSet #2",
+                "columns": [{{"key": "STATUS", "label": "STATUS", "typeName": "VARCHAR2", "nullable": True, "sourceTable": None, "sourceColumn": None, "editable": False}}],
+                "rows": [["PAID"]],
+                "affectedRows": 0, "hasMore": False, "warnings": []
+            }}]
+        }}
+    else:
+        res = {{"ok": True}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": res}}) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path = log_file.display().to_string()
+        );
+        std::fs::write(&agent_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&agent_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agent_bin, perms).unwrap();
+
+        let crypto = Arc::new(zql_store::CryptoService::new("w2a-agent-test-key"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).unwrap());
+        let hub = EngineHub::new(store, Arc::new(DialectRegistry::new()));
+
+        let ora = hub
+            .create_connection(
+                &ConnectionRequest {
+                    name: "ora-w2a".into(),
+                    db_type: DbType::Oracle,
+                    jdbc_url: "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1".into(),
+                    username: "hr".into(),
+                    password: Some("pwd".into()),
+                    environment: Environment::Dev,
+                    readonly: false,
+                    driver_mode: DriverMode::Auto,
+                    group_name: None,
+                    tags: None,
+                    default_schema: Some("HR".into()),
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                },
+                "tester",
+            )
+            .unwrap();
+
+        // 1. R-09: `CALL ...` in execute_multi preserves primary + extra result sets
+        let call_multi = hub
+            .sql
+            .execute_multi(
+                &SqlExecuteRequest {
+                    connection_id: ora.id,
+                    sql: "CALL sp_fetch_orders()".into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_multi.primary.columns.len(), 1);
+        assert_eq!(call_multi.primary.rows.len(), 2);
+        assert_eq!(call_multi.primary.rows[0][0], CellValue::Int(42));
+        assert_eq!(call_multi.extra_result_sets.len(), 1);
+        assert_eq!(
+            call_multi.extra_result_sets[0].rows[0][0],
+            CellValue::String("PAID".into())
+        );
+
+        // 2. R-09: `CALL ...` in execute_script preserves returned rows
+        let call_script = hub
+            .sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: ora.id,
+                script: "CALL sp_fetch_orders()".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(call_script.status, "SUCCESS");
+        let stmt_res = call_script.results[0].result.as_ref().unwrap();
+        assert_eq!(stmt_res.rows.len(), 2);
+        assert_eq!(stmt_res.rows[1][0], CellValue::Int(43));
+
+        // 3. P2-5: Script transaction rollback failure must NOT swallow executed statement results
+        let script_fail = hub
+            .sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: ora.id,
+                script: "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES ('FAIL_SECOND');".into(),
+                transaction_mode: ScriptTransactionMode::Script,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(script_fail.status, "FAILED");
+        assert_eq!(script_fail.results.len(), 2);
+        assert_eq!(script_fail.results[0].status, "SUCCESS");
+        assert_eq!(script_fail.results[1].status, "FAILED");
+        assert_eq!(
+            script_fail.transaction_outcome.as_deref(),
+            Some("ROLLBACK_FAILED")
+        );
+
+        // 4. P2-3: Explain query timeout must skip teardown DELETE FROM PLAN_TABLE on desynced session
+        let exp_err = hub
+            .sql
+            .explain(&SqlExecuteRequest {
+                connection_id: ora.id,
+                sql: "SELECT * FROM ORDERS".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(exp_err.code, ErrorCode::SqlTimeout);
+        let ops_log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            ops_log.contains("UPDATE:EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_"),
+            "expected explain setup in log: {ops_log}"
+        );
+        assert!(
+            !ops_log.contains("DELETE FROM PLAN_TABLE"),
+            "timed-out explain must skip teardown on desynced session (P2-3): {ops_log}"
+        );
+
+        // 5. P2-14: pool::build_connect_params redacts inline password on SSH URL parse failure
+        let mut ssh_profile = hub.store.get_connection(ora.id).unwrap();
+        ssh_profile.ssh.enabled = true;
+        ssh_profile.jdbc_url = "jdbc:oracle:thin:scott/MySshSecret99@bad-unparseable-tns".into();
+        let ssh_err = crate::pool::build_connect_params(
+            &ssh_profile,
+            &zql_store::ConnectionSecrets::default(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            !ssh_err.message.contains("MySshSecret99"),
+            "pool::build_connect_params leaked password: {}",
+            ssh_err.message
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
