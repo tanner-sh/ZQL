@@ -10,7 +10,13 @@ use crate::{
         inline_feedback_banner, null_pill, pill_badge, tinted_badge, window_overlay,
         zql_icon_button,
     },
-    shortcuts::CloseModal,
+    shortcuts::{
+        ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
+        ExecuteSql, FormatSql, GoToDefinition, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
+        OpenObjectSearch, RefreshExplorer, SaveActiveTab, TableRedo, TableUndo, ToggleExplorer,
+        ToggleTheme, TriggerCompletion,
+    },
     theme::{
         CONTROL_MD, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH,
         MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
@@ -45,16 +51,69 @@ pub type OverlayCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 /// inner deferred popover/select/menu is currently open.
 pub type OverlayKeyDownCallback = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
+/// Clamp a centered modal's width to the current window viewport with safe horizontal margins,
+/// preserving normal wide-screen widths while preventing clipping on narrow viewports.
+pub fn clamp_modal_width(requested: f32, viewport_w: f32) -> f32 {
+    let base = if requested.is_finite() {
+        requested.max(240.0)
+    } else {
+        MODAL_FORM_WIDTH
+    };
+    if !viewport_w.is_finite() || viewport_w <= 0.0 {
+        return base;
+    }
+    let margin = if viewport_w >= 480.0 { 48.0 } else { 16.0 };
+    let max_allowed = (viewport_w - margin).max(240.0_f32.min(viewport_w));
+    base.clamp(240.0_f32.min(max_allowed), max_allowed)
+}
+
+/// Clamp a right-docked drawer's width to the current window viewport with a visible backdrop
+/// gutter (or full width on ultra-narrow viewports) so it never overflows or clips off-screen.
+pub fn clamp_drawer_width(requested: f32, viewport_w: f32) -> f32 {
+    let base = if requested.is_finite() {
+        requested.max(240.0)
+    } else {
+        DRAWER_FORM_WIDTH
+    };
+    if !viewport_w.is_finite() || viewport_w <= 0.0 {
+        return base;
+    }
+    let gutter = if viewport_w >= 480.0 { 32.0 } else { 0.0 };
+    let max_allowed = (viewport_w - gutter).max(240.0_f32.min(viewport_w));
+    base.clamp(240.0_f32.min(max_allowed), max_allowed)
+}
+
+/// Clamp a centered modal's height or max-height to fit cleanly inside the window viewport.
+pub fn clamp_modal_height(requested: f32, viewport_h: f32) -> f32 {
+    let base = if requested.is_finite() {
+        requested.max(160.0)
+    } else {
+        480.0
+    };
+    if !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return base;
+    }
+    let margin = if viewport_h >= 400.0 { 48.0 } else { 16.0 };
+    let max_allowed = (viewport_h - margin).max(160.0_f32.min(viewport_h));
+    base.clamp(160.0_f32.min(max_allowed), max_allowed)
+}
+
 /// Attach unified single-layer dismissal guards (`Esc` / `CloseModal` + outer backdrop click)
-/// to any `window_overlay` backdrop [`Stateful<Div>`]:
+/// and workspace shortcut isolation to any `window_overlay` backdrop [`Stateful<Div>`]:
 ///
 /// 1. `CloseModal` action and raw `"escape"` key-down return early when
 ///    [`GlobalState::is_in_deferred_context`] is `true`, so `Esc` closes only the active inner
 ///    `Select` / `DropdownSelect` / `PopupMenu` and never dismisses the enclosing overlay.
-/// 2. `capture_mouse_down(MouseButton::Left, ...)` snapshots `is_in_deferred_context(cx)` into a
-///    keyed `Cell<bool>` BEFORE capture-phase `on_mouse_down_out` closes the inner popup; the
-///    subsequent backdrop `on_click` resets the cell and skips dismissing the overlay (1st outside
-///    click closes the popup, 2nd outside click closes the overlay).
+/// 2. `capture_any_mouse_down` snapshots `is_in_deferred_context(cx)` into a keyed `Cell<bool>`
+///    BEFORE capture-phase `on_mouse_down_out` closes the inner popup; the subsequent backdrop
+///    `on_click` resets the cell and skips dismissing the overlay (1st outside click closes the
+///    popup, 2nd outside click closes the overlay).
+/// 3. Blocks workspace-sensitive actions (`ExecuteSql`, `ExecuteScript`, `FormatSql`,
+///    `SaveActiveTab`, `CloseActiveTab`, `NewSqlTab`, `ActivateTab1..9`, `ToggleExplorer`,
+///    `OpenCommandPalette`, `OpenObjectSearch`, etc.) from bubbling through to underlying views.
+///    Inner overlay cards that legitimately handle a shortcut (e.g. `ObjectSearchModal` handling
+///    `ExecuteSql` for `⌘↵` or palettes handling `⌘K`/`⌘P`) attach `.on_action` on their inner card,
+///    which runs before the outer backdrop blocker.
 pub fn guard_overlay_backdrop(
     backdrop: Stateful<Div>,
     guard_id: impl Into<ElementId>,
@@ -70,22 +129,52 @@ pub fn guard_overlay_backdrop(
         .clone();
 
     let md_flag = deferred_on_mouse_down.clone();
-    let mut backdrop = backdrop.capture_any_mouse_down(move |ev: &MouseDownEvent, _, cx| {
-        if ev.button == MouseButton::Left {
-            md_flag.set(GlobalState::is_in_deferred_context(cx));
+    let mut backdrop = backdrop
+        .capture_any_mouse_down(move |ev: &MouseDownEvent, _, cx| {
+            if ev.button == MouseButton::Left {
+                md_flag.set(GlobalState::is_in_deferred_context(cx));
+            }
+        })
+        // Block workspace-sensitive shortcuts from leaking through open overlays to behind views.
+        .on_action(|_: &ExecuteSql, _, _| {})
+        .on_action(|_: &ExecuteScript, _, _| {})
+        .on_action(|_: &FormatSql, _, _| {})
+        .on_action(|_: &GoToDefinition, _, _| {})
+        .on_action(|_: &TriggerCompletion, _, _| {})
+        .on_action(|_: &TableUndo, _, _| {})
+        .on_action(|_: &TableRedo, _, _| {})
+        .on_action(|_: &SaveActiveTab, _, _| {})
+        .on_action(|_: &NewSqlTab, _, _| {})
+        .on_action(|_: &CloseActiveTab, _, _| {})
+        .on_action(|_: &ToggleExplorer, _, _| {})
+        .on_action(|_: &RefreshExplorer, _, _| {})
+        .on_action(|_: &ToggleTheme, _, _| {})
+        .on_action(|_: &OpenManagementCenter, _, _| {})
+        .on_action(|_: &OpenCommandPalette, _, _| {})
+        .on_action(|_: &OpenObjectSearch, _, _| {})
+        .on_action(|_: &ActivateTab1, _, _| {})
+        .on_action(|_: &ActivateTab2, _, _| {})
+        .on_action(|_: &ActivateTab3, _, _| {})
+        .on_action(|_: &ActivateTab4, _, _| {})
+        .on_action(|_: &ActivateTab5, _, _| {})
+        .on_action(|_: &ActivateTab6, _, _| {})
+        .on_action(|_: &ActivateTab7, _, _| {})
+        .on_action(|_: &ActivateTab8, _, _| {})
+        .on_action(|_: &ActivateTab9, _, _| {});
+
+    // Always capture `CloseModal` on the backdrop so non-dismissible overlays never leak `Esc`
+    // down to `WorkbenchRootView::close_topmost_modal`.
+    let close_for_action = on_close.clone();
+    backdrop = backdrop.on_action(move |_: &CloseModal, window, cx| {
+        if GlobalState::is_in_deferred_context(cx) {
+            return;
+        }
+        if dismissible
+            && let Some(ref cb) = close_for_action
+        {
+            cb(window, cx);
         }
     });
-
-    if let Some(cb) = on_close.clone() {
-        backdrop = backdrop.on_action(move |_: &CloseModal, window, cx| {
-            if GlobalState::is_in_deferred_context(cx) {
-                return;
-            }
-            if dismissible {
-                cb(window, cx);
-            }
-        });
-    }
 
     if on_close.is_some() || extra_key_down.is_some() {
         let close_key = on_close.clone();
@@ -391,11 +480,23 @@ impl ModalShell {
                 .child(self.footer_right.unwrap_or_else(|| div().into_any_element()))
         });
 
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let clamped_w = clamp_modal_width(self.width, vp_w);
+        let clamped_h = self.height.map(|h| clamp_modal_height(h, vp_h));
+        let clamped_max_h = self
+            .max_height
+            .map(|mh| clamp_modal_height(mh, vp_h))
+            .or_else(|| (vp_h.is_finite() && vp_h > 0.0).then(|| clamp_modal_height(vp_h, vp_h)));
+
         let card = div()
             .id(SharedString::from(format!("{id}-card")))
-            .w(px(self.width))
-            .when_some(self.height, |d, h| d.h(px(h)))
-            .when_some(self.max_height, |d, mh| d.max_h(px(mh)))
+            .w(px(clamped_w))
+            .min_w_0()
+            .max_w_full()
+            .when_some(clamped_h, |d, h| d.h(px(h)))
+            .when_some(clamped_max_h, |d, mh| d.max_h(px(mh)))
             .rounded(ThemeTokens::radius_lg())
             .bg(ThemeTokens::color(tokens.surface_raised))
             .border_1()
@@ -620,9 +721,14 @@ impl DrawerShell {
                 .child(self.footer_right.unwrap_or_else(|| div().into_any_element()))
         });
 
+        let vp_w: f32 = window.viewport_size().width.into();
+        let clamped_w = clamp_drawer_width(self.width, vp_w);
+
         let panel = div()
             .id(SharedString::from(format!("{id}-drawer")))
-            .w(px(self.width))
+            .w(px(clamped_w))
+            .min_w_0()
+            .max_w_full()
             .h_full()
             .bg(ThemeTokens::color(tokens.surface_raised))
             .border_l_1()

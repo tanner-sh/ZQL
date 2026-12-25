@@ -1312,9 +1312,35 @@ pub fn connection_select_trigger(
         })
 }
 
+/// Navigation destination when clicking a background task entry in the Notification Center.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackgroundTaskTarget {
+    /// Open or focus a management tool / settings section.
+    Management(ManagementSection),
+    /// Focus/open the SQL file execution drawer (for `SQL_FILE` tasks).
+    SqlFileDrawer { task_id: String },
+    /// Focus/open a Command Window tab (for `COMMAND_WINDOW` tasks).
+    CommandWindow { task_id: String },
+}
+
+/// Resolve the navigation destination for a background task based on its `kind` and `task_id`.
+/// Distinguishes `SQL_FILE` and `COMMAND_WINDOW` from generic management tasks instead of
+/// misrouting them to `ManagementSection::Sessions`.
+pub fn background_task_target(kind: &str, task_id: &str) -> BackgroundTaskTarget {
+    match kind.trim().to_ascii_uppercase().as_str() {
+        "SQL_FILE" => BackgroundTaskTarget::SqlFileDrawer {
+            task_id: task_id.to_string(),
+        },
+        "COMMAND_WINDOW" => BackgroundTaskTarget::CommandWindow {
+            task_id: task_id.to_string(),
+        },
+        _ => BackgroundTaskTarget::Management(management_section_for_task_kind(kind)),
+    }
+}
+
 /// Map a background task kind to the management section it belongs to.
 pub fn management_section_for_task_kind(kind: &str) -> ManagementSection {
-    match kind.to_ascii_uppercase().as_str() {
+    match kind.trim().to_ascii_uppercase().as_str() {
         "BACKUP" | "RESTORE" => ManagementSection::Backups,
         "SCHEDULED_QUERY" => ManagementSection::ScheduledExports,
         "DATA_TRANSFER" => ManagementSection::DataTransfer,

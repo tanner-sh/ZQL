@@ -89,6 +89,7 @@ zql_core::define_messages! {
         TaskKindDriver => ("驱动组件", "驅動元件", "Driver"),
         TaskKindScheduledExport => ("定时导出", "排程匯出", "Scheduled Export"),
         TaskKindDataTransfer => ("数据传输", "資料傳輸", "Data Transfer"),
+        TaskKindSqlScript => ("SQL 脚本", "SQL 指令碼", "SQL Script"),
         TaskKindCommandConsole => ("命令台", "命令視窗", "Console"),
         TaskKindBackground => ("后台任务", "背景任務", "Background Task"),
 

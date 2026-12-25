@@ -22,7 +22,8 @@ zql_core::define_messages! {
         ),
         CopySqlButton => ("复制 SQL", "複製 SQL", "Copy SQL"),
         ConfirmMatchedBadge => ("已匹配 ✓", "已符合 ✓", "Matched ✓"),
-        ConfirmPendingBadge => ("待核对", "待核對", "Pending"),
+        ConfirmMismatchBadge => ("拼写不匹配", "拼寫不相符", "Mismatch"),
+        ConfirmPendingBadge => ("待输入", "待輸入", "Required"),
         ConfirmExactWordPrompt => ("请输入精确确认词", "請輸入精確確認詞", "Type exact confirmation"),
         CancelButton => ("取消", "取消", "Cancel"),
         CancelEscTooltip => ("取消 (Esc)", "取消 (Esc)", "Cancel (Esc)"),
@@ -125,5 +126,23 @@ pub fn format_invalid_json_error(err: &str, locale: Locale) -> String {
         Locale::ZhCn => format!("非合法 JSON：{err}"),
         Locale::ZhTw => format!("無效的 JSON：{err}"),
         Locale::En => format!("Invalid JSON: {err}"),
+    }
+}
+
+pub fn format_confirm_empty_feedback(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("请先输入完整确认文本「{expected}」后再确认执行"),
+        Locale::ZhTw => format!("請先輸入完整確認文字「{expected}」後再確認執行"),
+        Locale::En => format!("Enter the exact confirmation text \"{expected}\" before confirming"),
+    }
+}
+
+pub fn format_confirm_mismatch_feedback(expected: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("输入内容与「{expected}」不匹配，请核对大小写与拼写"),
+        Locale::ZhTw => format!("輸入內容與「{expected}」不相符，請核對大小寫與拼寫"),
+        Locale::En => format!(
+            "Input does not match \"{expected}\". Check spelling and case, then try again."
+        ),
     }
 }

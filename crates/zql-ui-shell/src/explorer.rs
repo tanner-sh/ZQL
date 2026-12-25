@@ -42,8 +42,34 @@ use gpui_kit::{
 };
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use zql_core::i18n::{Locale, current_locale};
-use zql_core::{ManagementSection, SchemaObjectKind};
+use zql_core::sql_export::quote_sql_identifier_for_db;
+use zql_core::{DbType, ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
+
+/// Build a dialect-valid preview `SELECT` statement with properly quoted schema/table
+/// identifiers and row-limit clause for the given [`DbType`].
+pub fn build_explorer_preview_select(
+    db_type: Option<DbType>,
+    schema: Option<&str>,
+    table: &str,
+    limit: usize,
+) -> String {
+    let quoted_table = quote_sql_identifier_for_db(db_type, table);
+    let target = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => {
+            let quoted_sc = quote_sql_identifier_for_db(db_type, sc);
+            format!("{quoted_sc}.{quoted_table}")
+        }
+        None => quoted_table,
+    };
+    match db_type {
+        Some(DbType::SqlServer) => format!("SELECT TOP {limit} * FROM {target};\n"),
+        Some(DbType::Oracle | DbType::OceanBaseOracle) => {
+            format!("SELECT * FROM {target}\nFETCH FIRST {limit} ROWS ONLY;\n")
+        }
+        _ => format!("SELECT * FROM {target}\nLIMIT {limit};\n"),
+    }
+}
 
 /// Threshold above which explorer search input enables an 80ms debounce (<= 2,000 keeps 0ms instant filter).
 pub(crate) const EXPLORER_FILTER_DEBOUNCE_THRESHOLD: usize = 2_000;
@@ -2073,14 +2099,16 @@ impl ResourceExplorerView {
                         .tooltip(ExplorerMsg::NewSelectQueryTooltip.get(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            let target = match item_sql_quick.schema.as_deref() {
-                                Some(sc) if !sc.is_empty() => {
-                                    format!("{sc}.{}", item_sql_quick.name)
-                                }
-                                _ => item_sql_quick.name.clone(),
-                            };
-                            let sql = format!("SELECT * FROM {target}\nLIMIT 100;\n");
                             this.app_state.update(cx, |s, cx| {
+                                let db_type = s
+                                    .connection_by_id(item_sql_quick.connection_id)
+                                    .map(|c| c.db_type);
+                                let sql = build_explorer_preview_select(
+                                    db_type,
+                                    item_sql_quick.schema.as_deref(),
+                                    &item_sql_quick.name,
+                                    100,
+                                );
                                 s.open_new_sql_tab(
                                     item_sql_quick.connection_id,
                                     item_sql_quick.schema.clone(),

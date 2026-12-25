@@ -109,6 +109,8 @@ mod tests {
                 modals::format_cell_viewer_stats(1, 1, loc),
                 modals::format_cell_viewer_stats(12, 420, loc),
                 modals::format_invalid_json_error("EOF", loc),
+                modals::format_confirm_empty_feedback("prod-pg", loc),
+                modals::format_confirm_mismatch_feedback("prod-pg", loc),
                 status_bar::format_cursor_position(1, 1, 0, loc),
                 status_bar::format_cursor_position(1, 1, 5, loc),
                 status_bar::format_active_tx_badge(1, None, loc),

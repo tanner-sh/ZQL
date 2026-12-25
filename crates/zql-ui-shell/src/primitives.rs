@@ -197,7 +197,9 @@ pub fn task_kind_badge_for(kind: &str, locale: Locale, tokens: &ThemeTokens) -> 
         (ShellMsg::TaskKindDriver, tokens.object_routine)
     } else if up.contains("SCHEDULED") || up.contains("EXPORT") {
         (ShellMsg::TaskKindScheduledExport, tokens.env_test)
-    } else if up.contains("TRANSFER") || up.contains("SQL") {
+    } else if up.contains("SQL") {
+        (ShellMsg::TaskKindSqlScript, tokens.primary)
+    } else if up.contains("TRANSFER") {
         (ShellMsg::TaskKindDataTransfer, tokens.primary)
     } else if up.contains("COMMAND") {
         (ShellMsg::TaskKindCommandConsole, tokens.object_sequence)
