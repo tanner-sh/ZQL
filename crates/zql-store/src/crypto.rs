@@ -6,7 +6,7 @@ use aes_gcm::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,9 +39,11 @@ pub struct MasterKeyAdoptReport {
 }
 
 /// AES-256-GCM + HMAC-SHA256 service backed by a 32-byte key derived via `SHA-256(master_key_material)`.
+/// Holds a pre-expanded `Aes256Gcm` cipher schedule so hot encrypt/decrypt paths never re-expand round keys.
 #[derive(Clone)]
 pub struct CryptoService {
     key: [u8; 32],
+    cipher: Aes256Gcm,
 }
 
 impl std::fmt::Debug for CryptoService {
@@ -60,7 +62,9 @@ impl CryptoService {
         let digest = hasher.finalize();
         let mut key = [0u8; 32];
         key.copy_from_slice(&digest);
-        Self { key }
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .expect("32-byte SHA-256 digest is always a valid AES-256 key");
+        Self { key, cipher }
     }
 
     /// Load master key material from the ZQL environment, local secret file, or OS keychain.
@@ -112,13 +116,12 @@ impl CryptoService {
 
     /// Encrypt UTF-8 plaintext with random 12-byte IV + AES-256-GCM -> `Base64(IV || ct || tag)`.
     pub fn encrypt(&self, plaintext: &str) -> ZqlResult<String> {
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
         let mut nonce_bytes = [0u8; GCM_NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(nonce, plaintext.as_bytes())
+        let nonce = Nonce::from(nonce_bytes);
+        let ciphertext = self
+            .cipher
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Encrypt failed: {e}")))?;
 
         let mut combined = Vec::with_capacity(GCM_NONCE_LEN + ciphertext.len());
@@ -144,10 +147,13 @@ impl CryptoService {
             ));
         }
         let (nonce_bytes, ct) = combined.split_at(GCM_NONCE_LEN);
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
-        let plaintext = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        let nonce_arr: [u8; GCM_NONCE_LEN] = nonce_bytes.try_into().map_err(|_| {
+            ZqlError::new(500, ErrorCode::InternalError, "Ciphertext nonce length mismatch")
+        })?;
+        let nonce = Nonce::from(nonce_arr);
+        let plaintext = self
+            .cipher
+            .decrypt(&nonce, ct)
             .map_err(|_| {
                 ZqlError::new(
                     500,
@@ -417,9 +423,10 @@ impl ConfigArchiveCrypto {
 
         let cipher = Aes256Gcm::new_from_slice(&derived)
             .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
+        let nonce = Nonce::from(iv);
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&iv),
+                &nonce,
                 Payload {
                     msg: payload_json.as_bytes(),
                     aad: &aad,
@@ -485,11 +492,15 @@ impl ConfigArchiveCrypto {
         let mut derived = [0u8; 32];
         pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, archive.header.iterations, &mut derived);
 
+        let iv_arr: [u8; GCM_NONCE_LEN] = iv
+            .try_into()
+            .map_err(|_| ZqlError::bad_request("Invalid archive IV length"))?;
+        let nonce = Nonce::from(iv_arr);
         let cipher = Aes256Gcm::new_from_slice(&derived)
             .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&iv),
+                &nonce,
                 Payload { msg: &ct, aad: &aad },
             )
             .map_err(|_| {

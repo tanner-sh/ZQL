@@ -4,13 +4,10 @@ use crate::{
     db::{Store, int_to_bool, sqlite_err},
     i18n::{self, StoreMsg},
 };
-use argon2::{
-    Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Duration, Utc};
 use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -139,38 +136,40 @@ impl Store {
     }
 
     pub fn get_user(&self, id: i64) -> ZqlResult<AppUserRecord> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
-                    failed_login_attempts, locked_until, last_login_at, created_at, updated_at
-             FROM app_user WHERE id = ?1",
-            params![id],
-            map_user_row,
-        )
-        .optional()
-        .map_err(sqlite_err)?
-        .ok_or_else(|| {
-            ZqlError::not_found(ErrorCode::NotFound, i18n::format_rbac_user_not_found(id))
-        })
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
+                        failed_login_attempts, locked_until, last_login_at, created_at, updated_at
+                 FROM app_user WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![id], map_user_row)
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                ZqlError::not_found(ErrorCode::NotFound, i18n::format_rbac_user_not_found(id))
+            })
     }
 
     pub fn get_user_by_username(&self, username: &str) -> ZqlResult<Option<AppUserRecord>> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
-                    failed_login_attempts, locked_until, last_login_at, created_at, updated_at
-             FROM app_user WHERE LOWER(username) = LOWER(?1)",
-            params![username.trim()],
-            map_user_row,
-        )
-        .optional()
-        .map_err(sqlite_err)
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
+                        failed_login_attempts, locked_until, last_login_at, created_at, updated_at
+                 FROM app_user WHERE LOWER(username) = LOWER(?1)",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![username.trim()], map_user_row)
+            .optional()
+            .map_err(sqlite_err)
     }
 
     pub fn list_users(&self) -> ZqlResult<Vec<AppUserRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
                         failed_login_attempts, locked_until, last_login_at, created_at, updated_at
                  FROM app_user ORDER BY id ASC",
@@ -329,9 +328,9 @@ impl Store {
     }
 
     pub fn list_user_groups(&self) -> ZqlResult<Vec<AppUserGroupRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, name, description, created_at, updated_at FROM app_user_group ORDER BY id ASC")
+            .prepare_cached("SELECT id, name, description, created_at, updated_at FROM app_user_group ORDER BY id ASC")
             .map_err(sqlite_err)?;
         let base = stmt
             .query_map([], |r| {
@@ -475,15 +474,18 @@ impl Store {
             return Ok(all_permissions());
         }
 
-        let conn = self.lock_conn()?;
-        let policy: Option<(String, Option<i64>)> = conn
-            .query_row(
-                "SELECT access_mode, owner_user_id FROM connection_access_policy WHERE connection_id = ?1",
-                params![connection_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
+        let conn = self.lock_read_conn()?;
+        let policy: Option<(String, Option<i64>)> = {
+            let mut pstmt = conn
+                .prepare_cached(
+                    "SELECT access_mode, owner_user_id FROM connection_access_policy WHERE connection_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            pstmt
+                .query_row(params![connection_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(sqlite_err)?
+        };
 
         let (mode, owner_user_id) = policy.unwrap_or_else(|| ("OPEN".to_string(), None));
         if mode.eq_ignore_ascii_case("OPEN") {
@@ -502,7 +504,7 @@ impl Store {
 
         let mut perms = HashSet::new();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT permission FROM connection_access_grant
                  WHERE connection_id = ?1 AND (
                      (grantee_type = 'USER' AND grantee_id = ?2)
@@ -618,14 +620,17 @@ impl Store {
         }
         let secret_hash = CryptoService::sha256_hex(trimmed.as_bytes());
         let token_opt: Option<AppAccessTokenRecord> = {
-            let conn = self.lock_conn()?;
-            let row = conn
-                .query_row(
-                    "SELECT id, user_id, name, issued_auth_version, issued_provider, connection_scope,
-                            expires_at, last_used_at, last_used_ip, revoked_at, created_at
-                     FROM app_access_token WHERE secret_hash = ?1",
-                    params![&secret_hash],
-                    |r| {
+            let conn = self.lock_read_conn()?;
+            let row = {
+                let mut tstmt = conn
+                    .prepare_cached(
+                        "SELECT id, user_id, name, issued_auth_version, issued_provider, connection_scope,
+                                expires_at, last_used_at, last_used_ip, revoked_at, created_at
+                         FROM app_access_token WHERE secret_hash = ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                tstmt
+                    .query_row(params![&secret_hash], |r| {
                         Ok(AppAccessTokenRecord {
                             id: r.get(0)?,
                             user_id: r.get(1)?,
@@ -640,13 +645,13 @@ impl Store {
                             revoked_at: r.get(9)?,
                             created_at: r.get(10)?,
                         })
-                    },
-                )
-                .optional()
-                .map_err(sqlite_err)?;
+                    })
+                    .optional()
+                    .map_err(sqlite_err)?
+            };
             if let Some(mut tok) = row {
                 let mut cstmt = conn
-                    .prepare("SELECT connection_id FROM app_access_token_connection WHERE token_id = ?1 ORDER BY connection_id ASC")
+                    .prepare_cached("SELECT connection_id FROM app_access_token_connection WHERE token_id = ?1 ORDER BY connection_id ASC")
                     .map_err(sqlite_err)?;
                 tok.connection_ids = cstmt
                     .query_map(params![&tok.id], |r| r.get::<_, i64>(0))
@@ -712,11 +717,14 @@ impl Store {
             let now = Utc::now().to_rfc3339();
             {
                 let conn = self.lock_conn()?;
-                conn.execute(
-                    "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3",
-                    params![&now, remote_ip, &token.id],
-                )
-                .map_err(sqlite_err)?;
+                let mut ustmt = conn
+                    .prepare_cached(
+                        "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3",
+                    )
+                    .map_err(sqlite_err)?;
+                ustmt
+                    .execute(params![&now, remote_ip, &token.id])
+                    .map_err(sqlite_err)?;
             }
             token.last_used_at = Some(now);
             token.last_used_ip = remote_ip.map(ToString::to_string);
@@ -741,9 +749,9 @@ impl Store {
     }
 
     pub fn list_user_access_tokens(&self, user_id: i64) -> ZqlResult<Vec<AppAccessTokenRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, user_id, name, issued_auth_version, issued_provider, connection_scope,
                         expires_at, last_used_at, last_used_ip, revoked_at, created_at
                  FROM app_access_token WHERE user_id = ?1 ORDER BY created_at DESC",
@@ -793,11 +801,8 @@ impl Store {
 pub fn hash_password_argon2(password: &str) -> ZqlResult<String> {
     let mut salt_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| {
-        ZqlError::new(500, ErrorCode::InternalError, format!("Salt encode: {e}"))
-    })?;
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &salt_bytes)
         .map_err(|e| {
             ZqlError::new(500, ErrorCode::InternalError, format!("Argon2 hash: {e}"))
         })?;
@@ -873,6 +878,19 @@ mod perf_phase1_tests {
     use super::*;
     use crate::audit::NewAuditEvent;
     use zql_core::{ConnectionRequest, DbType, Environment};
+
+    #[test]
+    fn argon2_verifies_legacy_phc_and_fresh_hashes() {
+        // Standard PHC Argon2id v19 hash vector (identical format emitted by argon2 0.5).
+        let legacy_phc = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert!(verify_password_argon2("password", legacy_phc));
+        assert!(!verify_password_argon2("wrong-password", legacy_phc));
+
+        let fresh = hash_password_argon2("CorrectHorseBattery1!").unwrap();
+        assert!(fresh.starts_with("$argon2id$v=19$"));
+        assert!(verify_password_argon2("CorrectHorseBattery1!", &fresh));
+        assert!(!verify_password_argon2("WrongPassword1!", &fresh));
+    }
 
     #[test]
     fn pat_last_used_debounces_same_ip_and_flushes_on_ip_change() {

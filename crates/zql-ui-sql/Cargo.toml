@@ -13,7 +13,6 @@ zql-engine.workspace = true
 zql-ui-shell.workspace = true
 gpui-kit.workspace = true
 tokio.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true

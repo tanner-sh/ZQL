@@ -3,15 +3,14 @@ use crate::style::guide_strip;
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, GutterStyle, Position},
-        scroll::ScrollableElement as _,
     },
-    div, px,
+    div, px, uniform_list,
 };
 use zql_core::i18n::Locale;
 use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
@@ -25,9 +24,16 @@ use zql_ui_shell::{
     connection_avatar, connection_env_badge, db_type_badge_for, hairline_v, readonly_badge_for,
     status_beacon, tinted_badge, workspace_toolbar, zql_tool_button,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// 命令窗口日志条数上限（环形淘汰最旧条目，防止大脚本日志无限膨胀）。
+const MAX_CONSOLE_LOG_ENTRIES: usize = 2_000;
+/// `run_script` 连续语句流式日志最小 UI 批刷新间隔（50ms），避免每语句触发 `O(M²)` 重绘。
+const CONSOLE_LOG_BATCH_FLUSH: Duration = Duration::from_millis(50);
+/// 虚拟滚动每条命令日志的固定高度（px）。
+const CONSOLE_LOG_ROW_HEIGHT: f32 = 86.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOnError {
@@ -60,7 +66,8 @@ pub struct CommandConsoleView {
     running: bool,
     active_exec_id: Option<String>,
     active_stmt_exec_id: Arc<Mutex<Option<String>>>,
-    logs: Vec<ConsoleLogEntry>,
+    logs: VecDeque<ConsoleLogEntry>,
+    log_scroll_handle: UniformListScrollHandle,
     located_line: Option<usize>,
     editor_split_ratio: f32,
     resizing_split: bool,
@@ -135,7 +142,8 @@ impl CommandConsoleView {
             running: false,
             active_exec_id: None,
             active_stmt_exec_id: Arc::new(Mutex::new(None)),
-            logs: Vec::new(),
+            logs: VecDeque::new(),
+            log_scroll_handle: UniformListScrollHandle::new(),
             located_line: None,
             editor_split_ratio: 0.45,
             resizing_split: false,
@@ -283,6 +291,7 @@ impl CommandConsoleView {
             let mut ok_count = 0usize;
             let mut fail_count = 0usize;
             let mut prod_confirm: Option<String> = None;
+            let mut last_ui_flush = Instant::now();
 
             for (idx, span) in spans.into_iter().enumerate() {
                 let mut stmt_unscoped_confirmed = false;
@@ -438,13 +447,23 @@ impl CommandConsoleView {
                     break;
                 };
                 let failed = !entry.ok;
+                let should_flush_now =
+                    failed || last_ui_flush.elapsed() >= CONSOLE_LOG_BATCH_FLUSH;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        this.logs.push(entry);
-                        cx.notify();
+                        if this.logs.len() >= MAX_CONSOLE_LOG_ENTRIES {
+                            this.logs.pop_front();
+                        }
+                        this.logs.push_back(entry);
+                        if should_flush_now {
+                            cx.notify();
+                        }
                         this.running
                     })
                     .unwrap_or(false);
+                if should_flush_now {
+                    last_ui_flush = Instant::now();
+                }
                 if !keep_going || (failed && on_error == CommandOnError::Stop) {
                     break;
                 }
@@ -518,7 +537,6 @@ impl Render for CommandConsoleView {
             .as_ref()
             .map(|c| c.name.clone())
             .unwrap_or_else(|| ConsoleMsg::TabTitle.get(locale).to_string());
-        let mono_font = cx.theme().mono_font_family.clone();
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
         let viewport_h: f32 = viewport.height.into();
@@ -742,17 +760,20 @@ impl Render for CommandConsoleView {
                 ))
                 .into_any_element()
         } else {
-            div()
-                .id("cmd-console-log-scroll")
-                .size_full()
-                .min_h_0()
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .overflow_y_scrollbar()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(self.logs.iter().map(|entry| {
+            let log_count = self.logs.len();
+            let list = uniform_list(
+                "cmd-console-log-scroll",
+                log_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let (tokens, locale) = {
+                        let s = this.app_state.read(cx);
+                        (s.tokens(), s.locale())
+                    };
+                    let mono_font = cx.theme().mono_font_family.clone();
+                    let hover_fg = ThemeTokens::color(tokens.primary_button_hover());
+                    range
+                        .filter_map(|ix| this.logs.get(ix))
+                        .map(|entry| {
                             let start_ln = entry.start_line;
                             let rail_color = if entry.ok {
                                 tokens.success
@@ -767,17 +788,20 @@ impl Render for CommandConsoleView {
                                     if tokens.mode.is_dark() { 0.09 } else { 0.05 },
                                 )
                             };
-                            let hover_fg = ThemeTokens::color(tokens.primary_button_hover());
+                            let first_ce = entry.compilation_errors.first().cloned();
                             div()
                                 .relative()
+                                .h(px(CONSOLE_LOG_ROW_HEIGHT))
                                 .pl(px(SPACE_LG + 2.5))
                                 .pr(px(SPACE_LG))
-                                .py(px(SPACE_MD))
+                                .py(px(SPACE_SM))
                                 .bg(row_bg)
                                 .border_b_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
+                                .justify_center()
                                 .gap(px(SPACE_XS))
                                 .child(
                                     div()
@@ -819,14 +843,17 @@ impl Render for CommandConsoleView {
                                                 )
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .truncate()
                                                         .text_size(px(FONT_SM))
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(ThemeTokens::color(if entry.ok {
-                                                            tokens.text
-                                                        } else {
-                                                            tokens.danger
-                                                        }))
+                                                        .text_color(ThemeTokens::color(
+                                                            if entry.ok {
+                                                                tokens.text
+                                                            } else {
+                                                                tokens.danger
+                                                            },
+                                                        ))
                                                         .child(entry.summary.clone()),
                                                 ),
                                         )
@@ -865,9 +892,9 @@ impl Render for CommandConsoleView {
                                                                 this.located_line =
                                                                     Some(start_ln);
                                                                 this.sync_header_dock(cx);
-                                                                let line_0 = start_ln
-                                                                    .saturating_sub(1)
-                                                                    as u32;
+                                                                let line_0 =
+                                                                    start_ln.saturating_sub(1)
+                                                                        as u32;
                                                                 this.editor_state.update(
                                                                     cx,
                                                                     |ed, cx| {
@@ -883,11 +910,13 @@ impl Render for CommandConsoleView {
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child(i18n_console::format_jump_line_range(
-                                                            entry.start_line,
-                                                            entry.end_line,
-                                                            locale,
-                                                        )),
+                                                        .child(
+                                                            i18n_console::format_jump_line_range(
+                                                                entry.start_line,
+                                                                entry.end_line,
+                                                                locale,
+                                                            ),
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -922,59 +951,55 @@ impl Render for CommandConsoleView {
                                                 ))
                                                 .truncate()
                                                 .child(entry.sql_preview.clone()),
-                                        ),
-                                )
-                                .children(entry.compilation_errors.iter().enumerate().map(|(cix, ce)| {
-                                    let (w_fg, w_bg, w_border) =
-                                        tokens.badge_tint(tokens.warning);
-                                    let err_line = (ce.line.max(1)) as usize;
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "cmd-ce-{}-{cix}",
-                                            entry.seq
-                                        )))
-                                        .px(px(SPACE_SM))
-                                        .py(px(SPACE_XS))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(w_bg)
-                                        .border_1()
-                                        .border_color(w_border)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.located_line = Some(err_line);
-                                            this.sync_header_dock(cx);
-                                            this.editor_state.update(cx, |ed, cx| {
-                                                ed.set_cursor_position(
-                                                    Position::new(
-                                                        err_line.saturating_sub(1) as u32,
-                                                        0,
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                            cx.notify();
-                                        }))
-                                        .child(tinted_badge(
-                                            format!("L{}:{}", ce.line, ce.position),
-                                            tokens.warning,
-                                            &tokens,
-                                        ))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(w_fg)
-                                                .child(ce.text.clone()),
                                         )
-                                }))
-                        })),
-                )
+                                        .children(first_ce.map(|ce| {
+                                            let err_line = ce.line.max(1) as usize;
+                                            let badge = tinted_badge(
+                                                format!("L{}:{}", ce.line, ce.position),
+                                                tokens.warning,
+                                                &tokens,
+                                            );
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cmd-ce-{}",
+                                                    entry.seq
+                                                )))
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.located_line = Some(err_line);
+                                                        this.sync_header_dock(cx);
+                                                        this.editor_state.update(cx, |ed, cx| {
+                                                            ed.set_cursor_position(
+                                                                Position::new(
+                                                                    err_line.saturating_sub(1)
+                                                                        as u32,
+                                                                    0,
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(badge)
+                                        })),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.log_scroll_handle)
+            .size_full();
+
+            div()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(ThemeTokens::color(tokens.surface_subtle))
+                .child(list)
                 .into_any_element()
         };
 

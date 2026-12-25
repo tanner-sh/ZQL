@@ -52,6 +52,64 @@ pub struct ClassifiedStatement {
     pub routine_header: Option<RoutineHeader>,
 }
 
+/// Result of a single SQL statement parse, retaining both the safety classification and the
+/// parsed `sqlparser` AST (when single-statement parsing succeeded) so downstream consumers
+/// (execution policy, row-limit pushdown, editability, column enrichment, RBAC) avoid redundant
+/// re-parsing.
+#[derive(Clone, Debug)]
+pub struct ParsedStatement {
+    pub sql: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub classified: ClassifiedStatement,
+    pub ast: Option<Statement>,
+}
+
+impl ParsedStatement {
+    pub fn ast(&self) -> Option<&Statement> {
+        self.ast.as_ref()
+    }
+}
+
+/// Result of a single-pass split + parse + classification of an entire SQL batch.
+#[derive(Clone, Debug)]
+pub struct ParsedSqlBatch {
+    pub statements: Vec<ParsedStatement>,
+    pub merged: ClassifiedStatement,
+    pub unscoped_mutations: Vec<String>,
+}
+
+impl ParsedSqlBatch {
+    pub fn statement_count(&self) -> usize {
+        self.statements.len()
+    }
+
+    /// Borrow the single parsed AST when the batch contains exactly one statement whose AST parsed cleanly.
+    pub fn single_ast(&self) -> Option<&Statement> {
+        if self.statements.len() == 1 {
+            self.statements[0].ast.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Parse `sql` once using the `sqlparser` dialect matching `db_type`.
+pub fn parse_dialect_ast(sql: &str, db_type: DbType) -> Option<Vec<Statement>> {
+    match db_type {
+        DbType::PostgreSql => Parser::parse_sql(&ParserPg {}, sql),
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+            Parser::parse_sql(&ParserMySql {}, sql)
+        }
+        DbType::SqlServer => Parser::parse_sql(&ParserMsSql {}, sql),
+        DbType::Sqlite => Parser::parse_sql(&ParserSqlite {}, sql),
+        DbType::ClickHouse => Parser::parse_sql(&ParserClickHouse {}, sql),
+        _ => Parser::parse_sql(&GenericDialect {}, sql),
+    }
+    .ok()
+    .filter(|v| !v.is_empty())
+}
+
 /// Classifies SQL statements, validates read-only safety, detects Oracle routine headers,
 /// and accurately flags `UPDATE` / `DELETE` statements lacking a top-level `WHERE` clause.
 pub struct SqlClassifier;
@@ -59,6 +117,82 @@ pub struct SqlClassifier;
 impl SqlClassifier {
     pub fn classify(sql: &str, db_type: DbType) -> ClassifiedStatement {
         classify_with_depth(sql, db_type, 0)
+    }
+
+    /// Parse and classify a single SQL statement in one `sqlparser` pass, retaining the AST when
+    /// parsing succeeds with a single top-level statement.
+    pub fn parse_statement(sql: &str, db_type: DbType) -> ParsedStatement {
+        parse_statement_with_lines(sql, 1, 1, db_type)
+    }
+
+    /// Split and parse an entire SQL batch in a single pass, never double-parsing single-statement inputs.
+    pub fn parse_batch(sql: &str, db_type: DbType, delimiter: Option<&str>) -> ParsedSqlBatch {
+        let spans = match delimiter {
+            Some(_) => SqlSplitter::split(sql, db_type, delimiter),
+            None => SqlSplitter::split_for_classification(sql, db_type),
+        };
+
+        if spans.is_empty() {
+            let whole = Self::classify(sql, db_type);
+            let unscoped_mutations = if whole.is_unscoped_mutation {
+                vec![sql.to_string()]
+            } else {
+                vec![]
+            };
+            return ParsedSqlBatch {
+                statements: Vec::new(),
+                merged: whole,
+                unscoped_mutations,
+            };
+        }
+
+        if spans.len() == 1 {
+            let span = spans.into_iter().next().expect("len == 1");
+            let parsed =
+                parse_statement_with_lines(&span.sql, span.start_line, span.end_line, db_type);
+            let mut merged = parsed.classified.clone();
+            // Defense-in-depth: only re-check whole input when AST failed AND span text differs from trimmed input.
+            if parsed.ast.is_none() && span.sql.trim() != sql.trim().trim_end_matches(';') {
+                let whole = Self::classify(sql, db_type);
+                merged = merge_classified(merged, whole);
+            }
+            let unscoped_mutations = if merged.is_unscoped_mutation {
+                vec![parsed.sql.clone()]
+            } else {
+                vec![]
+            };
+            return ParsedSqlBatch {
+                statements: vec![parsed],
+                merged,
+                unscoped_mutations,
+            };
+        }
+
+        let mut statements = Vec::with_capacity(spans.len());
+        let mut combined: Option<ClassifiedStatement> = None;
+        let mut unscoped_mutations = Vec::new();
+
+        for span in spans {
+            let parsed =
+                parse_statement_with_lines(&span.sql, span.start_line, span.end_line, db_type);
+            if parsed.classified.is_unscoped_mutation {
+                unscoped_mutations.push(parsed.sql.clone());
+            }
+            combined = Some(match combined {
+                None => parsed.classified.clone(),
+                Some(prev) => merge_classified(prev, parsed.classified.clone()),
+            });
+            statements.push(parsed);
+        }
+
+        let mut merged = combined.expect("spans non-empty");
+        merged.is_unscoped_mutation = !unscoped_mutations.is_empty();
+
+        ParsedSqlBatch {
+            statements,
+            merged,
+            unscoped_mutations,
+        }
     }
 
     pub fn is_readonly_query(sql: &str, db_type: DbType) -> bool {
@@ -70,16 +204,54 @@ impl SqlClassifier {
     }
 }
 
+fn parse_statement_with_lines(
+    sql: &str,
+    start_line: usize,
+    end_line: usize,
+    db_type: DbType,
+) -> ParsedStatement {
+    let routine_header = detect_routine_header(sql);
+    if let Some((classified, ast)) = parse_and_classify_via_ast(sql, db_type, routine_header.clone())
+    {
+        return ParsedStatement {
+            sql: sql.to_string(),
+            start_line,
+            end_line,
+            classified,
+            ast,
+        };
+    }
+
+    let classified = classify_after_ast_miss(sql, db_type, routine_header, 0);
+    ParsedStatement {
+        sql: sql.to_string(),
+        start_line,
+        end_line,
+        classified,
+        ast: None,
+    }
+}
+
 const MAX_CLASSIFY_RECURSION: usize = 4;
 
 fn classify_with_depth(sql: &str, db_type: DbType, recursion_depth: usize) -> ClassifiedStatement {
     let routine_header = detect_routine_header(sql);
 
     // 1. Try sqlparser AST first (handles single AND multi-statement batches by merging all statements)
-    if let Some(ast_result) = classify_via_ast(sql, db_type, routine_header.clone()) {
+    if let Some((ast_result, _)) = parse_and_classify_via_ast(sql, db_type, routine_header.clone())
+    {
         return ast_result;
     }
 
+    classify_after_ast_miss(sql, db_type, routine_header, recursion_depth)
+}
+
+fn classify_after_ast_miss(
+    sql: &str,
+    db_type: DbType,
+    routine_header: Option<RoutineHeader>,
+    recursion_depth: usize,
+) -> ClassifiedStatement {
     // 2. When AST parsing fails (dialect extensions, T-SQL batches, PL/SQL, etc.),
     //    split top-level statements safely (including `;` for SQL Server) and merge every statement.
     let spans = SqlSplitter::split_for_classification(sql, db_type);
@@ -134,26 +306,12 @@ fn merge_classified(a: ClassifiedStatement, b: ClassifiedStatement) -> Classifie
     }
 }
 
-fn classify_via_ast(
+fn parse_and_classify_via_ast(
     sql: &str,
     db_type: DbType,
     routine_header: Option<RoutineHeader>,
-) -> Option<ClassifiedStatement> {
-    let parsed = match db_type {
-        DbType::PostgreSql => Parser::parse_sql(&ParserPg {}, sql),
-        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
-            Parser::parse_sql(&ParserMySql {}, sql)
-        }
-        DbType::SqlServer => Parser::parse_sql(&ParserMsSql {}, sql),
-        DbType::Sqlite => Parser::parse_sql(&ParserSqlite {}, sql),
-        DbType::ClickHouse => Parser::parse_sql(&ParserClickHouse {}, sql),
-        _ => Parser::parse_sql(&GenericDialect {}, sql),
-    }
-    .ok()?;
-
-    if parsed.is_empty() {
-        return None;
-    }
+) -> Option<(ClassifiedStatement, Option<Statement>)> {
+    let mut parsed = parse_dialect_ast(sql, db_type)?;
 
     let mut worst_detailed: Option<DetailedStatementKind> = None;
     let mut any_unscoped = false;
@@ -168,13 +326,21 @@ fn classify_via_ast(
     }
 
     let detailed = worst_detailed?;
-    Some(ClassifiedStatement {
-        detailed_kind: detailed,
-        kind: detailed.to_statement_kind(),
-        readonly_safe: detailed.is_readonly_safe(),
-        is_unscoped_mutation: any_unscoped,
-        routine_header,
-    })
+    let single_ast = if parsed.len() == 1 {
+        parsed.pop()
+    } else {
+        None
+    };
+    Some((
+        ClassifiedStatement {
+            detailed_kind: detailed,
+            kind: detailed.to_statement_kind(),
+            readonly_safe: detailed.is_readonly_safe(),
+            is_unscoped_mutation: any_unscoped,
+            routine_header,
+        },
+        single_ast,
+    ))
 }
 
 fn is_explain_analyze(analyze: bool, options: Option<&[UtilityOption]>) -> bool {
@@ -999,5 +1165,47 @@ mod tests {
             "SELECT REPLACE(name, 'a', 'b'), INSERT(code, 1, 1, 'X') FROM users",
             DbType::MySql,
         ));
+    }
+
+    #[test]
+    fn parse_batch_retains_single_ast_and_matches_classify_security_semantics() {
+        let single = SqlClassifier::parse_batch(
+            "SELECT id, name FROM users WHERE active = 1;",
+            DbType::PostgreSql,
+            None,
+        );
+        assert_eq!(single.statement_count(), 1);
+        assert!(single.merged.readonly_safe);
+        assert!(!single.merged.is_unscoped_mutation);
+        assert!(matches!(single.single_ast(), Some(Statement::Query(_))));
+
+        // Multi-statement readonly + mutation must merge strictly and never claim readonly_safe
+        let multi = SqlClassifier::parse_batch(
+            "SELECT 1; DELETE FROM dbo.orders",
+            DbType::SqlServer,
+            None,
+        );
+        assert_eq!(multi.statement_count(), 2);
+        assert!(!multi.merged.readonly_safe);
+        assert!(multi.merged.is_unscoped_mutation);
+        assert_eq!(multi.unscoped_mutations.len(), 1);
+        assert!(multi.single_ast().is_none());
+
+        // Multi-statement pure SELECT batch keeps readonly_safe = true (for RBAC Query permission)
+        // while `statement_count() == 2` and `single_ast().is_none()` reject single-query-only channels.
+        let two_selects = SqlClassifier::parse_batch("SELECT 1; SELECT 2;", DbType::Sqlite, None);
+        assert_eq!(two_selects.statement_count(), 2);
+        assert!(two_selects.merged.readonly_safe);
+        assert!(two_selects.single_ast().is_none());
+        assert!(two_selects.statements[0].classified.readonly_safe);
+        assert!(two_selects.statements[1].classified.readonly_safe);
+
+        // Unscoped mutation inside single statement
+        let unscoped = SqlClassifier::parse_batch("UPDATE users SET flag = 1", DbType::MySql, None);
+        assert_eq!(unscoped.statement_count(), 1);
+        assert!(!unscoped.merged.readonly_safe);
+        assert!(unscoped.merged.is_unscoped_mutation);
+        assert_eq!(unscoped.unscoped_mutations, vec!["UPDATE users SET flag = 1"]);
+        assert!(matches!(unscoped.single_ast(), Some(Statement::Update(_))));
     }
 }

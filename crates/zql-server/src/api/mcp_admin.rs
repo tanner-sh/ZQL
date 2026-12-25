@@ -143,6 +143,7 @@ pub(super) async fn update_mcp_config(
         origins.push(raw.trim().trim_end_matches('/').to_ascii_lowercase());
     }
     store.save_mcp_configuration(&settings, Some(&origins))?;
+    state.invalidate_mcp_cache();
     audit(&state, actor, "MCP_CONFIG_UPDATE", None);
     config(&state)
 }
@@ -159,6 +160,7 @@ pub(super) async fn mcp_status(
     let mut settings = state.services.store.get_mcp_settings()?;
     settings.enabled = req.enabled;
     state.services.store.update_mcp_settings(&settings)?;
+    state.invalidate_mcp_cache();
     if !req.enabled {
         state.mcp_sessions.invalidate(None);
     }

@@ -4,7 +4,7 @@ use crate::{
 };
 use chrono::Utc;
 use zql_core::{ErrorCode, McpAccessLevel, ZqlError, ZqlResult};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -61,38 +61,39 @@ pub struct McpAgentCreated {
 
 impl Store {
     pub fn get_mcp_settings(&self) -> ZqlResult<McpSettings> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT enabled, default_query_rows, max_query_rows, max_result_cells,
-                    max_result_text_chars, max_cell_text_chars, max_sql_chars,
-                    query_timeout_seconds, execute_timeout_seconds, export_max_kilobytes,
-                    script_max_concurrent_per_connection, metadata_page_size, max_metadata_page_size,
-                    table_page_size, max_table_page_size, session_ttl_minutes, created_at, updated_at
-             FROM mcp_settings WHERE id = 1",
-            [],
-            |r| {
-                Ok(McpSettings {
-                    enabled: int_to_bool(r.get(0)?),
-                    default_query_rows: r.get(1)?,
-                    max_query_rows: r.get(2)?,
-                    max_result_cells: r.get(3)?,
-                    max_result_text_chars: r.get(4)?,
-                    max_cell_text_chars: r.get(5)?,
-                    max_sql_chars: r.get(6)?,
-                    query_timeout_seconds: r.get(7)?,
-                    execute_timeout_seconds: r.get(8)?,
-                    export_max_kilobytes: r.get(9)?,
-                    script_max_concurrent_per_connection: r.get(10)?,
-                    metadata_page_size: r.get(11)?,
-                    max_metadata_page_size: r.get(12)?,
-                    table_page_size: r.get(13)?,
-                    max_table_page_size: r.get(14)?,
-                    session_ttl_minutes: r.get(15)?,
-                    created_at: r.get(16)?,
-                    updated_at: r.get(17)?,
-                })
-            },
-        )
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT enabled, default_query_rows, max_query_rows, max_result_cells,
+                        max_result_text_chars, max_cell_text_chars, max_sql_chars,
+                        query_timeout_seconds, execute_timeout_seconds, export_max_kilobytes,
+                        script_max_concurrent_per_connection, metadata_page_size, max_metadata_page_size,
+                        table_page_size, max_table_page_size, session_ttl_minutes, created_at, updated_at
+                 FROM mcp_settings WHERE id = 1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row([], |r| {
+            Ok(McpSettings {
+                enabled: int_to_bool(r.get(0)?),
+                default_query_rows: r.get(1)?,
+                max_query_rows: r.get(2)?,
+                max_result_cells: r.get(3)?,
+                max_result_text_chars: r.get(4)?,
+                max_cell_text_chars: r.get(5)?,
+                max_sql_chars: r.get(6)?,
+                query_timeout_seconds: r.get(7)?,
+                execute_timeout_seconds: r.get(8)?,
+                export_max_kilobytes: r.get(9)?,
+                script_max_concurrent_per_connection: r.get(10)?,
+                metadata_page_size: r.get(11)?,
+                max_metadata_page_size: r.get(12)?,
+                table_page_size: r.get(13)?,
+                max_table_page_size: r.get(14)?,
+                session_ttl_minutes: r.get(15)?,
+                created_at: r.get(16)?,
+                updated_at: r.get(17)?,
+            })
+        })
         .map_err(sqlite_err)
     }
 
@@ -146,6 +147,7 @@ impl Store {
             }
             conn.commit().map_err(sqlite_err)?;
         }
+        self.bump_mcp_config_version();
         self.get_mcp_settings()
     }
 
@@ -192,29 +194,31 @@ impl Store {
     }
 
     pub fn get_mcp_agent(&self, agent_id: &str) -> ZqlResult<McpAgentRecord> {
-        let conn = self.lock_conn()?;
-        let base = conn
-            .query_row(
-                "SELECT id, agent_id, enabled, allow_production, allow_connection_management, created_at, updated_at
-                 FROM mcp_agent WHERE agent_id = ?1",
-                params![agent_id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        int_to_bool(r.get(2)?),
-                        int_to_bool(r.get(3)?),
-                        int_to_bool(r.get(4)?),
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )
+        let conn = self.lock_read_conn()?;
+        let base = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, agent_id, enabled, allow_production, allow_connection_management, created_at, updated_at
+                     FROM mcp_agent WHERE agent_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    int_to_bool(r.get(2)?),
+                    int_to_bool(r.get(3)?),
+                    int_to_bool(r.get(4)?),
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
             .optional()
             .map_err(sqlite_err)?
             .ok_or_else(|| {
                 ZqlError::not_found(ErrorCode::NotFound, format!("MCP agent '{agent_id}' not found"))
-            })?;
+            })?
+        };
         let connections = load_agent_connections(&conn, &base.1)?;
         Ok(McpAgentRecord {
             id: base.0,
@@ -229,9 +233,9 @@ impl Store {
     }
 
     pub fn list_mcp_agents(&self) -> ZqlResult<Vec<McpAgentRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, agent_id, enabled, allow_production, allow_connection_management, created_at, updated_at
                  FROM mcp_agent ORDER BY id ASC",
             )
@@ -295,18 +299,42 @@ impl Store {
             None => (None, api_key.trim()),
         };
         let key_hash = CryptoService::sha256_hex(secret.as_bytes());
-        let agent_id: Option<String> = {
-            let conn = self.lock_conn()?;
-            conn.query_row(
-                "SELECT agent_id FROM mcp_agent WHERE key_hash = ?1 AND enabled = 1",
-                params![&key_hash],
-                |r| r.get(0),
-            )
+        let conn = self.lock_read_conn()?;
+        let base = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, agent_id, enabled, allow_production, allow_connection_management, created_at, updated_at
+                     FROM mcp_agent WHERE key_hash = ?1 AND enabled = 1",
+                )
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![&key_hash], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    int_to_bool(r.get(2)?),
+                    int_to_bool(r.get(3)?),
+                    int_to_bool(r.get(4)?),
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
             .optional()
             .map_err(sqlite_err)?
         };
-        match agent_id {
-            Some(id) if expected.is_none_or(|name| name == id) => Ok(Some(self.get_mcp_agent(&id)?)),
+        match base {
+            Some(row) if expected.is_none_or(|name| name == row.1) => {
+                let connections = load_agent_connections(&conn, &row.1)?;
+                Ok(Some(McpAgentRecord {
+                    id: row.0,
+                    agent_id: row.1,
+                    enabled: row.2,
+                    allow_production: row.3,
+                    allow_connection_management: row.4,
+                    connections,
+                    created_at: row.5,
+                    updated_at: row.6,
+                }))
+            }
             _ => Ok(None),
         }
     }
@@ -390,9 +418,9 @@ impl Store {
     // ── Allowed Origins ──────────────────────────────────────────────────────────
 
     pub fn list_mcp_allowed_origins(&self) -> ZqlResult<Vec<String>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare("SELECT origin FROM mcp_allowed_origin ORDER BY origin ASC")
+            .prepare_cached("SELECT origin FROM mcp_allowed_origin ORDER BY origin ASC")
             .map_err(sqlite_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -405,22 +433,28 @@ impl Store {
         if origin.is_empty() {
             return Err(ZqlError::bad_request("Origin cannot be empty"));
         }
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO mcp_allowed_origin (origin) VALUES (?1)",
-            params![origin],
-        )
-        .map_err(sqlite_err)?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "INSERT OR IGNORE INTO mcp_allowed_origin (origin) VALUES (?1)",
+                params![origin],
+            )
+            .map_err(sqlite_err)?;
+        }
+        self.bump_mcp_config_version();
         Ok(())
     }
 
     pub fn remove_mcp_allowed_origin(&self, origin: &str) -> ZqlResult<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM mcp_allowed_origin WHERE origin = ?1",
-            params![origin.trim()],
-        )
-        .map_err(sqlite_err)?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "DELETE FROM mcp_allowed_origin WHERE origin = ?1",
+                params![origin.trim()],
+            )
+            .map_err(sqlite_err)?;
+        }
+        self.bump_mcp_config_version();
         Ok(())
     }
 }
@@ -430,7 +464,7 @@ fn load_agent_connections(
     agent_id: &str,
 ) -> ZqlResult<Vec<McpAgentConnectionGrant>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT agent_id, connection_id, access_level
              FROM mcp_agent_connection WHERE agent_id = ?1 ORDER BY connection_id ASC",
         )

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 use zql_ops::AppServices;
-use zql_store::{AppAccessTokenRecord, AppUserRecord, NewAuditEvent, Store};
+use zql_store::{AppAccessTokenRecord, AppUserRecord, McpSettings, NewAuditEvent, Store};
 
 use crate::i18n::auth::{
     AuthMsg, format_connection_access_denied, format_connection_admin_denied,
@@ -305,6 +305,16 @@ impl Drop for ExecutionScopeGuard {
     }
 }
 
+/// Cached snapshot of `mcp_settings` + `mcp_allowed_origin`, versioned by
+/// `Store::mcp_config_version()` so `/mcp` hot requests never hit SQLite on steady state while
+/// staying instantaneously consistent across HTTP updates, archive imports, and direct store edits.
+#[derive(Clone, Debug)]
+pub struct CachedMcpConfig {
+    pub version: u64,
+    pub settings: McpSettings,
+    pub allowed_origins: Arc<Vec<String>>,
+}
+
 /// Shared Axum router state.
 #[derive(Clone)]
 pub struct ServerState {
@@ -313,6 +323,7 @@ pub struct ServerState {
     pub auth_mode: AuthMode,
     pub sessions: Arc<SessionStore>,
     pub mcp_sessions: Arc<McpSessionStore>,
+    pub mcp_config_cache: Arc<RwLock<Option<CachedMcpConfig>>>,
     pub mcp_inflight: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Maps active manual transaction UUID -> `connection_id` for PAT/RBAC scope checks.
     pub tx_connections: Arc<RwLock<HashMap<String, i64>>>,
@@ -356,6 +367,7 @@ impl ServerState {
             auth_mode,
             sessions: Arc::new(SessionStore::default()),
             mcp_sessions: Arc::new(McpSessionStore::default()),
+            mcp_config_cache: Arc::new(RwLock::new(None)),
             mcp_inflight: Arc::new(Mutex::new(HashMap::new())),
             tx_connections: Arc::new(RwLock::new(HashMap::new())),
             migration_plans: Default::default(),
@@ -372,6 +384,43 @@ impl ServerState {
             finalizing_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             default_locale: None,
             crypto_semaphore: Arc::new(Semaphore::new(crypto_permits)),
+        }
+    }
+
+    /// Return cached `(McpSettings, allowed_origins)` without hitting SQLite when `Store::mcp_config_version()`
+    /// matches the cached snapshot. Automatically refreshes on any settings/origin/archive mutation.
+    pub fn get_mcp_config_cached(&self) -> ZqlResult<(McpSettings, Arc<Vec<String>>)> {
+        let current_ver = self.services.store.mcp_config_version();
+        if let Ok(guard) = self.mcp_config_cache.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.version == current_ver
+        {
+            return Ok((cached.settings.clone(), cached.allowed_origins.clone()));
+        }
+        let ver_before = self.services.store.mcp_config_version();
+        let settings = self.services.store.get_mcp_settings()?;
+        let origins = Arc::new(self.services.store.list_mcp_allowed_origins()?);
+        if self.services.store.mcp_config_version() == ver_before
+            && let Ok(mut guard) = self.mcp_config_cache.write()
+        {
+            *guard = Some(CachedMcpConfig {
+                version: ver_before,
+                settings: settings.clone(),
+                allowed_origins: origins.clone(),
+            });
+        }
+        Ok((settings, origins))
+    }
+
+    /// Return cached `McpSettings` without acquiring SQLite locks on steady-state reads.
+    pub fn get_mcp_settings_cached(&self) -> ZqlResult<McpSettings> {
+        Ok(self.get_mcp_config_cached()?.0)
+    }
+
+    /// Explicitly clear the in-memory MCP settings & allowed origins cache.
+    pub fn invalidate_mcp_cache(&self) {
+        if let Ok(mut guard) = self.mcp_config_cache.write() {
+            *guard = None;
         }
     }
 
@@ -1120,5 +1169,45 @@ mod cancellation_scope_tests {
         .await;
         assert_eq!(tw_loc, Locale::ZhTw);
         assert_eq!(tw_msg, AuthMsg::McpSessionMissingOrExpired.get(Locale::ZhTw));
+    }
+
+    #[test]
+    fn mcp_config_cache_hits_and_invalidates_on_settings_and_origin_mutations() {
+        let store = Arc::new(Store::open_in_memory("mcp-cache-test-key").unwrap());
+        let services = AppServices::from_store(store.clone());
+        let state = ServerState::new(services, ServerMode::Desktop, AuthMode::Disabled);
+
+        let (s1, o1) = state.get_mcp_config_cached().unwrap();
+        assert!(s1.enabled);
+        assert!(o1.is_empty());
+
+        // Second call hits memory cache directly (same Arc allocation for origins)
+        let (s2, o2) = state.get_mcp_config_cached().unwrap();
+        assert_eq!(s1.default_query_rows, s2.default_query_rows);
+        assert!(Arc::ptr_eq(&o1, &o2));
+
+        // Mutate settings -> store bumps mcp_config_version -> cache immediately refreshes
+        let mut updated = s1.clone();
+        updated.enabled = false;
+        updated.default_query_rows = 42;
+        store.update_mcp_settings(&updated).unwrap();
+        let (s3, o3) = state.get_mcp_config_cached().unwrap();
+        assert!(!s3.enabled);
+        assert_eq!(s3.default_query_rows, 42);
+        assert!(!Arc::ptr_eq(&o2, &o3));
+
+        // Mutate allowed origins -> cache refreshes immediately
+        store.add_mcp_allowed_origin("https://claude.local").unwrap();
+        let (_, o4) = state.get_mcp_config_cached().unwrap();
+        assert_eq!(o4.as_slice(), &["https://claude.local".to_string()]);
+
+        store.remove_mcp_allowed_origin("https://claude.local").unwrap();
+        let (_, o5) = state.get_mcp_config_cached().unwrap();
+        assert!(o5.is_empty());
+
+        // Explicit invalidate_mcp_cache forces reload even without version change
+        state.invalidate_mcp_cache();
+        let (_, o6) = state.get_mcp_config_cached().unwrap();
+        assert!(!Arc::ptr_eq(&o5, &o6));
     }
 }

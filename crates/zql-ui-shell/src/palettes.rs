@@ -575,7 +575,11 @@ impl CommandPaletteModal {
 
 impl Render for CommandPaletteModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, locale, recent_ids, conn_icons) = {
+        if !self.app_state.read(cx).command_palette_open {
+            self.was_open = false;
+            return div().into_any_element();
+        }
+        let (tokens, locale, recent_ids, conn_icons) = {
             let state = self.app_state.read(cx);
             let conn_icons = state
                 .connections
@@ -583,17 +587,12 @@ impl Render for CommandPaletteModal {
                 .map(|c| (c.id, (c.db_type, c.environment)))
                 .collect::<std::collections::HashMap<_, _>>();
             (
-                state.command_palette_open,
                 state.tokens(),
                 state.locale(),
                 state.recent_commands.clone(),
                 conn_icons,
             )
         };
-        if !open {
-            self.was_open = false;
-            return div().into_any_element();
-        }
         if !self.was_open {
             self.was_open = true;
             self.show_shortcuts_guide = false;

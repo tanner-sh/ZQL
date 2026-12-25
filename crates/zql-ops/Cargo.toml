@@ -11,6 +11,7 @@ base64.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 futures.workspace = true
+jiff.workspace = true
 zql-core.workspace = true
 zql-dialects.workspace = true
 zql-engine.workspace = true

@@ -31,6 +31,20 @@ pub trait BackupStorage: Send + Sync {
     async fn test_connection(&self) -> ZqlResult<String>;
     /// Upload a local staged file via temp file + atomic rename.
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String>;
+    /// Upload a local staged file atomically and return `(remote_path, uploaded_bytes)` without
+    /// requiring callers to open a second remote session just to query `size()`.
+    async fn upload_atomic_with_size(
+        &self,
+        local_path: &Path,
+        remote_name: &str,
+    ) -> ZqlResult<(String, u64)> {
+        let local_len = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|e| ZqlError::internal(i18n::format_open_local_staging_failed(e)))?
+            .len();
+        let remote = self.upload_atomic(local_path, remote_name).await?;
+        Ok((remote, local_len))
+    }
     /// 上传目标是否实际复用了暂存文件。远端路径不能当作本机路径判断。
     fn reuses_staging(&self, _staged: &Path, _remote: &str) -> bool {
         false
@@ -397,7 +411,14 @@ impl SftpBackupStorage {
                     i18n::format_sftp_request_subsystem_failed(e),
                 )
             })?;
-        SftpSession::new(channel.into_stream())
+        let sftp_cfg = russh_sftp::client::Config {
+            max_packet_len: 262_144,
+            max_concurrent_reads: 16,
+            max_concurrent_writes: 16,
+            max_write_packet_len: 32_768,
+            request_timeout_secs: 30,
+        };
+        SftpSession::new_with_config(channel.into_stream(), sftp_cfg)
             .await
             .map_err(|e| {
                 ZqlError::new(
@@ -424,9 +445,14 @@ impl SftpBackupStorage {
     }
 }
 
+/// 512 KiB SFTP I/O buffer saturates `russh-sftp`'s 16-request × 32 KiB concurrent pipeline.
+const SFTP_PIPELINE_BUF_BYTES: usize = 512 * 1024;
+
 #[async_trait]
 impl BackupStorage for SftpBackupStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
+        // Reuse a single SSH/SFTP session for dir check + write -> rename -> read -> delete probe
+        // instead of performing 4 separate SSH handshakes.
         let sftp = self.connect().await?;
         let base = self.profile.base_path.as_deref().unwrap_or(".");
         let _ = sftp.read_dir(base).await.map_err(|e| {
@@ -436,8 +462,85 @@ impl BackupStorage for SftpBackupStorage {
                 i18n::format_sftp_read_dir_failed(base, e),
             )
         })?;
-        drop(sftp);
-        probe_write_read_delete(self).await?;
+
+        let token = uuid::Uuid::new_v4();
+        let payload = format!("zql-storage-probe:{token}").into_bytes();
+        let tmp_remote = self.remote_join(&format!("..zql-probe-{token}.tmp"));
+        let final_remote = self.remote_join(&format!(".zql-probe-{token}.tmp"));
+
+        let mut dst = sftp.create(&tmp_remote).await.map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_sftp_create_temp_failed(e),
+            )
+        })?;
+        let write_res: ZqlResult<()> = async {
+            dst.write_all(&payload).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_write_failed(e),
+                )
+            })?;
+            dst.shutdown().await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_flush_failed(e),
+                )
+            })?;
+            drop(dst);
+            sftp.rename(&tmp_remote, &final_remote).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_rename_failed(e),
+                )
+            })
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = sftp.remove_file(&tmp_remote).await;
+            return Err(err);
+        }
+
+        let verify_res: ZqlResult<()> = async {
+            let mut src = sftp.open(&final_remote).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_open_failed(e),
+                )
+            })?;
+            let mut read_back = Vec::with_capacity(payload.len());
+            src.read_to_end(&mut read_back).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_read_failed(e),
+                )
+            })?;
+            if read_back != payload {
+                return Err(ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    StorageMsg::ProbeByteMismatch.text(),
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        let delete_res = sftp.remove_file(&final_remote).await.map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_sftp_delete_failed(e),
+            )
+        });
+        verify_res?;
+        delete_res?;
+
         Ok(i18n::format_sftp_probe_ok(
             &self.profile.host,
             self.profile.port.unwrap_or(22),
@@ -446,6 +549,15 @@ impl BackupStorage for SftpBackupStorage {
     }
 
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
+        let (remote, _) = self.upload_atomic_with_size(local_path, remote_name).await?;
+        Ok(remote)
+    }
+
+    async fn upload_atomic_with_size(
+        &self,
+        local_path: &Path,
+        remote_name: &str,
+    ) -> ZqlResult<(String, u64)> {
         let sftp = self.connect().await?;
         let tmp_remote = self.remote_join(&format!(".{remote_name}.tmp"));
         let final_remote = self.remote_join(remote_name);
@@ -464,8 +576,9 @@ impl BackupStorage for SftpBackupStorage {
                 )
             })?;
 
-        let res: ZqlResult<String> = async {
-            let mut buf = vec![0u8; 64 * 1024];
+        let res: ZqlResult<(String, u64)> = async {
+            let mut buf = vec![0u8; SFTP_PIPELINE_BUF_BYTES];
+            let mut total_written = 0u64;
             loop {
                 let n = src.read(&mut buf).await.map_err(|e| ZqlError::internal(e.to_string()))?;
                 if n == 0 {
@@ -480,6 +593,7 @@ impl BackupStorage for SftpBackupStorage {
                             i18n::format_sftp_write_failed(e),
                         )
                     })?;
+                total_written += n as u64;
             }
             dst.shutdown()
                 .await
@@ -500,7 +614,7 @@ impl BackupStorage for SftpBackupStorage {
                         i18n::format_sftp_rename_failed(e),
                     )
                 })?;
-            Ok(final_remote)
+            Ok((final_remote, total_written))
         }
         .await;
         if res.is_err() {
@@ -525,7 +639,7 @@ impl BackupStorage for SftpBackupStorage {
             .await
             .map_err(|e| ZqlError::internal(i18n::format_create_local_cache_failed(e)))?;
         let mut total = 0u64;
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; SFTP_PIPELINE_BUF_BYTES];
         loop {
             let n = src
                 .read(&mut buf)
@@ -1017,10 +1131,86 @@ impl FtpBackupStorage {
 #[async_trait]
 impl BackupStorage for FtpBackupStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
+        // Reuse a single FTP/FTPS control connection for PWD + write -> rename -> read -> delete
+        // probe instead of opening 4 separate TLS/FTP handshakes.
         let mut ftp = self.connect().await?;
         let pwd = ftp.pwd().await.unwrap_or_else(|_| "/".into());
+
+        let token = uuid::Uuid::new_v4();
+        let payload = format!("zql-storage-probe:{token}").into_bytes();
+        let tmp_name = format!("..zql-probe-{token}.tmp");
+        let final_name = format!(".zql-probe-{token}.tmp");
+
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        let upload_res: ZqlResult<()> = async {
+            ftp.put_file(&tmp_name, &mut cursor).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_upload_failed(e),
+                )
+            })?;
+            ftp.rename(tmp_name.as_str(), final_name.as_str())
+                .await
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_rename_failed(e),
+                    )
+                })
+        }
+        .await;
+        if let Err(err) = upload_res {
+            let _ = ftp.rm(&tmp_name).await;
+            let _ = ftp.quit().await;
+            return Err(err);
+        }
+
+        let verify_res: ZqlResult<()> = async {
+            let mut stream = ftp.retr_as_stream(&final_name).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_download_failed(e),
+                )
+            })?;
+            let mut read_back = Vec::with_capacity(payload.len());
+            stream.read_to_end(&mut read_back).await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_stream_cache_failed(e),
+                )
+            })?;
+            stream.finish().await.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_finish_stream_failed(e),
+                )
+            })?;
+            if read_back != payload {
+                return Err(ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    StorageMsg::ProbeByteMismatch.text(),
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        let delete_res = ftp.rm(&final_name).await.map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_ftp_delete_failed(e),
+            )
+        });
         let _ = ftp.quit().await;
-        probe_write_read_delete(self).await?;
+        verify_res?;
+        delete_res?;
+
         Ok(i18n::format_ftp_probe_ok(
             &self.profile.host,
             self.profile.port.unwrap_or(21),

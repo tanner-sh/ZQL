@@ -8,7 +8,6 @@ description = "DatabaseDialect trait, 11 database dialects, and SQL parser/split
 [dependencies]
 zql-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sqlparser.workspace = true
 
 [lints]

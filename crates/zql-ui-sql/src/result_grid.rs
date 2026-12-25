@@ -45,7 +45,6 @@ use zql_ui_shell::{
     WorkbenchEvent, classify_conflict_column, hairline_v, null_pill, render_conflict_modal_for,
     status_dot, sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
 };
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -670,6 +669,95 @@ pub struct ScriptLogEntry {
     pub error: Option<String>,
 }
 
+/// 估算单份 `SqlResult` 在堆内存中的驻留字节数（供跨标签页 LRU 内存预算决策，纯内存估算、零磁盘缓存）。
+pub fn estimate_sql_result_bytes(res: &SqlResult) -> usize {
+    let mut bytes = std::mem::size_of::<SqlResult>()
+        + res.columns.capacity() * std::mem::size_of::<ResultColumn>()
+        + res.rows.capacity() * std::mem::size_of::<Vec<CellValue>>()
+        + res.row_locators.capacity() * std::mem::size_of::<Option<String>>();
+    for row in &res.rows {
+        bytes = bytes.saturating_add(row.capacity() * std::mem::size_of::<CellValue>());
+        for cell in row {
+            if let CellValue::String(s) = cell {
+                bytes = bytes.saturating_add(s.capacity());
+            }
+        }
+    }
+    for loc in res.row_locators.iter().flatten() {
+        bytes = bytes.saturating_add(loc.capacity());
+    }
+    bytes
+}
+
+/// 严格全序（`Ord`）比较 `i64` 与 `f64`，与 `f64::total_cmp` 完全一致（含 `-NaN`/`+NaN`/`-0.0`/`+0.0`/`±∞`），
+/// 避免大整数转 `f64` 精度损失破坏传递性。
+#[inline]
+fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
+    if f.is_nan() {
+        // 与 `f64::total_cmp` 一致：`-NaN < -∞ < ... < +∞ < +NaN`
+        return if f.is_sign_negative() {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+    }
+    if f < i64::MIN as f64 {
+        return std::cmp::Ordering::Greater;
+    }
+    // `i64::MAX as f64` 向上舍入到 `2^63`（精确表示为 `9223372036854775808.0`）。
+    if f >= 9223372036854775808.0_f64 {
+        return std::cmp::Ordering::Less;
+    }
+    let trunc = f.trunc() as i64;
+    match i.cmp(&trunc) {
+        std::cmp::Ordering::Equal => {
+            let fract = f.fract();
+            if fract == 0.0 {
+                // 保持与 `f64::total_cmp` 一致：`-0.0 < Int(0) == +0.0`，而负整数 `-2.0 == Int(-2)`
+                if i == 0 && f.is_sign_negative() {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            } else {
+                0.0_f64.total_cmp(&fract)
+            }
+        }
+        ord => ord,
+    }
+}
+
+/// 零堆分配的类型感知单元格全序比较器：`Null < Numeric(Int/Float) < Bool < String`。
+/// 彻底消除本地排序 `O(N log N)` 比较器中反复调用 `as_display_string()` 的海量 `String` 分配，
+/// 并确保数值列按真实数值顺序排列。
+#[inline]
+fn cmp_cell_values(a: Option<&CellValue>, b: Option<&CellValue>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let rank = |v: Option<&CellValue>| -> u8 {
+        match v {
+            None | Some(CellValue::Null) => 0,
+            Some(CellValue::Int(_) | CellValue::Float(_)) => 1,
+            Some(CellValue::Bool(_)) => 2,
+            Some(CellValue::String(_)) => 3,
+        }
+    };
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (None | Some(CellValue::Null), None | Some(CellValue::Null)) => Ordering::Equal,
+        (Some(CellValue::Int(x)), Some(CellValue::Int(y))) => x.cmp(y),
+        (Some(CellValue::Float(x)), Some(CellValue::Float(y))) => x.total_cmp(y),
+        (Some(CellValue::Int(x)), Some(CellValue::Float(y))) => cmp_i64_f64(*x, *y),
+        (Some(CellValue::Float(x)), Some(CellValue::Int(y))) => cmp_i64_f64(*y, *x).reverse(),
+        (Some(CellValue::Bool(x)), Some(CellValue::Bool(y))) => x.cmp(y),
+        (Some(CellValue::String(x)), Some(CellValue::String(y))) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
 /// Virtualized GPUI `TableDelegate` for SQL result batches with row numbers, typed `NULL` badges,
 /// pushdown/local filter & sort support, pending inline edits, and cell-aware right-click menus.
 pub struct SqlResultTableDelegate {
@@ -955,15 +1043,10 @@ impl SqlResultTableDelegate {
         }
 
         if let Some((col_ix, dir)) = self.sort_col {
-            let sort_text = |row_ix: usize| match all_rows[row_ix].get(col_ix) {
-                Some(CellValue::String(value)) => Cow::Borrowed(value.as_str()),
-                Some(cell) => Cow::Owned(cell.as_display_string()),
-                None => Cow::Borrowed(""),
-            };
             indices.sort_by(|&a, &b| {
-                let va = sort_text(a);
-                let vb = sort_text(b);
-                let ord = va.cmp(&vb);
+                let va = all_rows[a].get(col_ix);
+                let vb = all_rows[b].get(col_ix);
+                let ord = cmp_cell_values(va, vb);
                 match dir {
                     SortDirection::Asc => ord,
                     SortDirection::Desc => ord.reverse(),
@@ -2303,6 +2386,8 @@ pub struct ResultGridView {
     pub committing: bool,
     pub script_log: Vec<ScriptLogEntry>,
     pub stale_error: Option<String>,
+    /// 非活跃标签页因跨标签结果集内存预算触发 LRU 释放时置 `true`，用于展示引导重新执行的三语提示。
+    pub evicted_for_memory: bool,
     pub loading: bool,
     pub connection_id: i64,
     pub schema_name: Option<String>,
@@ -2634,6 +2719,7 @@ impl ResultGridView {
             committing: false,
             script_log: Vec::new(),
             stale_error: None,
+            evicted_for_memory: false,
             loading: false,
             connection_id: 0,
             schema_name: None,
@@ -2666,6 +2752,51 @@ impl ResultGridView {
         self.committing
             || self.editing_row.is_some()
             || !self.table_state.read(cx).delegate().pending_edits.is_empty()
+    }
+
+    /// 估算当前结果面板内存中驻留的结果集总字节数（用于跨标签 LRU 内存预算治理）。
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.results
+            .iter()
+            .map(|r| estimate_sql_result_bytes(r))
+            .sum()
+    }
+
+    /// 仅当标签页无进行中查询、无未提交行内编辑且持有结果集时允许自动释放内存。
+    pub fn can_evict_results(&self, cx: &App) -> bool {
+        !self.loading
+            && !self.explain_loading
+            && !self.results.is_empty()
+            && !self.has_pending_edits(cx)
+    }
+
+    /// 主动释放该非活跃标签页持有的结果集批次（纯内存释放、绝不落盘目标库业务数据），返回估算释放字节数。
+    pub fn evict_results_for_memory(&mut self, cx: &mut Context<Self>) -> usize {
+        if !self.can_evict_results(cx) {
+            return 0;
+        }
+        let freed = self.estimated_memory_bytes();
+        self.results.clear();
+        self.result_labels.clear();
+        self.result_sqls.clear();
+        self.result_shared_elapsed.clear();
+        self.active_result_idx = 0;
+        self.evicted_for_memory = true;
+        self.table_state.update(cx, |st, cx| {
+            let del = st.delegate_mut();
+            del.backing = None;
+            del.columns.clear();
+            del.col_initial_widths.clear();
+            del.col_semantic_hints.clear();
+            del.visible_indices.clear();
+            del.selected_raw_rows.clear();
+            del.selection_anchor = None;
+            del.cell_range = None;
+            del.active_cell = None;
+            st.refresh(cx);
+        });
+        cx.notify();
+        freed
     }
 
     pub fn can_replace_results(&self, cx: &mut App) -> bool {
@@ -3752,6 +3883,7 @@ impl ResultGridView {
         self.connection_id = connection_id;
         self.schema_name = schema_name;
         self.stale_error = None;
+        self.evicted_for_memory = false;
         self.loading = false;
         self.explain_loading = false;
         self.clear_row_edit_state(cx);
@@ -3785,6 +3917,7 @@ impl ResultGridView {
         self.connection_id = connection_id;
         self.schema_name = schema_name;
         self.stale_error = None;
+        self.evicted_for_memory = false;
         self.loading = false;
         self.clear_row_edit_state(cx);
         let result = Arc::new(result);
@@ -3815,6 +3948,7 @@ impl ResultGridView {
         self.connection_id = connection_id;
         self.schema_name = schema_name;
         self.stale_error = None;
+        self.evicted_for_memory = false;
         self.loading = false;
         self.explain_loading = false;
         self.clear_row_edit_state(cx);
@@ -5161,6 +5295,13 @@ impl Render for ResultGridView {
                         }
                     } else if self.stale_error.is_some() {
                         div().size_full().into_any_element()
+                    } else if self.evicted_for_memory {
+                        guide_strip(
+                            IconName::RefreshCw,
+                            ResultGridMsg::EvictedResultsTitle.get(locale),
+                            ResultGridMsg::EvictedResultsHint.get(locale),
+                            &tokens,
+                        )
                     } else {
                         guide_strip(
                             IconName::Table2,
@@ -5765,7 +5906,8 @@ mod multi_result_tests {
         ]);
         del.sort_col = Some((0, SortDirection::Asc));
         del.rebuild_visible();
-        assert_eq!(del.visible_indices, vec![1, 4, 3, 0, 2, 6, 5]);
+        // 类型感知全序：Null/缺失 < 数值(2 < 10) < Bool < String("2" < "项目AbC")
+        assert_eq!(del.visible_indices, vec![1, 4, 0, 3, 6, 2, 5]);
         del.filter_text = " 目aB ".into();
         del.rebuild_visible();
         assert_eq!(del.visible_indices, vec![5]);
@@ -6133,5 +6275,67 @@ mod multi_result_tests {
             del.effective_cell_ref(0, 1),
             Some(&CellValue::String("{\"ok\":1}".into()))
         );
+    }
+
+    #[test]
+    fn type_aware_local_sort_orders_numbers_numerically_and_estimates_result_bytes() {
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        let rows = vec![
+            vec![CellValue::Int(100)],
+            vec![CellValue::Float(2.5)],
+            vec![CellValue::Int(2)],
+            vec![CellValue::Int(-10)],
+            vec![CellValue::Float(100.0)],
+            vec![CellValue::Null],
+            vec![CellValue::Int(10)],
+        ];
+        let backing = test_backing(rows).expect("test_backing produces Some");
+        assert!(estimate_sql_result_bytes(&backing) > 0);
+        del.backing = Some(backing);
+        del.sort_col = Some((0, SortDirection::Asc));
+        del.rebuild_visible();
+        assert_eq!(del.visible_indices, vec![5, 3, 2, 1, 6, 0, 4]);
+
+        // 严格全序（反对称 + 传递性）验证：覆盖 -NaN / -∞ / i64::MIN / -2.0 / -0.0 / +0.0 / i64::MAX / +∞ / +NaN
+        let edge_vals = vec![
+            CellValue::Null,
+            CellValue::Float(-f64::NAN),
+            CellValue::Float(f64::NEG_INFINITY),
+            CellValue::Int(i64::MIN),
+            CellValue::Float(-2.5),
+            CellValue::Int(-2),
+            CellValue::Float(-2.0),
+            CellValue::Float(-0.0),
+            CellValue::Int(0),
+            CellValue::Float(0.0),
+            CellValue::Int(2),
+            CellValue::Float(2.5),
+            CellValue::Int(i64::MAX),
+            CellValue::Float(f64::INFINITY),
+            CellValue::Float(f64::NAN),
+            CellValue::Bool(false),
+            CellValue::Bool(true),
+            CellValue::String("a".into()),
+            CellValue::String("b".into()),
+        ];
+        for a in &edge_vals {
+            assert_eq!(cmp_cell_values(Some(a), Some(a)), std::cmp::Ordering::Equal);
+            for b in &edge_vals {
+                let ab = cmp_cell_values(Some(a), Some(b));
+                let ba = cmp_cell_values(Some(b), Some(a));
+                assert_eq!(ab, ba.reverse(), "antisymmetry violated for {a:?} vs {b:?}");
+                for c in &edge_vals {
+                    let bc = cmp_cell_values(Some(b), Some(c));
+                    let ac = cmp_cell_values(Some(a), Some(c));
+                    if ab != std::cmp::Ordering::Greater && bc != std::cmp::Ordering::Greater {
+                        assert_ne!(
+                            ac,
+                            std::cmp::Ordering::Greater,
+                            "transitivity violated: {a:?} <= {b:?} <= {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -16,6 +16,9 @@ pub const ZQL_BRAND_MARK_PNG: &[u8] = include_bytes!("../../../assets/icons/zql-
 /// 32×32 单色数据库 + Z 徽章模板矢量（用于需要主题着色的单色 UI 场景）。
 pub const ZQL_BRAND_GLYPH_SVG: &[u8] = include_bytes!("../../../assets/icons/zql-tray.svg");
 
+/// 单色 ZQL 徽标在桌面端 `ZqlAssets` 中的静态资产路径。
+pub const ZQL_BRAND_GLYPH_SVG_PATH: &str = "zql/brand/zql-tray.svg";
+
 fn brand_mark_image() -> Arc<Image> {
     static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
     IMAGE
@@ -31,10 +34,10 @@ pub fn zql_brand_icon(size_px: f32) -> impl IntoElement {
         .flex_shrink_0()
 }
 
-/// 渲染单色可着色 ZQL 数据库 + Z 矢量徽标（`svg().data(...)`）。
+/// 渲染单色可着色 ZQL 数据库 + Z 矢量徽标（通过 `svg().path(...)` 复用 `AssetSource` 零每帧拷贝）。
 pub fn zql_brand_glyph(size_px: f32, color: Hsla) -> impl IntoElement {
     svg()
-        .data(ZQL_BRAND_GLYPH_SVG)
+        .path(ZQL_BRAND_GLYPH_SVG_PATH)
         .w(px(size_px))
         .h(px(size_px))
         .text_color(color)

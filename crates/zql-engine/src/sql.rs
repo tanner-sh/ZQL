@@ -1,3 +1,5 @@
+pub use crate::execution_policy::validate_managed_parsed;
+
 use crate::drivers::{uses_postgres_wire_protocol, DbSession};
 use crate::i18n::sql::{
     SqlMsg, format_explain_unsupported, format_manual_tx_statement_rejected,
@@ -13,8 +15,8 @@ use zql_core::{
     ScriptTransactionMode, SqlResult, StatementKind, TableQuery, ZqlError, ZqlResult,
 };
 use zql_dialects::{
-    ClassifiedStatement, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlParameters,
-    SqlResultPushdown, SqlSplitter,
+    ClassifiedStatement, DetailedStatementKind, DialectRegistry, ParsedSqlBatch, SqlAstStatement,
+    SqlClassifier, SqlParameters, SqlResultPushdown, SqlSplitter, parse_dialect_ast,
 };
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
@@ -256,95 +258,15 @@ impl SqlExecutionRegistry {
 }
 
 /// Split SQL into individual statements (including `;` splitting inside SQL Server batches)
-/// and classify every statement, returning the merged strictest classification, all unscoped
-/// mutation statements, and the total statement count (engine-layer defense-in-depth for BUG-02).
+/// and classify every statement in a single parse pass, returning the merged strictest
+/// classification, all unscoped mutation statements, and the total statement count.
 pub(crate) fn classify_sql_batch(
     sql: &str,
     db_type: DbType,
 ) -> (ClassifiedStatement, Vec<String>, usize) {
-    let initial_spans = SqlSplitter::split(sql, db_type, None);
-    let mut statements: Vec<String> = Vec::new();
-    if db_type == DbType::SqlServer {
-        for span in initial_spans {
-            let sub = SqlSplitter::split(&span.sql, db_type, Some(";"));
-            if sub.is_empty() {
-                statements.push(span.sql);
-            } else {
-                for s in sub {
-                    statements.push(s.sql);
-                }
-            }
-        }
-    } else {
-        statements.extend(initial_spans.into_iter().map(|s| s.sql));
-    }
-
-    let whole = SqlClassifier::classify(sql, db_type);
-    if statements.is_empty() {
-        let unscoped = if whole.is_unscoped_mutation {
-            vec![sql.to_string()]
-        } else {
-            vec![]
-        };
-        return (whole, unscoped, 0);
-    }
-
-    let mut worst_detailed = whole.detailed_kind;
-    let mut worst_kind = whole.kind;
-    let mut readonly_safe = whole.readonly_safe && statements.len() == 1;
-    let mut unscoped = Vec::new();
-    let mut routine_header = whole.routine_header.clone();
-
-    fn kind_rank(k: StatementKind) -> u8 {
-        match k {
-            StatementKind::Query => 0,
-            StatementKind::Unknown => 1,
-            StatementKind::Mutation => 2,
-            StatementKind::Ddl => 3,
-        }
-    }
-
-    fn detailed_rank(k: DetailedStatementKind) -> u8 {
-        match k {
-            DetailedStatementKind::Query => 0,
-            DetailedStatementKind::TransactionControl => 1,
-            DetailedStatementKind::RoutineCall => 2,
-            DetailedStatementKind::Other => 3,
-            DetailedStatementKind::Dml => 4,
-            DetailedStatementKind::Ddl => 5,
-        }
-    }
-
-    for stmt in &statements {
-        let c = SqlClassifier::classify(stmt, db_type);
-        if detailed_rank(c.detailed_kind) > detailed_rank(worst_detailed) {
-            worst_detailed = c.detailed_kind;
-        }
-        if kind_rank(c.kind) > kind_rank(worst_kind) {
-            worst_kind = c.kind;
-        }
-        if !c.readonly_safe {
-            readonly_safe = false;
-        }
-        if c.is_unscoped_mutation {
-            unscoped.push(stmt.clone());
-        }
-        if routine_header.is_none() && c.routine_header.is_some() {
-            routine_header = c.routine_header;
-        }
-    }
-    if whole.is_unscoped_mutation && unscoped.is_empty() {
-        unscoped.push(sql.to_string());
-    }
-
-    let merged = ClassifiedStatement {
-        detailed_kind: worst_detailed,
-        kind: worst_kind,
-        readonly_safe,
-        is_unscoped_mutation: !unscoped.is_empty(),
-        routine_header,
-    };
-    (merged, unscoped, statements.len())
+    let batch = SqlClassifier::parse_batch(sql, db_type, None);
+    let count = batch.statement_count();
+    (batch.merged, batch.unscoped_mutations, count)
 }
 
 enum TxOwnerEntry {
@@ -386,7 +308,7 @@ struct ActiveTransaction {
     statement_count: usize,
     finishing: bool,
     session: Arc<dyn DbSession>,
-    _tunnel: Option<SshTunnelGuard>,
+    _tunnel: Option<Arc<SshTunnelGuard>>,
 }
 
 impl ActiveTransaction {
@@ -551,13 +473,27 @@ impl SqlService {
         Ok(self.execute_multi(req, readonly_only).await?.primary)
     }
 
+    /// Execute a single statement reusing an already-parsed `ParsedSqlBatch` (e.g. from HTTP RBAC
+    /// `authorize_sql`) while still strictly enforcing `ExecutionGuard` and execution policy.
+    pub async fn execute_with_parsed(
+        &self,
+        req: &SqlExecuteRequest,
+        readonly_only: bool,
+        parsed: Option<ParsedSqlBatch>,
+    ) -> ZqlResult<SqlResult> {
+        Ok(self
+            .execute_multi_inner(req, readonly_only, false, parsed)
+            .await?
+            .primary)
+    }
+
     /// Execute a single statement and preserve any additional result sets (`extra_result_sets`).
     pub async fn execute_multi(
         &self,
         req: &SqlExecuteRequest,
         readonly_only: bool,
     ) -> ZqlResult<MultiSqlResult> {
-        self.execute_multi_inner(req, readonly_only, false).await
+        self.execute_multi_inner(req, readonly_only, false, None).await
     }
 
     /// 桌面端单条执行入口：按需延后 `row_locators` 预编码，避免为未编辑的大结果集分配和签名数千个定位令牌。
@@ -566,7 +502,7 @@ impl SqlService {
         req: &SqlExecuteRequest,
         readonly_only: bool,
     ) -> ZqlResult<MultiSqlResult> {
-        self.execute_multi_inner(req, readonly_only, true).await
+        self.execute_multi_inner(req, readonly_only, true, None).await
     }
 
     async fn execute_multi_inner(
@@ -574,6 +510,7 @@ impl SqlService {
         req: &SqlExecuteRequest,
         readonly_only: bool,
         lazy_locators: bool,
+        pre_parsed: Option<ParsedSqlBatch>,
     ) -> ZqlResult<MultiSqlResult> {
         let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
@@ -583,7 +520,11 @@ impl SqlService {
             return Err(ZqlError::bad_request(SqlMsg::SqlStatementEmpty.text()));
         }
 
-        let (classified, unscoped, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
+        let batch = pre_parsed
+            .unwrap_or_else(|| SqlClassifier::parse_batch(sql_trimmed, profile.db_type, None));
+        let classified = &batch.merged;
+        let unscoped = &batch.unscoped_mutations;
+        let stmt_count = batch.statement_count();
         if readonly_only && (stmt_count != 1 || !classified.readonly_safe) {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
@@ -595,11 +536,11 @@ impl SqlService {
             &profile,
             classified.kind,
             req.production_confirmation.as_deref(),
-            &unscoped,
+            unscoped,
             req.unscoped_mutation_confirmed,
         )?;
 
-        crate::execution_policy::validate_pooled_statement(sql_trimmed, profile.db_type)?;
+        crate::execution_policy::validate_pooled_batch(&batch, profile.db_type)?;
         let actor = req.actor.as_deref().unwrap_or("desktop");
         if !unscoped.is_empty() && req.unscoped_mutation_confirmed {
             let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -613,12 +554,23 @@ impl SqlService {
         }
 
         // Bind `:param` if supplied
-        let (exec_sql, bind_vals) = if let Some(ref param_map) = req.params {
+        let (exec_sql, bind_vals, bound_ast_owned) = if let Some(ref param_map) = req.params {
             let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
             let bound = SqlParameters::bind(sql_trimmed, param_map, numbered)?;
-            (bound.sql, bound.values)
+            let bound_ast = if classified.detailed_kind == DetailedStatementKind::Query {
+                parse_dialect_ast(&bound.sql, profile.db_type)
+                    .and_then(|mut v| (v.len() == 1).then(|| v.pop()).flatten())
+            } else {
+                None
+            };
+            (bound.sql, bound.values, bound_ast)
         } else {
-            (sql_trimmed.to_string(), vec![])
+            (sql_trimmed.to_string(), vec![], None)
+        };
+        let query_ast: Option<&SqlAstStatement> = if req.params.is_some() {
+            bound_ast_owned.as_ref()
+        } else {
+            batch.single_ast()
         };
 
         let exec_id = req
@@ -644,8 +596,9 @@ impl SqlService {
         pooled.session().clear_session_warnings().await;
 
         let res = if classified.detailed_kind == DetailedStatementKind::Query {
-            let query_sql = apply_auto_row_limit(&exec_sql, dialect.as_ref(), max_rows)
-                .unwrap_or_else(|| exec_sql.clone());
+            let query_sql =
+                apply_auto_row_limit_with_ast(&exec_sql, query_ast, dialect.as_ref(), max_rows)
+                    .unwrap_or_else(|| exec_sql.clone());
             pooled
                 .session()
                 .execute_multi_query(&query_sql, &bind_vals, max_rows, timeout_secs, cancel)
@@ -734,6 +687,7 @@ impl SqlService {
                             &profile,
                             req.schema_name.as_deref(),
                             &exec_sql,
+                            query_ast,
                             &mut raw.columns,
                             &raw.rows,
                             lazy_locators,
@@ -752,6 +706,7 @@ impl SqlService {
                         &profile,
                         req.schema_name.as_deref(),
                         &exec_sql,
+                        query_ast,
                         &mut raw.columns,
                     )
                     .await;
@@ -807,6 +762,7 @@ impl SqlService {
         req: &SqlScriptRequest,
         lazy_locators: bool,
     ) -> ZqlResult<SqlScriptResponse> {
+        let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
@@ -821,18 +777,21 @@ impl SqlService {
             )));
         }
 
-        // Pre-flight all statements for read-only, production, and unscoped mutations
+        // Pre-flight all statements once, reusing parsed AST & classification across policy,
+        // ExecutionGuard, execution, auto-limit, editability, and column metadata enrichment.
+        let mut parsed_spans = Vec::with_capacity(spans.len());
         let mut unscoped = Vec::new();
         let mut worst_kind = StatementKind::Query;
         for span in &spans {
+            let batch = SqlClassifier::parse_batch(&span.sql, profile.db_type, None);
             if req.transaction_mode == ScriptTransactionMode::Script {
-                crate::validate_managed_statement(&span.sql, profile.db_type)?;
+                for st in &batch.statements {
+                    crate::execution_policy::validate_managed_parsed(st, profile.db_type)?;
+                }
             }
-            let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
-            if c.kind != StatementKind::Query {
-                worst_kind = c.kind;
-            }
-            unscoped.extend(span_unscoped);
+            worst_kind = merge_worst_statement_kind(worst_kind, batch.merged.kind);
+            unscoped.extend(batch.unscoped_mutations.iter().cloned());
+            parsed_spans.push(batch);
         }
         ExecutionGuard::check_execution(
             &profile,
@@ -857,7 +816,7 @@ impl SqlService {
         let started = Instant::now();
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
-        self.pools.ensure_current(&profile)?;
+        self.pools.ensure_current_since(&profile, conn_ver)?;
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
             session.activate_namespace(ns).await?;
         }
@@ -871,12 +830,17 @@ impl SqlService {
         let mut metadata_changed = false;
         let mut failed = false;
 
-        for span in &spans {
-            let c = SqlClassifier::classify(&span.sql, profile.db_type);
+        for (span, parsed_batch) in spans.iter().zip(parsed_spans.iter()) {
+            let c = &parsed_batch.merged;
             let s_start = Instant::now();
             let exec_res = if c.detailed_kind == DetailedStatementKind::Query {
-                let query_sql = apply_auto_row_limit(&span.sql, dialect.as_ref(), max_rows)
-                    .unwrap_or_else(|| span.sql.clone());
+                let query_sql = apply_auto_row_limit_with_ast(
+                    &span.sql,
+                    parsed_batch.single_ast(),
+                    dialect.as_ref(),
+                    max_rows,
+                )
+                .unwrap_or_else(|| span.sql.clone());
                 session
                     .execute_query(&query_sql, &[], max_rows, timeout_secs, cancel.clone())
                     .await
@@ -965,18 +929,20 @@ impl SqlService {
             self.metadata.invalidate_connection(profile.id).await;
         }
 
-        for stmt in &mut results {
+        for (stmt, parsed_batch) in results.iter_mut().zip(parsed_spans.iter()) {
             if stmt.status == "SUCCESS"
                 && let Some(ref mut res) = stmt.result
                 && res.pageable
                 && !res.columns.is_empty()
             {
+                let stmt_ast = parsed_batch.single_ast();
                 if !profile.readonly && profile.db_type != DbType::ClickHouse {
                     let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) = self
                         .resolve_result_editability(
                             &profile,
                             req.schema_name.as_deref(),
                             &stmt.sql,
+                            stmt_ast,
                             &mut res.columns,
                             &res.rows,
                             lazy_locators,
@@ -992,6 +958,7 @@ impl SqlService {
                     &profile,
                     req.schema_name.as_deref(),
                     &stmt.sql,
+                    stmt_ast,
                     &mut res.columns,
                 )
                 .await;
@@ -1040,8 +1007,8 @@ impl SqlService {
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');
-        let (classified, _, stmt_count) = classify_sql_batch(base_sql, profile.db_type);
-        if stmt_count != 1 || !classified.readonly_safe {
+        let page_batch = SqlClassifier::parse_batch(base_sql, profile.db_type, None);
+        if page_batch.statement_count() != 1 || !page_batch.merged.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
                 SqlMsg::PageQueryReadonlySelectOnly.text(),
@@ -1118,12 +1085,14 @@ impl SqlService {
         let has_more = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
 
+        let page_ast = page_batch.single_ast();
         let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) =
             if !profile.readonly && profile.db_type != DbType::ClickHouse {
                 self.resolve_result_editability(
                     &profile,
                     req.schema_name.as_deref(),
                     base_sql,
+                    page_ast,
                     &mut raw.columns,
                     &raw.rows,
                     lazy_locators,
@@ -1142,6 +1111,7 @@ impl SqlService {
                 &profile,
                 req.schema_name.as_deref(),
                 base_sql,
+                page_ast,
                 &mut raw.columns,
             )
             .await;
@@ -1553,17 +1523,22 @@ impl SqlService {
         }
 
         // Reject DDL, transaction control, and routine calls inside manual transaction!
+        let mut parsed_tx_spans = Vec::with_capacity(spans.len());
         let mut unscoped = Vec::new();
         for span in &spans {
-            let (c, span_unscoped, _) = classify_sql_batch(&span.sql, profile.db_type);
-            if !matches!(c.detailed_kind, DetailedStatementKind::Query | DetailedStatementKind::Dml) {
+            let batch = SqlClassifier::parse_batch(&span.sql, profile.db_type, None);
+            if !matches!(
+                batch.merged.detailed_kind,
+                DetailedStatementKind::Query | DetailedStatementKind::Dml
+            ) {
                 return Err(ZqlError::new(
                     400,
                     ErrorCode::TransactionStatementUnsupported,
-                    format_manual_tx_statement_rejected(c.detailed_kind),
+                    format_manual_tx_statement_rejected(batch.merged.detailed_kind),
                 ));
             }
-            unscoped.extend(span_unscoped);
+            unscoped.extend(batch.unscoped_mutations.iter().cloned());
+            parsed_tx_spans.push(batch);
         }
         ExecutionGuard::check_unscoped_mutations(&unscoped, unscoped_mutation_confirmed)?;
 
@@ -1578,15 +1553,19 @@ impl SqlService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let mut results = Vec::new();
         let mut failed = false;
-        for span in &spans {
+        for (span, parsed_batch) in spans.iter().zip(parsed_tx_spans.iter()) {
             tx.check_configuration(&self.store)?;
-            let c = SqlClassifier::classify(&span.sql, profile.db_type);
+            let c = &parsed_batch.merged;
             let sql_type_label = format!("{:?}", c.detailed_kind);
             let s_start = Instant::now();
             let r = if c.detailed_kind == DetailedStatementKind::Query {
-                let query_sql =
-                    apply_auto_row_limit(&span.sql, dialect.as_ref(), max_rows)
-                        .unwrap_or_else(|| span.sql.clone());
+                let query_sql = apply_auto_row_limit_with_ast(
+                    &span.sql,
+                    parsed_batch.single_ast(),
+                    dialect.as_ref(),
+                    max_rows,
+                )
+                .unwrap_or_else(|| span.sql.clone());
                 tx.session
                     .execute_query(
                         &query_sql,
@@ -1769,11 +1748,13 @@ impl SqlService {
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_result_editability(
         &self,
         profile: &zql_core::ConnectionProfile,
         schema: Option<&str>,
         sql: &str,
+        ast: Option<&SqlAstStatement>,
         columns: &mut [zql_core::ResultColumn],
         rows: &[Vec<CellValue>],
         lazy_locators: bool,
@@ -1797,12 +1778,19 @@ impl SqlService {
             column.editable = false;
         }
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
-        let Some(source) = editable_projection(sql, dialect.as_ref()) else {
+        let Some(source) = (match ast {
+            Some(stmt) => editable_projection_from_ast(stmt, dialect.as_ref()),
+            None => editable_projection(sql, dialect.as_ref()),
+        }) else {
             return disabled();
         };
         let src_table = source.table;
         let eff_schema = source.schema.as_deref().or(schema);
-        let Ok(detail) = self.metadata.object_detail(connection_id, eff_schema, &src_table).await else {
+        let Ok(detail) = self
+            .metadata
+            .object_detail_shared(connection_id, eff_schema, &src_table)
+            .await
+        else {
             return disabled();
         };
         if detail.primary_keys.is_empty() || !detail.name.eq_ignore_ascii_case(&src_table) {
@@ -1913,13 +1901,17 @@ impl SqlService {
         profile: &zql_core::ConnectionProfile,
         default_schema: Option<&str>,
         sql: &str,
+        ast: Option<&SqlAstStatement>,
         columns: &mut [zql_core::ResultColumn],
     ) {
         if columns.is_empty() {
             return;
         }
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
-        let parsed = parse_query_column_sources(sql, dialect.as_ref());
+        let parsed = match ast {
+            Some(stmt) => parse_query_column_sources_from_ast(stmt, dialect.as_ref()),
+            None => parse_query_column_sources(sql, dialect.as_ref()),
+        };
 
         // 汇总需要读取元数据的物理表（最多 8 张去重表，避免超大 JOIN 冷缓存阻塞查询）
         let mut tables_to_fetch: Vec<(Option<String>, String)> = Vec::new();
@@ -1954,13 +1946,21 @@ impl SqlService {
             return;
         }
 
-        let mut loaded_details = Vec::with_capacity(tables_to_fetch.len());
-        for (sc, tbl) in &tables_to_fetch {
-            let fut = self.metadata.object_detail(profile.id, sc.as_deref(), tbl);
-            if let Ok(Ok(detail)) = tokio::time::timeout(Duration::from_millis(800), fut).await {
-                loaded_details.push((sc.clone(), detail));
+        let fetches = tables_to_fetch.into_iter().map(|(sc, tbl)| async move {
+            let fut = self
+                .metadata
+                .object_detail_shared(profile.id, sc.as_deref(), &tbl);
+            match tokio::time::timeout(Duration::from_millis(800), fut).await {
+                Ok(Ok(detail)) => Some((sc, detail)),
+                _ => None,
             }
-        }
+        });
+        let loaded_details: Vec<(Option<String>, Arc<zql_core::ObjectDetail>)> =
+            futures::future::join_all(fetches)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
         if loaded_details.is_empty() {
             return;
         }
@@ -1981,7 +1981,7 @@ impl SqlService {
                 .iter()
                 .find(|c| c.name == col_name)
                 .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))?;
-            Some((detail, col_meta))
+            Some((detail.as_ref(), col_meta))
         };
 
         let find_unqualified_unique =
@@ -1997,7 +1997,7 @@ impl SqlService {
                         if matched.is_some() {
                             return None; // 多表存在同名未限定字段，避免误贴备注
                         }
-                        matched = Some((detail, c));
+                        matched = Some((detail.as_ref(), c));
                     }
                 }
                 matched
@@ -2116,21 +2116,20 @@ fn parse_query_column_sources(
     sql: &str,
     dialect: &dyn zql_dialects::DatabaseDialect,
 ) -> Option<ParsedQuerySources> {
-    use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr, Statement, TableFactor};
-    use sqlparser::dialect::{
-        GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    let statements = parse_dialect_ast(sql.trim().trim_end_matches(';'), dialect.db_type())?;
+    let [stmt] = statements.as_slice() else {
+        return None;
     };
-    use sqlparser::parser::Parser;
+    parse_query_column_sources_from_ast(stmt, dialect)
+}
 
-    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
-        DbType::Sqlite => &SQLiteDialect {},
-        DbType::SqlServer => &MsSqlDialect {},
-        DbType::PostgreSql => &PostgreSqlDialect {},
-        db if db.is_mysql_compatible() => &MySqlDialect {},
-        _ => &GenericDialect {},
-    };
-    let statements = Parser::parse_sql(parser_dialect, sql.trim().trim_end_matches(';')).ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
+fn parse_query_column_sources_from_ast(
+    stmt: &SqlAstStatement,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> Option<ParsedQuerySources> {
+    use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr, Statement, TableFactor};
+
+    let Statement::Query(query) = stmt else {
         return None;
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -2247,14 +2246,22 @@ pub(crate) fn sanitize_error_for_history(
 /// Using a direct outer limit instead of wrapping `SELECT * FROM (...)` preserves index/streaming
 /// plans and avoids duplicate-column errors on `JOIN` queries while letting the database engine
 /// stop scanning and transmitting rows after `max_rows + 1` (preserving exact `has_more` detection).
+#[cfg(test)]
 pub(crate) fn apply_auto_row_limit(
     sql: &str,
     dialect: &dyn zql_dialects::DatabaseDialect,
     max_rows: usize,
 ) -> Option<String> {
+    apply_auto_row_limit_with_ast(sql, None, dialect, max_rows)
+}
+
+fn apply_auto_row_limit_with_ast(
+    sql: &str,
+    ast: Option<&SqlAstStatement>,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    max_rows: usize,
+) -> Option<String> {
     use sqlparser::ast::{SetExpr, Statement};
-    use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-    use sqlparser::parser::Parser;
 
     if max_rows == 0 || dialect.pagination_helper_column().is_some() {
         return None;
@@ -2263,15 +2270,18 @@ pub(crate) fn apply_auto_row_limit(
     if trimmed.is_empty() {
         return None;
     }
-    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
-        DbType::Sqlite => &SQLiteDialect {},
-        DbType::SqlServer => &MsSqlDialect {},
-        DbType::PostgreSql => &PostgreSqlDialect {},
-        db if db.is_mysql_compatible() => &MySqlDialect {},
-        _ => &GenericDialect {},
+    let parsed_owned;
+    let stmt = match ast {
+        Some(s) => s,
+        None => {
+            parsed_owned = parse_dialect_ast(trimmed, dialect.db_type())?;
+            let [single] = parsed_owned.as_slice() else {
+                return None;
+            };
+            single
+        }
     };
-    let statements = Parser::parse_sql(parser_dialect, trimmed).ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else {
+    let Statement::Query(query) = stmt else {
         return None;
     };
     if query.limit_clause.is_some()
@@ -2310,23 +2320,29 @@ struct EditableProjection {
     names: Option<Vec<Option<String>>>,
 }
 
-fn editable_projection(sql: &str, dialect: &dyn zql_dialects::DatabaseDialect) -> Option<EditableProjection> {
+fn editable_projection(
+    sql: &str,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> Option<EditableProjection> {
+    let statements = parse_dialect_ast(sql, dialect.db_type())?;
+    let [stmt] = statements.as_slice() else {
+        return None;
+    };
+    editable_projection_from_ast(stmt, dialect)
+}
+
+fn editable_projection_from_ast(
+    stmt: &SqlAstStatement,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> Option<EditableProjection> {
     use sqlparser::ast::{
         Expr, GroupByExpr, Ident, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
         TableFactor,
     };
-    use sqlparser::dialect::{GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-    use sqlparser::parser::Parser;
 
-    let parser_dialect: &dyn sqlparser::dialect::Dialect = match dialect.db_type() {
-        DbType::Sqlite => &SQLiteDialect {},
-        DbType::SqlServer => &MsSqlDialect {},
-        DbType::PostgreSql => &PostgreSqlDialect {},
-        db if db.is_mysql_compatible() => &MySqlDialect {},
-        _ => &GenericDialect {},
+    let Statement::Query(query) = stmt else {
+        return None;
     };
-    let statements = Parser::parse_sql(parser_dialect, sql).ok()?;
-    let [Statement::Query(query)] = statements.as_slice() else { return None };
     let SetExpr::Select(select) = query.body.as_ref() else { return None };
     let [from] = select.from.as_slice() else { return None };
     if !from.joins.is_empty() || query.with.is_some() || select.distinct.is_some()
@@ -2433,6 +2449,23 @@ async fn fetch_compilation_errors(
             Some(CompilationError { line, position, text })
         })
         .collect()
+}
+
+fn statement_kind_rank(kind: StatementKind) -> u8 {
+    match kind {
+        StatementKind::Query => 0,
+        StatementKind::Unknown => 1,
+        StatementKind::Mutation => 2,
+        StatementKind::Ddl => 3,
+    }
+}
+
+fn merge_worst_statement_kind(a: StatementKind, b: StatementKind) -> StatementKind {
+    if statement_kind_rank(b) > statement_kind_rank(a) {
+        b
+    } else {
+        a
+    }
 }
 
 fn analyze_explain_rows(rows: &[Vec<CellValue>]) -> Vec<ExplainInsight> {

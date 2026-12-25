@@ -7,8 +7,10 @@ use zql_core::{
 use zql_dialects::DialectRegistry;
 use zql_engine::EngineHub;
 use zql_store::{NewAuditEvent, Store};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -117,22 +119,20 @@ impl SchemaDiffService {
             })
             .filter(|set: &HashSet<String>| !set.is_empty());
 
-        let (src_tables, mut warnings) = self
-            .load_schema_tables(
+        let ((src_tables, mut warnings), (dst_tables, dst_warnings)) = tokio::try_join!(
+            self.load_schema_tables(
                 req.source_connection_id,
                 req.source_schema.as_deref(),
                 table_filter.as_ref(),
                 DiffSide::Source,
-            )
-            .await?;
-        let (dst_tables, dst_warnings) = self
-            .load_schema_tables(
+            ),
+            self.load_schema_tables(
                 req.target_connection_id,
                 req.target_schema.as_deref(),
                 table_filter.as_ref(),
                 DiffSide::Target,
-            )
-            .await?;
+            ),
+        )?;
         warnings.extend(dst_warnings);
 
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
@@ -197,20 +197,29 @@ impl SchemaDiffService {
                     .with_details(serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables })),
             );
         }
+        let concurrency = self.engine.pools.max_pool_size().clamp(1, 4);
         let mut details = Vec::with_capacity(base.len());
         let mut warnings = Vec::new();
-        for o in base {
-            match self
-                .engine
-                .metadata
-                .object_detail(connection_id, o.schema_name.as_deref().or(schema), &o.name)
-                .await
-            {
-                Ok(d) => details.push(d),
+        let mut fetch_stream = stream::iter(base.into_iter().map(|o| {
+            let metadata = self.engine.metadata.clone();
+            let schema_owned = o.schema_name.clone().or_else(|| schema.map(str::to_string));
+            let table_name = o.name;
+            async move {
+                let res = metadata
+                    .object_detail_shared(connection_id, schema_owned.as_deref(), &table_name)
+                    .await;
+                (table_name, res)
+            }
+        }))
+        .buffer_unordered(concurrency);
+
+        while let Some((table_name, res)) = fetch_stream.next().await {
+            match res {
+                Ok(d) => details.push((*d).clone()),
                 Err(err) => {
                     warnings.push(i18n::format_schema_diff_read_table_failed(
                         side,
-                        &o.name,
+                        &table_name,
                         &err.message,
                     ));
                 }
@@ -736,47 +745,53 @@ impl DataDiffService {
 
         let requested = if keys.is_empty() { &src_detail.primary_keys } else { keys };
         let mut key_columns = Vec::new();
+        let mut key_indices = Vec::new();
         for name in requested {
-            let col = compared_columns
+            let (col_idx, col) = compared_columns
                 .iter()
-                .find(|c| c.eq_ignore_ascii_case(name))
+                .enumerate()
+                .find(|(_, c)| c.eq_ignore_ascii_case(name))
                 .ok_or_else(|| {
                     ZqlError::bad_request(i18n::format_data_diff_key_not_comparable(name))
                 })?;
-            if key_columns.contains(col) {
+            if key_indices.contains(&col_idx) {
                 return Err(ZqlError::bad_request(
                     DiffTransferMsg::DataDiffDuplicateKeyParam.text(),
                 ));
             }
             key_columns.push(col.clone());
+            key_indices.push(col_idx);
         }
         let max_rows = req.max_rows.unwrap_or(50_000).clamp(1, 200_000);
-        let mut estimated_bytes = 0usize;
+        let shared_bytes = AtomicUsize::new(0);
 
-        let src_rows = self
-            .load_keyed_rows(
+        // Fetch source & target tables concurrently using compact index-based rows (no per-row
+        // HashMap<String, CellValue> column-name duplication).
+        let (src_rows, dst_rows) = tokio::try_join!(
+            self.load_keyed_rows(
                 src_profile.id,
                 src_dialect.as_ref(),
                 req.source_schema.as_deref(),
                 &src_detail.name,
                 &compared_columns,
                 &key_columns,
+                &key_indices,
                 max_rows,
-                &mut estimated_bytes,
-            )
-            .await?;
-        let dst_rows = self
-            .load_keyed_rows(
+                &shared_bytes,
+            ),
+            self.load_keyed_rows(
                 dst_profile.id,
                 dst_dialect.as_ref(),
                 req.target_schema.as_deref(),
                 &dst_detail.name,
                 &compared_columns,
                 &key_columns,
+                &key_indices,
                 max_rows,
-                &mut estimated_bytes,
-            )
-            .await?;
+                &shared_bytes,
+            ),
+        )?;
+        let mut estimated_bytes = shared_bytes.load(Ordering::Relaxed);
 
         let mut changes = Vec::new();
         let mut sync_stmts = Vec::new();
@@ -789,7 +804,7 @@ impl DataDiffService {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let key_set: HashSet<String> = key_columns.iter().map(|k| k.to_lowercase()).collect();
+        let key_index_set: HashSet<usize> = key_indices.iter().copied().collect();
 
         let mut push_sync_stmt = |stmt: String, est: &mut usize| -> ZqlResult<()> {
             *est += stmt.len() + 1;
@@ -804,7 +819,7 @@ impl DataDiffService {
             Ok(())
         };
 
-        for (pk_hash, (pk_vals, s_map)) in &src_rows {
+        for (pk_hash, s_row) in &src_rows {
             match dst_rows.get(pk_hash) {
                 None => {
                     src_only += 1;
@@ -812,9 +827,11 @@ impl DataDiffService {
                         truncated = true;
                         continue;
                     }
-                    let vals = compared_columns
-                        .iter()
-                        .map(|c| dst_dialect.script_literal(s_map.get(c).unwrap_or(&CellValue::Null)))
+                    let vals = (0..compared_columns.len())
+                        .map(|i| {
+                            dst_dialect
+                                .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     push_sync_stmt(
@@ -822,20 +839,18 @@ impl DataDiffService {
                         &mut estimated_bytes,
                     )?;
                     changes.push(DataDiffRowChange {
-                        key: pk_vals.clone(),
+                        key: build_key_pairs(&key_columns, &key_indices, s_row),
                         kind: "SOURCE_ONLY".into(),
-                        source_values: Some(s_map.clone()),
+                        source_values: Some(row_to_map(&compared_columns, s_row)),
                         target_values: None,
                         changed_columns: vec![],
                     });
                 }
-                Some((_, t_map)) => {
-                    let changed: Vec<String> = compared_columns
-                        .iter()
-                        .filter(|c| s_map.get(*c) != t_map.get(*c))
-                        .cloned()
+                Some(t_row) => {
+                    let changed_indices: Vec<usize> = (0..compared_columns.len())
+                        .filter(|&i| s_row.get(i) != t_row.get(i))
                         .collect();
-                    if changed.is_empty() {
+                    if changed_indices.is_empty() {
                         identical += 1;
                     } else {
                         modified += 1;
@@ -843,14 +858,17 @@ impl DataDiffService {
                             truncated = true;
                             continue;
                         }
-                        let set_sql = changed
+                        let pk_vals = build_key_pairs(&key_columns, &key_indices, s_row);
+                        let set_sql = changed_indices
                             .iter()
-                            .filter(|c| !key_set.contains(&c.to_lowercase()))
-                            .map(|c| {
+                            .copied()
+                            .filter(|i| !key_index_set.contains(i))
+                            .map(|i| {
                                 format!(
                                     "{} = {}",
-                                    dst_dialect.quote_identifier(c),
-                                    dst_dialect.script_literal(s_map.get(c).unwrap_or(&CellValue::Null))
+                                    dst_dialect.quote_identifier(&compared_columns[i]),
+                                    dst_dialect
+                                        .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -869,24 +887,28 @@ impl DataDiffService {
                             )?;
                         }
                         changes.push(DataDiffRowChange {
-                            key: pk_vals.clone(),
+                            key: pk_vals,
                             kind: "MODIFIED".into(),
-                            source_values: Some(s_map.clone()),
-                            target_values: Some(t_map.clone()),
-                            changed_columns: changed,
+                            source_values: Some(row_to_map(&compared_columns, s_row)),
+                            target_values: Some(row_to_map(&compared_columns, t_row)),
+                            changed_columns: changed_indices
+                                .into_iter()
+                                .map(|i| compared_columns[i].clone())
+                                .collect(),
                         });
                     }
                 }
             }
         }
 
-        for (pk_hash, (pk_vals, t_map)) in &dst_rows {
+        for (pk_hash, t_row) in &dst_rows {
             if !src_rows.contains_key(pk_hash) {
                 dst_only += 1;
                 if changes.len() >= DATA_DIFF_MAX_DIFFERENCES {
                     truncated = true;
                     continue;
                 }
+                let pk_vals = build_key_pairs(&key_columns, &key_indices, t_row);
                 if req.include_delete {
                     let where_sql = pk_vals
                         .iter()
@@ -901,10 +923,10 @@ impl DataDiffService {
                     )?;
                 }
                 changes.push(DataDiffRowChange {
-                    key: pk_vals.clone(),
+                    key: pk_vals,
                     kind: "TARGET_ONLY".into(),
                     source_values: None,
-                    target_values: Some(t_map.clone()),
+                    target_values: Some(row_to_map(&compared_columns, t_row)),
                     changed_columns: vec![],
                 });
             }
@@ -950,9 +972,10 @@ impl DataDiffService {
         canonical_table: &str,
         cols: &[String],
         keys: &[String],
+        key_indices: &[usize],
         max_rows: usize,
-        estimated_bytes: &mut usize,
-    ) -> ZqlResult<BTreeMap<String, (Vec<(String, CellValue)>, HashMap<String, CellValue>)>> {
+        estimated_bytes: &AtomicUsize,
+    ) -> ZqlResult<BTreeMap<String, Vec<CellValue>>> {
         let qualified = dialect.qualified_name(schema, canonical_table);
         let col_sql = cols
             .iter()
@@ -973,51 +996,97 @@ impl DataDiffService {
             ));
         }
 
+        let cell_struct_size = std::mem::size_of::<CellValue>();
         let mut map = BTreeMap::new();
-        for row in raw.rows {
-            let mut row_map = HashMap::with_capacity(cols.len());
+        for mut row in raw.rows {
+            if row.len() < cols.len() {
+                row.resize(cols.len(), CellValue::Null);
+            } else if row.len() > cols.len() {
+                row.truncate(cols.len());
+            }
+
+            // Account for BTreeMap entry + Vec header + CellValue slots + String heap bytes.
+            let mut row_bytes = 64 + cols.len() * cell_struct_size;
             for (i, c) in cols.iter().enumerate() {
-                let val = row.get(i).cloned().unwrap_or(CellValue::Null);
-                let disp = val.as_display_string();
-                if disp.len() > DATA_DIFF_MAX_CELL_CHARS {
+                let cell_len = cell_display_len(&row[i]);
+                if cell_len > DATA_DIFF_MAX_CELL_CHARS {
                     return Err(ZqlError::new(
                         413,
                         ErrorCode::DataDiffCellLimit,
                         i18n::format_data_diff_cell_limit(c, DATA_DIFF_MAX_CELL_CHARS),
                     ));
                 }
-                *estimated_bytes += disp.len() + 32;
-                if *estimated_bytes > DATA_DIFF_MAX_BYTES {
-                    return Err(ZqlError::new(
-                        413,
-                        ErrorCode::DataDiffMemoryLimit,
-                        DiffTransferMsg::DataDiffMemoryLimit.text(),
+                if let CellValue::String(s) = &row[i] {
+                    row_bytes += s.capacity();
+                }
+            }
+            for &ki in key_indices {
+                if row[ki].is_null() {
+                    return Err(ZqlError::bad_request(
+                        DiffTransferMsg::DataDiffNullKey.text(),
                     ));
                 }
-                row_map.insert(c.clone(), val);
             }
-            let pk_vals: Vec<(String, CellValue)> = keys
-                .iter()
-                .map(|k| (k.clone(), row_map.get(k).cloned().unwrap_or(CellValue::Null)))
-                .collect();
-            if pk_vals.iter().any(|(_, val)| val.is_null()) {
-                return Err(ZqlError::bad_request(
-                    DiffTransferMsg::DataDiffNullKey.text(),
+            let pk_hash = encode_row_key(keys, key_indices, &row)?;
+            row_bytes += pk_hash.capacity();
+
+            let total_est = estimated_bytes.fetch_add(row_bytes, Ordering::Relaxed) + row_bytes;
+            if total_est > DATA_DIFF_MAX_BYTES {
+                return Err(ZqlError::new(
+                    413,
+                    ErrorCode::DataDiffMemoryLimit,
+                    DiffTransferMsg::DataDiffMemoryLimit.text(),
                 ));
             }
-            let pk_hash = serde_json::to_string(&pk_vals).map_err(|_| {
-                ZqlError::bad_request(DiffTransferMsg::DataDiffSerializeKeyFailed.text())
-            })?;
             if map.contains_key(&pk_hash) {
                 return Err(ZqlError::conflict(
                     ErrorCode::DataDiffDuplicateKey,
                     i18n::format_data_diff_duplicate_key(canonical_table),
                 ));
             }
-            map.insert(pk_hash, (pk_vals, row_map));
+            map.insert(pk_hash, row);
         }
         Ok(map)
     }
+}
+
+fn cell_display_len(cell: &CellValue) -> usize {
+    match cell {
+        CellValue::Null => 0,
+        CellValue::Bool(b) => if *b { 4 } else { 5 },
+        CellValue::Int(_) => 20,
+        CellValue::Float(_) => 24,
+        CellValue::String(s) => s.len(),
+    }
+}
+
+fn build_key_pairs(
+    keys: &[String],
+    key_indices: &[usize],
+    row: &[CellValue],
+) -> Vec<(String, CellValue)> {
+    keys.iter()
+        .zip(key_indices.iter().copied())
+        .map(|(k, i)| (k.clone(), row.get(i).cloned().unwrap_or(CellValue::Null)))
+        .collect()
+}
+
+fn row_to_map(cols: &[String], row: &[CellValue]) -> HashMap<String, CellValue> {
+    let mut map = HashMap::with_capacity(cols.len());
+    for (c, v) in cols.iter().zip(row.iter()) {
+        map.insert(c.clone(), v.clone());
+    }
+    map
+}
+
+fn encode_row_key(keys: &[String], key_indices: &[usize], row: &[CellValue]) -> ZqlResult<String> {
+    let refs: Vec<(&str, &CellValue)> = keys
+        .iter()
+        .zip(key_indices.iter().copied())
+        .map(|(k, i)| (k.as_str(), &row[i]))
+        .collect();
+    serde_json::to_string(&refs)
+        .map_err(|_| ZqlError::bad_request(DiffTransferMsg::DataDiffSerializeKeyFailed.text()))
 }
 
 pub fn is_binary_or_lob(type_name: &str) -> bool {
@@ -1025,4 +1094,31 @@ pub fn is_binary_or_lob(type_name: &str) -> bool {
     ["blob", "bytea", "binary", "varbinary", "raw", "image", "clob", "nclob"]
         .iter()
         .any(|k| lower.contains(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_row_helpers_produce_exact_maps_and_distinct_typed_keys() {
+        let cols = vec!["id".to_string(), "name".to_string(), "flag".to_string()];
+        let keys = vec!["id".to_string()];
+        let key_indices = vec![0usize];
+        let row_int = vec![CellValue::Int(1), CellValue::String("a".into()), CellValue::Bool(true)];
+        let row_str = vec![
+            CellValue::String("1".into()),
+            CellValue::String("a".into()),
+            CellValue::Bool(true),
+        ];
+        assert_ne!(
+            encode_row_key(&keys, &key_indices, &row_int).unwrap(),
+            encode_row_key(&keys, &key_indices, &row_str).unwrap()
+        );
+        let pairs = build_key_pairs(&keys, &key_indices, &row_int);
+        assert_eq!(pairs, vec![("id".to_string(), CellValue::Int(1))]);
+        let map = row_to_map(&cols, &row_int);
+        assert_eq!(map.get("name"), Some(&CellValue::String("a".into())));
+        assert_eq!(map.get("flag"), Some(&CellValue::Bool(true)));
+    }
 }

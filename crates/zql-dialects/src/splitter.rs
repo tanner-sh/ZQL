@@ -415,47 +415,49 @@ impl SqlSplitter {
 }
 
 fn looks_like_plsql_block(head: &str) -> bool {
-    let words: Vec<String> = head
+    let mut words = head
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty())
-        .take(6)
-        .map(|w| w.to_ascii_uppercase())
-        .collect();
-    let Some(first) = words.first().map(String::as_str) else {
+        .take(6);
+    let Some(first) = words.next() else {
         return false;
     };
-    if matches!(first, "BEGIN" | "DECLARE") {
+    if first.eq_ignore_ascii_case("BEGIN") || first.eq_ignore_ascii_case("DECLARE") {
         return true;
     }
-    if first == "CREATE" {
-        return words.iter().any(|w| {
-            matches!(
-                w.as_str(),
-                "PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE"
-            )
+    if first.eq_ignore_ascii_case("CREATE") {
+        return words.any(|w| {
+            w.eq_ignore_ascii_case("PROCEDURE")
+                || w.eq_ignore_ascii_case("FUNCTION")
+                || w.eq_ignore_ascii_case("TRIGGER")
+                || w.eq_ignore_ascii_case("PACKAGE")
+                || w.eq_ignore_ascii_case("TYPE")
         });
     }
     false
 }
 
 fn looks_like_sqlite_trigger(head: &str) -> bool {
-    let words: Vec<String> = head
+    let mut words = head
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty())
-        .take(4)
-        .map(|w| w.to_ascii_uppercase())
-        .collect();
-    match words.as_slice() {
-        [w0, w1, ..] if w0 == "CREATE" && w1 == "TRIGGER" => true,
-        [w0, w1, w2, ..]
-            if w0 == "CREATE"
-                && matches!(w1.as_str(), "TEMP" | "TEMPORARY")
-                && w2 == "TRIGGER" =>
-        {
-            true
-        }
-        _ => false,
+        .take(4);
+    let Some(w0) = words.next() else {
+        return false;
+    };
+    if !w0.eq_ignore_ascii_case("CREATE") {
+        return false;
     }
+    let Some(w1) = words.next() else {
+        return false;
+    };
+    if w1.eq_ignore_ascii_case("TRIGGER") {
+        return true;
+    }
+    if w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY") {
+        return words.next().is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"));
+    }
+    false
 }
 
 pub(crate) fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -698,5 +700,21 @@ mod tests {
         assert_eq!(temp_stmts.len(), 2);
         assert!(temp_stmts[0].sql.ends_with("END"));
         assert_eq!(temp_stmts[1].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn zero_alloc_block_head_helpers_match_plsql_and_sqlite_triggers() {
+        assert!(looks_like_plsql_block("begin null; end;"));
+        assert!(looks_like_plsql_block("  DECLARE v INT;"));
+        assert!(looks_like_plsql_block("create or replace package body pkg as"));
+        assert!(looks_like_plsql_block("CREATE OR REPLACE TYPE my_obj AS OBJECT"));
+        assert!(!looks_like_plsql_block("CREATE TABLE t (id INT)"));
+        assert!(!looks_like_plsql_block("SELECT 1"));
+
+        assert!(looks_like_sqlite_trigger("create trigger trg_a after insert on t"));
+        assert!(looks_like_sqlite_trigger("CREATE TEMP TRIGGER trg_b"));
+        assert!(looks_like_sqlite_trigger("CREATE TEMPORARY TRIGGER IF NOT EXISTS trg_c"));
+        assert!(!looks_like_sqlite_trigger("CREATE TABLE trigger_log (id INT)"));
+        assert!(!looks_like_sqlite_trigger("SELECT 1"));
     }
 }

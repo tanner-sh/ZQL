@@ -258,6 +258,11 @@ fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
 }
 
 /// Live database session trait implemented by every driver.
+pub type SchemaColumnsAndFks = (
+    HashMap<String, Vec<ColumnInfo>>,
+    HashMap<String, Vec<ForeignKeyInfo>>,
+);
+
 #[async_trait]
 pub trait DbSession: Send + Sync {
     async fn ping(&self) -> ZqlResult<()>;
@@ -345,6 +350,15 @@ pub trait DbSession: Send + Sync {
         namespace: Option<&str>,
         table: &str,
     ) -> ZqlResult<Vec<ForeignKeyInfo>>;
+
+    /// Optional schema-wide batch lookup returning `(columns_by_table, foreign_keys_by_table)`
+    /// in 1-3 catalog queries so ER diagrams avoid N+1 per-table round-trips.
+    async fn inspect_schema_columns_and_fks(
+        &self,
+        _namespace: Option<&str>,
+    ) -> ZqlResult<Option<SchemaColumnsAndFks>> {
+        Ok(None)
+    }
     async fn inspect_ddl(
         &self,
         namespace: Option<&str>,

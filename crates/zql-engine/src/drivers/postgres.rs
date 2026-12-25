@@ -1720,6 +1720,83 @@ impl DbSession for PostgresSession {
             .collect())
     }
 
+    async fn inspect_schema_columns_and_fks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
+        let col_rows = self
+            .client
+            .query(
+                "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+                 pg_get_expr(ad.adbin, ad.adrelid), \
+                 EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)), \
+                 col_description(c.oid, a.attnum) \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                 WHERE n.nspname = COALESCE($1, current_schema()) \
+                   AND c.relkind IN ('r','p') \
+                   AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY c.relname, a.attnum",
+                &[&namespace],
+            )
+            .await
+            .map_err(|e| self.handle_pg_err(e))?;
+
+        let mut cols_by_table: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+        for r in col_rows {
+            let table_name: String = r.get(0);
+            let dflt: Option<String> = r.get(4);
+            let auto_inc = dflt.as_deref().is_some_and(|d| d.starts_with("nextval("));
+            cols_by_table.entry(table_name).or_default().push(ColumnInfo {
+                name: r.get(1),
+                type_name: r.get(2),
+                column_size: None,
+                decimal_digits: None,
+                nullable: r.get(3),
+                default_value: dflt,
+                primary_key: r.get(5),
+                auto_increment: auto_inc,
+                remarks: r.get(6),
+                extra: None,
+            });
+        }
+
+        let fk_rows = self
+            .client
+            .query(
+                "SELECT t.relname, con.conname, a.attname, fn.nspname, ft.relname, fa.attname \
+                 FROM pg_constraint con \
+                 JOIN pg_class t ON t.oid = con.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_class ft ON ft.oid = con.confrelid \
+                 JOIN pg_namespace fn ON fn.oid = ft.relnamespace \
+                 JOIN unnest(con.conkey, con.confkey) AS cols(att, fatt) ON true \
+                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = cols.att \
+                 JOIN pg_attribute fa ON fa.attrelid = ft.oid AND fa.attnum = cols.fatt \
+                 WHERE con.contype = 'f' AND n.nspname = COALESCE($1, current_schema()) \
+                 ORDER BY t.relname, con.conname",
+                &[&namespace],
+            )
+            .await
+            .map_err(|e| self.handle_pg_err(e))?;
+
+        let mut fks_by_table: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
+        for r in fk_rows {
+            let table_name: String = r.get(0);
+            fks_by_table.entry(table_name).or_default().push(ForeignKeyInfo {
+                name: Some(r.get(1)),
+                column: r.get(2),
+                referenced_schema: Some(r.get(3)),
+                referenced_table: r.get(4),
+                referenced_column: r.get(5),
+            });
+        }
+
+        Ok(Some((cols_by_table, fks_by_table)))
+    }
+
     async fn inspect_ddl(
         &self,
         namespace: Option<&str>,

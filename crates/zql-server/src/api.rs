@@ -738,7 +738,7 @@ async fn get_admin_mcp_settings(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
-    let settings = state.services.store.get_mcp_settings()?;
+    let settings = state.get_mcp_settings_cached()?;
     Ok(Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({}))))
 }
 
@@ -952,6 +952,9 @@ async fn post_connections_archive_import(
         .services
         .import_config_archive_with_options(&req.archive, &req.passphrase, &options)
         .await?;
+    if summary.mcp_settings_imported || summary.mcp_origins_imported > 0 {
+        state.invalidate_mcp_cache();
+    }
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1749,6 +1752,46 @@ fn required_permissions_for_classification(
     }
 }
 
+/// Enforce RBAC connection permissions matching all statements contained in `sql`, returning the
+/// single-pass `ParsedSqlBatch` when `delimiter` is `None` so downstream `SqlService::execute_with_parsed`
+/// reuses the parsed AST and classification without redundant `sqlparser` invocations.
+fn authorize_sql_parsed(
+    state: &ServerState,
+    ctx: &AuthContext,
+    connection_id: i64,
+    sql: &str,
+    delimiter: Option<&str>,
+) -> zql_core::ZqlResult<Option<zql_dialects::ParsedSqlBatch>> {
+    let store = &state.services.store;
+    ctx.check_connection_scope(connection_id)?;
+    if ctx.auth_type == "DISABLED" {
+        return Ok(None);
+    }
+    let profile = state.services.engine.get_connection(connection_id)?;
+    let mut required = HashSet::new();
+    let effective_sql = if delimiter.is_none() {
+        sql.trim().trim_end_matches(';')
+    } else {
+        sql
+    };
+    if effective_sql.trim().is_empty() {
+        required.insert(ConnectionPermission::Query);
+        ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())?;
+        return Ok(None);
+    }
+    let batch = SqlClassifier::parse_batch(effective_sql, profile.db_type, delimiter);
+    if batch.statements.is_empty() {
+        required.insert(ConnectionPermission::Query);
+    } else {
+        for st in &batch.statements {
+            required_permissions_for_classification(&st.classified, &mut required);
+        }
+        required_permissions_for_classification(&batch.merged, &mut required);
+    }
+    ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())?;
+    Ok(delimiter.is_none().then_some(batch))
+}
+
 /// Enforce RBAC connection permissions matching all statements contained in `sql`.
 fn authorize_sql(
     state: &ServerState,
@@ -1757,27 +1800,7 @@ fn authorize_sql(
     sql: &str,
     delimiter: Option<&str>,
 ) -> zql_core::ZqlResult<()> {
-    let store = &state.services.store;
-    ctx.check_connection_scope(connection_id)?;
-    if ctx.auth_type == "DISABLED" {
-        return Ok(());
-    }
-    let profile = state.services.engine.get_connection(connection_id)?;
-    let mut required = HashSet::new();
-    let spans = SqlSplitter::split(sql, profile.db_type, delimiter);
-    if spans.is_empty() {
-        required.insert(ConnectionPermission::Query);
-    } else {
-        for sp in &spans {
-            let c = SqlClassifier::classify(&sp.sql, profile.db_type);
-            required_permissions_for_classification(&c, &mut required);
-        }
-        if spans.len() == 1 {
-            let whole = SqlClassifier::classify(sql, profile.db_type);
-            required_permissions_for_classification(&whole, &mut required);
-        }
-    }
-    ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())
+    authorize_sql_parsed(state, ctx, connection_id, sql, delimiter).map(|_| ())
 }
 
 async fn post_sql_query(
@@ -1852,7 +1875,7 @@ async fn post_sql_execute(
     Json(req): Json<HttpSqlRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    authorize_sql(&state, &ctx, req.connection_id, &req.sql, None)?;
+    let pre_parsed = authorize_sql_parsed(&state, &ctx, req.connection_id, &req.sql, None)?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -1867,7 +1890,7 @@ async fn post_sql_execute(
         .services
         .engine
         .sql
-        .execute(
+        .execute_with_parsed(
             &SqlExecuteRequest {
                 connection_id: req.connection_id,
                 sql: req.sql,
@@ -1881,6 +1904,7 @@ async fn post_sql_execute(
                 actor: Some(ctx.actor),
             },
             false,
+            pre_parsed,
         )
         .await?;
 

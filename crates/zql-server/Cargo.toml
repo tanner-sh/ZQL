@@ -8,6 +8,11 @@ description = "Embedded Axum HTTP loopback server and standalone zql-web server 
 [[bin]]
 name = "zql-web"
 path = "src/bin/zql-web.rs"
+required-features = ["web-cli"]
+
+[features]
+default = ["web-cli"]
+web-cli = ["dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 zql-core.workspace = true
@@ -25,10 +30,10 @@ serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 sha2.workspace = true
 base64.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 rustls.workspace = true
 
 [dev-dependencies]

@@ -3,8 +3,22 @@ use crate::i18n::sql::SqlMsg;
 use crate::sql::classify_sql_batch;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::sync::OnceLock;
 use zql_core::{ConnectionProfile, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
-use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter};
+use zql_dialects::{
+    DetailedStatementKind, DialectRegistry, ParsedSqlBatch, ParsedStatement, SqlClassifier,
+    SqlSplitter,
+};
+
+static DIALECT_REGISTRY: OnceLock<DialectRegistry> = OnceLock::new();
+
+fn dialect_ddl_commits_implicitly(db_type: DbType) -> bool {
+    db_type == DbType::H2
+        || DIALECT_REGISTRY
+            .get_or_init(DialectRegistry::new)
+            .dialect_for(db_type, "")
+            .ddl_commits_implicitly()
+}
 
 fn tokens(sql: &str) -> ZqlResult<Vec<Token>> {
     Tokenizer::new(&GenericDialect, sql)
@@ -23,73 +37,90 @@ pub fn validate_managed_statement(sql: &str, db_type: DbType) -> ZqlResult<()> {
     check_transactions(sql, db_type, true)
 }
 
-pub(crate) fn validate_pooled_statement(sql: &str, db_type: DbType) -> ZqlResult<()> {
-    check_transactions(sql, db_type, false)
+/// Zero-reparse managed-transaction validation using an already-parsed `ParsedStatement`.
+pub fn validate_managed_parsed(stmt: &ParsedStatement, db_type: DbType) -> ZqlResult<()> {
+    // Only split inside SQL Server batches if the caller passed an unsplit batch with `;`.
+    if db_type == DbType::SqlServer && stmt.ast.is_none() && stmt.sql.contains(';') {
+        return check_transactions(&stmt.sql, db_type, true);
+    }
+    check_single_statement_tx(&stmt.sql, stmt.classified.detailed_kind, db_type, true)
+}
+
+/// Zero-reparse pooled-session validation using an already-parsed `ParsedSqlBatch`.
+pub(crate) fn validate_pooled_batch(batch: &ParsedSqlBatch, db_type: DbType) -> ZqlResult<()> {
+    for stmt in &batch.statements {
+        check_single_statement_tx(&stmt.sql, stmt.classified.detailed_kind, db_type, false)?;
+    }
+    Ok(())
 }
 
 fn check_transactions(sql: &str, db_type: DbType, managed: bool) -> ZqlResult<()> {
     for span in SqlSplitter::split_for_classification(sql, db_type) {
         let kind = SqlClassifier::classify(&span.sql, db_type).detailed_kind;
-        if managed
-            && kind == DetailedStatementKind::Ddl
-            && (db_type == DbType::H2
-                || DialectRegistry::new()
-                    .dialect_for(db_type, "")
-                    .ddl_commits_implicitly())
-        {
-            return Err(ZqlError::bad_request(
-                SqlMsg::DdlImplicitCommitUnsupported.text(),
-            ));
-        }
-        if !matches!(
-            kind,
-            DetailedStatementKind::TransactionControl
-                | DetailedStatementKind::Other
-                | DetailedStatementKind::RoutineCall
-        ) {
-            continue;
-        }
-        let words: Vec<_> = tokens(&span.sql)?
-            .into_iter()
-            .filter_map(|token| {
-                if let Token::Word(w) = token {
-                    Some(w.value.to_ascii_uppercase())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let head = words.first().map(String::as_str).unwrap_or_default();
-        let next = words.get(1).map(String::as_str).unwrap_or_default();
-        let savepoint = matches!(head, "SAVEPOINT" | "RELEASE")
-            || (head == "ROLLBACK"
-                && (next == "TO" || (next == "WORK" && words.get(2).is_some_and(|w| w == "TO"))))
-            || (db_type == DbType::SqlServer
-                && head == "SAVE"
-                && matches!(next, "TRANSACTION" | "TRAN"));
-        if managed && savepoint {
-            continue;
-        }
-        if savepoint
-            || kind == DetailedStatementKind::TransactionControl
-            || matches!(head, "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "XA")
-            || (head == "BEGIN" && (!db_type.is_oracle_family() || managed))
-            || (head == "START" && next == "TRANSACTION")
-            || (head == "SET"
-                && words
-                    .iter()
-                    .any(|w| matches!(w.as_str(), "AUTOCOMMIT" | "IMPLICIT_TRANSACTIONS")))
-        {
-            return Err(ZqlError::new(
-                400,
-                ErrorCode::TransactionStatementUnsupported,
-                if managed {
-                    SqlMsg::ManagedTxBoundaryForbidden.text()
-                } else {
-                    SqlMsg::PooledTxControlUnsupported.text()
-                },
-            ));
-        }
+        check_single_statement_tx(&span.sql, kind, db_type, managed)?;
+    }
+    Ok(())
+}
+
+fn check_single_statement_tx(
+    sql: &str,
+    kind: DetailedStatementKind,
+    db_type: DbType,
+    managed: bool,
+) -> ZqlResult<()> {
+    if managed && kind == DetailedStatementKind::Ddl && dialect_ddl_commits_implicitly(db_type) {
+        return Err(ZqlError::bad_request(
+            SqlMsg::DdlImplicitCommitUnsupported.text(),
+        ));
+    }
+    if !matches!(
+        kind,
+        DetailedStatementKind::TransactionControl
+            | DetailedStatementKind::Other
+            | DetailedStatementKind::RoutineCall
+    ) {
+        return Ok(());
+    }
+    let words: Vec<_> = tokens(sql)?
+        .into_iter()
+        .filter_map(|token| {
+            if let Token::Word(w) = token {
+                Some(w.value.to_ascii_uppercase())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let head = words.first().map(String::as_str).unwrap_or_default();
+    let next = words.get(1).map(String::as_str).unwrap_or_default();
+    let savepoint = matches!(head, "SAVEPOINT" | "RELEASE")
+        || (head == "ROLLBACK"
+            && (next == "TO" || (next == "WORK" && words.get(2).is_some_and(|w| w == "TO"))))
+        || (db_type == DbType::SqlServer
+            && head == "SAVE"
+            && matches!(next, "TRANSACTION" | "TRAN"));
+    if managed && savepoint {
+        return Ok(());
+    }
+    if savepoint
+        || kind == DetailedStatementKind::TransactionControl
+        || matches!(head, "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "XA")
+        || (head == "BEGIN" && (!db_type.is_oracle_family() || managed))
+        || (head == "START" && next == "TRANSACTION")
+        || (head == "SET"
+            && words
+                .iter()
+                .any(|w| matches!(w.as_str(), "AUTOCOMMIT" | "IMPLICIT_TRANSACTIONS")))
+    {
+        return Err(ZqlError::new(
+            400,
+            ErrorCode::TransactionStatementUnsupported,
+            if managed {
+                SqlMsg::ManagedTxBoundaryForbidden.text()
+            } else {
+                SqlMsg::PooledTxControlUnsupported.text()
+            },
+        ));
     }
     Ok(())
 }

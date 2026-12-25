@@ -14,7 +14,8 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -25,7 +26,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    px, uniform_list,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
     DropdownSelect, DropdownTone, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
     HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, ModalShell, PanelEmpty, PanelLoading, ROW_LIST,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
     ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, db_type_badge_for,
     hairline_v, inline_feedback_banner, key_badge, matched_text, metadata_row, object_type_badge,
     status_dot, sub_toolbar, tinted_badge, type_chip, workspace_toolbar, zql_icon_button,
@@ -176,6 +177,8 @@ pub struct SchemaObjectManagerView {
     keyword_input: Entity<InputState>,
 
     objects: Vec<SchemaObjectSummary>,
+    filtered_indices: Vec<usize>,
+    list_scroll_handle: UniformListScrollHandle,
     selected_name: String,
     name_input: Entity<InputState>,
     source_editor: Entity<EditorState>,
@@ -340,6 +343,8 @@ impl SchemaObjectManagerView {
             status_filter: ObjectStatusFilter::All,
             keyword_input,
             objects: Vec::new(),
+            filtered_indices: Vec::new(),
+            list_scroll_handle: UniformListScrollHandle::new(),
             selected_name: initial_name.clone(),
             name_input,
             source_editor,
@@ -950,7 +955,6 @@ impl Render for SchemaObjectManagerView {
             .read(cx)
             .connection_by_id(self.connection_id)
             .map(|c| c.db_type);
-        let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let (_, active_kind_color) = kind_icon_and_color(active_kind, &tokens);
         let kind_bar = div()
             .flex()
@@ -993,12 +997,13 @@ impl Render for SchemaObjectManagerView {
         // Left list sidebar (hairline master-detail split, no boxed cards)
         let kw_raw = self.keyword_input.read(cx).value().trim().to_string();
         let kw_lower = kw_raw.to_lowercase();
-        let filtered_objects: Vec<SchemaObjectSummary> = self
-            .objects
-            .iter()
-            .filter(|o| kw_lower.is_empty() || o.name.to_lowercase().contains(&kw_lower))
-            .cloned()
-            .collect();
+        self.filtered_indices.clear();
+        for (ix, o) in self.objects.iter().enumerate() {
+            if kw_lower.is_empty() || o.name.to_lowercase().contains(&kw_lower) {
+                self.filtered_indices.push(ix);
+            }
+        }
+        let filtered_count = self.filtered_indices.len();
 
         let (item_icon, item_icon_color) = kind_icon_and_color(active_kind, &tokens);
         let (_, sel_item_bg, sel_item_border) = tokens.badge_tint(item_icon_color);
@@ -1087,7 +1092,7 @@ impl Render for SchemaObjectManagerView {
             .child(if self.loading_list {
                 PanelLoading::render(SchemaObjectMsg::LoadingList.get(locale), &tokens)
                     .into_any_element()
-            } else if filtered_objects.is_empty() {
+            } else if filtered_count == 0 {
                 PanelEmpty::render(
                     IconName::Code,
                     format_empty_kind_list(active_kind.label_for(locale), locale),
@@ -1096,19 +1101,21 @@ impl Render for SchemaObjectManagerView {
                 )
                 .into_any_element()
             } else {
-                div()
-                    .id("so-list-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p(px(SPACE_SM))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .children(filtered_objects.into_iter().enumerate().map(|(i, item)| {
-                                let is_sel = item.name == self.selected_name;
+                let kw_for_list = kw_raw.clone();
+                let list = uniform_list(
+                    "so-list-scroll",
+                    filtered_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let tokens = this.app_state.read(cx).tokens();
+                        let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                        range
+                            .filter_map(|vis_ix| {
+                                let obj_ix = *this.filtered_indices.get(vis_ix)?;
+                                let item = this.objects.get(obj_ix)?;
+                                Some((vis_ix, item))
+                            })
+                            .map(|(i, item)| {
+                                let is_sel = item.name == this.selected_name;
                                 let status_up = item.status.trim().to_ascii_uppercase();
                                 let is_invalid = status_up == "INVALID";
                                 let is_disabled = status_up.contains("DISABLE");
@@ -1174,7 +1181,7 @@ impl Render for SchemaObjectManagerView {
                                             )
                                             .child(matched_text(
                                                 &item.name,
-                                                &kw_raw,
+                                                &kw_for_list,
                                                 tokens.text,
                                                 &tokens,
                                                 FONT_MD,
@@ -1190,8 +1197,20 @@ impl Render for SchemaObjectManagerView {
                                     } else {
                                         status_dot(tokens.success).into_any_element()
                                     })
-                            })),
-                    )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.list_scroll_handle)
+                .size_full();
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .p(px(SPACE_SM))
+                    .child(list)
                     .into_any_element()
             });
 

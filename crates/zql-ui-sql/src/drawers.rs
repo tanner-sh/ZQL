@@ -1,7 +1,8 @@
 use crate::i18n::{DrawerMsg, drawers as i18n_drawers};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
@@ -12,7 +13,7 @@ use gpui_kit::{
         searchable_list::SearchableVec,
         select::{SelectEvent, SelectState},
     },
-    div, px,
+    div, px, uniform_list,
 };
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, ZqlResult};
@@ -35,6 +36,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const DRAWER_SEARCH_DEBOUNCE_MS: u64 = 150;
+const HISTORY_ROW_HEIGHT: f32 = 82.0;
 
 pub type LoadSqlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type InsertSqlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -112,6 +117,9 @@ pub struct SqlHistoryDrawer {
     connection_id: Option<i64>,
     records: Vec<SqlHistoryRecord>,
     stats: Option<SqlHistoryStats>,
+    records_scroll: UniformListScrollHandle,
+    reload_seq: u64,
+    reload_task: Option<gpui_kit::Task<()>>,
     pub on_load_sql: Option<LoadSqlCallback>,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,7 +139,7 @@ impl SqlHistoryDrawer {
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                this.reload(cx);
+                this.schedule_reload(DRAWER_SEARCH_DEBOUNCE_MS, cx);
             }
         });
         let lang_sub = cx.subscribe_in(
@@ -163,6 +171,9 @@ impl SqlHistoryDrawer {
             connection_id: None,
             records: Vec::new(),
             stats: None,
+            records_scroll: UniformListScrollHandle::new(),
+            reload_seq: 0,
+            reload_task: None,
             on_load_sql: None,
             _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
@@ -176,10 +187,17 @@ impl SqlHistoryDrawer {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.reload_task = None;
         cx.notify();
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.schedule_reload(0, cx);
+    }
+
+    fn schedule_reload(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        let seq = self.reload_seq;
         let kw = self.search_input.read(cx).value().trim().to_string();
         let query = SqlHistoryQuery {
             connection_id: self.connection_id,
@@ -189,13 +207,33 @@ impl SqlHistoryDrawer {
             limit: Some(150),
             offset: Some(0),
         };
-        self.records = self.engine.store.list_sql_history(&query).unwrap_or_default();
-        self.stats = self
-            .engine
-            .store
-            .sql_history_stats(self.connection_id, 10)
-            .ok();
-        cx.notify();
+        let conn_id = self.connection_id;
+        let store = self.engine.store.clone();
+        let locale = self.app_state.read(cx).locale();
+        self.reload_task = Some(cx.spawn(async move |this, cx| {
+            if debounce_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+            }
+            let (records, stats) = cx
+                .background_executor()
+                .spawn(async move {
+                    zql_core::i18n::with_locale(locale, || {
+                        let records = store.list_sql_history(&query).unwrap_or_default();
+                        let stats = store.sql_history_stats(conn_id, 10).ok();
+                        (records, stats)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reload_seq == seq {
+                    this.records = records;
+                    this.stats = stats;
+                    cx.notify();
+                }
+            });
+        }));
     }
 }
 
@@ -226,33 +264,43 @@ impl Render for SqlHistoryDrawer {
                     )
                     .into_any_element()
                 } else {
-                    div()
-                        .id("sql-hist-list")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .children(self.records.iter().enumerate().map(|(ix, rec)| {
+                    let count = self.records.len();
+                    let list = uniform_list(
+                        "sql-hist-list",
+                        count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let (tokens, locale) = {
+                                let s = this.app_state.read(cx);
+                                (s.tokens(), s.locale())
+                            };
+                            let mono_font = cx.theme().mono_font_family.clone();
+                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                            range
+                                .filter_map(|ix| this.records.get(ix).map(|rec| (ix, rec)))
+                                .map(|(ix, rec)| {
                                     let ok = rec.status.eq_ignore_ascii_case("SUCCESS");
                                     let (verb_lbl, verb_accent) =
                                         classify_sql_verb_badge(&rec.sql_text, &tokens);
                                     let stamp = compact_timestamp(&rec.created_at);
-                                    let sql_clone = rec.sql_text.clone();
-                                    let on_load = self.on_load_sql.clone();
-                                    let hover_bg = ThemeTokens::color(tokens.surface_hover);
+                                    let preview =
+                                        zql_ui_shell::format_grid_str_display(&rec.sql_text)
+                                            .into_owned();
+                                    let err_preview = rec.error_message.as_deref().map(|e| {
+                                        zql_ui_shell::format_grid_str_display(e).into_owned()
+                                    });
                                     div()
                                         .id(("hist-row", ix))
+                                        .h(px(HISTORY_ROW_HEIGHT))
                                         .px(px(SPACE_MD))
-                                        .py(px(SPACE_MD))
+                                        .py(px(SPACE_SM))
                                         .rounded(ThemeTokens::radius_md())
                                         .border_b_1()
                                         .border_color(ThemeTokens::color(tokens.border_subtle))
                                         .hover(move |s| s.bg(hover_bg))
+                                        .overflow_hidden()
                                         .flex()
                                         .flex_col()
+                                        .justify_center()
                                         .gap(px(SPACE_XS))
                                         .child(
                                             div()
@@ -266,6 +314,7 @@ impl Render for SqlHistoryDrawer {
                                                         .items_center()
                                                         .gap(px(SPACE_SM))
                                                         .min_w_0()
+                                                        .flex_1()
                                                         .overflow_hidden()
                                                         .child(status_dot(if ok {
                                                             tokens.success
@@ -313,6 +362,7 @@ impl Render for SqlHistoryDrawer {
                                                         })
                                                         .child(
                                                             div()
+                                                                .min_w_0()
                                                                 .truncate()
                                                                 .text_size(px(FONT_SM))
                                                                 .text_color(ThemeTokens::color(
@@ -321,7 +371,10 @@ impl Render for SqlHistoryDrawer {
                                                                 .child(if stamp.is_empty() {
                                                                     format!("· {}", rec.actor)
                                                                 } else {
-                                                                    format!("· {stamp} · {}", rec.actor)
+                                                                    format!(
+                                                                        "· {stamp} · {}",
+                                                                        rec.actor
+                                                                    )
                                                                 }),
                                                         ),
                                                 )
@@ -331,11 +384,17 @@ impl Render for SqlHistoryDrawer {
                                                     )))
                                                     .ghost()
                                                     .small()
-                                                    .label(DrawerMsg::HistoryLoadIntoEditor.get(locale))
+                                                    .label(
+                                                        DrawerMsg::HistoryLoadIntoEditor
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            if let Some(ref cb) = on_load {
-                                                                cb(sql_clone.clone(), window, cx);
+                                                            if let Some(rec) = this.records.get(ix)
+                                                                && let Some(ref cb) =
+                                                                    this.on_load_sql
+                                                            {
+                                                                cb(rec.sql_text.clone(), window, cx);
                                                             }
                                                             this.close(cx);
                                                         },
@@ -344,6 +403,9 @@ impl Render for SqlHistoryDrawer {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .w_full()
+                                                .overflow_hidden()
                                                 .px(px(SPACE_SM))
                                                 .py(px(SPACE_XS))
                                                 .rounded(ThemeTokens::radius_sm())
@@ -352,16 +414,29 @@ impl Render for SqlHistoryDrawer {
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .truncate()
-                                                .child(rec.sql_text.clone()),
+                                                .child(preview),
                                         )
-                                        .children(rec.error_message.clone().map(|e| {
+                                        .children(err_preview.map(|e| {
                                             div()
-                                                .text_size(px(FONT_SM))
+                                                .min_w_0()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(FONT_XS))
                                                 .text_color(ThemeTokens::color(tokens.danger))
                                                 .child(e)
                                         }))
-                                })),
-                        )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.records_scroll)
+                    .size_full();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(list)
                         .into_any_element()
                 }
             }
@@ -694,6 +769,8 @@ pub struct SqlSnippetDrawer {
     tags_input: Entity<InputState>,
     sql_input: Entity<TextareaState>,
     snippets: Vec<SqlSnippetRecord>,
+    reload_seq: u64,
+    reload_task: Option<gpui_kit::Task<()>>,
     editing_id: Option<i64>,
     error_msg: Option<String>,
     pub on_insert_sql: Option<InsertSqlCallback>,
@@ -728,7 +805,7 @@ impl SqlSnippetDrawer {
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                this.reload(cx);
+                this.schedule_reload(DRAWER_SEARCH_DEBOUNCE_MS, cx);
             }
         });
         let name_sub = cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -770,6 +847,8 @@ impl SqlSnippetDrawer {
             tags_input,
             sql_input,
             snippets: Vec::new(),
+            reload_seq: 0,
+            reload_task: None,
             editing_id: None,
             error_msg: None,
             on_insert_sql: None,
@@ -803,17 +882,43 @@ impl SqlSnippetDrawer {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.reload_task = None;
         cx.notify();
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.schedule_reload(0, cx);
+    }
+
+    fn schedule_reload(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        let seq = self.reload_seq;
         let kw = self.search_input.read(cx).value().trim().to_string();
-        self.snippets = self
-            .engine
-            .store
-            .list_sql_snippets(None, (!kw.is_empty()).then_some(kw.as_str()))
-            .unwrap_or_default();
-        cx.notify();
+        let store = self.engine.store.clone();
+        let locale = self.app_state.read(cx).locale();
+        self.reload_task = Some(cx.spawn(async move |this, cx| {
+            if debounce_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+            }
+            let snippets = cx
+                .background_executor()
+                .spawn(async move {
+                    zql_core::i18n::with_locale(locale, || {
+                        store
+                            .list_sql_snippets(None, (!kw.is_empty()).then_some(kw.as_str()))
+                            .unwrap_or_default()
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.reload_seq == seq {
+                    this.snippets = snippets;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn save_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1273,7 +1378,10 @@ impl Render for SqlSnippetDrawer {
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
-                                        .child(s.sql_text.clone()),
+                                        .child(
+                                            zql_ui_shell::format_grid_str_display(&s.sql_text)
+                                                .into_owned(),
+                                        ),
                                 )
                         })),
                 )

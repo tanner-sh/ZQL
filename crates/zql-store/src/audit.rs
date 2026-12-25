@@ -135,14 +135,14 @@ pub(crate) fn append_audit_log_in_tx(
         event.actor.trim()
     };
 
-    let prev_hash: Option<String> = tx
-        .query_row(
-            "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sqlite_err)?;
+    let prev_hash: Option<String> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT anchor_hash FROM audit_chain_state WHERE id = 1")
+            .map_err(sqlite_err)?;
+        stmt.query_row([], |r| r.get(0))
+            .optional()
+            .map_err(sqlite_err)?
+    };
 
     let event_hash = AuditChain::compute_event_hash(
         prev_hash.as_deref(),
@@ -158,13 +158,17 @@ pub(crate) fn append_audit_log_in_tx(
         created_at_ms,
     );
 
-    tx.execute(
-        "INSERT INTO audit_log (
-            actor, action, connection_id, target, detail,
-            remote_address, forwarded_for, user_agent, request_id,
-            prev_hash, event_hash, created_at_ms, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO audit_log (
+                    actor, action, connection_id, target, detail,
+                    remote_address, forwarded_for, user_agent, request_id,
+                    prev_hash, event_hash, created_at_ms, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .map_err(sqlite_err)?;
+        stmt.execute(params![
             actor,
             &event.action,
             event.connection_id,
@@ -178,17 +182,21 @@ pub(crate) fn append_audit_log_in_tx(
             &event_hash,
             created_at_ms,
             &created_at,
-        ],
-    )
-    .map_err(sqlite_err)?;
+        ])
+        .map_err(sqlite_err)?;
+    }
     let id = tx.last_insert_rowid();
 
-    tx.execute(
-        "INSERT INTO audit_chain_state (id, anchor_hash, updated_at) VALUES (1, ?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET anchor_hash = excluded.anchor_hash, updated_at = excluded.updated_at",
-        params![&event_hash, &created_at],
-    )
-    .map_err(sqlite_err)?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO audit_chain_state (id, anchor_hash, updated_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET anchor_hash = excluded.anchor_hash, updated_at = excluded.updated_at",
+            )
+            .map_err(sqlite_err)?;
+        stmt.execute(params![&event_hash, &created_at])
+            .map_err(sqlite_err)?;
+    }
 
     Ok(AuditLogEntry {
         id,
@@ -240,7 +248,7 @@ impl Store {
         &self,
         from_id: Option<i64>,
     ) -> ZqlResult<AuditChainVerification> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let anchor_hash: Option<String> = conn
             .query_row(
                 "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
@@ -290,19 +298,29 @@ impl Store {
             }
         }
 
-        let mut stmt = conn
-            .prepare(
+        let (scan_sql, scan_params): (&str, Vec<rusqlite::types::Value>) = match from_id {
+            Some(start_id) => (
                 "SELECT id, actor, action, connection_id, target, detail,
                         remote_address, forwarded_for, user_agent, request_id,
                         prev_hash, event_hash, created_at_ms
                  FROM audit_log
-                 WHERE (?1 IS NULL OR id >= ?1)
+                 WHERE id >= ?1
                  ORDER BY id ASC",
-            )
-            .map_err(sqlite_err)?;
+                vec![rusqlite::types::Value::Integer(start_id)],
+            ),
+            None => (
+                "SELECT id, actor, action, connection_id, target, detail,
+                        remote_address, forwarded_for, user_agent, request_id,
+                        prev_hash, event_hash, created_at_ms
+                 FROM audit_log
+                 ORDER BY id ASC",
+                Vec::new(),
+            ),
+        };
+        let mut stmt = conn.prepare_cached(scan_sql).map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![from_id], |r| {
+            .query_map(rusqlite::params_from_iter(scan_params), |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -441,9 +459,9 @@ impl Store {
     }
 
     pub fn audit_facets(&self) -> ZqlResult<(Vec<String>, Vec<String>)> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let values = |sql: &str| -> ZqlResult<Vec<String>> {
-            let mut stmt = conn.prepare(sql).map_err(sqlite_err)?;
+            let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
             stmt.query_map([], |r| r.get(0)).map_err(sqlite_err)?
                 .collect::<Result<_, _>>().map_err(sqlite_err)
         };
@@ -452,8 +470,11 @@ impl Store {
     }
 
     pub fn audit_detail(&self, id: i64) -> ZqlResult<String> {
-        let conn = self.lock_conn()?;
-        conn.query_row("SELECT COALESCE(detail, '') FROM audit_log WHERE id = ?1", [id], |r| r.get(0))
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT COALESCE(detail, '') FROM audit_log WHERE id = ?1")
+            .map_err(sqlite_err)?;
+        stmt.query_row([id], |r| r.get(0))
             .optional().map_err(sqlite_err)?
             .ok_or_else(|| zql_core::ZqlError::not_found(zql_core::ErrorCode::NotFound, StoreMsg::AuditNotFound.text()))
     }
@@ -468,62 +489,27 @@ impl Store {
         default_limit: usize,
         max_limit: usize,
     ) -> ZqlResult<Vec<AuditLogEntry>> {
-        let conn = self.lock_conn()?;
-        let limit = query.limit.unwrap_or(default_limit).min(max_limit) as i64;
-        let offset = query.offset.unwrap_or(0) as i64;
-        let kw = query
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(crate::sql_dev::escape_like_pattern);
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, actor, action, connection_id, target, detail,
-                        remote_address, forwarded_for, user_agent, request_id,
-                        prev_hash, event_hash, created_at
-                 FROM audit_log
-                 WHERE (?1 IS NULL OR actor = ?1)
-                   AND (?2 IS NULL OR action = ?2)
-                   AND (?3 IS NULL OR connection_id = ?3)
-                   AND (?4 IS NULL OR created_at_ms >= ?4)
-                   AND (?5 IS NULL OR created_at_ms <= ?5)
-                   AND (?6 IS NULL OR COALESCE(target, '') LIKE ?6 ESCAPE '\\' OR COALESCE(detail, '') LIKE ?6 ESCAPE '\\' OR action LIKE ?6 ESCAPE '\\')
-                 ORDER BY id DESC
-                 LIMIT ?7 OFFSET ?8",
-            )
-            .map_err(sqlite_err)?;
+        let conn = self.lock_read_conn()?;
+        let (sql, bind_values) = build_audit_log_query_sql(query, default_limit, max_limit);
+        let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(
-                params![
-                    query.actor.as_deref(),
-                    query.action.as_deref(),
-                    query.connection_id,
-                    query.from_ms,
-                    query.to_ms,
-                    kw.as_deref(),
-                    limit,
-                    offset
-                ],
-                |r| {
-                    Ok(AuditLogEntry {
-                        id: r.get(0)?,
-                        actor: r.get(1)?,
-                        action: r.get(2)?,
-                        connection_id: r.get(3)?,
-                        target: r.get(4)?,
-                        detail: r.get(5)?,
-                        remote_address: r.get(6)?,
-                        forwarded_for: r.get(7)?,
-                        user_agent: r.get(8)?,
-                        request_id: r.get(9)?,
-                        prev_hash: r.get(10)?,
-                        event_hash: r.get(11)?,
-                        created_at: r.get(12)?,
-                    })
-                },
-            )
+            .query_map(rusqlite::params_from_iter(bind_values), |r| {
+                Ok(AuditLogEntry {
+                    id: r.get(0)?,
+                    actor: r.get(1)?,
+                    action: r.get(2)?,
+                    connection_id: r.get(3)?,
+                    target: r.get(4)?,
+                    detail: r.get(5)?,
+                    remote_address: r.get(6)?,
+                    forwarded_for: r.get(7)?,
+                    user_agent: r.get(8)?,
+                    request_id: r.get(9)?,
+                    prev_hash: r.get(10)?,
+                    event_hash: r.get(11)?,
+                    created_at: r.get(12)?,
+                })
+            })
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -553,6 +539,79 @@ impl Store {
             capped,
         })
     }
+}
+
+pub(crate) fn build_audit_log_query_sql(
+    query: &AuditLogQuery,
+    default_limit: usize,
+    max_limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<Value> = Vec::new();
+    let mut push_param = |v: Value| -> usize {
+        values.push(v);
+        values.len()
+    };
+
+    if let Some(actor) = query.actor.as_deref() {
+        let p = push_param(Value::Text(actor.to_string()));
+        clauses.push(format!("actor = ?{p}"));
+    }
+    if let Some(action) = query.action.as_deref() {
+        let p = push_param(Value::Text(action.to_string()));
+        clauses.push(format!("action = ?{p}"));
+    }
+    if let Some(conn_id) = query.connection_id {
+        let p = push_param(Value::Integer(conn_id));
+        clauses.push(format!("connection_id = ?{p}"));
+    }
+    if let Some(from_ms) = query.from_ms {
+        let p = push_param(Value::Integer(from_ms));
+        clauses.push(format!("created_at_ms >= ?{p}"));
+    }
+    if let Some(to_ms) = query.to_ms {
+        let p = push_param(Value::Integer(to_ms));
+        clauses.push(format!("created_at_ms <= ?{p}"));
+    }
+    if let Some(kw) = query
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::sql_dev::escape_like_pattern)
+    {
+        let p = push_param(Value::Text(kw));
+        clauses.push(format!(
+            "(COALESCE(target, '') LIKE ?{p} ESCAPE '\\' OR COALESCE(detail, '') LIKE ?{p} ESCAPE '\\' OR action LIKE ?{p} ESCAPE '\\')"
+        ));
+    }
+
+    let limit = query.limit.unwrap_or(default_limit).min(max_limit) as i64;
+    let offset = query.offset.unwrap_or(0) as i64;
+    let p_limit = push_param(Value::Integer(limit));
+    let p_offset = push_param(Value::Integer(offset));
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let order_by = if query.from_ms.is_some() || query.to_ms.is_some() {
+        "created_at_ms DESC, id DESC"
+    } else {
+        "id DESC"
+    };
+    let sql = format!(
+        "SELECT id, actor, action, connection_id, target, detail,
+                remote_address, forwarded_for, user_agent, request_id,
+                prev_hash, event_hash, created_at
+         FROM audit_log{where_sql}
+         ORDER BY {order_by}
+         LIMIT ?{p_limit} OFFSET ?{p_offset}"
+    );
+    (sql, values)
 }
 
 fn render_audit_csv(entries: &[AuditLogEntry], with_utf8_bom: bool) -> String {

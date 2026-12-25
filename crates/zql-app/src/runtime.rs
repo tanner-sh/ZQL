@@ -1,10 +1,10 @@
 use crate::i18n::{self, AppMsg};
 use chrono::{DateTime, Utc};
-use zql_core::cron_eval::{CronSchedule, parse_timezone};
+use zql_core::cron_eval::CronSchedule;
 use std::collections::HashMap;
-use zql_core::i18n::current_locale;
+use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
-use zql_ops::AppServices;
+use zql_ops::{AppServices, InterruptedRecoveryReport, parse_timezone};
 use zql_server::{ZqlServer, ServerHandle};
 use zql_store::{AppHome, ScheduledQueryRecord, SchemaSnapshotTargetRecord};
 use serde::{Deserialize, Serialize};
@@ -292,8 +292,9 @@ impl DesktopRuntime {
 
         let services = AppServices::open(home.clone())?;
 
-        // 启动时回收异常重启残留的僵尸后台任务与暂存文件
-        match services.recover_interrupted_jobs() {
+        // 启动阶段 1（轻量同步）：仅恢复 SQLite 中 8 张后台任务表的僵尸 RUNNING/QUEUED 状态，
+        // 保证数据库状态立即可靠；耗时的递归磁盘孤儿文件清扫延后至后台 Tokio spawn_blocking 执行，不阻塞首屏 TTI。
+        let recovery_report = match services.recover_interrupted_jobs_db() {
             Ok(report) => {
                 if report.has_recovered() || !report.residual_file_paths.is_empty() {
                     tracing::warn!(
@@ -308,14 +309,15 @@ impl DesktopRuntime {
                         migration_jobs = report.migration_jobs,
                         migration_items = report.migration_items,
                         residual_files = report.residual_file_paths.len(),
-                        "Desktop startup recovery completed: reclaimed interrupted background jobs and residual files"
+                        "Desktop startup DB recovery completed: reclaimed interrupted background job records; scheduling async artifact sweep"
                     );
                 } else {
                     tracing::info!(
                         target: "zql_app",
-                        "Desktop startup recovery check completed: no interrupted jobs found"
+                        "Desktop startup DB recovery check completed: no interrupted jobs found"
                     );
                 }
+                report
             }
             Err(err) => {
                 tracing::warn!(
@@ -323,8 +325,9 @@ impl DesktopRuntime {
                     error = %err,
                     "Failed to recover interrupted background jobs during desktop startup; continuing boot"
                 );
+                InterruptedRecoveryReport::default()
             }
-        }
+        };
 
         // Start embedded HTTP + MCP loopback server on ZQL_PORT (default 15173) with :0 fallback
         let preferred_port = std::env::var("ZQL_PORT")
@@ -359,6 +362,14 @@ impl DesktopRuntime {
         );
 
         let cron_cancel = CancellationToken::new();
+        // 启动阶段 2（后台异步）：在 Tokio 阻塞线程池执行孤儿暂存文件与缓存清扫，并透传当前 Locale，彻底移出首屏启动关键路径。
+        drop(spawn_startup_artifact_sweep(
+            &tokio_rt,
+            services.clone(),
+            recovery_report,
+            cron_cancel.clone(),
+            current_locale(),
+        ));
         spawn_cron_scheduler(&tokio_rt, services.clone(), cron_cancel.clone());
 
         let rt = Self {
@@ -507,7 +518,7 @@ pub fn is_cron_due(
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|| scheduler_started_at.min(now - chrono::Duration::seconds(60)));
-    schedule.is_due(tz, Some(last), now)
+    schedule.is_due(&tz, Some(last), now)
 }
 
 #[derive(Default)]
@@ -564,6 +575,58 @@ impl ScheduleSweep {
     }
 }
 
+fn spawn_startup_artifact_sweep(
+    rt: &Runtime,
+    services: Arc<AppServices>,
+    report: InterruptedRecoveryReport,
+    cancel: CancellationToken,
+    locale: Locale,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn(async move {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || {
+            with_locale(locale, || services.sweep_interrupted_job_artifacts(&report))
+        })
+        .await
+        {
+            Ok(Ok(cleanup)) => {
+                if cleanup.total_removed > 0
+                    || cleanup.pruned_sql_history_rows > 0
+                    || cleanup.pruned_command_log_rows > 0
+                {
+                    tracing::info!(
+                        target: "zql_app",
+                        total_removed = cleanup.total_removed,
+                        removed_part_files = cleanup.removed_part_files,
+                        removed_restore_uploads = cleanup.removed_restore_uploads,
+                        removed_restore_cache = cleanup.removed_restore_cache,
+                        removed_failed_staging = cleanup.removed_failed_staging,
+                        pruned_sql_history_rows = cleanup.pruned_sql_history_rows,
+                        pruned_command_log_rows = cleanup.pruned_command_log_rows,
+                        "Async desktop startup artifact sweep completed"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %err,
+                    "Async desktop startup artifact sweep failed"
+                );
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    target: "zql_app",
+                    error = %join_err,
+                    "Async desktop startup artifact sweep task terminated unexpectedly"
+                );
+            }
+        }
+    })
+}
+
 fn spawn_cron_scheduler(rt: &Runtime, services: Arc<AppServices>, cancel: CancellationToken) {
     rt.spawn(async move {
         let mut sweep = ScheduleSweep {
@@ -602,8 +665,13 @@ fn maybe_schedule_staging_cleanup(
     }
     sweep.last_staging_cleanup_at = Some(now);
     let svc = services.clone();
+    let locale = current_locale();
     sweep.staging_cleanup_worker = Some(tokio::spawn(async move {
-        match tokio::task::spawn_blocking(move || svc.cleanup_expired_staging_and_uploads()).await {
+        match tokio::task::spawn_blocking(move || {
+            with_locale(locale, || svc.cleanup_expired_staging_and_uploads())
+        })
+        .await
+        {
             Ok(Ok(report)) => {
                 if report.total_removed > 0 {
                     tracing::info!(
@@ -1105,6 +1173,56 @@ mod schedule_tests {
         for (_, worker) in sweep.active.drain() {
             let _ = worker.await;
         }
+        drop(services);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spawn_startup_artifact_sweep_cleans_orphans_async_and_honors_cancel() {
+        let dir = std::env::temp_dir().join(format!("zql-async-sweep-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(dir.clone());
+        home.ensure_dirs().unwrap();
+        let services = AppServices::from_store(Arc::new(
+            Store::open_with_crypto(home.clone(), Arc::new(CryptoService::new("async-sweep-key")))
+                .unwrap(),
+        ));
+
+        let orphan_part = home.backups_dir().join("orphan.part");
+        let keep_file = home.backups_dir().join("keep.sql");
+        std::fs::write(&orphan_part, "part").unwrap();
+        std::fs::write(&keep_file, "keep").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Pre-cancelled token skips sweep without touching disk.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let skipped_handle = spawn_startup_artifact_sweep(
+            &rt,
+            services.clone(),
+            InterruptedRecoveryReport::default(),
+            cancelled,
+            Locale::En,
+        );
+        rt.block_on(skipped_handle).unwrap();
+        assert!(orphan_part.exists(), "cancelled sweep must not touch files");
+
+        // Active sweep removes orphan temp files asynchronously while preserving valid files.
+        let report = services.recover_interrupted_jobs_db().unwrap();
+        let active_handle = spawn_startup_artifact_sweep(
+            &rt,
+            services.clone(),
+            report,
+            CancellationToken::new(),
+            Locale::En,
+        );
+        rt.block_on(active_handle).unwrap();
+        assert!(!orphan_part.exists(), "async sweep must remove orphan .part");
+        assert!(keep_file.exists(), "async sweep must preserve valid files");
+
         drop(services);
         let _ = std::fs::remove_dir_all(dir);
     }

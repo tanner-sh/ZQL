@@ -284,7 +284,7 @@ pub(super) async fn save_snapshot_target(
         q.connection_id,
         &[Perm::ViewMetadata],
     )?;
-    let tz = zql_core::cron_eval::parse_timezone(q.schedule_zone.as_deref())?;
+    let tz = zql_ops::parse_timezone(q.schedule_zone.as_deref())?;
     Ok(Json(json!(state.services.ops.snapshots.save_target(
         q.connection_id,
         q.schema_name.as_deref().unwrap_or_default(),

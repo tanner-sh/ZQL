@@ -28,6 +28,7 @@ pub mod schema_export;
 pub mod snapshots;
 pub mod sql_file;
 pub mod storage;
+pub mod timezone;
 
 pub use backup::{BackupService, BackupVerificationResponse, CronPreviewResponse};
 pub use coordinator::{
@@ -78,6 +79,7 @@ pub use storage::{
     BackupStorage, BackupStorageRegistry, FtpBackupStorage, LocalBackupStorage,
     MountBackedStorage, RemoteFileMeta, SftpBackupStorage,
 };
+pub use timezone::{IanaTimeZone, parse_timezone};
 pub use zql_store::{
     ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
     InterruptedRecoveryReport,
@@ -217,15 +219,27 @@ impl OpsHub {
         self.coordinator.has_active_tasks().await
     }
 
-    /// Startup recovery after an unexpected crash/restart:
-    /// 1. Recovers lingering `RUNNING`/`QUEUED` records across all 8 background task tables;
-    /// 2. Removes residual half-written files inside `ZQL_HOME` referenced by interrupted jobs;
-    /// 3. Sweeps leftover `.part`/`.tmp`/`.download-*`/`.oracle-*.par` files, expired restore
-    ///    uploads, restore cache, and expired failed upload staging files.
-    pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
-        let report = self.store.recover_interrupted_jobs()?;
+    /// Startup recovery phase 1 (lightweight, DB-only):
+    /// Recovers lingering `RUNNING`/`QUEUED` records across all 8 background task tables so
+    /// database state is immediately consistent before serving UI or HTTP traffic, without
+    /// blocking startup on recursive filesystem scans.
+    pub fn recover_interrupted_jobs_db(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        self.store.recover_interrupted_jobs()
+    }
+
+    /// Startup recovery phase 2 (filesystem & staging sweep, safe to run asynchronously):
+    /// 1. Removes residual half-written files inside `ZQL_HOME` referenced by interrupted jobs;
+    /// 2. Sweeps leftover `.part`/`.tmp`/`.download-*`/`.oracle-*.par` files across
+    ///    `backups`/`exports`/`sql_files`/`migrations`, expired `restore-uploads`, restore cache,
+    ///    and expired failed upload staging files;
+    /// 3. Records a single `INTERRUPTED_JOBS_RECOVERED` audit entry if any job or file was reclaimed.
+    pub fn sweep_interrupted_job_artifacts(
+        &self,
+        report: &InterruptedRecoveryReport,
+    ) -> ZqlResult<StagingCleanupReport> {
         let home_root = self.store.home().root();
-        let home_canon = std::fs::canonicalize(home_root).unwrap_or_else(|_| home_root.to_path_buf());
+        let home_canon =
+            std::fs::canonicalize(home_root).unwrap_or_else(|_| home_root.to_path_buf());
 
         for raw_path in &report.residual_file_paths {
             let p = Path::new(raw_path);
@@ -256,6 +270,14 @@ impl OpsHub {
                 ..Default::default()
             });
         }
+        Ok(cleanup)
+    }
+
+    /// Startup recovery after an unexpected crash/restart (backward-compatible combined entrypoint):
+    /// runs lightweight DB status recovery followed immediately by residual artifact cleanup.
+    pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        let report = self.recover_interrupted_jobs_db()?;
+        let _ = self.sweep_interrupted_job_artifacts(&report)?;
         Ok(report)
     }
 
@@ -547,6 +569,17 @@ impl AppServices {
         self.ops.has_active_tasks().await
     }
 
+    pub fn recover_interrupted_jobs_db(&self) -> ZqlResult<InterruptedRecoveryReport> {
+        self.ops.recover_interrupted_jobs_db()
+    }
+
+    pub fn sweep_interrupted_job_artifacts(
+        &self,
+        report: &InterruptedRecoveryReport,
+    ) -> ZqlResult<StagingCleanupReport> {
+        self.ops.sweep_interrupted_job_artifacts(report)
+    }
+
     pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
         self.ops.recover_interrupted_jobs()
     }
@@ -623,6 +656,209 @@ pub fn preview_cron_schedule(
     count: usize,
 ) -> ZqlResult<Vec<String>> {
     let schedule = zql_core::cron_eval::CronSchedule::parse(expr)?;
-    let tz = zql_core::cron_eval::parse_timezone(zone)?;
-    Ok(schedule.preview_runs(Utc::now(), tz, count.clamp(1, 20)))
+    let tz = parse_timezone(zone)?;
+    Ok(schedule.preview_runs(Utc::now(), &tz, count.clamp(1, 20)))
+}
+
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::*;
+    use zql_core::{ConnectionRequest, DbType, Environment};
+    use zql_store::{AuditLogQuery, BackupHistoryRecord, BackupTaskRequest, CryptoService};
+
+    #[test]
+    fn split_db_recovery_and_artifact_sweep_match_full_recovery_semantics() {
+        let dir =
+            std::env::temp_dir().join(format!("zql-ops-split-rec-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(dir.clone());
+        home.ensure_dirs().unwrap();
+        let store = Arc::new(
+            Store::open_with_crypto(home.clone(), Arc::new(CryptoService::new("split-rec-key")))
+                .unwrap(),
+        );
+        let services = AppServices::from_store(store.clone());
+
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "rec-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", dir.join("rec.sqlite").display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let task = services
+            .ops
+            .backup
+            .create_task(
+                &BackupTaskRequest {
+                    name: "daily".into(),
+                    connection_id: conn.id,
+                    scope: "DATABASE".into(),
+                    schema_name: Some("main".into()),
+                    table_name: None,
+                    table_names: vec![],
+                    backup_method: "SQL".into(),
+                    tool_path: None,
+                    extra_args: None,
+                    native_connect_name: None,
+                    cron: None,
+                    schedule_zone: Some("UTC".into()),
+                    retention_count: Some(5),
+                    storage_profile_id: None,
+                    remote_path: None,
+                    enabled: false,
+                },
+                "tester",
+            )
+            .unwrap();
+
+        let residual_backup = home.backups_dir().join("half_written.sql");
+        std::fs::write(&residual_backup, "-- half").unwrap();
+        let now_ts = Utc::now().to_rfc3339();
+        let running_hist = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: task.id,
+                connection_id: conn.id,
+                status: "RUNNING".into(),
+                message: None,
+                file_path: Some(residual_backup.display().to_string()),
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: None,
+                upload_status: None,
+                file_size: None,
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: now_ts,
+                finished_at: None,
+            })
+            .unwrap();
+
+        let part_file = home.backups_dir().join("orphan.part");
+        let tmp_file = home.exports_dir().join("orphan.tmp");
+        let dl_file = home.sql_files_dir().join(".download-abc");
+        let par_file = home.migrations_dir().join(".oracle-exp.par");
+        let keep_file = home.backups_dir().join("valid_backup.sql");
+        std::fs::write(&part_file, "p").unwrap();
+        std::fs::write(&tmp_file, "t").unwrap();
+        std::fs::write(&dl_file, "d").unwrap();
+        std::fs::write(&par_file, "o").unwrap();
+        std::fs::write(&keep_file, "-- keep").unwrap();
+
+        let cache_dir = home.backups_dir().join(restore::RESTORE_CACHE_DIR_NAME);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join("cached.sql");
+        std::fs::write(&cache_file, "c").unwrap();
+
+        let expired_upload = services
+            .ops
+            .restore
+            .register_upload("expired.sql", b"SELECT 1;", Some("sqlite"), None)
+            .unwrap();
+        let expired_upload_file = PathBuf::from(&expired_upload.file_path);
+        let past_ts = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE restore_upload SET expires_at = ?1 WHERE id = ?2",
+                    rusqlite::params![past_ts, expired_upload.id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        let old_failed_staging = home.backups_dir().join("old_failed.sql");
+        std::fs::write(&old_failed_staging, "f").unwrap();
+        store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: task.id,
+                connection_id: conn.id,
+                status: "SUCCESS".into(),
+                message: Some("upload failed".into()),
+                file_path: None,
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: Some(old_failed_staging.display().to_string()),
+                upload_status: Some("FAILED".into()),
+                file_size: Some(1),
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: past_ts.clone(),
+                finished_at: Some(past_ts),
+            })
+            .unwrap();
+
+        // Phase 1: DB-only recovery updates task rows immediately without touching the filesystem.
+        let report = services.recover_interrupted_jobs_db().unwrap();
+        assert!(report.has_recovered());
+        assert_eq!(report.backup_histories, 1);
+        assert!(
+            report
+                .residual_file_paths
+                .iter()
+                .any(|p| p == &residual_backup.display().to_string())
+        );
+        let recovered_row = store
+            .list_backup_history(Some(task.id), 10)
+            .unwrap()
+            .into_iter()
+            .find(|h| h.id == running_hist.id)
+            .unwrap();
+        assert_ne!(recovered_row.status, "RUNNING");
+        assert!(residual_backup.exists(), "DB-only phase must not touch disk");
+        assert!(part_file.exists(), "DB-only phase must not sweep .part files");
+
+        // Phase 2: Artifact sweep deletes residual & orphan files while keeping valid backups.
+        let cleanup = services.sweep_interrupted_job_artifacts(&report).unwrap();
+        assert_eq!(cleanup.removed_part_files, 4);
+        assert_eq!(cleanup.removed_restore_cache, 1);
+        assert_eq!(cleanup.removed_restore_uploads, 1);
+        assert_eq!(cleanup.removed_failed_staging, 1);
+        assert_eq!(cleanup.total_removed, 7);
+        assert!(!residual_backup.exists());
+        assert!(!part_file.exists());
+        assert!(!tmp_file.exists());
+        assert!(!dl_file.exists());
+        assert!(!par_file.exists());
+        assert!(!cache_file.exists());
+        assert!(!expired_upload_file.exists());
+        assert!(!old_failed_staging.exists());
+        assert!(keep_file.exists(), "valid backup must never be removed");
+
+        // Audit entry recorded once with combined summary.
+        let audits = store
+            .query_audit_logs(&AuditLogQuery {
+                action: Some("INTERRUPTED_JOBS_RECOVERED".into()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(
+            audits[0].detail.as_deref(),
+            Some("recovered=1, cleaned_files=7")
+        );
+
+        // Backward-compatible combined call is idempotent on clean state.
+        let second = services.recover_interrupted_jobs().unwrap();
+        assert!(!second.has_recovered());
+        assert!(keep_file.exists());
+
+        drop(services);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

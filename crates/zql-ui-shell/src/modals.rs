@@ -704,6 +704,19 @@ impl Render for TypedConfirmationModal {
     }
 }
 
+/// 缓存单元格查看器尺寸与统计结果，避免打开状态下每帧重复物化整篇 Rope 与双扫全字符。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CellViewerMetricsCache {
+    text_rev: u64,
+    soft_wrap: bool,
+    vp_w_px: i32,
+    vp_h_px: i32,
+    card_w: f32,
+    card_h: f32,
+    char_count: usize,
+    line_count: usize,
+}
+
 /// Top-level dynamic cell full-content / JSON viewer modal mounted at the workbench root
 /// (never clipped by split result panes; dynamically sizes to content and viewport).
 pub struct CellViewerModal {
@@ -713,6 +726,8 @@ pub struct CellViewerModal {
     editor: Option<Entity<EditorState>>,
     soft_wrap: bool,
     json_error: Option<String>,
+    text_rev: u64,
+    cached_metrics: Option<CellViewerMetricsCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -726,6 +741,8 @@ impl CellViewerModal {
             editor: None,
             soft_wrap: true,
             json_error: None,
+            text_rev: 0,
+            cached_metrics: None,
             _subscriptions: vec![obs],
         }
     }
@@ -734,6 +751,7 @@ impl CellViewerModal {
         self.active_req = None;
         self.editor = None;
         self.json_error = None;
+        self.cached_metrics = None;
         self.app_state.update(cx, |s, cx| s.close_cell_viewer(cx));
     }
 
@@ -748,6 +766,8 @@ impl CellViewerModal {
         }
         self.active_req = req.clone();
         self.json_error = None;
+        self.text_rev = self.text_rev.wrapping_add(1);
+        self.cached_metrics = None;
         if let Some(r) = req {
             let trimmed = r.raw_text.trim();
             let is_json = !r.is_null
@@ -823,21 +843,60 @@ impl Render for CellViewerModal {
             (st.tokens(), st.locale(), st.cell_viewer.clone())
         };
         self.sync_request(req, window, cx);
-        let (Some(req), Some(editor)) = (self.active_req.clone(), self.editor.clone()) else {
+        let Some(editor) = self.editor.clone() else {
             return div().into_any_element();
         };
+        let (col_label, row_num) = match self.active_req.as_ref() {
+            Some(r) => (r.col_label.clone(), r.row_num),
+            None => return div().into_any_element(),
+        };
 
-        let displayed_text = editor.read(cx).value().to_string();
         let vp = window.viewport_size();
-        let (card_w, card_h) = compute_cell_viewer_dimensions(
-            &displayed_text,
-            self.soft_wrap,
-            vp.width.into(),
-            vp.height.into(),
-        );
-        let char_count = req.raw_text.chars().count();
-        let line_count = displayed_text.lines().count().max(1);
-        let raw_copy = req.raw_text.clone();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let vp_w_px = vp_w.round() as i32;
+        let vp_h_px = vp_h.round() as i32;
+        let metrics = match self.cached_metrics {
+            Some(c)
+                if c.text_rev == self.text_rev
+                    && c.soft_wrap == self.soft_wrap
+                    && c.vp_w_px == vp_w_px
+                    && c.vp_h_px == vp_h_px =>
+            {
+                c
+            }
+            _ => {
+                let displayed_text = editor.read(cx).value().to_string();
+                let (card_w, card_h) = compute_cell_viewer_dimensions(
+                    &displayed_text,
+                    self.soft_wrap,
+                    vp_w,
+                    vp_h,
+                );
+                let char_count = self
+                    .active_req
+                    .as_ref()
+                    .map(|r| r.raw_text.chars().count())
+                    .unwrap_or(0);
+                let line_count = displayed_text.lines().count().max(1);
+                let computed = CellViewerMetricsCache {
+                    text_rev: self.text_rev,
+                    soft_wrap: self.soft_wrap,
+                    vp_w_px,
+                    vp_h_px,
+                    card_w,
+                    card_h,
+                    char_count,
+                    line_count,
+                };
+                self.cached_metrics = Some(computed);
+                computed
+            }
+        };
+        let card_w = metrics.card_w;
+        let card_h = metrics.card_h;
+        let char_count = metrics.char_count;
+        let line_count = metrics.line_count;
         let editor_copy = editor.clone();
         let json_err = self.json_error.clone();
         let soft_wrap = self.soft_wrap;
@@ -880,6 +939,7 @@ impl Render for CellViewerModal {
                             .default_value(cur)
                     }));
                 }
+                this.cached_metrics = None;
                 cx.notify();
             }));
 
@@ -897,6 +957,8 @@ impl Render for CellViewerModal {
                     {
                         Ok(pretty) => {
                             this.json_error = None;
+                            this.text_rev = this.text_rev.wrapping_add(1);
+                            this.cached_metrics = None;
                             ed.update(cx, |st, cx| {
                                 st.set_value(pretty, window, cx);
                             });
@@ -937,9 +999,11 @@ impl Render for CellViewerModal {
                     .ghost()
                     .icon(IconName::Copy)
                     .label(ModalMsg::CellCopyRawButton.get(locale))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
-                    }),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ref req) = this.active_req {
+                            cx.write_to_clipboard(ClipboardItem::new_string(req.raw_text.clone()));
+                        }
+                    })),
             )
             .child(
                 Button::new("res-cv-copy-formatted")
@@ -956,7 +1020,7 @@ impl Render for CellViewerModal {
         let mut shell = ModalShell::new(
             "res-cell-viewer",
             IconName::Braces,
-            format_cell_viewer_title(&req.col_label, req.row_num, locale),
+            format_cell_viewer_title(&col_label, row_num, locale),
         )
         .locale(locale)
         .priority(OVERLAY_ROOT_PRIORITY)

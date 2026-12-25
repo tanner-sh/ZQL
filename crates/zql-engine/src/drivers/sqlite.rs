@@ -40,6 +40,10 @@ enum SqliteCmd {
     InspectColumns(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ColumnInfo>>>),
     InspectIndexes(Option<String>, String, oneshot::Sender<ZqlResult<Vec<IndexInfo>>>),
     InspectForeignKeys(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>),
+    InspectSchemaColumnsAndFks(
+        Option<String>,
+        oneshot::Sender<ZqlResult<super::SchemaColumnsAndFks>>,
+    ),
     InspectDdl(Option<String>, String, oneshot::Sender<ZqlResult<Option<String>>>),
 }
 
@@ -270,36 +274,7 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let _ = reply.send(res);
         }
         SqliteCmd::InspectColumns(ns, table, reply) => {
-            let res = (|| {
-                let sql = sqlite_pragma_sql(ns.as_deref(), "table_info", &table);
-                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        let name: String = r.get(1)?;
-                        let type_name: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-                        let notnull: i32 = r.get(3)?;
-                        let dflt: Option<String> = r.get(4)?;
-                        let pk: i32 = r.get(5)?;
-                        Ok(ColumnInfo {
-                            name,
-                            type_name,
-                            column_size: None,
-                            decimal_digits: None,
-                            nullable: notnull == 0 && pk == 0,
-                            default_value: dflt,
-                            primary_key: pk > 0,
-                            auto_increment: false,
-                            remarks: None,
-                            extra: None,
-                        })
-                    })
-                    .map_err(map_sqlite_error)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    out.push(item.map_err(map_sqlite_error)?);
-                }
-                Ok(out)
-            })();
+            let res = inspect_sqlite_table_columns(conn, ns.as_deref(), &table);
             let _ = reply.send(res);
         }
         SqliteCmd::InspectIndexes(ns, table, reply) => {
@@ -340,35 +315,35 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let _ = reply.send(res);
         }
         SqliteCmd::InspectForeignKeys(ns, table, reply) => {
-            let ref_schema = ns
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("main")
-                .to_string();
-            let res = (|| {
-                let sql = sqlite_pragma_sql(ns.as_deref(), "foreign_key_list", &table);
-                let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        let id: i64 = r.get(0)?;
-                        let ref_table: String = r.get(2)?;
-                        let from_col: String = r.get(3)?;
-                        let to_col: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "id".into());
-                        Ok(ForeignKeyInfo {
-                            name: Some(format!("fk_{table}_{id}")),
-                            column: from_col,
-                            referenced_schema: Some(ref_schema.clone()),
-                            referenced_table: ref_table,
-                            referenced_column: to_col,
-                        })
-                    })
+            let res = inspect_sqlite_table_fks(conn, ns.as_deref(), &table);
+            let _ = reply.send(res);
+        }
+        SqliteCmd::InspectSchemaColumnsAndFks(ns, reply) => {
+            let res = (|| -> ZqlResult<super::SchemaColumnsAndFks> {
+                let catalog_sql = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(sc) => format!(
+                        "SELECT name FROM \"{}\".sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                        sc.replace('"', "\"\"")
+                    ),
+                    None => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name".to_string(),
+                };
+                let mut stmt = conn.prepare(&catalog_sql).map_err(map_sqlite_error)?;
+                let table_names: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(map_sqlite_error)?
+                    .collect::<Result<_, _>>()
                     .map_err(map_sqlite_error)?;
-                let mut out = Vec::new();
-                for item in rows {
-                    out.push(item.map_err(map_sqlite_error)?);
+                let mut cols_by_table = HashMap::with_capacity(table_names.len());
+                let mut fks_by_table = HashMap::with_capacity(table_names.len());
+                for table in table_names {
+                    let cols = inspect_sqlite_table_columns(conn, ns.as_deref(), &table)?;
+                    let fks = inspect_sqlite_table_fks(conn, ns.as_deref(), &table)?;
+                    cols_by_table.insert(table.clone(), cols);
+                    if !fks.is_empty() {
+                        fks_by_table.insert(table, fks);
+                    }
                 }
-                Ok(out)
+                Ok((cols_by_table, fks_by_table))
             })();
             let _ = reply.send(res);
         }
@@ -387,6 +362,75 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let _ = reply.send(res);
         }
     }
+}
+
+fn inspect_sqlite_table_columns(
+    conn: &Connection,
+    ns: Option<&str>,
+    table: &str,
+) -> ZqlResult<Vec<ColumnInfo>> {
+    let sql = sqlite_pragma_sql(ns, "table_info", table);
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let name: String = r.get(1)?;
+            let type_name: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let notnull: i32 = r.get(3)?;
+            let dflt: Option<String> = r.get(4)?;
+            let pk: i32 = r.get(5)?;
+            Ok(ColumnInfo {
+                name,
+                type_name,
+                column_size: None,
+                decimal_digits: None,
+                nullable: notnull == 0 && pk == 0,
+                default_value: dflt,
+                primary_key: pk > 0,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            })
+        })
+        .map_err(map_sqlite_error)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(map_sqlite_error)?);
+    }
+    Ok(out)
+}
+
+fn inspect_sqlite_table_fks(
+    conn: &Connection,
+    ns: Option<&str>,
+    table: &str,
+) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    let ref_schema = ns
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+    let sql = sqlite_pragma_sql(ns, "foreign_key_list", table);
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let ref_table: String = r.get(2)?;
+            let from_col: String = r.get(3)?;
+            let to_col: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "id".into());
+            Ok(ForeignKeyInfo {
+                name: Some(format!("fk_{table}_{id}")),
+                column: from_col,
+                referenced_schema: Some(ref_schema.clone()),
+                referenced_table: ref_table,
+                referenced_column: to_col,
+            })
+        })
+        .map_err(map_sqlite_error)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(map_sqlite_error)?);
+    }
+    Ok(out)
 }
 
 fn run_query(
@@ -635,6 +679,18 @@ impl DbSession for SqliteSession {
         self.send_cmd(SqliteCmd::InspectForeignKeys(ns.map(Into::into), table.to_string(), tx))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
+    }
+
+    async fn inspect_schema_columns_and_fks(
+        &self,
+        ns: Option<&str>,
+    ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SqliteCmd::InspectSchemaColumnsAndFks(ns.map(Into::into), tx))?;
+        let batch = rx
+            .await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))??;
+        Ok(Some(batch))
     }
 
     async fn inspect_ddl(&self, ns: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {

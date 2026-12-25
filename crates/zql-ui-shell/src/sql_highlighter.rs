@@ -11,7 +11,13 @@
 //!   引用标识符（`"col"` / `` `col` `` / `[col]` 保持普通标识符前景色，不误染字符串色）、
 //!   绑定参数（`:param` / `$1` / `@var` / `@@sysvar` 与 PostgreSQL `::type` 强转消歧）以及函数调用括号前瞻。
 
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash as _, Hasher as _},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui_kit::{
     Context, Entity, HighlightStyle, SharedString, Window,
@@ -148,7 +154,7 @@ impl SqlLexicalPolicy {
 }
 
 /// 每行起始处的紧凑词法状态（8 字节 `Copy`）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum LineState {
     #[default]
     Normal,
@@ -246,6 +252,18 @@ pub struct ZqlSqlHighlighter {
     text: Rope,
     /// `line_states[row]` 记录第 `row` 行（0-based）行首进入状态。
     line_states: Vec<LineState>,
+    /// 按 `start_line` 排序的折叠候选缓存，随 `update(..., folding: true, ...)` 增量维护。
+    cached_folds: Vec<FoldRange>,
+    /// `cached_folds` 的前缀最大 `end_line`（单调不降），使 `fold_ranges_for_edit` 与跨行边界判定均达 `O(log F)` 二分查找。
+    cached_fold_prefix_max_end: Vec<usize>,
+    /// 折叠缓存是否与当前 `text` 同步。
+    folds_valid: bool,
+    /// 当前文档是否存在未闭合的括号 / 块注释 / 代码块 / region 起点（决定是否可安全使用局部窗口重算）。
+    has_unclosed_opener: bool,
+    /// 每行结构折叠签名，用于单行非结构编辑快路径（零全量扫描）。
+    line_fold_sigs: Vec<u64>,
+    #[cfg(test)]
+    fold_full_rebuilds: u64,
 }
 
 impl ZqlSqlHighlighter {
@@ -255,6 +273,13 @@ impl ZqlSqlHighlighter {
             policy: SqlLexicalPolicy::for_db_type(db_type),
             text: Rope::new(),
             line_states: vec![LineState::Normal],
+            cached_folds: Vec::new(),
+            cached_fold_prefix_max_end: Vec::new(),
+            folds_valid: false,
+            has_unclosed_opener: false,
+            line_fold_sigs: Vec::new(),
+            #[cfg(test)]
+            fold_full_rebuilds: 0,
         }
     }
 
@@ -266,9 +291,15 @@ impl ZqlSqlHighlighter {
         &self.line_states
     }
 
+    #[cfg(test)]
+    pub fn fold_full_rebuilds(&self) -> u64 {
+        self.fold_full_rebuilds
+    }
+
     /// 全量重算行首状态表；返回实际扫描的行数。
     pub fn rebuild_all(&mut self, text: &Rope) -> usize {
         self.text = text.clone();
+        self.folds_valid = false;
         let num_lines = text.lines_len().max(1);
         self.line_states.clear();
         self.line_states.reserve(num_lines);
@@ -293,8 +324,26 @@ impl ZqlSqlHighlighter {
     /// 按增量编辑局部更新行首状态表；一旦后续行状态与旧缓存一致即立刻早停。
     /// 返回本次实际重新扫描的行数（便于单测验证增量早停）。
     pub fn apply_edit(&mut self, edit: Option<InputEdit>, text: &Rope) -> usize {
+        self.apply_edit_inner(edit, text, false)
+    }
+
+    /// 结合折叠增量维护的编辑更新入口（供 `InputHighlighter::update` 与单测调用）。
+    pub fn apply_edit_with_folding(
+        &mut self,
+        edit: Option<InputEdit>,
+        text: &Rope,
+        folding: bool,
+    ) -> usize {
+        self.apply_edit_inner(edit, text, folding)
+    }
+
+    fn apply_edit_inner(&mut self, edit: Option<InputEdit>, text: &Rope, folding: bool) -> usize {
         let Some(edit) = edit else {
-            return self.rebuild_all(text);
+            let scanned = self.rebuild_all(text);
+            if folding {
+                self.rebuild_folds_full(text);
+            }
+            return scanned;
         };
 
         let new_num_lines = text.lines_len().max(1);
@@ -308,7 +357,11 @@ impl ZqlSqlHighlighter {
             || start_row > new_end_row
             || new_end_row >= new_num_lines
         {
-            return self.rebuild_all(text);
+            let scanned = self.rebuild_all(text);
+            if folding {
+                self.rebuild_folds_full(text);
+            }
+            return scanned;
         }
 
         let old_span = old_end_row - start_row + 1;
@@ -319,11 +372,16 @@ impl ZqlSqlHighlighter {
             .saturating_add(new_span)
             .saturating_sub(old_span);
         if expected_lines != new_num_lines {
-            return self.rebuild_all(text);
+            let scanned = self.rebuild_all(text);
+            if folding {
+                self.rebuild_folds_full(text);
+            }
+            return scanned;
         }
 
         self.text = text.clone();
-        if old_span != new_span {
+        let line_count_changed = old_span != new_span;
+        if line_count_changed {
             self.line_states.splice(
                 (start_row + 1)..(old_end_row + 1),
                 std::iter::repeat_n(LineState::Normal, new_span - 1),
@@ -332,6 +390,7 @@ impl ZqlSqlHighlighter {
 
         let mut scanned = 0usize;
         let mut row = start_row;
+        let mut boundary_state_changed = false;
         while row + 1 < new_num_lines {
             let entry = self.line_states[row];
             let line = text.slice_line(row);
@@ -347,6 +406,9 @@ impl ZqlSqlHighlighter {
             if row >= new_end_row && self.line_states[row + 1] == next_state {
                 break;
             }
+            if row >= new_end_row {
+                boundary_state_changed = true;
+            }
             self.line_states[row + 1] = next_state;
             row += 1;
         }
@@ -354,7 +416,248 @@ impl ZqlSqlHighlighter {
             // 编辑落在最后一行且未产生跨行行数变化。
             scanned = 1;
         }
+
+        if folding {
+            self.update_folds_incremental(
+                text,
+                start_row,
+                old_end_row,
+                new_end_row,
+                line_count_changed,
+                boundary_state_changed,
+            );
+        } else {
+            self.folds_valid = false;
+        }
         scanned
+    }
+
+    fn set_cached_folds(&mut self, folds: Vec<FoldRange>) {
+        self.cached_fold_prefix_max_end.clear();
+        self.cached_fold_prefix_max_end.reserve(folds.len());
+        let mut running_max = 0usize;
+        for f in &folds {
+            running_max = running_max.max(f.end_line);
+            self.cached_fold_prefix_max_end.push(running_max);
+        }
+        self.cached_folds = folds;
+    }
+
+    #[inline]
+    fn is_row_crossed_by_cached_fold(&self, row: usize) -> bool {
+        let hi = self.cached_folds.partition_point(|f| f.start_line < row);
+        hi > 0 && self.cached_fold_prefix_max_end[hi - 1] >= row
+    }
+
+    fn rebuild_folds_full(&mut self, text: &Rope) {
+        #[cfg(test)]
+        {
+            self.fold_full_rebuilds = self.fold_full_rebuilds.saturating_add(1);
+        }
+        if text.len() > FOLD_SCAN_MAX_BYTES {
+            self.set_cached_folds(Vec::new());
+            self.line_fold_sigs.clear();
+            self.has_unclosed_opener = false;
+            self.folds_valid = true;
+            return;
+        }
+        let (folds, sigs, has_unclosed) =
+            compute_sql_fold_ranges_with_meta(self.policy, self.db_type, text);
+        self.set_cached_folds(folds);
+        self.line_fold_sigs = sigs;
+        self.has_unclosed_opener = has_unclosed;
+        self.folds_valid = true;
+    }
+
+    fn update_folds_incremental(
+        &mut self,
+        text: &Rope,
+        start_row: usize,
+        old_end_row: usize,
+        new_end_row: usize,
+        line_count_changed: bool,
+        boundary_state_changed: bool,
+    ) {
+        if text.len() > FOLD_SCAN_MAX_BYTES {
+            self.set_cached_folds(Vec::new());
+            self.line_fold_sigs.clear();
+            self.has_unclosed_opener = false;
+            self.folds_valid = true;
+            return;
+        }
+        let num_lines = text.lines_len();
+        if !self.folds_valid {
+            self.rebuild_folds_full(text);
+            return;
+        }
+
+        // 快路径：单行编辑、行数未变且行尾词法状态未越界传播时，仅计算该行结构签名。
+        // 若该行括号/注释/块关键字/region 签名未变，则全文档折叠表 100% 不变（O(line_len) 零全量扫描）。
+        if !line_count_changed
+            && !boundary_state_changed
+            && start_row == old_end_row
+            && start_row == new_end_row
+            && start_row < self.line_fold_sigs.len()
+            && self.line_fold_sigs.len() == num_lines
+        {
+            let entry = self
+                .line_states
+                .get(start_row)
+                .copied()
+                .unwrap_or(LineState::Normal);
+            let line_slice = text.slice_line(start_row);
+            let new_sig = match line_slice.as_str() {
+                Some(s) => compute_line_fold_sig(self.policy, self.db_type, entry, s.as_bytes()),
+                None => {
+                    let owned = line_slice.to_string();
+                    compute_line_fold_sig(self.policy, self.db_type, entry, owned.as_bytes())
+                }
+            };
+            if new_sig == self.line_fold_sigs[start_row] {
+                return;
+            }
+        }
+
+        // 局部窗口路径：若原文档无未闭合起点，则寻找包裹编辑区间的最近干净顶层边界 `[lo, old_hi)`
+        // （边界处 `LineState::Normal` 且无既有折叠跨越该行），仅重算该局部窗口并平移下游行号。
+        if !self.has_unclosed_opener
+            && !boundary_state_changed
+            && !self.line_fold_sigs.is_empty()
+            && self.try_update_folds_in_local_window(text, start_row, old_end_row, new_end_row)
+        {
+            return;
+        }
+
+        self.rebuild_folds_full(text);
+    }
+
+    fn try_update_folds_in_local_window(
+        &mut self,
+        text: &Rope,
+        start_row: usize,
+        old_end_row: usize,
+        new_end_row: usize,
+    ) -> bool {
+        let new_num_lines = text.lines_len();
+        let line_delta = new_end_row as isize - old_end_row as isize;
+        let old_num_lines = self.line_fold_sigs.len();
+
+        // 向下/向上寻找干净边界：行首为 Normal，且没有任何旧折叠区间跨越该行。
+        // 注意：对 `(s, e)`，若 `s < row && row <= e`，则第 `row` 行起始时该折叠块仍在栈上。
+        let mut lo = start_row;
+        while lo > 0 {
+            let state_normal = self.line_states.get(lo).copied() == Some(LineState::Normal);
+            if state_normal && !self.is_row_crossed_by_cached_fold(lo) {
+                break;
+            }
+            lo -= 1;
+        }
+        if lo > 0 && self.line_states.get(lo).copied() != Some(LineState::Normal) {
+            return false;
+        }
+
+        let mut old_hi = (old_end_row + 1).min(old_num_lines);
+        while old_hi < old_num_lines {
+            let mapped_new = (old_hi as isize + line_delta) as usize;
+            let state_normal = self.line_states.get(mapped_new).copied() == Some(LineState::Normal);
+            if state_normal && !self.is_row_crossed_by_cached_fold(old_hi) {
+                break;
+            }
+            old_hi += 1;
+        }
+        let new_hi = (old_hi as isize + line_delta) as usize;
+        if new_hi > new_num_lines || lo > new_hi {
+            return false;
+        }
+
+        let mut local_candidates: Vec<FoldRange> = Vec::new();
+        let mut local_sigs: Vec<u64> = Vec::with_capacity(new_hi - lo);
+        let mut paren_stack: Vec<usize> = Vec::new();
+        let mut block_stack: Vec<(BlockFoldKind, usize)> = Vec::new();
+        let mut region_stack: Vec<usize> = Vec::new();
+        let mut comment_open_line: Option<usize> = None;
+        let mut state = LineState::Normal;
+
+        for row in lo..new_hi {
+            let line_slice = text.slice_line(row);
+            let owned;
+            let bytes = match line_slice.as_str() {
+                Some(s) => s.as_bytes(),
+                None => {
+                    owned = line_slice.to_string();
+                    owned.as_bytes()
+                }
+            };
+            local_sigs.push(compute_line_fold_sig(
+                self.policy,
+                self.db_type,
+                state,
+                bytes,
+            ));
+            state = scan_line_folds(
+                self.policy,
+                self.db_type,
+                row,
+                bytes,
+                state,
+                &mut comment_open_line,
+                &mut paren_stack,
+                &mut block_stack,
+                &mut region_stack,
+                &mut local_candidates,
+            );
+        }
+
+        // 若窗口结束时存在未闭合块/注释或词法状态与下游不匹配，回退全量重算以确保 100% 等价。
+        let stacks_empty = paren_stack.is_empty()
+            && block_stack.is_empty()
+            && region_stack.is_empty()
+            && comment_open_line.is_none();
+        let expected_exit = if new_hi < new_num_lines {
+            self.line_states
+                .get(new_hi)
+                .copied()
+                .unwrap_or(LineState::Normal)
+        } else {
+            state
+        };
+        if !stacks_empty || state != expected_exit {
+            return false;
+        }
+
+        local_candidates.retain(|r| r.end_line >= r.start_line + 2 && r.end_line <= new_num_lines);
+        local_candidates.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| b.end_line.cmp(&a.end_line))
+        });
+        local_candidates.dedup_by_key(|r| r.start_line);
+
+        // 拼接更新后的折叠表：保留 `< lo`、插入局部新候选、按 `line_delta` 平移 `>= old_hi`。
+        let mut merged = Vec::with_capacity(self.cached_folds.len() + local_candidates.len());
+        let mut inserted_local = false;
+        for f in &self.cached_folds {
+            if f.start_line < lo {
+                merged.push(*f);
+            } else if f.start_line >= old_hi {
+                if !inserted_local {
+                    merged.extend_from_slice(&local_candidates);
+                    inserted_local = true;
+                }
+                let shifted_start = (f.start_line as isize + line_delta) as usize;
+                let shifted_end = (f.end_line as isize + line_delta) as usize;
+                if shifted_end >= shifted_start + 2 && shifted_end <= new_num_lines {
+                    merged.push(FoldRange::new(shifted_start, shifted_end));
+                }
+            }
+        }
+        if !inserted_local {
+            merged.extend_from_slice(&local_candidates);
+        }
+
+        self.set_cached_folds(merged);
+        self.line_fold_sigs.splice(lo..old_hi, local_sigs);
+        true
     }
 }
 
@@ -367,11 +670,11 @@ impl InputHighlighter for ZqlSqlHighlighter {
         &mut self,
         edit: Option<InputEdit>,
         text: &Rope,
-        _folding: bool,
+        folding: bool,
         _window: &mut Window,
         _cx: &mut Context<EditorState>,
     ) {
-        self.apply_edit(edit, text);
+        self.apply_edit_with_folding(edit, text, folding);
     }
 
     fn styles(
@@ -441,7 +744,42 @@ impl InputHighlighter for ZqlSqlHighlighter {
     }
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if self.folds_valid {
+            return self.cached_folds.clone();
+        }
         compute_sql_fold_ranges(self.policy, self.db_type, text)
+    }
+
+    fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
+        if !self.folds_valid {
+            return compute_sql_fold_ranges(self.policy, self.db_type, text);
+        }
+        if self.cached_folds.is_empty() {
+            return Vec::new();
+        }
+        let len = text.len();
+        let edit_start_line = text.offset_to_point(range.start.min(len)).row;
+        let edit_end_line = text.offset_to_point(range.end.min(len)).row;
+
+        // `cached_folds` 按 `start_line` 升序、`cached_fold_prefix_max_end` 单调不降：
+        // 双二分锁定 `[lo, hi)` 候选窗口，返回所有与 `[edit_start_line, edit_end_line]` 相交的折叠，
+        // 严格满足 `FoldMap::merge_candidates_for_edit` 零误删语义。
+        let lo = self
+            .cached_fold_prefix_max_end
+            .partition_point(|&max_end| max_end < edit_start_line);
+        let hi = self
+            .cached_folds
+            .partition_point(|f| f.start_line <= edit_end_line);
+        if lo >= hi {
+            return Vec::new();
+        }
+        let mut touched = Vec::with_capacity(hi - lo);
+        for f in &self.cached_folds[lo..hi] {
+            if f.end_line >= edit_start_line {
+                touched.push(*f);
+            }
+        }
+        touched
     }
 }
 
@@ -1766,18 +2104,36 @@ fn compute_sql_fold_ranges(
     db_type: Option<DbType>,
     text: &Rope,
 ) -> Vec<FoldRange> {
+    compute_sql_fold_ranges_with_meta(policy, db_type, text).0
+}
+
+fn compute_sql_fold_ranges_with_meta(
+    policy: SqlLexicalPolicy,
+    db_type: Option<DbType>,
+    text: &Rope,
+) -> (Vec<FoldRange>, Vec<u64>, bool) {
     if text.len() > FOLD_SCAN_MAX_BYTES {
-        return Vec::new();
+        return (Vec::new(), Vec::new(), false);
     }
     let num_lines = text.lines_len();
-    if num_lines < 3 {
-        // 至少需要 3 行才能隐藏中间行（首尾行保留可见），除非是 2 行注释/region 折叠到首行。
-        if num_lines < 2 {
-            return Vec::new();
+    if num_lines < 2 {
+        let mut sigs = Vec::with_capacity(num_lines);
+        for row in 0..num_lines {
+            let line_slice = text.slice_line(row);
+            let sig = match line_slice.as_str() {
+                Some(s) => compute_line_fold_sig(policy, db_type, LineState::Normal, s.as_bytes()),
+                None => {
+                    let owned = line_slice.to_string();
+                    compute_line_fold_sig(policy, db_type, LineState::Normal, owned.as_bytes())
+                }
+            };
+            sigs.push(sig);
         }
+        return (Vec::new(), sigs, false);
     }
 
     let mut candidates: Vec<FoldRange> = Vec::new();
+    let mut sigs: Vec<u64> = Vec::with_capacity(num_lines);
     let mut paren_stack: Vec<usize> = Vec::new();
     let mut block_stack: Vec<(BlockFoldKind, usize)> = Vec::new();
     let mut region_stack: Vec<usize> = Vec::new();
@@ -1794,6 +2150,7 @@ fn compute_sql_fold_ranges(
                 owned.as_bytes()
             }
         };
+        sigs.push(compute_line_fold_sig(policy, db_type, state, bytes));
         state = scan_line_folds(
             policy,
             db_type,
@@ -1808,6 +2165,11 @@ fn compute_sql_fold_ranges(
         );
     }
 
+    let has_unclosed = !paren_stack.is_empty()
+        || !block_stack.is_empty()
+        || !region_stack.is_empty()
+        || comment_open_line.is_some();
+
     // 保留有效折叠区间（`FoldMap` 隐藏 `(start_line + 1)..=(end_line - 1)`，故要求 `end_line >= start_line + 2`）。
     candidates.retain(|r| r.end_line >= r.start_line + 2 && r.end_line <= num_lines);
     // 同一起始行优先保留跨度更大的外层折叠块。
@@ -1817,7 +2179,295 @@ fn compute_sql_fold_ranges(
             .then_with(|| b.end_line.cmp(&a.end_line))
     });
     candidates.dedup_by_key(|r| r.start_line);
-    candidates
+    (candidates, sigs, has_unclosed)
+}
+
+/// 计算单行结构折叠事件签名（O(line_len)）：覆盖 `scan_line_folds` 中所有可影响折叠起止的事件序列。
+fn compute_line_fold_sig(
+    policy: SqlLexicalPolicy,
+    db_type: Option<DbType>,
+    mut state: LineState,
+    bytes: &[u8],
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    state.hash(&mut h);
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut prev_end_kw = false;
+
+    while i < len {
+        match state {
+            LineState::BlockComment { mut depth } => {
+                if policy.nested_block_comments
+                    && bytes[i] == b'/'
+                    && i + 1 < len
+                    && bytes[i + 1] == b'*'
+                {
+                    depth = depth.saturating_add(1);
+                    state = LineState::BlockComment { depth };
+                    1u8.hash(&mut h);
+                    depth.hash(&mut h);
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    if policy.nested_block_comments && depth > 1 {
+                        depth -= 1;
+                        state = LineState::BlockComment { depth };
+                        2u8.hash(&mut h);
+                        depth.hash(&mut h);
+                    } else {
+                        state = LineState::Normal;
+                        let trailing_empty = trim_ascii_ws(&bytes[i..]).is_empty();
+                        3u8.hash(&mut h);
+                        trailing_empty.hash(&mut h);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::SingleQuote { backslash_escape } => {
+                if backslash_escape && bytes[i] == b'\\' {
+                    i = if i + 1 < len {
+                        next_utf8_char_end(bytes, i + 1)
+                    } else {
+                        len
+                    };
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        state = LineState::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::DollarQuote { tag_hash, tag_len } => {
+                if matches_dollar_quote_close(bytes, i, tag_hash, tag_len) {
+                    i += (tag_len as usize) + 2;
+                    state = LineState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::OracleQQuote { close_byte } => {
+                if bytes[i] == close_byte && i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    state = LineState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::DoubleQuoteIdent => {
+                if policy.backslash_escapes && bytes[i] == b'\\' {
+                    i = if i + 1 < len {
+                        next_utf8_char_end(bytes, i + 1)
+                    } else {
+                        len
+                    };
+                } else if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        state = LineState::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::BacktickIdent => {
+                if bytes[i] == b'`' {
+                    if i + 1 < len && bytes[i + 1] == b'`' {
+                        i += 2;
+                    } else {
+                        state = LineState::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::BracketIdent => {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                    } else {
+                        state = LineState::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            LineState::Normal => {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                    if let Some(is_open) = parse_region_directive(&bytes[(i + 2)..]) {
+                        4u8.hash(&mut h);
+                        is_open.hash(&mut h);
+                    }
+                    break;
+                }
+                if policy.hash_comments && b == b'#' {
+                    break;
+                }
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    state = LineState::BlockComment { depth: 1 };
+                    5u8.hash(&mut h);
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    state = LineState::SingleQuote {
+                        backslash_escape: policy.backslash_escapes,
+                    };
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    state = LineState::DoubleQuoteIdent;
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                if policy.backtick_identifiers && b == b'`' {
+                    state = LineState::BacktickIdent;
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                if policy.bracket_identifiers && b == b'[' {
+                    let mut j = i + 1;
+                    let mut closed = false;
+                    while j < len {
+                        if bytes[j] == b']' {
+                            if j + 1 < len && bytes[j + 1] == b']' {
+                                j += 2;
+                            } else {
+                                closed = true;
+                                j += 1;
+                                break;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    prev_end_kw = false;
+                    if closed {
+                        i = j;
+                    } else if db_type == Some(DbType::SqlServer) {
+                        state = LineState::BracketIdent;
+                        i = len;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if policy.dollar_quotes
+                    && b == b'$'
+                    && let Some((delim_len, tag_hash, tag_len)) = match_dollar_quote_open(bytes, i)
+                {
+                    state = LineState::DollarQuote { tag_hash, tag_len };
+                    prev_end_kw = false;
+                    i += delim_len;
+                    continue;
+                }
+                if b == b'(' {
+                    6u8.hash(&mut h);
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b')' {
+                    7u8.hash(&mut h);
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                if is_ident_start(b) {
+                    if let Some((prefix_len, next_state)) =
+                        match_prefixed_string_open(policy, bytes, i)
+                    {
+                        state = next_state;
+                        prev_end_kw = false;
+                        i += prefix_len;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < len && is_ident_continue(bytes[j]) {
+                        j += 1;
+                    }
+                    let word = &bytes[i..j];
+                    let rest = &bytes[j..];
+                    if prev_end_kw {
+                        prev_end_kw = false;
+                        let code: u8 = if word.eq_ignore_ascii_case(b"IF") {
+                            11
+                        } else if word.eq_ignore_ascii_case(b"LOOP") {
+                            12
+                        } else if word.eq_ignore_ascii_case(b"CASE") {
+                            13
+                        } else {
+                            10
+                        };
+                        code.hash(&mut h);
+                    } else if word.eq_ignore_ascii_case(b"END") {
+                        prev_end_kw = true;
+                    } else if word.eq_ignore_ascii_case(b"BEGIN") {
+                        let next = next_word_on_line(rest);
+                        let is_tx = rest_first_non_ws_is_semicolon(rest)
+                            || next.is_some_and(|w| {
+                                w.eq_ignore_ascii_case(b"TRANSACTION")
+                                    || w.eq_ignore_ascii_case(b"TRAN")
+                                    || w.eq_ignore_ascii_case(b"WORK")
+                                    || w.eq_ignore_ascii_case(b"DEFERRED")
+                                    || w.eq_ignore_ascii_case(b"IMMEDIATE")
+                                    || w.eq_ignore_ascii_case(b"EXCLUSIVE")
+                            });
+                        if !is_tx {
+                            20u8.hash(&mut h);
+                        }
+                    } else if word.eq_ignore_ascii_case(b"CASE") {
+                        21u8.hash(&mut h);
+                    } else if word.eq_ignore_ascii_case(b"IF") {
+                        if line_ends_with_word(rest, b"THEN") {
+                            22u8.hash(&mut h);
+                        }
+                    } else if word.eq_ignore_ascii_case(b"LOOP") {
+                        23u8.hash(&mut h);
+                    }
+                    i = j;
+                    continue;
+                }
+                if prev_end_kw {
+                    10u8.hash(&mut h);
+                    prev_end_kw = false;
+                    i += 1;
+                    continue;
+                }
+                i = next_utf8_char_end(bytes, i);
+            }
+        }
+    }
+
+    if prev_end_kw {
+        10u8.hash(&mut h);
+    }
+    let exit_state = if matches!(state, LineState::BracketIdent) && db_type != Some(DbType::SqlServer)
+    {
+        LineState::Normal
+    } else {
+        state
+    };
+    exit_state.hash(&mut h);
+    h.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3311,6 +3961,102 @@ mod tests {
                 (9, 13), // BEGIN .. END;
                 (10, 12) // CASE .. END;
             ]
+        );
+    }
+
+    #[test]
+    fn fold_ranges_for_edit_fast_path_and_local_window_match_full_scan_on_200kib_script() {
+        use gpui_kit::component::input::Point;
+
+        let block = "CREATE TABLE t_item (\n    id BIGINT PRIMARY KEY,\n    name VARCHAR(64),\n    status INT\n);\n";
+        // 构造 ~200 KiB SQL 脚本（约 2,100 个可折叠 CREATE TABLE 块）
+        let mut script = String::with_capacity(210 * 1024);
+        while script.len() < 195 * 1024 {
+            script.push_str(block);
+        }
+        assert!(script.len() <= FOLD_SCAN_MAX_BYTES);
+
+        let mut rope = Rope::from(script.as_str());
+        let mut hl = ZqlSqlHighlighter::new(Some(DbType::PostgreSql));
+        hl.apply_edit_with_folding(None, &rope, true);
+        assert_eq!(hl.fold_full_rebuilds(), 1);
+        let initial_expected = compute_sql_fold_ranges(hl.policy, hl.db_type, &rope);
+        assert_eq!(hl.fold_ranges(&rope), initial_expected);
+
+        // 1. 单行普通字符编辑（落在某块起始行上）：零全量重算，且不丢失编辑行折叠标记
+        let edit_row = 500usize; // 某个 `CREATE TABLE t_item (` 起始行
+        let line_start = rope.line_start_offset(edit_row);
+        let insert_at = line_start + "CREATE TABLE t_item".len();
+        rope.replace(insert_at..insert_at, "_v2");
+        let edit_1 = InputEdit {
+            start_byte: insert_at,
+            old_end_byte: insert_at,
+            new_end_byte: insert_at + 3,
+            start_position: Point::new(edit_row, 19),
+            old_end_position: Point::new(edit_row, 19),
+            new_end_position: Point::new(edit_row, 22),
+        };
+        hl.apply_edit_with_folding(Some(edit_1), &rope, true);
+        assert_eq!(
+            hl.fold_full_rebuilds(),
+            1,
+            "单行非结构输入必须命中 O(line_len) 快路径，不得触发全量重算"
+        );
+        let touched = hl.fold_ranges_for_edit(insert_at..(insert_at + 3), &rope);
+        assert!(
+            touched.iter().any(|r| r.start_line == edit_row && r.end_line == edit_row + 4),
+            "编辑行起点上的既有折叠标记必须完整保留返回，防止 merge_candidates_for_edit 误删"
+        );
+        assert_eq!(
+            hl.fold_ranges(&rope),
+            compute_sql_fold_ranges(hl.policy, hl.db_type, &rope)
+        );
+
+        // 2. 局部块内新增 2 行列定义：走局部窗口重算并平移下游全部行号，仍零全量重算
+        let body_row = edit_row + 2;
+        let body_start = rope.line_start_offset(body_row);
+        let inserted_lines = "    extra_a TEXT,\n    extra_b TEXT,\n";
+        rope.replace(body_start..body_start, inserted_lines);
+        let edit_2 = InputEdit {
+            start_byte: body_start,
+            old_end_byte: body_start,
+            new_end_byte: body_start + inserted_lines.len(),
+            start_position: Point::new(body_row, 0),
+            old_end_position: Point::new(body_row, 0),
+            new_end_position: Point::new(body_row + 2, 0),
+        };
+        hl.apply_edit_with_folding(Some(edit_2), &rope, true);
+        assert_eq!(
+            hl.fold_full_rebuilds(),
+            1,
+            "顶层闭合块内的增行编辑应由局部窗口重算+行号平移完成，无需全量扫描"
+        );
+        let expected_after_insert = compute_sql_fold_ranges(hl.policy, hl.db_type, &rope);
+        assert_eq!(hl.fold_ranges(&rope), expected_after_insert);
+        let touched_after_insert =
+            hl.fold_ranges_for_edit(body_start..(body_start + inserted_lines.len()), &rope);
+        assert!(
+            touched_after_insert
+                .iter()
+                .any(|r| r.start_line == edit_row && r.end_line == edit_row + 6),
+            "跨编辑行的外层折叠范围新 end_line 必须包含在 fold_ranges_for_edit 返回中"
+        );
+
+        // 3. 引入未闭合块注释，再闭合：自动回退全量重算并保持 100% 等价
+        let comment_at = rope.line_start_offset(edit_row + 1);
+        rope.replace(comment_at..comment_at, "/* ");
+        let edit_3 = InputEdit {
+            start_byte: comment_at,
+            old_end_byte: comment_at,
+            new_end_byte: comment_at + 3,
+            start_position: Point::new(edit_row + 1, 0),
+            old_end_position: Point::new(edit_row + 1, 0),
+            new_end_position: Point::new(edit_row + 1, 3),
+        };
+        hl.apply_edit_with_folding(Some(edit_3), &rope, true);
+        assert_eq!(
+            hl.fold_ranges(&rope),
+            compute_sql_fold_ranges(hl.policy, hl.db_type, &rope)
         );
     }
 }

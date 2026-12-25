@@ -492,6 +492,25 @@ impl SqlWorkspaceView {
         self.editor.read(cx).sql_text(cx)
     }
 
+    /// 估算本 SQL 工作区内存中持有的结果集总字节数（供工作台跨标签页 LRU 内存治理使用）。
+    pub fn estimated_result_memory_bytes(&self, cx: &gpui_kit::App) -> usize {
+        self.results.read(cx).estimated_memory_bytes()
+    }
+
+    /// 判断本工作区结果集是否可安全淘汰（无进行中查询、无未提交行内编辑）。
+    pub fn can_evict_results(&self, cx: &gpui_kit::App) -> bool {
+        !self.running && self.results.read(cx).can_evict_results(cx)
+    }
+
+    /// 释放本非活跃工作区内存中持有的结果集（纯内存裁剪、零落盘），返回释放的估算字节数。
+    pub fn evict_results_for_memory(&mut self, cx: &mut Context<Self>) -> usize {
+        if self.running {
+            return 0;
+        }
+        self.results
+            .update(cx, |grid, cx| grid.evict_results_for_memory(cx))
+    }
+
     pub fn append_text_to_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |ed, cx| ed.append_text_at_cursor(text, window, cx));

@@ -496,7 +496,7 @@ impl Store {
     }
 
     pub fn get_storage_profile(&self, id: i64) -> ZqlResult<StorageProfileRecord> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         conn.query_row(
             "SELECT id, name, type, host, port, base_path, username, encrypted_password,
                     smb_share, smb_domain, nfs_export_path, nfs_uid, nfs_gid, nfs_groups,
@@ -515,7 +515,7 @@ impl Store {
     }
 
     pub fn list_storage_profiles(&self) -> ZqlResult<Vec<StorageProfileRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, type, host, port, base_path, username, encrypted_password,
@@ -533,7 +533,7 @@ impl Store {
     }
 
     pub fn get_storage_profile_secrets(&self, id: i64) -> ZqlResult<StorageProfileSecrets> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
@@ -648,7 +648,7 @@ impl Store {
     }
 
     pub fn get_backup_task(&self, id: i64) -> ZqlResult<BackupTask> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut task = conn
             .query_row(
                 "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
@@ -669,7 +669,7 @@ impl Store {
     }
 
     pub fn list_backup_tasks(&self, connection_id: Option<i64>) -> ZqlResult<Vec<BackupTask>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
@@ -801,7 +801,7 @@ impl Store {
     pub fn backup_history_rows(
         &self, task_id: Option<i64>, id: Option<i64>, connection: Option<i64>, limit: usize, offset: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, task_id, connection_id, status, message, file_path, remote_path,
@@ -950,7 +950,7 @@ impl Store {
     }
 
     pub fn get_restore_job(&self, id: i64) -> ZqlResult<RestoreJobRecord> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         conn.query_row(
             "SELECT id, source_kind, source_id, source_name, source_file_path, source_checksum,
                     file_format, source_db_type, target_connection_id, target_db_type,
@@ -966,7 +966,7 @@ impl Store {
     }
 
     pub fn list_restore_jobs(&self, limit: usize) -> ZqlResult<Vec<RestoreJobRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, source_kind, source_id, source_name, source_file_path, source_checksum,
@@ -1072,7 +1072,7 @@ impl Store {
         schema_name: Option<&str>,
         limit: usize,
     ) -> ZqlResult<Vec<SchemaSnapshotRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content, captured_by, captured_at, last_seen_at
@@ -1088,7 +1088,7 @@ impl Store {
     }
 
     pub fn get_schema_snapshot(&self, id: i64) -> ZqlResult<SchemaSnapshotRecord> {
-        self.lock_conn()?.query_row(
+        self.lock_read_conn()?.query_row(
             "SELECT id, connection_id, schema_name, label, table_count, checksum_sha256, content,
              captured_by, captured_at, last_seen_at FROM schema_snapshot WHERE id=?1",
             [id], map_snapshot_row,
@@ -1142,7 +1142,7 @@ impl Store {
     }
 
     pub fn get_schema_snapshot_target(&self, id: i64) -> ZqlResult<SchemaSnapshotTargetRecord> {
-        self.lock_conn()?
+        self.lock_read_conn()?
             .query_row(
                 "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
                         last_run_at, last_status, last_message, created_at, updated_at
@@ -1228,8 +1228,8 @@ impl Store {
     }
 
     pub fn snapshot_targets(&self, connection_id: i64) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn.prepare_cached(
             "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
              last_run_at, last_status, last_message, created_at, updated_at
              FROM schema_snapshot_target WHERE connection_id=?1 ORDER BY id DESC"
@@ -1238,8 +1238,27 @@ impl Store {
             .collect::<Result<_, _>>().map_err(sqlite_err)
     }
 
+    /// Return all enabled schema snapshot targets across all connections in a single SQL query
+    /// (eliminating periodic scheduler N+1 queries over `list_connections()`).
+    pub fn list_enabled_snapshot_targets(&self) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
+                        last_run_at, last_status, last_message, created_at, updated_at
+                 FROM schema_snapshot_target
+                 WHERE enabled = 1
+                 ORDER BY id DESC",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map([], map_snapshot_target)
+            .map_err(sqlite_err)?
+            .collect::<Result<_, _>>()
+            .map_err(sqlite_err)
+    }
+
     pub fn snapshot_target_connection(&self, id: i64) -> ZqlResult<i64> {
-        self.lock_conn()?.query_row("SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
+        self.lock_read_conn()?.query_row("SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
             [id], |r|r.get(0)).optional().map_err(sqlite_err)?
             .ok_or_else(|| {
                 ZqlError::not_found(
@@ -1433,7 +1452,7 @@ impl Store {
     }
 
     pub fn get_scheduled_query(&self, id: i64) -> ZqlResult<ScheduledQueryRecord> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         conn.query_row(
             "SELECT id, connection_id, name, sql_text, export_format, cron, schedule_zone,
                     enabled, production_confirmed, last_run_at, last_status, last_message,
@@ -1451,7 +1470,7 @@ impl Store {
         &self,
         connection_id: Option<i64>,
     ) -> ZqlResult<Vec<ScheduledQueryRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, name, sql_text, export_format, cron, schedule_zone,
@@ -1473,7 +1492,7 @@ impl Store {
         task_id: i64,
         limit: usize,
     ) -> ZqlResult<Vec<ScheduledQueryRunRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, task_id, connection_id, task_name, status, message, started_at,

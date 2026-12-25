@@ -6,10 +6,14 @@ use zql_core::{
     CellValue, CompilationError, DbType, ExecutionGuard, ScriptEofAction, ScriptTransactionMode,
     StatementKind, ZqlError, ZqlResult,
 };
-use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter};
+use zql_dialects::{
+    ClassifiedStatement, DetailedStatementKind, DialectRegistry, ParsedStatement, SqlClassifier,
+    SqlSplitter,
+};
 use zql_engine::{DbSession, EngineHub};
 use zql_store::{
-    NewAuditEvent, SqlCommandJobRecord, SqlCommandLogRecord, SqlFileExecutionRecord, Store,
+    NewAuditEvent, NewSqlCommandLog, SqlCommandJobRecord, SqlCommandLogRecord,
+    SqlFileExecutionRecord, Store,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -77,10 +81,27 @@ enum FileEncoding {
     Utf16Be,
 }
 
+struct HashingFile {
+    file: std::fs::File,
+    hasher: Option<Sha256>,
+}
+
+impl Read for HashingFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0
+            && let Some(hasher) = self.hasher.as_mut()
+        {
+            hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// Streaming BOM-aware line reader supporting UTF-8, UTF-8-BOM, UTF-16LE, and UTF-16BE
-/// using bounded 64 KiB chunks.
+/// using bounded 64 KiB chunks, with optional single-pass SHA-256 hashing.
 struct DecodedLineReader {
-    reader: BufReader<std::fs::File>,
+    reader: BufReader<HashingFile>,
     encoding: FileEncoding,
     raw_bytes_read: i64,
     utf16_buf: Vec<u8>,
@@ -88,7 +109,7 @@ struct DecodedLineReader {
 }
 
 impl DecodedLineReader {
-    fn open(path: &Path) -> ZqlResult<(Self, String)> {
+    fn open(path: &Path, compute_sha256: bool) -> ZqlResult<(Self, String)> {
         let mut file = std::fs::File::open(path)
             .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_open_failed(e)))?;
         let mut bom = [0u8; 3];
@@ -108,9 +129,19 @@ impl DecodedLineReader {
         file.seek(SeekFrom::Start(skip_bytes))
             .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_seek_failed(e)))?;
 
+        let hasher = if compute_sha256 {
+            let mut h = Sha256::new();
+            if skip_bytes > 0 {
+                h.update(&bom[..skip_bytes as usize]);
+            }
+            Some(h)
+        } else {
+            None
+        };
+
         Ok((
             Self {
-                reader: BufReader::with_capacity(64 * 1024, file),
+                reader: BufReader::with_capacity(64 * 1024, HashingFile { file, hasher }),
                 encoding,
                 raw_bytes_read: skip_bytes as i64,
                 utf16_buf: Vec::new(),
@@ -118,6 +149,30 @@ impl DecodedLineReader {
             },
             charset,
         ))
+    }
+
+    fn finish_sha256(&mut self) -> ZqlResult<Option<String>> {
+        if self.reader.get_ref().hasher.is_none() {
+            return Ok(None);
+        }
+        // Drain any remaining unread bytes to EOF so the digest covers the entire file even if
+        // scanning stopped early.
+        let mut sink = [0u8; 64 * 1024];
+        loop {
+            let n = self
+                .reader
+                .read(&mut sink)
+                .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_failed(e)))?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(self
+            .reader
+            .get_mut()
+            .hasher
+            .take()
+            .map(|h| format!("{:x}", h.finalize())))
     }
 
     fn next_line(&mut self) -> ZqlResult<Option<String>> {
@@ -222,7 +277,26 @@ pub struct StreamingSqlFileReader {
 
 impl StreamingSqlFileReader {
     pub fn open(path: &Path, db_type: DbType, custom_delimiter: Option<&str>) -> ZqlResult<(Self, String)> {
-        let (lines, charset) = DecodedLineReader::open(path)?;
+        Self::open_inner(path, db_type, custom_delimiter, false)
+    }
+
+    /// Open a streaming SQL reader that computes the exact full-file SHA-256 digest in the same
+    /// single sequential disk pass as statement scanning.
+    pub(crate) fn open_with_checksum(
+        path: &Path,
+        db_type: DbType,
+        custom_delimiter: Option<&str>,
+    ) -> ZqlResult<(Self, String)> {
+        Self::open_inner(path, db_type, custom_delimiter, true)
+    }
+
+    fn open_inner(
+        path: &Path,
+        db_type: DbType,
+        custom_delimiter: Option<&str>,
+        compute_sha256: bool,
+    ) -> ZqlResult<(Self, String)> {
+        let (lines, charset) = DecodedLineReader::open(path, compute_sha256)?;
         let delimiter = custom_delimiter
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -248,6 +322,10 @@ impl StreamingSqlFileReader {
             },
             charset,
         ))
+    }
+
+    pub(crate) fn finish_sha256(&mut self) -> ZqlResult<Option<String>> {
+        self.lines.finish_sha256()
     }
 
     pub fn next_statement(&mut self) -> ZqlResult<Option<StreamedStatement>> {
@@ -688,17 +766,14 @@ impl SqlFileExecutionService {
         let locale = zql_core::i18n::current_locale();
         let (checksum, charset) = tokio::task::spawn_blocking(move || -> ZqlResult<(String, String)> {
             zql_core::i18n::with_locale(locale, || {
-                let pair = compute_file_checksum_and_charset(&path_owned)?;
-                // Streaming pre-flight scan for unscoped UPDATE/DELETE BEFORE opening a DB session or
-                // executing any statement (prevents partial AUTOCOMMIT execution and returns HTTP 409).
-                preflight_file_blocking(
+                // Single-pass streaming SHA-256 + charset detection + preflight scan.
+                preflight_file_with_checksum(
                     &path_owned,
                     db_type,
                     delim.as_deref(),
                     tx_mode,
                     unscoped_confirmed,
-                )?;
-                Ok(pair)
+                )
             })
         })
         .await
@@ -869,10 +944,11 @@ impl SqlFileExecutionService {
             }
             processed_bytes = stmt.processed_bytes;
 
+            // Parse once and reuse across unscoped check, managed-TX policy, metrics, and Oracle DDL diagnostics.
+            let parsed = SqlClassifier::parse_statement(&stmt.sql, profile.db_type);
+
             // Defense-in-depth check in case file was modified on disk after preflight scan
-            if !unscoped_mutation_confirmed
-                && has_unscoped_mutation_in_stmt(&stmt.sql, profile.db_type)
-            {
+            if !unscoped_mutation_confirmed && is_unscoped_in_parsed(&parsed, profile.db_type) {
                 failed = true;
                 rec.failed_start_line = Some(stmt.start_line);
                 rec.failed_end_line = Some(stmt.end_line);
@@ -881,7 +957,7 @@ impl SqlFileExecutionService {
                 break;
             }
 
-            let classified = SqlClassifier::classify(&stmt.sql, profile.db_type);
+            let classified = &parsed.classified;
             let is_tx_ctrl = classified.detailed_kind == DetailedStatementKind::TransactionControl;
             let is_opaque = classified.detailed_kind == DetailedStatementKind::Other;
             if is_tx_ctrl {
@@ -893,7 +969,7 @@ impl SqlFileExecutionService {
 
             let result = async {
                 if use_tx {
-                    zql_engine::validate_managed_statement(&stmt.sql, profile.db_type)?;
+                    zql_engine::sql::validate_managed_parsed(&parsed, profile.db_type)?;
                 }
                 session.execute_update(&stmt.sql, &[], 3600, cancel.clone()).await
             }.await;
@@ -923,7 +999,7 @@ impl SqlFileExecutionService {
                     &session,
                     err_sql,
                     &stmt.sql,
-                    profile.db_type,
+                    classified,
                 )
                 .await;
                 collected_compile_errors.extend(errs);
@@ -1122,18 +1198,47 @@ impl SqlFileExecutionService {
         let mut failed_count = 0i64;
         let mut collected_compile_errors: Vec<CompilationError> = Vec::new();
 
+        struct PendingCmdLog {
+            kind: &'static str,
+            statement_index: Option<i64>,
+            start_line: Option<i64>,
+            end_line: Option<i64>,
+            elapsed_ms: Option<i64>,
+            text: String,
+        }
+        let mut pending_logs: Vec<PendingCmdLog> = Vec::with_capacity(16);
+        let mut last_log_flush = Instant::now();
+        let flush_logs = |store: &Store, job_id: i64, buf: &mut Vec<PendingCmdLog>| {
+            if buf.is_empty() {
+                return;
+            }
+            let refs: Vec<NewSqlCommandLog<'_>> = buf
+                .iter()
+                .map(|l| NewSqlCommandLog {
+                    kind: l.kind,
+                    statement_index: l.statement_index,
+                    start_line: l.start_line,
+                    end_line: l.end_line,
+                    elapsed_ms: l.elapsed_ms,
+                    text: &l.text,
+                })
+                .collect();
+            let _ = store.append_sql_command_logs_batch(job_id, &refs);
+            buf.clear();
+        };
+
         for span in &spans {
             if cancel.is_cancelled() {
                 rec.cancel_requested = true;
-                let _ = self.store.append_sql_command_log(
-                    rec.id,
-                    "WARN",
-                    Some(span.index as i64),
-                    Some(span.start_line as i64),
-                    Some(span.end_line as i64),
-                    None,
-                    CoordMsg::CommandWindowCancelled.text(),
-                );
+                pending_logs.push(PendingCmdLog {
+                    kind: "WARN",
+                    statement_index: Some(span.index as i64),
+                    start_line: Some(span.start_line as i64),
+                    end_line: Some(span.end_line as i64),
+                    elapsed_ms: None,
+                    text: CoordMsg::CommandWindowCancelled.text().to_string(),
+                });
+                flush_logs(&self.store, rec.id, &mut pending_logs);
                 break;
             }
             let st = Instant::now();
@@ -1153,43 +1258,51 @@ impl SqlFileExecutionService {
             match res {
                 Ok(msg) => {
                     done += 1;
-                    let _ = self.store.append_sql_command_log(
-                        rec.id,
-                        "OK",
-                        Some(span.index as i64),
-                        Some(span.start_line as i64),
-                        Some(span.end_line as i64),
-                        Some(ms),
-                        &i18n::format_cmd_log_ok(
+                    pending_logs.push(PendingCmdLog {
+                        kind: "OK",
+                        statement_index: Some(span.index as i64),
+                        start_line: Some(span.start_line as i64),
+                        end_line: Some(span.end_line as i64),
+                        elapsed_ms: Some(ms),
+                        text: i18n::format_cmd_log_ok(
                             span.index + 1,
                             span.start_line,
                             span.end_line,
                             ms,
                             &msg,
                         ),
-                    );
+                    });
                     if let Some(err_sql) = dialect.compilation_errors_sql() {
                         let errs = collect_oracle_compilation_errors(
                             &session,
                             err_sql,
                             &span.sql,
-                            profile.db_type,
+                            &c,
                         )
                         .await;
                         if !errs.is_empty() {
                             for ce in &errs {
-                                let _ = self.store.append_sql_command_log(
-                                    rec.id,
-                                    "WARN",
-                                    Some(span.index as i64),
-                                    Some(span.start_line as i64),
-                                    Some(span.end_line as i64),
-                                    None,
-                                    &i18n::format_cmd_compile_error(ce.line, ce.position, &ce.text),
-                                );
+                                pending_logs.push(PendingCmdLog {
+                                    kind: "WARN",
+                                    statement_index: Some(span.index as i64),
+                                    start_line: Some(span.start_line as i64),
+                                    end_line: Some(span.end_line as i64),
+                                    elapsed_ms: None,
+                                    text: i18n::format_cmd_compile_error(
+                                        ce.line,
+                                        ce.position,
+                                        &ce.text,
+                                    ),
+                                });
                             }
                             collected_compile_errors.extend(errs);
                         }
+                    }
+                    if pending_logs.len() >= 16
+                        || last_log_flush.elapsed() >= std::time::Duration::from_millis(50)
+                    {
+                        flush_logs(&self.store, rec.id, &mut pending_logs);
+                        last_log_flush = Instant::now();
                     }
                 }
                 Err(err) => {
@@ -1197,20 +1310,21 @@ impl SqlFileExecutionService {
                     if cmd_job.first_failed_index.is_none() {
                         cmd_job.first_failed_index = Some(span.index as i64);
                     }
-                    let _ = self.store.append_sql_command_log(
-                        rec.id,
-                        "ERROR",
-                        Some(span.index as i64),
-                        Some(span.start_line as i64),
-                        Some(span.end_line as i64),
-                        Some(ms),
-                        &i18n::format_cmd_log_error(
+                    pending_logs.push(PendingCmdLog {
+                        kind: "ERROR",
+                        statement_index: Some(span.index as i64),
+                        start_line: Some(span.start_line as i64),
+                        end_line: Some(span.end_line as i64),
+                        elapsed_ms: Some(ms),
+                        text: i18n::format_cmd_log_error(
                             span.index + 1,
                             span.start_line,
                             span.end_line,
                             &err.message,
                         ),
-                    );
+                    });
+                    flush_logs(&self.store, rec.id, &mut pending_logs);
+                    last_log_flush = Instant::now();
                     if on_error == "STOP" {
                         rec.failed_start_line = Some(span.start_line as i64);
                         rec.failed_end_line = Some(span.end_line as i64);
@@ -1224,6 +1338,7 @@ impl SqlFileExecutionService {
                 .update_progress(Some("EXECUTING"), (done + failed_count) as u64, Some(spans.len() as u64))
                 .await;
         }
+        flush_logs(&self.store, rec.id, &mut pending_logs);
 
         if !collected_compile_errors.is_empty() {
             rec.compilation_errors = serde_json::to_string(&collected_compile_errors).ok();
@@ -1336,9 +1451,11 @@ async fn collect_oracle_compilation_errors(
     session: &Arc<dyn DbSession>,
     err_sql: &str,
     sql: &str,
-    db_type: DbType,
+    classified: &ClassifiedStatement,
 ) -> Vec<CompilationError> {
-    let Some((schema, obj_name, obj_type)) = extract_oracle_ddl_object(sql, db_type) else {
+    let Some((schema, obj_name, obj_type)) =
+        extract_oracle_ddl_object_from_classified(sql, classified)
+    else {
         return Vec::new();
     };
     let params = [
@@ -1377,10 +1494,22 @@ async fn collect_oracle_compilation_errors(
         .collect()
 }
 
+#[cfg(test)]
 fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<String>, String, String)> {
     let classified = SqlClassifier::classify(sql, db_type);
-    if let Some(rh) = classified.routine_header {
-        return Some((rh.schema_name, rh.object_name, rh.object_type));
+    extract_oracle_ddl_object_from_classified(sql, &classified)
+}
+
+fn extract_oracle_ddl_object_from_classified(
+    sql: &str,
+    classified: &ClassifiedStatement,
+) -> Option<(Option<String>, String, String)> {
+    if let Some(ref rh) = classified.routine_header {
+        return Some((
+            rh.schema_name.clone(),
+            rh.object_name.clone(),
+            rh.object_type.clone(),
+        ));
     }
     let cleaned = strip_leading_comments_and_ws(sql);
     let tokens: Vec<&str> = cleaned
@@ -1428,20 +1557,6 @@ fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<Strin
     None
 }
 
-fn has_unscoped_mutation_in_stmt(sql: &str, db_type: DbType) -> bool {
-    if SqlClassifier::classify(sql, db_type).is_unscoped_mutation {
-        return true;
-    }
-    if db_type == DbType::SqlServer {
-        for sub in SqlSplitter::split(sql, db_type, Some(";")) {
-            if SqlClassifier::classify(&sub.sql, db_type).is_unscoped_mutation {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, String)> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| ZqlError::bad_request(i18n::format_sql_file_read_failed(e)))?;
@@ -1481,6 +1596,20 @@ fn contains_ascii_ignore_case(haystack: &str, needle_upper: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_upper))
 }
 
+fn is_unscoped_in_parsed(parsed: &ParsedStatement, db_type: DbType) -> bool {
+    if parsed.classified.is_unscoped_mutation {
+        return true;
+    }
+    if db_type == DbType::SqlServer && parsed.ast.is_none() && parsed.sql.contains(';') {
+        for sub in SqlSplitter::split(&parsed.sql, db_type, Some(";")) {
+            if SqlClassifier::classify(&sub.sql, db_type).is_unscoped_mutation {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn preflight_file_blocking(
     path: &Path,
     db_type: DbType,
@@ -1494,10 +1623,11 @@ fn preflight_file_blocking(
     let (mut preflight_reader, _) = StreamingSqlFileReader::open(path, db_type, delimiter)?;
     let mut unscoped = Vec::new();
     while let Some(stmt) = preflight_reader.next_statement()? {
+        let parsed = SqlClassifier::parse_statement(&stmt.sql, db_type);
         if mode == ScriptTransactionMode::Script {
-            zql_engine::validate_managed_statement(&stmt.sql, db_type)?;
+            zql_engine::sql::validate_managed_parsed(&parsed, db_type)?;
         }
-        if !unscoped_confirmed && has_unscoped_mutation_in_stmt(&stmt.sql, db_type) {
+        if !unscoped_confirmed && is_unscoped_in_parsed(&parsed, db_type) {
             if unscoped.len() < 20 {
                 unscoped.push(stmt.sql.chars().take(500).collect());
             } else {
@@ -1506,6 +1636,37 @@ fn preflight_file_blocking(
         }
     }
     ExecutionGuard::check_unscoped_mutations(&unscoped, false)
+}
+
+fn preflight_file_with_checksum(
+    path: &Path,
+    db_type: DbType,
+    delimiter: Option<&str>,
+    mode: ScriptTransactionMode,
+    unscoped_confirmed: bool,
+) -> ZqlResult<(String, String)> {
+    if unscoped_confirmed && mode != ScriptTransactionMode::Script {
+        return compute_file_checksum_and_charset(path);
+    }
+    let (mut reader, charset) =
+        StreamingSqlFileReader::open_with_checksum(path, db_type, delimiter)?;
+    let mut unscoped = Vec::new();
+    while let Some(stmt) = reader.next_statement()? {
+        let parsed = SqlClassifier::parse_statement(&stmt.sql, db_type);
+        if mode == ScriptTransactionMode::Script {
+            zql_engine::sql::validate_managed_parsed(&parsed, db_type)?;
+        }
+        if !unscoped_confirmed && is_unscoped_in_parsed(&parsed, db_type) {
+            if unscoped.len() < 20 {
+                unscoped.push(stmt.sql.chars().take(500).collect());
+            } else {
+                break;
+            }
+        }
+    }
+    ExecutionGuard::check_unscoped_mutations(&unscoped, false)?;
+    let checksum = reader.finish_sha256()?.unwrap_or_default();
+    Ok((checksum, charset))
 }
 
 #[cfg(test)]

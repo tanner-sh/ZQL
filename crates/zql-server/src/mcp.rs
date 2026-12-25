@@ -158,7 +158,7 @@ fn authenticate_mcp(
     state: &ServerState,
     headers: &HeaderMap,
 ) -> Result<(McpAgentRecord, McpSettings), ZqlError> {
-    let settings = state.services.store.get_mcp_settings()?;
+    let (settings, allowed_origins) = state.get_mcp_config_cached()?;
     if !settings.enabled {
         return Err(ZqlError::new(
             503,
@@ -167,11 +167,10 @@ fn authenticate_mcp(
         ));
     }
 
-    // Validate Origin header against mcp_allowed_origin when Origin is present
+    // Validate Origin header against cached mcp_allowed_origin when Origin is present
     if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let origin = origin_raw.trim();
-        let allowed = state.services.store.list_mcp_allowed_origins()?;
-        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+        if !allowed_origins.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
                 format_origin_not_allowed(origin),
@@ -1229,13 +1228,18 @@ async fn dispatch_mcp_tool(
             check_sql_len(statement, settings)?;
 
             let profile_probe = state.services.engine.get_connection(conn_id)?;
-            let classified = SqlClassifier::classify(statement, profile_probe.db_type);
-            let needed = match classified.kind {
-                StatementKind::Query if classified.readonly_safe => McpAccessLevel::ReadOnly,
-                StatementKind::Mutation => McpAccessLevel::DataWrite,
-                StatementKind::Ddl | StatementKind::Unknown | StatementKind::Query => {
-                    McpAccessLevel::Full
-                }
+            let stmt_trimmed = statement.trim().trim_end_matches(';');
+            let pre_parsed = (!stmt_trimmed.is_empty())
+                .then(|| SqlClassifier::parse_batch(stmt_trimmed, profile_probe.db_type, None));
+            let needed = match pre_parsed.as_ref().map(|b| &b.merged) {
+                Some(classified) => match classified.kind {
+                    StatementKind::Query if classified.readonly_safe => McpAccessLevel::ReadOnly,
+                    StatementKind::Mutation => McpAccessLevel::DataWrite,
+                    StatementKind::Ddl | StatementKind::Unknown | StatementKind::Query => {
+                        McpAccessLevel::Full
+                    }
+                },
+                None => McpAccessLevel::ReadOnly,
             };
             require_connection_level(state, agent, conn_id, needed)?;
 
@@ -1246,7 +1250,7 @@ async fn dispatch_mcp_tool(
                 .services
                 .engine
                 .sql
-                .execute(
+                .execute_with_parsed(
                     &SqlExecuteRequest {
                         connection_id: conn_id,
                         sql: statement.to_string(),
@@ -1262,6 +1266,7 @@ async fn dispatch_mcp_tool(
                         actor: Some(actor),
                     },
                     false,
+                    pre_parsed,
                 )
                 .await?;
 

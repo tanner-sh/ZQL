@@ -138,6 +138,16 @@ pub struct SqlCommandJobRecord {
     pub log_truncated: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct NewSqlCommandLog<'a> {
+    pub kind: &'a str,
+    pub statement_index: Option<i64>,
+    pub start_line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub elapsed_ms: Option<i64>,
+    pub text: &'a str,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlCommandLogRecord {
@@ -298,40 +308,11 @@ impl Store {
     }
 
     pub fn list_sql_history(&self, query: &SqlHistoryQuery) -> ZqlResult<Vec<SqlHistoryRecord>> {
-        let conn = self.lock_conn()?;
-        let limit = query.limit.unwrap_or(100).min(1000) as i64;
-        let offset = query.offset.unwrap_or(0) as i64;
-        let kw = query
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(escape_like_pattern);
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
-                 FROM sql_history
-                 WHERE (?1 IS NULL OR connection_id = ?1)
-                   AND (?2 IS NULL OR status = ?2)
-                   AND (?3 IS NULL OR actor = ?3)
-                   AND (?4 IS NULL OR sql_text LIKE ?4 ESCAPE '\\' OR COALESCE(error_message, '') LIKE ?4 ESCAPE '\\')
-                 ORDER BY id DESC
-                 LIMIT ?5 OFFSET ?6",
-            )
-            .map_err(sqlite_err)?;
+        let conn = self.lock_read_conn()?;
+        let (sql, bind_values) = build_sql_history_query_sql(query);
+        let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(
-                params![
-                    query.connection_id,
-                    query.status.as_deref(),
-                    query.actor.as_deref(),
-                    kw.as_deref(),
-                    limit,
-                    offset
-                ],
-                map_history_row,
-            )
+            .query_map(rusqlite::params_from_iter(bind_values), map_history_row)
             .map_err(sqlite_err)?;
         let mut out = Vec::new();
         for r in rows {
@@ -341,79 +322,166 @@ impl Store {
     }
 
     pub fn sql_history_stats(&self, connection_id: Option<i64>, top_n: usize) -> ZqlResult<SqlHistoryStats> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let top_n = top_n.clamp(1, 50) as i64;
 
-        let (total_count, success_count, failed_count): (i64, i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(1),
-                        COALESCE(SUM(CASE WHEN UPPER(status) = 'SUCCESS' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN UPPER(status) != 'SUCCESS' THEN 1 ELSE 0 END), 0)
-                 FROM sql_history
-                 WHERE (?1 IS NULL OR connection_id = ?1)",
-                params![connection_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(sqlite_err)?;
+        let (total_count, success_count, failed_count): (i64, i64, i64) = match connection_id {
+            Some(cid) => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(1),
+                                COALESCE(SUM(CASE WHEN UPPER(status) = 'SUCCESS' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN UPPER(status) != 'SUCCESS' THEN 1 ELSE 0 END), 0)
+                         FROM sql_history
+                         WHERE connection_id = ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.query_row(params![cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(sqlite_err)?
+            }
+            None => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(1),
+                                COALESCE(SUM(CASE WHEN UPPER(status) = 'SUCCESS' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN UPPER(status) != 'SUCCESS' THEN 1 ELSE 0 END), 0)
+                         FROM sql_history",
+                    )
+                    .map_err(sqlite_err)?;
+                stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(sqlite_err)?
+            }
+        };
 
-        let mut slow_stmt = conn
-            .prepare(
-                "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
-                 FROM sql_history
-                 WHERE (?1 IS NULL OR connection_id = ?1)
-                   AND UPPER(status) != 'FAILED'
-                 ORDER BY elapsed_ms DESC, id DESC
-                 LIMIT ?2",
-            )
-            .map_err(sqlite_err)?;
-        let slowest = slow_stmt
-            .query_map(params![connection_id, top_n], map_history_row)
-            .map_err(sqlite_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?;
+        let slowest = match connection_id {
+            Some(cid) => {
+                let mut slow_stmt = conn
+                    .prepare_cached(
+                        "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
+                         FROM sql_history
+                         WHERE connection_id = ?1 AND UPPER(status) != 'FAILED'
+                         ORDER BY elapsed_ms DESC, id DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                slow_stmt
+                    .query_map(params![cid, top_n], map_history_row)
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+            None => {
+                let mut slow_stmt = conn
+                    .prepare_cached(
+                        "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
+                         FROM sql_history
+                         WHERE UPPER(status) != 'FAILED'
+                         ORDER BY elapsed_ms DESC, id DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                slow_stmt
+                    .query_map(params![top_n], map_history_row)
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+        };
 
-        let mut fail_stmt = conn
-            .prepare(
-                "SELECT sql_text, COUNT(1) AS cnt, MAX(error_message)
-                 FROM sql_history
-                 WHERE UPPER(status) != 'SUCCESS' AND (?1 IS NULL OR connection_id = ?1)
-                 GROUP BY sql_text
-                 ORDER BY cnt DESC
-                 LIMIT ?2",
-            )
-            .map_err(sqlite_err)?;
-        let most_failed = fail_stmt
-            .query_map(params![connection_id, top_n], |r| {
-                Ok(FailedSqlStat {
-                    sql_text: r.get(0)?,
-                    fail_count: r.get(1)?,
-                    last_error: r.get(2)?,
-                })
-            })
-            .map_err(sqlite_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?;
+        let most_failed = match connection_id {
+            Some(cid) => {
+                let mut fail_stmt = conn
+                    .prepare_cached(
+                        "SELECT sql_text, COUNT(1) AS cnt, MAX(error_message)
+                         FROM sql_history
+                         WHERE connection_id = ?1 AND UPPER(status) != 'SUCCESS'
+                         GROUP BY sql_text
+                         ORDER BY cnt DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                fail_stmt
+                    .query_map(params![cid, top_n], |r| {
+                        Ok(FailedSqlStat {
+                            sql_text: r.get(0)?,
+                            fail_count: r.get(1)?,
+                            last_error: r.get(2)?,
+                        })
+                    })
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+            None => {
+                let mut fail_stmt = conn
+                    .prepare_cached(
+                        "SELECT sql_text, COUNT(1) AS cnt, MAX(error_message)
+                         FROM sql_history
+                         WHERE UPPER(status) != 'SUCCESS'
+                         GROUP BY sql_text
+                         ORDER BY cnt DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                fail_stmt
+                    .query_map(params![top_n], |r| {
+                        Ok(FailedSqlStat {
+                            sql_text: r.get(0)?,
+                            fail_count: r.get(1)?,
+                            last_error: r.get(2)?,
+                        })
+                    })
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+        };
 
-        let mut actor_stmt = conn
-            .prepare(
-                "SELECT actor, COUNT(1) AS cnt
-                 FROM sql_history
-                 WHERE (?1 IS NULL OR connection_id = ?1)
-                 GROUP BY actor
-                 ORDER BY cnt DESC, actor ASC
-                 LIMIT ?2",
-            )
-            .map_err(sqlite_err)?;
-        let top_actors = actor_stmt
-            .query_map(params![connection_id, top_n], |r| {
-                Ok(ActorStat {
-                    actor: r.get(0)?,
-                    count: r.get(1)?,
-                })
-            })
-            .map_err(sqlite_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?;
+        let top_actors = match connection_id {
+            Some(cid) => {
+                let mut actor_stmt = conn
+                    .prepare_cached(
+                        "SELECT actor, COUNT(1) AS cnt
+                         FROM sql_history
+                         WHERE connection_id = ?1
+                         GROUP BY actor
+                         ORDER BY cnt DESC, actor ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(sqlite_err)?;
+                actor_stmt
+                    .query_map(params![cid, top_n], |r| {
+                        Ok(ActorStat {
+                            actor: r.get(0)?,
+                            count: r.get(1)?,
+                        })
+                    })
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+            None => {
+                let mut actor_stmt = conn
+                    .prepare_cached(
+                        "SELECT actor, COUNT(1) AS cnt
+                         FROM sql_history
+                         GROUP BY actor
+                         ORDER BY cnt DESC, actor ASC
+                         LIMIT ?1",
+                    )
+                    .map_err(sqlite_err)?;
+                actor_stmt
+                    .query_map(params![top_n], |r| {
+                        Ok(ActorStat {
+                            actor: r.get(0)?,
+                            count: r.get(1)?,
+                        })
+                    })
+                    .map_err(sqlite_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_err)?
+            }
+        };
 
         Ok(SqlHistoryStats {
             total_count,
@@ -441,7 +509,7 @@ impl Store {
         viewer_user_id: Option<i64>,
         keyword: Option<&str>,
     ) -> ZqlResult<Vec<SqlSnippetRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let kw = keyword
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -519,7 +587,7 @@ impl Store {
     }
 
     pub fn get_sql_snippet(&self, id: i64) -> ZqlResult<SqlSnippetRecord> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         conn.query_row(
             "SELECT id, name, description, sql_text, db_type, tags, parameters_json,
                     visibility, owner_user_id, use_count, last_used_at, actor, created_at, updated_at
@@ -706,7 +774,7 @@ impl Store {
     }
 
     pub fn sql_command_job(&self, id:i64)->ZqlResult<Option<SqlCommandJobRecord>> {
-        let conn=self.lock_conn()?;
+        let conn=self.lock_read_conn()?;
         conn.query_row(
             "SELECT job_id,on_error,failed_count,first_failed_index,log_count,log_truncated
              FROM sql_command_job WHERE job_id=?1",params![id],
@@ -754,24 +822,28 @@ impl Store {
     }
 
     pub fn get_sql_file_execution(&self, id: i64) -> ZqlResult<SqlFileExecutionRecord> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, connection_id, connection_name, target_db_type, file_name, file_path,
-                    file_size, checksum_sha256, detected_charset, statement_delimiter,
-                    transaction_mode, end_of_file_action, transaction_control_count, opaque_count,
-                    commit_count, rollback_count, last_commit_index, transaction_outcome,
-                    status, phase, processed_bytes, statement_total, statement_done,
-                    failed_start_line, failed_end_line, failed_sql, compilation_errors, message,
-                    cancel_requested, actor, owner_agent_id, started_at, finished_at, created_at
-             FROM sql_file_execution WHERE id = ?1",
-            params![id],
-            map_sql_file_exec_row,
-        )
-        .optional()
-        .map_err(sqlite_err)?
-        .ok_or_else(|| {
-            ZqlError::not_found(ErrorCode::NotFound, format!("SQL file execution {id} not found"))
-        })
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, connection_id, connection_name, target_db_type, file_name, file_path,
+                        file_size, checksum_sha256, detected_charset, statement_delimiter,
+                        transaction_mode, end_of_file_action, transaction_control_count, opaque_count,
+                        commit_count, rollback_count, last_commit_index, transaction_outcome,
+                        status, phase, processed_bytes, statement_total, statement_done,
+                        failed_start_line, failed_end_line, failed_sql, compilation_errors, message,
+                        cancel_requested, actor, owner_agent_id, started_at, finished_at, created_at
+                 FROM sql_file_execution WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![id], map_sql_file_exec_row)
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                ZqlError::not_found(
+                    ErrorCode::NotFound,
+                    format!("SQL file execution {id} not found"),
+                )
+            })
     }
 
     pub fn list_sql_file_executions(
@@ -779,7 +851,7 @@ impl Store {
         connection_id: Option<i64>,
         limit: usize,
     ) -> ZqlResult<Vec<SqlFileExecutionRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, connection_name, target_db_type, file_name, file_path,
@@ -830,40 +902,111 @@ impl Store {
         elapsed_ms: Option<i64>,
         text: &str,
     ) -> ZqlResult<SqlCommandLogRecord> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        let next_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM sql_command_log WHERE job_id = ?1",
-                params![job_id],
-                |r| r.get(0),
-            )
-            .map_err(sqlite_err)?;
-        conn.execute(
-            "INSERT INTO sql_command_log (job_id, seq, kind, statement_index, start_line, end_line, elapsed_ms, text, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![job_id, next_seq, kind, statement_index, start_line, end_line, elapsed_ms, text, &now],
-        )
-        .map_err(sqlite_err)?;
-        conn.execute(
-            "UPDATE sql_command_job SET log_count = log_count + 1,
-                failed_count=failed_count+CASE WHEN ?2='ERROR' THEN 1 ELSE 0 END,
-                first_failed_index=CASE WHEN ?2='ERROR' THEN COALESCE(first_failed_index, ?3) ELSE first_failed_index END
-              WHERE job_id = ?1",
-            params![job_id,kind,statement_index],
-        )
-        .map_err(sqlite_err)?;
-        Ok(SqlCommandLogRecord {
-            job_id,
-            seq: next_seq,
-            kind: kind.to_string(),
+        let entry = NewSqlCommandLog {
+            kind,
             statement_index,
             start_line,
             end_line,
             elapsed_ms,
-            text: text.to_string(),
-            created_at: now,
-        })
+            text,
+        };
+        let mut records = self.append_sql_command_logs_batch(job_id, &[entry])?;
+        Ok(records.pop().expect("single log batch returns 1 record"))
+    }
+
+    /// Atomically append a batch of command-window log entries in a single SQLite transaction
+    /// with a single `UPDATE sql_command_job`, minimizing IOPS during large script runs.
+    pub fn append_sql_command_logs_batch(
+        &self,
+        job_id: i64,
+        entries: &[NewSqlCommandLog<'_>],
+    ) -> ZqlResult<Vec<SqlCommandLogRecord>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let mut next_seq: i64 = {
+            let mut stmt = tx
+                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM sql_command_log WHERE job_id = ?1")
+                .map_err(sqlite_err)?;
+            stmt.query_row(params![job_id], |r| r.get(0))
+                .map_err(sqlite_err)?
+        };
+
+        let mut out = Vec::with_capacity(entries.len());
+        let mut failed_delta: i64 = 0;
+        let mut first_failed_index: Option<i64> = None;
+
+        {
+            let mut insert_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO sql_command_log (job_id, seq, kind, statement_index, start_line, end_line, elapsed_ms, text, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(sqlite_err)?;
+            for entry in entries {
+                let seq = next_seq;
+                next_seq += 1;
+                insert_stmt
+                    .execute(params![
+                        job_id,
+                        seq,
+                        entry.kind,
+                        entry.statement_index,
+                        entry.start_line,
+                        entry.end_line,
+                        entry.elapsed_ms,
+                        entry.text,
+                        &now
+                    ])
+                    .map_err(sqlite_err)?;
+                if entry.kind == "ERROR" {
+                    failed_delta += 1;
+                    if first_failed_index.is_none() {
+                        first_failed_index = entry.statement_index;
+                    }
+                }
+                out.push(SqlCommandLogRecord {
+                    job_id,
+                    seq,
+                    kind: entry.kind.to_string(),
+                    statement_index: entry.statement_index,
+                    start_line: entry.start_line,
+                    end_line: entry.end_line,
+                    elapsed_ms: entry.elapsed_ms,
+                    text: entry.text.to_string(),
+                    created_at: now.clone(),
+                });
+            }
+        }
+
+        {
+            let mut upd_stmt = tx
+                .prepare_cached(
+                    "UPDATE sql_command_job SET
+                        log_count = log_count + ?2,
+                        failed_count = failed_count + ?3,
+                        first_failed_index = CASE
+                            WHEN ?4 IS NOT NULL THEN COALESCE(first_failed_index, ?4)
+                            ELSE first_failed_index
+                        END
+                     WHERE job_id = ?1",
+                )
+                .map_err(sqlite_err)?;
+            upd_stmt
+                .execute(params![
+                    job_id,
+                    entries.len() as i64,
+                    failed_delta,
+                    first_failed_index
+                ])
+                .map_err(sqlite_err)?;
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(out)
     }
 
     pub fn list_sql_command_logs(
@@ -872,9 +1015,9 @@ impl Store {
         after_seq: i64,
         limit: usize,
     ) -> ZqlResult<Vec<SqlCommandLogRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT job_id, seq, kind, statement_index, start_line, end_line, elapsed_ms, text, created_at
                  FROM sql_command_log
                  WHERE job_id = ?1 AND seq > ?2
@@ -961,7 +1104,7 @@ impl Store {
         connection_id: i64,
         status: Option<&str>,
     ) -> ZqlResult<Vec<TableRelationRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, connection_id, relation_key, left_table, left_column, right_table, right_column, status, source, decided_by, decided_at
@@ -1136,6 +1279,93 @@ pub struct HistoryWindow {
     pub busiest: Vec<HistoryGroup>,
 }
 
+pub(crate) fn build_sql_history_query_sql(
+    query: &SqlHistoryQuery,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<Value> = Vec::new();
+    let mut push_param = |v: Value| -> usize {
+        values.push(v);
+        values.len()
+    };
+
+    if let Some(conn_id) = query.connection_id {
+        let p = push_param(Value::Integer(conn_id));
+        clauses.push(format!("connection_id = ?{p}"));
+    }
+    if let Some(status) = query.status.as_deref() {
+        let p = push_param(Value::Text(status.to_string()));
+        clauses.push(format!("status = ?{p}"));
+    }
+    if let Some(actor) = query.actor.as_deref() {
+        let p = push_param(Value::Text(actor.to_string()));
+        clauses.push(format!("actor = ?{p}"));
+    }
+    if let Some(kw) = query
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_like_pattern)
+    {
+        let p = push_param(Value::Text(kw));
+        clauses.push(format!(
+            "(sql_text LIKE ?{p} ESCAPE '\\' OR COALESCE(error_message, '') LIKE ?{p} ESCAPE '\\')"
+        ));
+    }
+
+    let limit = query.limit.unwrap_or(100).min(1000) as i64;
+    let offset = query.offset.unwrap_or(0) as i64;
+    let p_limit = push_param(Value::Integer(limit));
+    let p_offset = push_param(Value::Integer(offset));
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
+         FROM sql_history{where_sql}
+         ORDER BY id DESC
+         LIMIT ?{p_limit} OFFSET ?{p_offset}"
+    );
+    (sql, values)
+}
+
+pub(crate) fn build_history_window_scope(
+    connection_id: i64,
+    actor: Option<&str>,
+    since: &str,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+
+    // All `sql_history.created_at` rows are persisted via `Utc::now().to_rfc3339()` (`+00:00`),
+    // where ASCII `'+' (43) < '.' (46) < '0'..'9' (48..57)` preserves exact chronological order.
+    // Normalizing RFC3339 `since` to UTC `+00:00` lets SQLite use `idx_sql_history_conn_created`
+    // directly instead of applying `julianday(created_at)` per row.
+    let mut values = vec![Value::Integer(connection_id)];
+    let time_clause = match chrono::DateTime::parse_from_rfc3339(since) {
+        Ok(dt) => {
+            values.push(Value::Text(dt.with_timezone(&Utc).to_rfc3339()));
+            "created_at >= ?2"
+        }
+        Err(_) => {
+            values.push(Value::Text(since.to_string()));
+            "julianday(created_at) >= julianday(?2)"
+        }
+    };
+    let scope = if let Some(a) = actor {
+        values.push(Value::Text(a.to_string()));
+        format!("FROM sql_history WHERE connection_id = ?1 AND {time_clause} AND actor = ?3")
+    } else {
+        format!("FROM sql_history WHERE connection_id = ?1 AND {time_clause}")
+    };
+    (scope, values)
+}
+
 impl Store {
     /// 各项排行使用相同时间窗口和账号范围，避免泄露其他用户的 SQL。
     pub fn history_window(
@@ -1144,39 +1374,52 @@ impl Store {
         actor: Option<&str>,
         since: &str,
     ) -> ZqlResult<HistoryWindow> {
-        let conn = self.lock_conn()?;
-        let scope = "FROM sql_history WHERE connection_id=?1 AND (?2 IS NULL OR actor=?2)
-                     AND julianday(created_at) >= julianday(?3)";
-        let args = params![connection_id, actor, since];
-        let summary = conn.query_row(
-            &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE UPPER(status)='FAILED'),
+        let conn = self.lock_read_conn()?;
+        let (scope, args) = build_history_window_scope(connection_id, actor, since);
+        let summary_sql = format!(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE UPPER(status)='FAILED'),
                 COALESCE(ROUND(AVG(elapsed_ms)),0),
-                COALESCE(MAX(elapsed_ms) FILTER (WHERE UPPER(status) != 'FAILED'),0) {scope}"),
-            args,
-            |r| Ok(HistorySummary {
-                total: r.get(0)?,
-                failed: r.get(1)?,
-                average_ms: r.get::<_, f64>(2)? as i64,
-                slowest_ms: r.get(3)?,
-            }),
-        ).map_err(sqlite_err)?;
-        let mut slow = conn.prepare(&format!(
+                COALESCE(MAX(elapsed_ms) FILTER (WHERE UPPER(status) != 'FAILED'),0) {scope}"
+        );
+        let summary = {
+            let mut stmt = conn.prepare_cached(&summary_sql).map_err(sqlite_err)?;
+            stmt.query_row(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(HistorySummary {
+                    total: r.get(0)?,
+                    failed: r.get(1)?,
+                    average_ms: r.get::<_, f64>(2)? as i64,
+                    slowest_ms: r.get(3)?,
+                })
+            })
+            .map_err(sqlite_err)?
+        };
+        let slow_sql = format!(
             "SELECT id, connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at
              {scope} AND UPPER(status) != 'FAILED' ORDER BY elapsed_ms DESC, id DESC LIMIT 10"
-        )).map_err(sqlite_err)?;
-        let slowest = slow.query_map(args, map_history_row).map_err(sqlite_err)?
-            .collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?;
+        );
+        let mut slow = conn.prepare_cached(&slow_sql).map_err(sqlite_err)?;
+        let slowest = slow
+            .query_map(rusqlite::params_from_iter(args.iter()), map_history_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
         let groups = |column: &str, filter: &str| -> ZqlResult<Vec<HistoryGroup>> {
-            let mut stmt = conn.prepare(&format!(
+            let group_sql = format!(
                 "SELECT {column}, COUNT(*), ROUND(AVG(elapsed_ms)), MAX(created_at)
                  {scope} {filter} GROUP BY {column} ORDER BY 2 DESC, 4 DESC, 1 LIMIT 10"
-            )).map_err(sqlite_err)?;
-            stmt.query_map(args, |r| Ok(HistoryGroup {
-                text: r.get(0)?,
-                hits: r.get(1)?,
-                average_ms: r.get::<_, f64>(2)? as i64,
-                last_seen_at: r.get(3)?,
-            })).map_err(sqlite_err)?.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+            );
+            let mut stmt = conn.prepare_cached(&group_sql).map_err(sqlite_err)?;
+            stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(HistoryGroup {
+                    text: r.get(0)?,
+                    hits: r.get(1)?,
+                    average_ms: r.get::<_, f64>(2)? as i64,
+                    last_seen_at: r.get(3)?,
+                })
+            })
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)
         };
         Ok(HistoryWindow {
             summary,
@@ -1199,12 +1442,25 @@ fn insert_sql_history_on_conn(
     actor: &str,
 ) -> ZqlResult<SqlHistoryRecord> {
     let now = Utc::now().to_rfc3339();
-    conn.execute(
-        "INSERT INTO sql_history (connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, &now],
-    )
-    .map_err(sqlite_err)?;
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO sql_history (connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(sqlite_err)?;
+        stmt.execute(params![
+            connection_id,
+            sql_text,
+            sql_type,
+            status,
+            elapsed_ms,
+            error_message,
+            actor,
+            &now
+        ])
+        .map_err(sqlite_err)?;
+    }
     let id = conn.last_insert_rowid();
     if id > DEFAULT_MAX_SQL_HISTORY_ROWS as i64 && id % 256 == 0 {
         let _ = conn.execute(

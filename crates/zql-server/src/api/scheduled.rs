@@ -1,5 +1,6 @@
 use super::*;
-use zql_core::cron_eval::{CronSchedule, parse_timezone};
+use zql_core::cron_eval::CronSchedule;
+use zql_ops::parse_timezone;
 pub(super) async fn get_scheduled_queries(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -130,7 +131,8 @@ fn public_run(run: &zql_store::ScheduledQueryRunRecord) -> Value {
 fn task_response(task: &zql_store::ScheduledQueryRecord) -> Value {
     let next = if task.enabled {
         CronSchedule::parse(&task.cron).ok().and_then(|cron| {
-            cron.next_after(Utc::now(), parse_timezone(Some(&task.schedule_zone)).ok()?)
+            let tz = parse_timezone(Some(&task.schedule_zone)).ok()?;
+            cron.next_after(Utc::now(), &tz)
         })
     } else {
         None

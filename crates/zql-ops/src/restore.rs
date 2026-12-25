@@ -443,8 +443,10 @@ impl RestoreService {
         unscoped_confirmed: bool,
         native: &RestoreNativeOptions,
     ) -> ZqlResult<RestoreJobRecord> {
-        let (job, guard, profile) = self.prepare(req, unscoped_confirmed, native).await?;
-        self.run_prepared(job, guard, None, native.clone(), profile).await
+        let (job, guard, profile, preflight_tables) =
+            self.prepare(req, unscoped_confirmed, native).await?;
+        self.run_prepared(job, guard, None, native.clone(), profile, preflight_tables)
+            .await
     }
 
     pub async fn submit(
@@ -469,11 +471,14 @@ impl RestoreService {
         native: RestoreNativeOptions,
         file: Option<BackupFile>,
     ) -> ZqlResult<RestoreJobRecord> {
-        let (job, guard, profile) = self.prepare(req, unscoped_confirmed, &native).await?;
+        let (job, guard, profile, preflight_tables) =
+            self.prepare(req, unscoped_confirmed, &native).await?;
         let service = self.clone();
         let pending = job.clone();
         crate::i18n::spawn_with_current_locale(async move {
-            let _ = service.run_prepared(pending, guard, file, native, profile).await;
+            let _ = service
+                .run_prepared(pending, guard, file, native, profile, preflight_tables)
+                .await;
         });
         Ok(job)
     }
@@ -483,7 +488,12 @@ impl RestoreService {
         req: &RestoreStartRequest,
         unscoped_confirmed: bool,
         native: &RestoreNativeOptions,
-    ) -> ZqlResult<(RestoreJobRecord, OperationGuard, zql_core::ConnectionProfile)> {
+    ) -> ZqlResult<(
+        RestoreJobRecord,
+        OperationGuard,
+        zql_core::ConnectionProfile,
+        Option<Vec<RestoreTable>>,
+    )> {
         let profile = self.store.get_connection(req.target_connection_id)?;
         ExecutionGuard::check_execution(
             &profile,
@@ -501,35 +511,39 @@ impl RestoreService {
         let file_format = detect_restore_file_format(&path_owned, native.file_format.as_deref());
         let is_binary_native = matches!(file_format.as_str(), "PG_DUMP" | "ORACLE_DMP");
         let use_native = is_binary_native || native.use_native_tool || file_format == "MYSQL";
-
+        let conflict_mode = parse_restore_conflict_mode(&req.conflict_mode);
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
 
         if use_native && profile.db_type.is_mysql_compatible()
-            && parse_restore_conflict_mode(&req.conflict_mode) == RestoreConflictMode::Append
+            && conflict_mode == RestoreConflictMode::Append
         {
             return Err(mysql_append_error());
         }
         let scan_db_type = profile.db_type;
+        let scan_jdbc_url = profile.jdbc_url.clone();
         let scan_ns_map = ns_map.clone();
+        let collect_overwrite_tables = !use_native && conflict_mode == RestoreConflictMode::Overwrite;
+        let dialects = self.dialects.clone();
         let locale = zql_core::i18n::current_locale();
-        let checksum = tokio::task::spawn_blocking(move || -> ZqlResult<String> {
-            zql_core::i18n::with_locale(locale, || {
-                let (checksum, _) = compute_file_checksum_and_charset(&path_owned)?;
-                if !is_binary_native && !unscoped_confirmed {
-                    let (mut reader, _) =
-                        StreamingSqlFileReader::open(&path_owned, scan_db_type, None)?;
-                    while let Some(stmt) = reader.next_statement()? {
-                        let sql = apply_namespace_mapping(&stmt.sql, &scan_ns_map);
-                        if zql_dialects::SqlClassifier::classify(&sql, scan_db_type)
-                            .is_unscoped_mutation
-                        {
-                            ExecutionGuard::check_unscoped_mutations(&[sql], false)?;
-                        }
+        let (checksum, overwrite_tables) = tokio::task::spawn_blocking(
+            move || -> ZqlResult<(String, Option<Vec<RestoreTable>>)> {
+                zql_core::i18n::with_locale(locale, || {
+                    if is_binary_native || (unscoped_confirmed && !collect_overwrite_tables) {
+                        let (checksum, _) = compute_file_checksum_and_charset(&path_owned)?;
+                        return Ok((checksum, None));
                     }
-                }
-                Ok(checksum)
-            })
-        })
+                    let dialect = dialects.dialect_for(scan_db_type, &scan_jdbc_url);
+                    scan_sql_restore_single_pass(
+                        &path_owned,
+                        scan_db_type,
+                        dialect.as_ref(),
+                        &scan_ns_map,
+                        !unscoped_confirmed,
+                        collect_overwrite_tables,
+                    )
+                })
+            },
+        )
         .await
         .map_err(|e| ZqlError::internal(format!("Restore preflight task failed: {e}")))??;
 
@@ -590,7 +604,7 @@ impl RestoreService {
             )
             .await;
         match guard {
-            Ok(guard) => Ok((job, guard, profile)),
+            Ok(guard) => Ok((job, guard, profile, overwrite_tables)),
             Err(err) => {
                 job.status = "FAILED".into();
                 job.message = Some(err.message.clone());
@@ -608,13 +622,14 @@ impl RestoreService {
         file: Option<BackupFile>,
         native: RestoreNativeOptions,
         profile: zql_core::ConnectionProfile,
+        preflight_tables: Option<Vec<RestoreTable>>,
     ) -> ZqlResult<RestoreJobRecord> {
         let use_native = matches!(job.file_format.as_str(), "PG_DUMP" | "ORACLE_DMP" | "MYSQL")
             || native.use_native_tool;
         let result = if use_native {
             self.run_native_restore(&mut job, &guard, &native, &profile).await
         } else {
-            self.run_sql(&mut job, &guard, &profile).await
+            self.run_sql(&mut job, &guard, &profile, preflight_tables).await
         };
         let source_path_for_cache = job.source_file_path.clone();
         drop(file);
@@ -884,6 +899,7 @@ impl RestoreService {
         req: &mut RestoreJobRecord,
         op_guard: &OperationGuard,
         profile: &zql_core::ConnectionProfile,
+        preflight_tables: Option<Vec<RestoreTable>>,
     ) -> ZqlResult<()> {
         let cancel = op_guard.cancel_token();
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
@@ -910,9 +926,19 @@ impl RestoreService {
         if conflict_mode == RestoreConflictMode::Overwrite {
             // Double-check read-only guard before dropping any tables
             ExecutionGuard::check_readonly(profile, StatementKind::Ddl)?;
-            let (_, tables) = extract_sql_target_tables(
-                path, profile.db_type, dialect.as_ref(), &ns_map, true,
-            )?;
+            let tables = match preflight_tables {
+                Some(t) => t,
+                None => {
+                    let (_, t) = extract_sql_target_tables(
+                        path,
+                        profile.db_type,
+                        dialect.as_ref(),
+                        &ns_map,
+                        true,
+                    )?;
+                    t
+                }
+            };
             for table in conflicting_tables(session.as_ref(), profile.db_type, tables)
                 .await?.into_iter().rev()
             {
@@ -1183,20 +1209,6 @@ fn extract_sql_target_tables(
     ns_map: &BTreeMap<String, String>,
     overwrite: bool,
 ) -> ZqlResult<(usize, Vec<RestoreTable>)> {
-    use sqlparser::ast::{Statement, TableObject};
-    use sqlparser::dialect::{
-        ClickHouseDialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
-    };
-    use sqlparser::parser::Parser;
-
-    let parser: &dyn sqlparser::dialect::Dialect = match db_type {
-        DbType::PostgreSql => &PostgreSqlDialect {},
-        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => &MySqlDialect {},
-        DbType::SqlServer => &MsSqlDialect {},
-        DbType::Sqlite => &SQLiteDialect {},
-        DbType::ClickHouse => &ClickHouseDialect {},
-        _ => &GenericDialect {},
-    };
     let default_schema = if ns_map.len() == 1 {
         ns_map.values().next().cloned()
     } else {
@@ -1209,56 +1221,413 @@ fn extract_sql_target_tables(
     while let Some(stmt) = reader.next_statement()? {
         statement_count += 1;
         let effective = apply_namespace_mapping(&stmt.sql, ns_map);
-        let invalid = || {
-            ZqlError::bad_request(i18n::format_restore_unreliable_target(stmt.start_line))
-        };
-        let parsed = match Parser::parse_sql(parser, &effective) {
-            Ok(parsed) if parsed.len() == 1 => parsed,
-            _ if overwrite => return Err(invalid()),
-            _ => continue,
-        };
-        let (name, create) = match &parsed[0] {
-            Statement::CreateTable(table) if !table.temporary => (&table.name, true),
-            Statement::Insert(insert) => match &insert.table {
-                TableObject::TableName(name) => (name, false),
-                _ => continue,
-            },
-            _ => continue,
-        };
-        let part = |part: &sqlparser::ast::ObjectNamePart| {
-            let id = part.as_ident().ok_or_else(invalid)?;
-            Ok::<_, ZqlError>(if id.quote_style.is_some() {
-                id.value.clone()
-            } else {
-                dialect.fold_unquoted_identifier(&id.value)
-            })
-        };
-        let (schema, bare) = match name.0.as_slice() {
-            [table] => (default_schema.clone(), part(table)?),
-            [schema, table] => (Some(part(schema)?), part(table)?),
-            _ if overwrite => return Err(invalid()),
-            _ => continue,
-        };
-        if schema.as_ref().is_some_and(|s| s.trim() != s || s.is_empty()) || bare.is_empty() {
-            return Err(invalid());
-        }
-        let key = (
-            schema.as_deref().map(|s| table_key(db_type, s))
-                .or_else(|| (db_type == DbType::Sqlite).then(|| "main".into())),
-            table_key(db_type, &bare),
-        );
-        let idx = *seen.entry(key).or_insert_with(|| {
-            let display = if name.0.len() == 1 && !bare.contains('.') {
-                bare.clone()
-            } else {
-                name.to_string()
-            };
-            tables.push(RestoreTable { schema, name: bare, display, create });
-            tables.len() - 1
-        });
-        tables[idx].create |= create;
+        record_statement_target_table(
+            &effective,
+            stmt.start_line,
+            db_type,
+            dialect,
+            default_schema.as_deref(),
+            overwrite,
+            &mut seen,
+            &mut tables,
+        )?;
     }
     Ok((statement_count, tables))
+}
+
+/// Single-pass streaming restore preflight: computes the exact full-file SHA-256 digest while
+/// simultaneously enforcing `ExecutionGuard` unscoped-mutation checks and (for Overwrite mode)
+/// collecting target tables without re-reading the file or invoking `sqlparser` on plain `INSERT`s.
+fn scan_sql_restore_single_pass(
+    path: &Path,
+    db_type: DbType,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    ns_map: &BTreeMap<String, String>,
+    check_unscoped: bool,
+    collect_overwrite_tables: bool,
+) -> ZqlResult<(String, Option<Vec<RestoreTable>>)> {
+    let default_schema = if ns_map.len() == 1 {
+        ns_map.values().next().cloned()
+    } else {
+        None
+    };
+    let (mut reader, _) = StreamingSqlFileReader::open_with_checksum(path, db_type, None)?;
+    let mut tables: Vec<RestoreTable> = Vec::new();
+    let mut seen = BTreeMap::new();
+
+    while let Some(stmt) = reader.next_statement()? {
+        let effective = if ns_map.is_empty() {
+            std::borrow::Cow::Borrowed(stmt.sql.as_str())
+        } else {
+            std::borrow::Cow::Owned(apply_namespace_mapping(&stmt.sql, ns_map))
+        };
+
+        let insert_target = try_extract_insert_target_lexically(
+            &effective,
+            db_type,
+            dialect,
+            default_schema.as_deref(),
+        );
+
+        if check_unscoped {
+            let safe_plain_insert = insert_target.is_some()
+                && !contains_ascii_word_ignore_case(&effective, b"DELETE")
+                && !contains_ascii_word_ignore_case(&effective, b"UPDATE")
+                && !contains_ascii_word_ignore_case(&effective, b"MERGE");
+            if !safe_plain_insert
+                && zql_dialects::SqlClassifier::classify(&effective, db_type).is_unscoped_mutation
+            {
+                ExecutionGuard::check_unscoped_mutations(&[effective.as_ref().to_owned()], false)?;
+            }
+        }
+
+        if collect_overwrite_tables {
+            if let Some((schema, bare, display)) = insert_target {
+                push_restore_table(db_type, schema, bare, display, false, &mut seen, &mut tables);
+            } else {
+                record_statement_target_table(
+                    &effective,
+                    stmt.start_line,
+                    db_type,
+                    dialect,
+                    default_schema.as_deref(),
+                    true,
+                    &mut seen,
+                    &mut tables,
+                )?;
+            }
+        }
+    }
+
+    let checksum = reader.finish_sha256()?.unwrap_or_default();
+    Ok((
+        checksum,
+        if collect_overwrite_tables {
+            Some(tables)
+        } else {
+            None
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_statement_target_table(
+    effective: &str,
+    start_line: i64,
+    db_type: DbType,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    default_schema: Option<&str>,
+    overwrite: bool,
+    seen: &mut BTreeMap<(Option<String>, String), usize>,
+    tables: &mut Vec<RestoreTable>,
+) -> ZqlResult<()> {
+    use sqlparser::ast::{Statement, TableObject};
+
+    // Fast lexical path for standard `INSERT [INTO] [schema.]table (...) VALUES (...)` statements
+    // avoids building millions of `sqlparser` ASTs on large SQL dumps.
+    if let Some((schema, bare, display)) =
+        try_extract_insert_target_lexically(effective, db_type, dialect, default_schema)
+    {
+        push_restore_table(db_type, schema, bare, display, false, seen, tables);
+        return Ok(());
+    }
+
+    let invalid = || ZqlError::bad_request(i18n::format_restore_unreliable_target(start_line));
+    let parsed = match zql_dialects::parse_dialect_ast(effective, db_type) {
+        Some(parsed) if parsed.len() == 1 => parsed,
+        _ if overwrite => return Err(invalid()),
+        _ => return Ok(()),
+    };
+    let (name, create) = match &parsed[0] {
+        Statement::CreateTable(table) if !table.temporary => (&table.name, true),
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => (name, false),
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let part = |part: &sqlparser::ast::ObjectNamePart| {
+        let id = part.as_ident().ok_or_else(invalid)?;
+        Ok::<_, ZqlError>(if id.quote_style.is_some() {
+            id.value.clone()
+        } else {
+            dialect.fold_unquoted_identifier(&id.value)
+        })
+    };
+    let (schema, bare) = match name.0.as_slice() {
+        [table] => (default_schema.map(str::to_string), part(table)?),
+        [schema, table] => (Some(part(schema)?), part(table)?),
+        _ if overwrite => return Err(invalid()),
+        _ => return Ok(()),
+    };
+    if schema.as_ref().is_some_and(|s| s.trim() != s || s.is_empty()) || bare.is_empty() {
+        return Err(invalid());
+    }
+    let display = if name.0.len() == 1 && !bare.contains('.') {
+        bare.clone()
+    } else {
+        name.to_string()
+    };
+    push_restore_table(db_type, schema, bare, display, create, seen, tables);
+    Ok(())
+}
+
+fn push_restore_table(
+    db_type: DbType,
+    schema: Option<String>,
+    bare: String,
+    display: String,
+    create: bool,
+    seen: &mut BTreeMap<(Option<String>, String), usize>,
+    tables: &mut Vec<RestoreTable>,
+) {
+    let key = (
+        schema
+            .as_deref()
+            .map(|s| table_key(db_type, s))
+            .or_else(|| (db_type == DbType::Sqlite).then(|| "main".into())),
+        table_key(db_type, &bare),
+    );
+    let idx = *seen.entry(key).or_insert_with(|| {
+        tables.push(RestoreTable {
+            schema,
+            name: bare,
+            display,
+            create,
+        });
+        tables.len() - 1
+    });
+    tables[idx].create |= create;
+}
+
+fn contains_ascii_word_ignore_case(haystack: &str, needle_upper: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    let n = needle_upper.len();
+    if n == 0 || bytes.len() < n {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=(bytes.len() - n) {
+        if bytes[i..i + n].eq_ignore_ascii_case(needle_upper)
+            && (i == 0 || !is_word(bytes[i - 1]))
+            && (i + n == bytes.len() || !is_word(bytes[i + n]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Skip leading ASCII whitespace and SQL comments (`--`, `#`, `/* ... */`).
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i < len && bytes[i] == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn read_ascii_word(sql: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    if start >= bytes.len() || !(bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some((&sql[start..end], end))
+}
+
+/// Parse one SQL identifier using quote styles legal for `db_type`, returning
+/// `(normalized_name, raw_token, next_offset)`.
+fn read_sql_ident(
+    sql: &str,
+    start: usize,
+    db_type: DbType,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) -> Option<(String, String, usize)> {
+    let bytes = sql.as_bytes();
+    let first = *bytes.get(start)?;
+    let quote_allowed = match first {
+        b'"' => true,
+        b'`' => matches!(
+            db_type,
+            DbType::MySql
+                | DbType::MariaDb
+                | DbType::OceanBaseMySql
+                | DbType::Sqlite
+                | DbType::ClickHouse
+        ),
+        b'[' => matches!(db_type, DbType::SqlServer | DbType::Sqlite),
+        _ => false,
+    };
+    if quote_allowed {
+        let close = if first == b'[' { b']' } else { first };
+        let mut i = start + 1;
+        let mut val = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == close {
+                if i + 1 < bytes.len() && bytes[i + 1] == close {
+                    val.push(close as char);
+                    i += 2;
+                    continue;
+                }
+                let raw = sql[start..=i].to_string();
+                if val.is_empty() || val.trim() != val {
+                    return None;
+                }
+                return Some((val, raw, i + 1));
+            }
+            let ch = sql[i..].chars().next()?;
+            val.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let ch = sql[start..].chars().next()?;
+        if !(ch.is_alphabetic() || ch == '_') {
+            return None;
+        }
+        let mut end = start + ch.len_utf8();
+        while end < bytes.len() {
+            let c = sql[end..].chars().next()?;
+            if c.is_alphanumeric() || c == '_' || c == '$' {
+                end += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let raw = &sql[start..end];
+        Some((
+            dialect.fold_unquoted_identifier(raw),
+            raw.to_string(),
+            end,
+        ))
+    }
+}
+
+/// Lightweight lexical fast path extracting `(schema, bare_table, display)` from standard
+/// `INSERT [modifiers] [INTO] [schema.]table [(...) | VALUES | DEFAULT]`
+/// statements without constructing a full `sqlparser` AST. Returns `None` on anything exotic
+/// (including SQL Server batches containing `;` or `INSERT ... SELECT`/`WITH`) so the caller
+/// falls back to `sqlparser`.
+fn try_extract_insert_target_lexically(
+    sql: &str,
+    db_type: DbType,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    default_schema: Option<&str>,
+) -> Option<(Option<String>, String, String)> {
+    // SQL Server batches are split on `GO`, so a chunk containing `;` may hold multiple statements.
+    if db_type == DbType::SqlServer && sql.contains(';') {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = skip_ws_and_comments(bytes, 0);
+    let (kw, next) = read_ascii_word(sql, i)?;
+    if !kw.eq_ignore_ascii_case("INSERT") {
+        return None;
+    }
+    i = skip_ws_and_comments(bytes, next);
+
+    // Optional modifiers: LOW_PRIORITY / DELAYED / HIGH_PRIORITY / IGNORE / OR <action>
+    while let Some((word, after)) = read_ascii_word(sql, i) {
+        if word.eq_ignore_ascii_case("IGNORE")
+            || word.eq_ignore_ascii_case("LOW_PRIORITY")
+            || word.eq_ignore_ascii_case("DELAYED")
+            || word.eq_ignore_ascii_case("HIGH_PRIORITY")
+        {
+            i = skip_ws_and_comments(bytes, after);
+            continue;
+        }
+        if word.eq_ignore_ascii_case("OR") {
+            let i2 = skip_ws_and_comments(bytes, after);
+            let (action, after2) = read_ascii_word(sql, i2)?;
+            if action.eq_ignore_ascii_case("REPLACE")
+                || action.eq_ignore_ascii_case("IGNORE")
+                || action.eq_ignore_ascii_case("ABORT")
+                || action.eq_ignore_ascii_case("FAIL")
+                || action.eq_ignore_ascii_case("ROLLBACK")
+            {
+                i = skip_ws_and_comments(bytes, after2);
+                continue;
+            }
+            return None;
+        }
+        if word.eq_ignore_ascii_case("ALL") || word.eq_ignore_ascii_case("FIRST") {
+            // Oracle multi-table `INSERT ALL ...`: defer to AST parser
+            return None;
+        }
+        break;
+    }
+
+    // Optional INTO
+    if let Some((word, after)) = read_ascii_word(sql, i)
+        && word.eq_ignore_ascii_case("INTO")
+    {
+        i = skip_ws_and_comments(bytes, after);
+    }
+
+    let (id1, raw1, after1) = read_sql_ident(sql, i, db_type, dialect)?;
+    i = skip_ws_and_comments(bytes, after1);
+
+    let (schema, bare, display) = if bytes.get(i) == Some(&b'.') {
+        i = skip_ws_and_comments(bytes, i + 1);
+        let (id2, raw2, after2) = read_sql_ident(sql, i, db_type, dialect)?;
+        i = skip_ws_and_comments(bytes, after2);
+        // 3-part name (`catalog.schema.table`): defer to AST parser for strict overwrite validation
+        if bytes.get(i) == Some(&b'.') {
+            return None;
+        }
+        (Some(id1), id2, format!("{raw1}.{raw2}"))
+    } else {
+        let disp = if !id1.contains('.') { id1.clone() } else { raw1 };
+        (default_schema.map(str::to_string), id1, disp)
+    };
+
+    // Confirm a standard INSERT VALUES / column-list body follows so complex `INSERT ... SELECT`,
+    // `INSERT ... WITH`, or malformed SQL always falls back to `sqlparser`.
+    let next_byte = *bytes.get(i)?;
+    let valid_body = if next_byte == b'(' {
+        true
+    } else if let Some((body_kw, _)) = read_ascii_word(sql, i) {
+        body_kw.eq_ignore_ascii_case("VALUES")
+            || body_kw.eq_ignore_ascii_case("VALUE")
+            || body_kw.eq_ignore_ascii_case("DEFAULT")
+    } else {
+        false
+    };
+    if !valid_body {
+        return None;
+    }
+
+    Some((schema, bare, display))
 }
 
 /// Parse namespace mapping from either JSON object `{"src":"dst"}` or `src=dst,src2=dst2` syntax.
@@ -1452,5 +1821,118 @@ mod tests {
             apply_namespace_mapping(cn_sql, &cn_map),
             "SELECT * FROM 新库.订单 WHERE 描述 = '旧库.原文'"
         );
+    }
+
+    #[test]
+    fn single_pass_restore_scan_matches_checksum_extracts_inserts_and_blocks_unscoped() {
+        let dialects = DialectRegistry::default();
+        let pg = dialects.dialect_for(DbType::PostgreSql, "");
+        let mysql = dialects.dialect_for(DbType::MySql, "");
+        let sqlite = dialects.dialect_for(DbType::Sqlite, "");
+        let mssql = dialects.dialect_for(DbType::SqlServer, "");
+
+        assert_eq!(
+            try_extract_insert_target_lexically(
+                "INSERT INTO \"public\".\"Orders\" (id) VALUES (1)",
+                DbType::PostgreSql,
+                pg.as_ref(),
+                None
+            ),
+            Some((
+                Some("public".into()),
+                "Orders".into(),
+                "\"public\".\"Orders\"".into()
+            ))
+        );
+        assert_eq!(
+            try_extract_insert_target_lexically(
+                "INSERT IGNORE INTO `shop`.`items` VALUES (1, 'a')",
+                DbType::MySql,
+                mysql.as_ref(),
+                None
+            ),
+            Some((Some("shop".into()), "items".into(), "`shop`.`items`".into()))
+        );
+        assert_eq!(
+            try_extract_insert_target_lexically(
+                "INSERT OR REPLACE INTO items (id) VALUES (1)",
+                DbType::Sqlite,
+                sqlite.as_ref(),
+                None
+            ),
+            Some((None, "items".into(), "items".into()))
+        );
+        // SQL Server chunks containing `;` and dialect-illegal quotes defer to full AST parser
+        assert!(try_extract_insert_target_lexically(
+            "INSERT INTO dbo.a VALUES (1); INSERT INTO dbo.b VALUES (2)",
+            DbType::SqlServer,
+            mssql.as_ref(),
+            None
+        )
+        .is_none());
+        assert!(try_extract_insert_target_lexically(
+            "INSERT INTO [bad] VALUES (1)",
+            DbType::PostgreSql,
+            pg.as_ref(),
+            None
+        )
+        .is_none());
+        assert!(try_extract_insert_target_lexically(
+            "CREATE TABLE items (id INT)",
+            DbType::Sqlite,
+            sqlite.as_ref(),
+            None
+        )
+        .is_none());
+        assert!(try_extract_insert_target_lexically(
+            "DELETE FROM items",
+            DbType::Sqlite,
+            sqlite.as_ref(),
+            None
+        )
+        .is_none());
+
+        // Single-pass checksum parity across UTF-8, UTF-8-BOM, and UTF-16LE
+        let dump = "CREATE TABLE items (id INT);\nINSERT INTO items VALUES (1);\nINSERT INTO items VALUES (2);\n";
+        let mut utf8_bom = vec![0xEFu8, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(dump.as_bytes());
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        for u in dump.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        for payload in [dump.as_bytes(), utf8_bom.as_slice(), utf16le.as_slice()] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), payload).unwrap();
+            let (expected_sha, _) = compute_file_checksum_and_charset(tmp.path()).unwrap();
+            let (single_sha, tables) = scan_sql_restore_single_pass(
+                tmp.path(),
+                DbType::Sqlite,
+                sqlite.as_ref(),
+                &BTreeMap::new(),
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(single_sha, expected_sha);
+            let tables = tables.unwrap();
+            assert_eq!(tables.len(), 1);
+            assert_eq!(tables[0].name, "items");
+            assert!(tables[0].create);
+        }
+
+        // Unscoped DELETE hidden after plain INSERTs must still be blocked by ExecutionGuard
+        let bad_dump = "INSERT INTO items VALUES (1);\nDELETE FROM items;\n";
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), bad_dump).unwrap();
+        let err = scan_sql_restore_single_pass(
+            tmp.path(),
+            DbType::Sqlite,
+            sqlite.as_ref(),
+            &BTreeMap::new(),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
     }
 }

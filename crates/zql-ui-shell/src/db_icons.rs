@@ -35,10 +35,50 @@ pub const fn db_type_svg_bytes(db_type: DbType) -> &'static [u8] {
     }
 }
 
+/// 返回指定数据库类型对应的静态资产路径（由桌面端 `ZqlAssets` 提供零拷贝只读字节）。
+pub const fn db_type_icon_path(db_type: DbType) -> &'static str {
+    match db_type {
+        DbType::PostgreSql => "zql/db/postgresql.svg",
+        DbType::MySql => "zql/db/mysql.svg",
+        DbType::MariaDb => "zql/db/mariadb.svg",
+        DbType::Sqlite => "zql/db/sqlite.svg",
+        DbType::ClickHouse => "zql/db/clickhouse.svg",
+        DbType::SqlServer => "zql/db/sqlserver.svg",
+        DbType::Oracle => "zql/db/oracle.svg",
+        DbType::Dameng => "zql/db/dameng.svg",
+        DbType::OceanBaseMySql => "zql/db/oceanbase_mysql.svg",
+        DbType::OceanBaseOracle => "zql/db/oceanbase_oracle.svg",
+        DbType::H2 => "zql/db/h2.svg",
+    }
+}
+
+/// 全部 11 种数据库方言内嵌 SVG 资产 `(path, bytes)` 清单，供 `AssetSource` 静态注册。
+pub const ALL_DB_TYPE_SVG_ASSETS: &[(&str, &[u8])] = &[
+    ("zql/db/postgresql.svg", SVG_POSTGRESQL),
+    ("zql/db/mysql.svg", SVG_MYSQL),
+    ("zql/db/mariadb.svg", SVG_MARIADB),
+    ("zql/db/sqlite.svg", SVG_SQLITE),
+    ("zql/db/clickhouse.svg", SVG_CLICKHOUSE),
+    ("zql/db/sqlserver.svg", SVG_SQLSERVER),
+    ("zql/db/oracle.svg", SVG_ORACLE),
+    ("zql/db/dameng.svg", SVG_DAMENG),
+    ("zql/db/oceanbase_mysql.svg", SVG_OCEANBASE_MYSQL),
+    ("zql/db/oceanbase_oracle.svg", SVG_OCEANBASE_ORACLE),
+    ("zql/db/h2.svg", SVG_H2),
+];
+
+/// 按静态资产路径查找内嵌数据库图标 SVG 字节（零拷贝）。
+pub fn load_db_type_svg(path: &str) -> Option<&'static [u8]> {
+    ALL_DB_TYPE_SVG_ASSETS
+        .iter()
+        .find_map(|&(p, bytes)| (p == path).then_some(bytes))
+}
+
 /// 渲染指定数据库类型的产品矢量图标，自动以 `color` 着色。
+/// 通过 `svg().path(...)` 复用应用 `AssetSource`，避免 `svg().data(...)` 每帧对字节哈希与拷贝分配。
 pub fn db_type_icon(db_type: DbType, size_px: f32, color: Hsla) -> impl IntoElement {
     svg()
-        .data(db_type_svg_bytes(db_type))
+        .path(db_type_icon_path(db_type))
         .w(px(size_px))
         .h(px(size_px))
         .text_color(color)

@@ -1043,6 +1043,144 @@ impl DbSession for MsSqlSession {
             })
             .collect())
     }
+    async fn inspect_schema_columns_and_fks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
+        let ns_param = namespace
+            .map(|s| CellValue::String(s.to_string()))
+            .unwrap_or(CellValue::Null);
+        let pk_res = self
+            .execute_query(
+                "SELECT tc.TABLE_NAME, kcu.COLUMN_NAME \
+                 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                 JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                   ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                  AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA \
+                  AND tc.TABLE_NAME = kcu.TABLE_NAME \
+                 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
+                   AND tc.TABLE_SCHEMA = COALESCE(@P1, SCHEMA_NAME())",
+                std::slice::from_ref(&ns_param),
+                0,
+                30,
+                CancellationToken::new(),
+            )
+            .await
+            .ok();
+        let mut pk_set: HashSet<(String, String)> = HashSet::new();
+        if let Some(res) = pk_res {
+            for row in res.rows {
+                if let (Some(t), Some(c)) = (row.first(), row.get(1)) {
+                    pk_set.insert((
+                        t.as_display_string().to_lowercase(),
+                        c.as_display_string().to_lowercase(),
+                    ));
+                }
+            }
+        }
+
+        let col_res = self
+            .execute_query(
+                "SELECT o.name, c.name, ty.name, c.max_length, c.precision, c.scale, ty.is_user_defined, \
+                 c.is_nullable, c.is_identity, dc.definition, CAST(ep.value AS NVARCHAR(4000)) \
+                 FROM sys.columns c \
+                 JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
+                 JOIN sys.tables o ON o.object_id = c.object_id \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id \
+                 LEFT JOIN sys.extended_properties ep \
+                   ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.class = 1 AND ep.name = N'MS_Description' \
+                 WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY o.name, c.column_id",
+                std::slice::from_ref(&ns_param),
+                0,
+                30,
+                CancellationToken::new(),
+            )
+            .await?;
+
+        let mut cols_by_table: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+        for r in col_res.rows {
+            let Some(table_name) = r.first().map(|v| v.as_display_string()) else {
+                continue;
+            };
+            let Some(name) = r.get(1).map(|v| v.as_display_string()) else {
+                continue;
+            };
+            let Some(base_type) = r.get(2).map(|v| v.as_display_string()) else {
+                continue;
+            };
+            let max_length = cell_as_i64(r.get(3));
+            let precision = cell_as_i64(r.get(4));
+            let scale = cell_as_i64(r.get(5));
+            let is_user_defined = matches!(r.get(6), Some(CellValue::Bool(true) | CellValue::Int(1)));
+            let (type_name, column_size, decimal_digits) = format_mssql_column_type(
+                &base_type,
+                max_length,
+                precision,
+                scale,
+                is_user_defined,
+            );
+            let is_pk = pk_set.contains(&(table_name.to_lowercase(), name.to_lowercase()));
+            cols_by_table.entry(table_name).or_default().push(ColumnInfo {
+                name,
+                type_name,
+                column_size,
+                decimal_digits,
+                nullable: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
+                default_value: r.get(9).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                primary_key: is_pk,
+                auto_increment: matches!(r.get(8), Some(CellValue::Bool(true) | CellValue::Int(1))),
+                remarks: r
+                    .get(10)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string())
+                    .filter(|s| !s.is_empty()),
+                extra: None,
+            });
+        }
+
+        let fk_res = self
+            .execute_query(
+                "SELECT pt.name, fk.name, pc.name, rs.name, rt.name, rc.name \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+                 JOIN sys.tables pt ON pt.object_id = fkc.parent_object_id \
+                 JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+                 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+                 JOIN sys.tables rt ON rt.object_id = fkc.referenced_object_id \
+                 JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
+                 JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+                 WHERE ps.name = COALESCE(@P1, SCHEMA_NAME()) \
+                 ORDER BY pt.name, fk.name, fkc.constraint_column_id",
+                &[ns_param],
+                0,
+                30,
+                CancellationToken::new(),
+            )
+            .await?;
+
+        let mut fks_by_table: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
+        for r in fk_res.rows {
+            let Some(table_name) = r.first().map(|v| v.as_display_string()) else {
+                continue;
+            };
+            let (Some(col), Some(ref_tbl), Some(ref_col)) = (r.get(2), r.get(4), r.get(5)) else {
+                continue;
+            };
+            fks_by_table.entry(table_name).or_default().push(ForeignKeyInfo {
+                name: r.get(1).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                column: col.as_display_string(),
+                referenced_schema: r
+                    .get(3)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string()),
+                referenced_table: ref_tbl.as_display_string(),
+                referenced_column: ref_col.as_display_string(),
+            });
+        }
+
+        Ok(Some((cols_by_table, fks_by_table)))
+    }
     async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let ns_param = namespace
             .map(|s| CellValue::String(s.to_string()))

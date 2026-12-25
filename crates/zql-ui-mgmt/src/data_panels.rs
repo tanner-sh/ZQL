@@ -2698,6 +2698,8 @@ pub struct SchemaExportPanelView {
     type_filter: Option<String>,
     type_filter_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     candidates: Vec<(String, String)>, // (name, object_type)
+    filtered_indices: Vec<usize>,
+    candidates_scroll_handle: UniformListScrollHandle,
     selected: HashSet<String>,
     result: Option<SchemaExportResponse>,
     ddl_editor: Option<Entity<EditorState>>,
@@ -2821,6 +2823,8 @@ impl SchemaExportPanelView {
             type_filter: None,
             type_filter_select,
             candidates: Vec::new(),
+            filtered_indices: Vec::new(),
+            candidates_scroll_handle: UniformListScrollHandle::new(),
             selected: HashSet::new(),
             result: None,
             ddl_editor: None,
@@ -2940,21 +2944,18 @@ impl Render for SchemaExportPanelView {
 
         let kw = self.search_input.read(cx).value().trim().to_ascii_lowercase();
 
-        let filtered: Vec<(String, String)> = self
-            .candidates
-            .iter()
-            .filter(|(name, ty)| {
-                let kw_ok = kw.is_empty() || name.to_ascii_lowercase().contains(&kw);
-                let ty_ok = self
-                    .type_filter
-                    .as_ref()
-                    .is_none_or(|f| ty.eq_ignore_ascii_case(f));
-                kw_ok && ty_ok
-            })
-            .cloned()
-            .collect();
-        let filtered_names_all: Vec<String> = filtered.iter().map(|(n, _)| n.clone()).collect();
-        let filtered_count = filtered.len();
+        self.filtered_indices.clear();
+        for (ix, (name, ty)) in self.candidates.iter().enumerate() {
+            let kw_ok = kw.is_empty() || name.to_ascii_lowercase().contains(&kw);
+            let ty_ok = self
+                .type_filter
+                .as_ref()
+                .is_none_or(|f| ty.eq_ignore_ascii_case(f));
+            if kw_ok && ty_ok {
+                self.filtered_indices.push(ix);
+            }
+        }
+        let filtered_count = self.filtered_indices.len();
         let sel_count = self.selected.len();
 
         div()
@@ -3207,9 +3208,13 @@ impl Render for SchemaExportPanelView {
                                                         DataMsg::SchemaExportBtnSelectAll
                                                             .get(locale),
                                                     )
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        for n in &filtered_names_all {
-                                                            this.selected.insert(n.clone());
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        for &idx in &this.filtered_indices {
+                                                            if let Some((name, _)) =
+                                                                this.candidates.get(idx)
+                                                            {
+                                                                this.selected.insert(name.clone());
+                                                            }
                                                         }
                                                         cx.notify();
                                                     })),
@@ -3229,66 +3234,101 @@ impl Render for SchemaExportPanelView {
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("se-candidates-scroll")
-                                    .max_h(px(230.0))
-                                    .overflow_y_scrollbar()
-                                    .child(div().flex().flex_col().children(
-                                        filtered.into_iter().enumerate().map(|(i, (name, ty))| {
-                                            let nm_row = name.clone();
-                                            let nm_chk = name.clone();
-                                            let sel = self.selected.contains(&name);
-                                            list_row(("se-obj-row", i), sel, &tokens)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !this.selected.remove(&nm_row) {
-                                                        this.selected.insert(nm_row.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(SPACE_SM))
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .child(
-                                                            Checkbox::new(("se-obj-chk", i))
-                                                                .checked(sel)
-                                                                .on_change(cx.listener(
-                                                                    move |this,
-                                                                          checked: &bool,
-                                                                          _,
-                                                                          cx| {
-                                                                        if *checked {
-                                                                            this.selected.insert(
-                                                                                nm_chk.clone(),
-                                                                            );
-                                                                        } else {
-                                                                            this.selected
-                                                                                .remove(&nm_chk);
-                                                                        }
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
+                            .child({
+                                let list_h =
+                                    ((filtered_count as f32) * ROW_LIST).clamp(ROW_LIST, 230.0);
+                                let list = uniform_list(
+                                    "se-candidates-scroll",
+                                    filtered_count,
+                                    cx.processor(
+                                        move |this, range: std::ops::Range<usize>, _window, cx| {
+                                            let tokens = this.app_state.read(cx).tokens();
+                                            range
+                                                .filter_map(|vis_ix| {
+                                                    let cand_ix =
+                                                        *this.filtered_indices.get(vis_ix)?;
+                                                    let (name, ty) =
+                                                        this.candidates.get(cand_ix)?;
+                                                    Some((vis_ix, name, ty))
+                                                })
+                                                .map(|(i, name, ty)| {
+                                                    let nm_row = name.clone();
+                                                    let nm_chk = name.clone();
+                                                    let sel = this.selected.contains(name);
+                                                    list_row(("se-obj-row", i), sel, &tokens)
+                                                        .h(px(ROW_LIST))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this.selected.remove(&nm_row) {
+                                                                    this.selected
+                                                                        .insert(nm_row.clone());
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
                                                         .child(
                                                             div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(SPACE_SM))
                                                                 .min_w_0()
-                                                                .truncate()
-                                                                .text_size(px(FONT_MD))
-                                                                .text_color(ThemeTokens::color(
-                                                                    tokens.text,
-                                                                ))
-                                                                .child(name),
-                                                        ),
-                                                )
-                                                .child(type_chip(ty, &tokens))
-                                        }),
-                                    )),
-                            )
+                                                                .flex_1()
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    Checkbox::new((
+                                                                        "se-obj-chk",
+                                                                        i,
+                                                                    ))
+                                                                    .checked(sel)
+                                                                    .on_change(cx.listener(
+                                                                        move |this,
+                                                                              checked: &bool,
+                                                                              _,
+                                                                              cx| {
+                                                                            if *checked {
+                                                                                this.selected
+                                                                                    .insert(
+                                                                                        nm_chk
+                                                                                            .clone(),
+                                                                                    );
+                                                                            } else {
+                                                                                this.selected
+                                                                                    .remove(
+                                                                                        &nm_chk,
+                                                                                    );
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(FONT_MD))
+                                                                        .text_color(
+                                                                            ThemeTokens::color(
+                                                                                tokens.text,
+                                                                            ),
+                                                                        )
+                                                                        .child(name.clone()),
+                                                                ),
+                                                        )
+                                                        .child(type_chip(ty.clone(), &tokens))
+                                                })
+                                                .collect::<Vec<_>>()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&self.candidates_scroll_handle)
+                                .size_full();
+                                div()
+                                    .w_full()
+                                    .h(px(list_h))
+                                    .overflow_hidden()
+                                    .child(list)
+                            })
                             .into_any_element()
                     })
                     .when_some(self.ddl_editor.clone(), |d, ed| {

@@ -182,9 +182,9 @@ pub struct ConfigArchiveImportSummary {
 
 impl Store {
     pub fn list_connections(&self) -> ZqlResult<Vec<ConnectionProfile>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
                         group_name, tags, default_schema, init_sql, description,
                         ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
@@ -206,50 +206,57 @@ impl Store {
     }
 
     pub fn get_connection(&self, id: i64) -> ZqlResult<ConnectionProfile> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
-                    group_name, tags, default_schema, init_sql, description,
-                    ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
-                    ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
-                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
-                    driver_mode
-             FROM db_connection WHERE id = ?1",
-            params![id],
-            map_connection_row,
-        )
-        .optional()
-        .map_err(sqlite_err)?
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Connection {id} not found")))
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
+                        group_name, tags, default_schema, init_sql, description,
+                        ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
+                        ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
+                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                        driver_mode
+                 FROM db_connection WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![id], map_connection_row)
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                ZqlError::not_found(ErrorCode::NotFound, format!("Connection {id} not found"))
+            })
     }
 
     pub fn get_connection_by_name(&self, name: &str) -> ZqlResult<Option<ConnectionProfile>> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
-                    group_name, tags, default_schema, init_sql, description,
-                    ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
-                    ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
-                    ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
-                    driver_mode
-             FROM db_connection WHERE name = ?1",
-            params![name.trim()],
-            map_connection_row,
-        )
-        .optional()
-        .map_err(sqlite_err)
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
+                        group_name, tags, default_schema, init_sql, description,
+                        ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
+                        ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
+                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                        driver_mode
+                 FROM db_connection WHERE name = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![name.trim()], map_connection_row)
+            .optional()
+            .map_err(sqlite_err)
     }
 
     pub fn get_connection_secrets(&self, id: i64) -> ZqlResult<ConnectionSecrets> {
         type EncryptedSecretRow = (Option<String>, Option<String>, Option<String>, Option<String>);
-        let conn = self.lock_conn()?;
-        let row: Option<EncryptedSecretRow> = conn
-            .query_row(
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
                  FROM db_connection WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
+            .map_err(sqlite_err)?;
+        let row: Option<EncryptedSecretRow> = stmt
+            .query_row(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .optional()
             .map_err(sqlite_err)?;
         let (pw, ssh_pw, ssh_pk, ssh_pp) = row.ok_or_else(|| {
@@ -536,17 +543,18 @@ impl Store {
     }
 
     pub fn get_remote_pool_settings(&self) -> ZqlResult<RemotePoolSettings> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT maximum_pool_size, updated_at FROM remote_pool_settings WHERE id = 1",
-            [],
-            |r| {
-                Ok(RemotePoolSettings {
-                    maximum_pool_size: r.get(0)?,
-                    updated_at: r.get(1)?,
-                })
-            },
-        )
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT maximum_pool_size, updated_at FROM remote_pool_settings WHERE id = 1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row([], |r| {
+            Ok(RemotePoolSettings {
+                maximum_pool_size: r.get(0)?,
+                updated_at: r.get(1)?,
+            })
+        })
         .map_err(sqlite_err)
     }
 
@@ -1214,6 +1222,9 @@ impl Store {
 
         if summary.imported > 0 || summary.updated > 0 || summary.renamed > 0 {
             self.bump_connections_version();
+        }
+        if summary.mcp_settings_imported || summary.mcp_origins_imported > 0 {
+            self.bump_mcp_config_version();
         }
         for entry in &emitted_audits {
             self.dispatch_audit_alert(entry);

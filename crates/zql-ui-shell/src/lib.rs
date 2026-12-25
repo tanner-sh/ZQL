@@ -24,9 +24,12 @@ pub mod tab_strip;
 pub mod theme;
 
 pub use brand::{
-    ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_emblem, zql_brand_glyph, zql_brand_icon,
+    ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_GLYPH_SVG_PATH, ZQL_BRAND_MARK_PNG, zql_brand_emblem,
+    zql_brand_glyph, zql_brand_icon,
 };
-pub use db_icons::{db_type_icon, db_type_svg_bytes};
+pub use db_icons::{
+    ALL_DB_TYPE_SVG_ASSETS, db_type_icon, db_type_icon_path, db_type_svg_bytes, load_db_type_svg,
+};
 pub use explorer::{ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use grid_display::{

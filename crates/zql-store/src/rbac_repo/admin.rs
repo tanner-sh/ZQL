@@ -215,7 +215,7 @@ impl Store {
 
     pub fn access_policy(&self, id: i64) -> ZqlResult<AccessPolicy> {
         self.get_connection(id)?;
-        let conn = self.lock_conn()?;
+        let conn = self.lock_read_conn()?;
         let (mode,owner):(String,Option<i64>)=conn.query_row("SELECT access_mode,owner_user_id FROM connection_access_policy WHERE connection_id=?1",
             [id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sqlite_err)?.unwrap_or(("OPEN".into(),None));
         let mut stmt=conn.prepare("SELECT grantee_type,grantee_id,permission FROM connection_access_grant WHERE connection_id=?1 ORDER BY permission").map_err(sqlite_err)?;

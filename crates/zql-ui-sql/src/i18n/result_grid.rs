@@ -150,6 +150,16 @@ zql_core::define_messages! {
             "按 ⌘↵ 執行目前陳述式，或點擊右上角「執行」執行查詢",
             "Press ⌘↵ to run the current statement, or click Run in the toolbar"
         ),
+        EvictedResultsTitle => (
+            "已自动释放后台标签页缓存的结果集以节省内存",
+            "已自動釋放背景分頁快取的結果集以節省記憶體",
+            "Background result set released to save memory"
+        ),
+        EvictedResultsHint => (
+            "ZQL 不会将目标库业务数据落盘本地；按 ⌘↵ 或点击「执行」即可重新加载结果",
+            "ZQL 不會將目標庫業務資料寫入本機磁碟；按 ⌘↵ 或點擊「執行」即可重新載入結果",
+            "ZQL never caches remote table data on disk; press ⌘↵ or click Run to reload"
+        ),
 
         // Conflict modal
         ConflictRowDeleted => ("(行已删除)", "(列已刪除)", "(Row deleted)"),

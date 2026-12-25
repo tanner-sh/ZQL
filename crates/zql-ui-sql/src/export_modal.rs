@@ -340,6 +340,13 @@ impl SqlExportModal {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        // 关闭弹窗即释放结果集引用与选中行缓冲，避免历史大结果集长期驻留内存。
+        self.loaded_result = None;
+        self.selected_rows.clear();
+        self.sql.clear();
+        if !self.phase.is_running() {
+            self.phase = ExportPhase::Idle;
+        }
         cx.notify();
     }
 
@@ -392,21 +399,17 @@ impl SqlExportModal {
         file_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if let Some(parent) = file_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
         match scope {
             SqlExportScope::SelectedRows | SqlExportScope::LoadedBatch => {
-                let Some(ref res) = self.loaded_result else {
+                let Some(res) = self.loaded_result.clone() else {
                     return;
                 };
-                let rows = if scope == SqlExportScope::SelectedRows
+                let selected_override = if scope == SqlExportScope::SelectedRows
                     && !self.selected_rows.is_empty()
                 {
-                    &self.selected_rows
+                    Some(self.selected_rows.clone())
                 } else {
-                    &res.rows
+                    None
                 };
                 let opts = ExportOptions {
                     target_table: Some(table_name),
@@ -414,35 +417,74 @@ impl SqlExportModal {
                     sheet_name: Some("Results".to_string()),
                 };
                 let locale = self.app_state.read(cx).locale();
-                match export_result_to_file(&file_path, format, &res.columns, rows, &opts) {
-                    Ok(byte_len) => {
-                        let path_str = file_path.display().to_string();
-                        let msg = i18n_export::format_exported_rows(
-                            rows.len(),
-                            byte_len,
-                            &path_str,
-                            locale,
-                        );
-                        self.phase = ExportPhase::Success(msg.clone());
-                        self.app_state.update(cx, |s, cx| {
-                            s.push_notification(
-                                NotificationKind::Success,
-                                ExportMsg::NotifExportTitle.get(locale),
-                                msg,
-                                Some(path_str),
-                                cx,
-                            );
-                        });
-                    }
-                    Err(e) => {
-                        self.phase = ExportPhase::Error(i18n_export::format_export_failed(
-                            &e.message, locale,
-                        ));
-                    }
-                }
+                self.phase =
+                    ExportPhase::Running(ExportMsg::RunningFullExport.get(locale).to_string());
                 cx.notify();
+
+                let app_state = self.app_state.clone();
+                let bg_path = file_path.clone();
+                cx.spawn(async move |this, cx| {
+                    let export_outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            zql_core::i18n::with_locale(locale, || {
+                                if let Some(parent) = bg_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let rows: &[Vec<CellValue>] = selected_override
+                                    .as_deref()
+                                    .unwrap_or(res.rows.as_slice());
+                                let row_count = rows.len();
+                                export_result_to_file(
+                                    &bg_path,
+                                    format,
+                                    &res.columns,
+                                    rows,
+                                    &opts,
+                                )
+                                .map(|byte_len| (row_count, byte_len))
+                            })
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |this, cx| {
+                        let done_locale = app_state.read(cx).locale();
+                        match export_outcome {
+                            Ok((row_count, byte_len)) => {
+                                let path_str = file_path.display().to_string();
+                                let msg = i18n_export::format_exported_rows(
+                                    row_count,
+                                    byte_len,
+                                    &path_str,
+                                    done_locale,
+                                );
+                                this.phase = ExportPhase::Success(msg.clone());
+                                app_state.update(cx, |s, cx| {
+                                    s.push_notification(
+                                        NotificationKind::Success,
+                                        ExportMsg::NotifExportTitle.get(done_locale),
+                                        msg,
+                                        Some(path_str),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(e) => {
+                                this.phase = ExportPhase::Error(i18n_export::format_export_failed(
+                                    &e.message,
+                                    done_locale,
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             SqlExportScope::FullQuery => {
+                if let Some(parent) = file_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
                 self.export_full_query(format, csv_bom, table_name, file_path, None, cx);
             }
         }

@@ -169,7 +169,7 @@ impl SchemaSnapshotService {
         actor: &str,
     ) -> ZqlResult<SchemaSnapshotTargetRecord> {
         zql_core::cron_eval::CronSchedule::parse(cron)?;
-        let tz = zql_core::cron_eval::parse_timezone(Some(schedule_zone))?;
+        let tz = crate::timezone::parse_timezone(Some(schedule_zone))?;
         let rec = self.store.upsert_schema_snapshot_target(
             connection_id,
             schema_name,

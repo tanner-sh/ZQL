@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use zql_core::cron_eval::{CronSchedule, parse_timezone};
+use zql_core::cron_eval::CronSchedule;
 use zql_core::{ZqlError, ZqlResult};
-use zql_ops::AppServices;
+use zql_ops::{AppServices, parse_timezone};
 use zql_store::{AppUserRecord, NewAuditEvent, Store};
 
 use crate::i18n::web::WebMsg;
@@ -94,7 +94,7 @@ pub fn is_cron_due(
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|| scheduler_started_at.min(now - chrono::Duration::seconds(60)));
-    schedule.is_due(tz, Some(last), now)
+    schedule.is_due(&tz, Some(last), now)
 }
 
 #[derive(Default)]
@@ -150,116 +150,133 @@ pub async fn sweep_due_schedules(
     sweep.active.retain(|_, worker| !worker.is_finished());
     let mut known = HashSet::new();
 
+    // Load all enabled schedules off Tokio's async worker threads in one blocking batch,
+    // using single-SQL `list_enabled_snapshot_targets()` instead of N+1 per-connection queries.
+    let svc_for_load = services.clone();
+    let locale = zql_core::i18n::current_locale();
+    let (backup_tasks, scheduled_queries, snapshot_targets) =
+        match tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                if !svc_for_load.store.has_any_enabled_schedules().unwrap_or(true) {
+                    return (Vec::new(), Vec::new(), Vec::new());
+                }
+                let backups = svc_for_load.ops.backup.list_tasks(None).unwrap_or_default();
+                let queries = svc_for_load
+                    .store
+                    .list_scheduled_queries(None)
+                    .unwrap_or_default();
+                let targets = svc_for_load
+                    .store
+                    .list_enabled_snapshot_targets()
+                    .unwrap_or_default();
+                (backups, queries, targets)
+            })
+        })
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(_) => return,
+        };
+
     // 1. Scheduled backup tasks
-    if let Ok(tasks) = services.ops.backup.list_tasks(None) {
-        for task in tasks {
-            if !task.enabled {
-                continue;
-            }
-            let Some(cron_expr) = task.cron.as_deref() else {
-                continue;
-            };
-            let key = ("backup", task.id);
-            known.insert(key);
-            if sweep.due(
-                key,
-                cron_expr,
-                task.schedule_zone.as_deref(),
-                task.last_run_at.as_deref(),
-                now,
-            ) {
-                let svc = services.clone();
-                let tid = task.id;
-                let tname = task.name.clone();
-                sweep.start(key, now, async move {
-                    tracing::info!(
+    for task in backup_tasks {
+        if !task.enabled {
+            continue;
+        }
+        let Some(cron_expr) = task.cron.as_deref() else {
+            continue;
+        };
+        let key = ("backup", task.id);
+        known.insert(key);
+        if sweep.due(
+            key,
+            cron_expr,
+            task.schedule_zone.as_deref(),
+            task.last_run_at.as_deref(),
+            now,
+        ) {
+            let svc = services.clone();
+            let tid = task.id;
+            let tname = task.name.clone();
+            sweep.start(key, now, async move {
+                tracing::info!(
+                    target: "zql_web",
+                    task_id = tid,
+                    task = %tname,
+                    "Executing scheduled backup task"
+                );
+                if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
+                    tracing::warn!(
                         target: "zql_web",
                         task_id = tid,
-                        task = %tname,
-                        "Executing scheduled backup task"
+                        error = %err,
+                        "Scheduled backup task failed"
                     );
-                    if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
-                        tracing::warn!(
-                            target: "zql_web",
-                            task_id = tid,
-                            error = %err,
-                            "Scheduled backup task failed"
-                        );
-                    }
-                });
-            }
+                }
+            });
         }
     }
 
     // 2. Scheduled query exports
-    if let Ok(queries) = services.store.list_scheduled_queries(None) {
-        for sq in queries.into_iter().filter(|q| q.enabled) {
-            let key = ("query", sq.id);
-            known.insert(key);
-            if sweep.due(
-                key,
-                &sq.cron,
-                Some(&sq.schedule_zone),
-                sq.last_run_at.as_deref(),
-                now,
-            ) {
-                let svc = services.clone();
-                sweep.start(key, now, async move {
-                    tracing::info!(
+    for sq in scheduled_queries.into_iter().filter(|q| q.enabled) {
+        let key = ("query", sq.id);
+        known.insert(key);
+        if sweep.due(
+            key,
+            &sq.cron,
+            Some(&sq.schedule_zone),
+            sq.last_run_at.as_deref(),
+            now,
+        ) {
+            let svc = services.clone();
+            sweep.start(key, now, async move {
+                tracing::info!(
+                    target: "zql_web",
+                    task_id = sq.id,
+                    task = %sq.name,
+                    "Executing scheduled query export task"
+                );
+                if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
+                    tracing::warn!(
                         target: "zql_web",
                         task_id = sq.id,
-                        task = %sq.name,
-                        "Executing scheduled query export task"
+                        error = %err,
+                        "Scheduled query export task failed"
                     );
-                    if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
-                        tracing::warn!(
-                            target: "zql_web",
-                            task_id = sq.id,
-                            error = %err,
-                            "Scheduled query export task failed"
-                        );
-                    }
-                });
-            }
+                }
+            });
         }
     }
 
-    // 3. Scheduled schema snapshot targets (across all connections)
-    if let Ok(conns) = services.store.list_connections() {
-        for conn in conns {
-            let Ok(targets) = services.store.snapshot_targets(conn.id) else {
-                continue;
-            };
-            for target in targets.into_iter().filter(|t| t.enabled) {
-                let key = ("snapshot", target.id);
-                known.insert(key);
-                if sweep.due(
-                    key,
-                    &target.cron,
-                    Some(&target.schedule_zone),
-                    target.last_run_at.as_deref(),
-                    now,
-                ) {
-                    let svc = services.clone();
-                    sweep.start(key, now, async move {
-                        tracing::info!(
-                            target: "zql_web",
-                            target_id = target.id,
-                            connection_id = target.connection_id,
-                            schema = %target.schema_name,
-                            "Executing scheduled schema snapshot"
-                        );
-                        if let Err(err) = svc.ops.snapshots.run_target(&target, "scheduler").await {
-                            tracing::warn!(
-                                target: "zql_web",
-                                target_id = target.id,
-                                error = %err,
-                                "Scheduled schema snapshot failed"
-                            );
-                        }
-                    });
+    // 3. Scheduled schema snapshot targets (single SQL query across all connections)
+    for target in snapshot_targets {
+        let key = ("snapshot", target.id);
+        known.insert(key);
+        if sweep.due(
+            key,
+            &target.cron,
+            Some(&target.schedule_zone),
+            target.last_run_at.as_deref(),
+            now,
+        ) {
+            let svc = services.clone();
+            sweep.start(key, now, async move {
+                tracing::info!(
+                    target: "zql_web",
+                    target_id = target.id,
+                    connection_id = target.connection_id,
+                    schema = %target.schema_name,
+                    "Executing scheduled schema snapshot"
+                );
+                if let Err(err) = svc.ops.snapshots.run_target(&target, "scheduler").await {
+                    tracing::warn!(
+                        target: "zql_web",
+                        target_id = target.id,
+                        error = %err,
+                        "Scheduled schema snapshot failed"
+                    );
                 }
-            }
+            });
         }
     }
 

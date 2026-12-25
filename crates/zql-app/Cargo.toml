@@ -8,10 +8,9 @@ description = "ZQL pure-Rust GPUI desktop application binary"
 [dependencies]
 zql-core.workspace = true
 zql-store.workspace = true
-zql-dialects.workspace = true
 zql-engine.workspace = true
 zql-ops.workspace = true
-zql-server.workspace = true
+zql-server = { workspace = true, default-features = false }
 zql-ui-shell.workspace = true
 zql-ui-sql.workspace = true
 zql-ui-table.workspace = true

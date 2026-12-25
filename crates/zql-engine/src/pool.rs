@@ -390,16 +390,57 @@ impl PoolRegistry {
         })
     }
 
-    /// Open a dedicated unpooled session (used by manual transactions so TX state never leaks into the pool).
-    pub async fn open_dedicated(&self, connection_id: i64) -> ZqlResult<(Arc<dyn DbSession>, Option<SshTunnelGuard>)> {
-        let profile = self.store.get_connection(connection_id)?;
-        let secrets = self.store.get_connection_secrets(connection_id)?;
-        let (params, tunnel) =
-            build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir())).await?;
-        self.ensure_current(&profile)?;
-        let sess = open_session(&params).await?;
-        self.ensure_current(&profile)?;
-        Ok((sess, tunnel))
+    /// Open a dedicated unpooled session (used by manual transactions, scripts, imports, and restores
+    /// so TX state never leaks into the pool). Reuses the pool entry's live SSH tunnel whenever
+    /// healthy to avoid redundant 200-1000ms SSH handshakes.
+    pub async fn open_dedicated(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<(Arc<dyn DbSession>, Option<Arc<SshTunnelGuard>>)> {
+        match self.get_or_create_entry(connection_id).await {
+            Ok(entry) => {
+                self.ensure_entry_current(&entry)?;
+                match open_session(&entry.connect_params).await {
+                    Ok(sess) => {
+                        self.ensure_entry_current(&entry)?;
+                        Ok((sess, entry.ssh_tunnel.clone()))
+                    }
+                    Err(err) if entry.has_dead_ssh_tunnel() => {
+                        // Tunnel dropped mid-open: evict stale entry and rebuild once.
+                        let mut guard = self.pools.write().await;
+                        if let Some(cur) = guard.get(&connection_id)
+                            && Arc::ptr_eq(cur, &entry)
+                        {
+                            guard.remove(&connection_id);
+                        }
+                        drop(guard);
+                        let refreshed = self.get_or_create_entry(connection_id).await?;
+                        self.ensure_entry_current(&refreshed)?;
+                        let sess = open_session(&refreshed.connect_params).await.map_err(|_| err)?;
+                        self.ensure_entry_current(&refreshed)?;
+                        Ok((sess, refreshed.ssh_tunnel.clone()))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) if err.code == ErrorCode::RemotePoolExhausted => {
+                // All max_pools slots are actively occupied by other connections: fall back to a
+                // standalone tunnel/connection so dedicated operations are not blocked by max_pools.
+                let profile = self.store.get_connection(connection_id)?;
+                let secrets = self.store.get_connection_secrets(connection_id)?;
+                let (params, tunnel) = build_connect_params(
+                    &profile,
+                    &secrets,
+                    Some(self.store.home().drivers_dir()),
+                )
+                .await?;
+                self.ensure_current(&profile)?;
+                let sess = open_session(&params).await?;
+                self.ensure_current(&profile)?;
+                Ok((sess, tunnel.map(Arc::new)))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn ensure_current(&self, expected: &ConnectionProfile) -> ZqlResult<()> {

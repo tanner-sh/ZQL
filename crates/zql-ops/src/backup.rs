@@ -6,8 +6,9 @@ use crate::native_tools::{
     parse_and_validate_extra_args, redact_secrets,
 };
 use crate::storage::BackupStorageRegistry;
+use crate::timezone::parse_timezone;
 use chrono::{Duration, Utc};
-use zql_core::cron_eval::{parse_timezone, CronSchedule};
+use zql_core::cron_eval::CronSchedule;
 use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
 use zql_engine::{uses_postgres_wire_protocol, EngineHub};
@@ -90,7 +91,7 @@ impl BackupService {
     pub fn preview_cron(&self, cron: &str, zone: Option<&str>, count: usize) -> ZqlResult<CronPreviewResponse> {
         let sched = CronSchedule::parse(cron)?;
         let tz = parse_timezone(zone)?;
-        let runs = sched.preview_runs(Utc::now(), tz, count.clamp(1, 20));
+        let runs = sched.preview_runs(Utc::now(), &tz, count.clamp(1, 20));
         Ok(CronPreviewResponse {
             cron: cron.trim().to_string(),
             zone_id: tz.name().to_string(),
@@ -255,9 +256,9 @@ impl BackupService {
                         let sp = self.store.get_storage_profile(sp_id)?;
                         let secrets = self.store.get_storage_profile_secrets(sp_id)?;
                         let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
-                        let remote_path = storage.upload_atomic(&local_path, &file_name).await?;
+                        let (remote_path, remote_size) =
+                            storage.upload_atomic_with_size(&local_path, &file_name).await?;
                         let reused = storage.reuses_staging(&local_path, &remote_path);
-                        let remote_size = storage.size(&remote_path).await?;
                         if remote_size != size {
                             if !reused {
                                 let _ = storage.delete(&remote_path).await;
@@ -735,9 +736,8 @@ impl BackupService {
         let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(|| {
             ZqlError::bad_request(BackupRestoreMsg::BackupInvalidFileName.text())
         })?;
-        let remote = storage.upload_atomic(&file.path, name).await?;
+        let (remote, remote_size) = storage.upload_atomic_with_size(&file.path, name).await?;
         let reused = storage.reuses_staging(&file.path, &remote);
-        let remote_size = storage.size(&remote).await?;
         if remote_size != verified.actual_size {
             if !reused {
                 let _ = storage.delete(&remote).await;

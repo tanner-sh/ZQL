@@ -394,6 +394,41 @@ impl TabView {
     }
 }
 
+/// 跨标签页 SQL 结果集驻留内存预算（128 MiB）：超出时按 LRU 仅在内存中释放最久未访问的非活跃标签结果集，
+/// 严禁将目标库业务表数据缓存至本地磁盘或 SQLite。
+const MAX_CROSS_TAB_RESULT_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
+/// 纯函数 LRU 淘汰规划器：给定 `(tab_id, last_accessed_seq, estimated_bytes, can_evict)` 列表、
+/// 当前激活标签与内存预算，返回应按最久未访问顺序淘汰的非活跃标签 ID 列表。
+fn select_lru_eviction_targets(
+    entries: &[(DocumentTabId, u64, usize, bool)],
+    active_tab: Option<&DocumentTabId>,
+    budget_bytes: usize,
+) -> Vec<DocumentTabId> {
+    let mut total: usize = entries.iter().map(|(_, _, b, _)| *b).sum();
+    if total <= budget_bytes {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(&DocumentTabId, u64, usize)> = entries
+        .iter()
+        .filter(|(tid, _, bytes, can_evict)| {
+            *can_evict && *bytes > 0 && active_tab != Some(tid)
+        })
+        .map(|(tid, seq, bytes, _)| (tid, *seq, *bytes))
+        .collect();
+    candidates.sort_by_key(|(_, seq, _)| *seq);
+
+    let mut targets = Vec::new();
+    for (tid, _, bytes) in candidates {
+        if total <= budget_bytes {
+            break;
+        }
+        targets.push(tid.clone());
+        total = total.saturating_sub(bytes);
+    }
+    targets
+}
+
 /// Top-level native GPUI workbench root view uniting all 11 workspace crates:
 /// chrome (`zql-ui-shell`), SQL workbench (`zql-ui-sql`), table/designer/ER (`zql-ui-table`),
 /// 18-section management drawer + PAT modal (`zql-ui-mgmt`), and live backend (`zql-ops`/`zql-engine`).
@@ -419,6 +454,9 @@ pub struct WorkbenchRootView {
     _lifecycle_sub: Option<Subscription>,
 
     tab_views: HashMap<DocumentTabId, TabView>,
+    sql_result_obs: HashMap<DocumentTabId, Subscription>,
+    tab_access_seq: u64,
+    tab_last_accessed: HashMap<DocumentTabId, u64>,
     catalog_request_seq: HashMap<i64, u64>,
     remarks_loading_keys: HashSet<(i64, String)>,
     resizing_explorer: bool,
@@ -484,6 +522,9 @@ impl WorkbenchRootView {
             lifecycle_panel: None,
             _lifecycle_sub: None,
             tab_views: HashMap::new(),
+            sql_result_obs: HashMap::new(),
+            tab_access_seq: 0,
+            tab_last_accessed: HashMap::new(),
             catalog_request_seq: HashMap::new(),
             remarks_loading_keys: HashSet::new(),
             resizing_explorer: false,
@@ -1138,6 +1179,14 @@ impl WorkbenchRootView {
                         cx,
                     );
                 });
+                // 观察该 SQL 标签结果集实体变化，新大结果落地时自动触发跨标签 LRU 内存预算检查。
+                let results_entity = view.read(cx).results.clone();
+                let tid_obs = tab.id.clone();
+                let obs = cx.observe(&results_entity, move |this, _, cx| {
+                    this.record_tab_access(&tid_obs);
+                    this.enforce_cross_tab_result_memory_budget(cx);
+                });
+                self.sql_result_obs.insert(tab.id.clone(), obs);
                 TabView::Sql(view)
             }
             DocumentTabId::CommandWindow(_) => {
@@ -1207,6 +1256,42 @@ impl WorkbenchRootView {
             }
         };
         self.tab_views.insert(tab.id.clone(), tab_view);
+        self.record_tab_access(&tab.id);
+    }
+
+    fn record_tab_access(&mut self, id: &DocumentTabId) {
+        self.tab_access_seq = self.tab_access_seq.wrapping_add(1);
+        self.tab_last_accessed
+            .insert(id.clone(), self.tab_access_seq);
+    }
+
+    fn enforce_cross_tab_result_memory_budget(&mut self, cx: &mut Context<Self>) {
+        if self.tab_views.len() <= 1 {
+            return;
+        }
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        let mut entries: Vec<(DocumentTabId, u64, usize, bool)> = Vec::new();
+        for (tid, tv) in &self.tab_views {
+            if let TabView::Sql(ws) = tv {
+                let ws_ref = ws.read(cx);
+                let bytes = ws_ref.estimated_result_memory_bytes(cx);
+                if bytes > 0 {
+                    let seq = self.tab_last_accessed.get(tid).copied().unwrap_or(0);
+                    let can_evict = ws_ref.can_evict_results(cx);
+                    entries.push((tid.clone(), seq, bytes, can_evict));
+                }
+            }
+        }
+        let targets = select_lru_eviction_targets(
+            &entries,
+            active_id.as_ref(),
+            MAX_CROSS_TAB_RESULT_MEMORY_BYTES,
+        );
+        for tid in targets {
+            if let Some(TabView::Sql(ws)) = self.tab_views.get(&tid) {
+                let _ = ws.update(cx, |ws, cx| ws.evict_results_for_memory(cx));
+            }
+        }
     }
 
     fn open_lifecycle_panel(
@@ -1660,9 +1745,11 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::OpenTab(tab) => {
                 self.ensure_tab_view(tab, window, cx);
+                self.record_tab_access(&tab.id);
                 if tab.id.is_connection_scoped() {
                     self.ensure_connection_namespaces(tab.connection_id, cx);
                 }
+                self.enforce_cross_tab_result_memory_budget(cx);
                 self.app_state.update(cx, |s, cx| {
                     if s.sync_management_sidebar() {
                         cx.notify();
@@ -1680,10 +1767,12 @@ impl WorkbenchRootView {
                     .cloned();
                 if let Some(tab) = tab_opt {
                     self.ensure_tab_view(&tab, window, cx);
+                    self.record_tab_access(&tab.id);
                     if tab.id.is_connection_scoped() {
                         self.ensure_connection_namespaces(tab.connection_id, cx);
                     }
                 }
+                self.enforce_cross_tab_result_memory_budget(cx);
                 self.app_state.update(cx, |s, cx| {
                     if s.sync_management_sidebar() {
                         cx.notify();
@@ -1696,6 +1785,12 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::CloseTab(id) => {
                 self.tab_views.remove(id);
+                self.sql_result_obs.remove(id);
+                self.tab_last_accessed.remove(id);
+                // 关闭设置标签页时同步销毁 ManagementDrawerView 及其全部子面板与 AppState 观察订阅。
+                if matches!(id, DocumentTabId::Management) {
+                    self.management_drawer = None;
+                }
                 self.app_state.update(cx, |s, cx| {
                     if s.active_tab_id.is_none() {
                         s.set_header_dock(HeaderDockState::default(), cx);
@@ -2577,6 +2672,8 @@ impl Render for WorkbenchRootView {
             )
         };
 
+        // 浮层关闭即卸载并释放实体（含其内部 EditorState/tree-sitter-json 语法树与 AppState 观察订阅），
+        // 避免 Esc / close_topmost_modal / close_all_modals / 按钮关闭后大对象与订阅长期滞留。
         let active_command_palette = if cmd_palette_open {
             let st = self.app_state.clone();
             Some(
@@ -2585,7 +2682,8 @@ impl Render for WorkbenchRootView {
                     .clone(),
             )
         } else {
-            self.command_palette.clone()
+            self.command_palette = None;
+            None
         };
         let active_object_search = if obj_search_open {
             let st = self.app_state.clone();
@@ -2595,7 +2693,8 @@ impl Render for WorkbenchRootView {
                     .clone(),
             )
         } else {
-            self.object_search.clone()
+            self.object_search = None;
+            None
         };
         let active_cell_viewer = if cell_viewer_open {
             let st = self.app_state.clone();
@@ -2605,6 +2704,7 @@ impl Render for WorkbenchRootView {
                     .clone(),
             )
         } else {
+            self.cell_viewer_modal = None;
             None
         };
         let active_bg_popover = if bg_popover_open {
@@ -2615,6 +2715,7 @@ impl Render for WorkbenchRootView {
                     .clone(),
             )
         } else {
+            self.bg_tasks_popover = None;
             None
         };
         let active_confirmation = if confirm_open {
@@ -2627,7 +2728,8 @@ impl Render for WorkbenchRootView {
                     .clone(),
             )
         } else {
-            self.confirmation_modal.clone()
+            self.confirmation_modal = None;
+            None
         };
 
         // Heal dangling/unmounted focus so global shortcuts never require clicking the window first:
@@ -3605,5 +3707,32 @@ mod close_guard_tests {
         assert!(find_reusable_cached_catalog(&state, 1, Some("public"), true).is_none());
         // 未指定明确 Schema 时同样不走短路
         assert!(find_reusable_cached_catalog(&state, 1, None, false).is_none());
+    }
+
+    #[test]
+    fn select_lru_eviction_targets_evicts_oldest_inactive_evictable_tabs_only() {
+        let t1 = DocumentTabId::Sql("tab-1".into());
+        let t2 = DocumentTabId::Sql("tab-2".into());
+        let t3 = DocumentTabId::Sql("tab-3".into());
+        let t4 = DocumentTabId::Sql("tab-4".into());
+
+        let entries = vec![
+            (t1.clone(), 1, 50, true),  // 最久未访问，可淘汰
+            (t2.clone(), 2, 60, false), // 有未提交编辑/运行中，绝不淘汰
+            (t3.clone(), 3, 50, true),  // 次久未访问，可淘汰
+            (t4.clone(), 4, 50, true),  // 当前激活标签，绝不淘汰
+        ];
+        // 总计 210，预算 250 -> 无需淘汰
+        assert!(select_lru_eviction_targets(&entries, Some(&t4), 250).is_empty());
+        // 总计 210，预算 170 -> 仅需淘汰最旧的 t1 (210 - 50 = 160 <= 170)
+        assert_eq!(
+            select_lru_eviction_targets(&entries, Some(&t4), 170),
+            vec![t1.clone()]
+        );
+        // 总计 210，预算 110 -> 跳过不可淘汰的 t2 与激活的 t4，依次淘汰 t1、t3 (210 - 100 = 110)
+        assert_eq!(
+            select_lru_eviction_targets(&entries, Some(&t4), 110),
+            vec![t1, t3]
+        );
     }
 }

@@ -1,7 +1,68 @@
 use crate::error::{ZqlError, ZqlResult};
 use crate::i18n::messages;
-use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+
+/// Pure timezone offset and local-civil-time resolution contract for [`CronSchedule`].
+///
+/// Built-in implementations in `zql-core` (`Utc`, `FixedOffset`) perform zero I/O.
+/// Runtime IANA tzdb resolution lives in `zql-ops::timezone::IanaTimeZone`.
+pub trait CronTimeZone {
+    /// Offset from UTC in seconds (east-positive) at the given UTC instant.
+    fn offset_seconds_at(&self, utc: DateTime<Utc>) -> i32;
+
+    /// Resolve a local civil datetime to the earliest matching UTC instant.
+    ///
+    /// - Unambiguous civil time -> its unique UTC instant.
+    /// - Fall-back overlap (fold) -> the earlier UTC instant.
+    /// - Spring-forward gap -> the first valid UTC instant after the gap.
+    fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>>;
+
+    /// Project a UTC instant into a `DateTime<FixedOffset>` using this timezone's offset.
+    fn to_local(&self, utc: DateTime<Utc>) -> Option<DateTime<FixedOffset>> {
+        FixedOffset::east_opt(self.offset_seconds_at(utc)).map(|off| utc.with_timezone(&off))
+    }
+}
+
+impl CronTimeZone for Utc {
+    fn offset_seconds_at(&self, _utc: DateTime<Utc>) -> i32 {
+        0
+    }
+
+    fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+        Some(Utc.from_utc_datetime(&local))
+    }
+}
+
+impl CronTimeZone for FixedOffset {
+    fn offset_seconds_at(&self, _utc: DateTime<Utc>) -> i32 {
+        self.local_minus_utc()
+    }
+
+    fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+        self.from_local_datetime(&local)
+            .earliest()
+            .map(|dt| dt.with_timezone(&Utc))
+    }
+}
+
+impl<T: CronTimeZone + ?Sized> CronTimeZone for &T {
+    fn offset_seconds_at(&self, utc: DateTime<Utc>) -> i32 {
+        (**self).offset_seconds_at(utc)
+    }
+
+    fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+        (**self).earliest_local_to_utc(local)
+    }
+
+    fn to_local(&self, utc: DateTime<Utc>) -> Option<DateTime<FixedOffset>> {
+        (**self).to_local(utc)
+    }
+}
+
+/// Build the localized bad-request error for an unrecognized IANA timezone identifier.
+pub fn unknown_timezone_error(zone: &str) -> ZqlError {
+    ZqlError::bad_request(messages::format_cron_unknown_timezone(zone))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CalendarRule {
@@ -178,18 +239,27 @@ impl CronSchedule {
         })
     }
 
-    /// Compute the next firing instant strictly after `from` in the given IANA timezone.
-    pub fn next_after(&self, from: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
-        let mut cursor = (from.with_nanosecond(0)? + Duration::seconds(1)).with_timezone(&tz);
+    /// Compute the next firing instant strictly after `from` in the given timezone.
+    pub fn next_after<Z: CronTimeZone + ?Sized>(
+        &self,
+        from: DateTime<Utc>,
+        tz: &Z,
+    ) -> Option<DateTime<Utc>> {
+        let mut cursor_utc = from.with_nanosecond(0)? + Duration::seconds(1);
+        let start_local = tz.to_local(cursor_utc)?;
 
-        // 带星期限制的闰日可能需要跨越多个闰年。
-        let limit_year = cursor.year()
+        // Leap-day schedules with weekday constraints may span multiple leap years.
+        let limit_year = start_local.year()
             + if self.spring && !self.dow_wildcard {
                 40
             } else {
                 8
             };
-        while cursor.year() <= limit_year {
+        loop {
+            let cursor = tz.to_local(cursor_utc)?;
+            if cursor.year() > limit_year {
+                return None;
+            }
             // 1. Month match
             if !self.months.contains(&cursor.month()) {
                 let next_month = self.months.iter().copied().find(|&m| m > cursor.month());
@@ -197,7 +267,8 @@ impl CronSchedule {
                     Some(m) => (cursor.year(), m),
                     None => (cursor.year() + 1, self.months[0]),
                 };
-                cursor = earliest_in_tz(tz, ny, nm, 1, 0, 0, 0)?;
+                let target = NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
+                cursor_utc = tz.earliest_local_to_utc(target)?;
                 continue;
             }
             // 2. Day match (DOM/DOW standard semantics)
@@ -221,20 +292,14 @@ impl CronSchedule {
             };
             if !day_matches {
                 let next_day = cursor.date_naive().succ_opt()?;
-                cursor = earliest_in_tz(
-                    tz,
-                    next_day.year(),
-                    next_day.month(),
-                    next_day.day(),
-                    0,
-                    0,
-                    0,
-                )?;
+                let target = next_day.and_hms_opt(0, 0, 0)?;
+                cursor_utc = tz.earliest_local_to_utc(target)?;
                 continue;
             }
-            // 按实际经过的时间推进，夏令时回拨时重复出现的分钟也必须单独处理。
+            // Advance in real elapsed UTC time so repeated minutes during DST fall-back
+            // are handled distinctly.
             if !self.hours.contains(&cursor.hour()) || !self.minutes.contains(&cursor.minute()) {
-                cursor += Duration::seconds(i64::from(60 - cursor.second()));
+                cursor_utc += Duration::seconds(i64::from(60 - cursor.second()));
                 continue;
             }
             if !self.seconds.contains(&cursor.second()) {
@@ -244,32 +309,38 @@ impl CronSchedule {
                     .copied()
                     .find(|&n| n > cursor.second())
                     .unwrap_or(60);
-                cursor += Duration::seconds(i64::from(next - cursor.second()));
+                cursor_utc += Duration::seconds(i64::from(next - cursor.second()));
                 continue;
             }
-            return Some(cursor.with_timezone(&Utc));
+            return Some(cursor_utc);
         }
-        None
     }
 
     /// Preview the next `count` scheduled runs formatted in ISO-8601 within `tz`.
-    pub fn preview_runs(&self, from: DateTime<Utc>, tz: Tz, count: usize) -> Vec<String> {
+    pub fn preview_runs<Z: CronTimeZone + ?Sized>(
+        &self,
+        from: DateTime<Utc>,
+        tz: &Z,
+        count: usize,
+    ) -> Vec<String> {
         let mut out = Vec::with_capacity(count);
         let mut cursor = from;
         for _ in 0..count {
             let Some(next) = self.next_after(cursor, tz) else {
                 break;
             };
-            out.push(next.with_timezone(&tz).to_rfc3339());
+            if let Some(local) = tz.to_local(next) {
+                out.push(local.to_rfc3339());
+            }
             cursor = next;
         }
         out
     }
 
     /// True if a scheduled run was due between `last_triggered` (or `now - 60s`) and `now`.
-    pub fn is_due(
+    pub fn is_due<Z: CronTimeZone + ?Sized>(
         &self,
-        tz: Tz,
+        tz: &Z,
         last_triggered: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> bool {
@@ -277,40 +348,6 @@ impl CronSchedule {
         self.next_after(baseline, tz)
             .map(|next| next <= now)
             .unwrap_or(false)
-    }
-}
-
-/// Strictly validate an IANA timezone ID (e.g. `"Asia/Shanghai"`, `"UTC"`).
-pub fn parse_timezone(zone: Option<&str>) -> ZqlResult<Tz> {
-    match zone.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(iana_time_zone::get_timezone()
-            .ok()
-            .and_then(|z| z.parse().ok())
-            .unwrap_or(Tz::UTC)),
-        Some(s) => s
-            .parse::<Tz>()
-            .map_err(|_| ZqlError::bad_request(messages::format_cron_unknown_timezone(s))),
-    }
-}
-
-fn earliest_in_tz(
-    tz: Tz,
-    y: i32,
-    m: u32,
-    d: u32,
-    h: u32,
-    min: u32,
-    sec: u32,
-) -> Option<DateTime<Tz>> {
-    let naive = chrono::NaiveDate::from_ymd_opt(y, m, d)?.and_hms_opt(h, min, sec)?;
-    match tz.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => Some(dt),
-        chrono::LocalResult::Ambiguous(earliest, _) => Some(earliest),
-        chrono::LocalResult::None => {
-            // DST spring-forward gap: advance 1 hour to the first valid local time
-            let shifted = naive + Duration::hours(1);
-            tz.from_local_datetime(&shifted).earliest()
-        }
     }
 }
 
@@ -401,9 +438,46 @@ fn parse_atom(raw: &str, is_dow: bool) -> ZqlResult<u32> {
 mod tests {
     use super::*;
 
+    /// Pure deterministic US Eastern (2026 DST rules) test fixture with zero I/O:
+    /// - Spring forward: 2026-03-08 02:00 EST -> 03:00 EDT (`2026-03-08T07:00:00Z`)
+    /// - Fall back: 2026-11-01 02:00 EDT -> 01:00 EST (`2026-11-01T06:00:00Z`)
+    struct TestUsEastern2026;
+
+    impl CronTimeZone for TestUsEastern2026 {
+        fn offset_seconds_at(&self, utc: DateTime<Utc>) -> i32 {
+            let dst_start = Utc.with_ymd_and_hms(2026, 3, 8, 7, 0, 0).unwrap();
+            let dst_end = Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0).unwrap();
+            if utc >= dst_start && utc < dst_end {
+                -4 * 3600
+            } else {
+                -5 * 3600
+            }
+        }
+
+        fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
+            let edt = FixedOffset::east_opt(-4 * 3600)?;
+            let est = FixedOffset::east_opt(-5 * 3600)?;
+            let cand_edt = edt.from_local_datetime(&local).single()?.with_timezone(&Utc);
+            let cand_est = est.from_local_datetime(&local).single()?.with_timezone(&Utc);
+            let edt_valid = self.offset_seconds_at(cand_edt) == -4 * 3600;
+            let est_valid = self.offset_seconds_at(cand_est) == -5 * 3600;
+            match (edt_valid, est_valid) {
+                (true, true) => Some(cand_edt.min(cand_est)),
+                (true, false) => Some(cand_edt),
+                (false, true) => Some(cand_est),
+                (false, false) => {
+                    // Spring-forward gap: advance 1 hour into EDT
+                    let shifted = local + Duration::hours(1);
+                    edt.from_local_datetime(&shifted)
+                        .single()
+                        .map(|dt| dt.with_timezone(&Utc))
+                }
+            }
+        }
+    }
+
     #[test]
     fn spring_calendar_rules_match_reference_runs() {
-        // 由标准 Cron 规则计算出的 UTC 日期序列。
         let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         for (expr, expected) in [
             ("0 0 0 L * ?", [131, 228, 331]),
@@ -424,7 +498,7 @@ mod tests {
             let schedule = CronSchedule::parse(expr).unwrap();
             let mut cursor = start;
             for date in expected {
-                cursor = schedule.next_after(cursor, Tz::UTC).unwrap();
+                cursor = schedule.next_after(cursor, &Utc).unwrap();
                 assert_eq!(cursor.month() * 100 + cursor.day(), date, "{expr}");
             }
         }
@@ -444,49 +518,52 @@ mod tests {
     fn spring_day_fields_and_dst_transitions() {
         let june = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
         let first_monday = CronSchedule::parse("0 0 0 1 JUN MON").unwrap();
-        let next = first_monday.next_after(june, Tz::UTC).unwrap();
+        let next = first_monday.next_after(june, &Utc).unwrap();
         assert_eq!(
             (next.month(), next.day(), next.weekday()),
             (6, 1, chrono::Weekday::Mon)
         );
-        let zone = chrono_tz::America::New_York;
+        let zone = TestUsEastern2026;
         let repeat = CronSchedule::parse("0 30 1 * * ?").unwrap();
         let first = Utc.with_ymd_and_hms(2026, 11, 1, 5, 30, 0).unwrap();
         assert_eq!(
-            repeat.next_after(first, zone),
+            repeat.next_after(first, &zone),
             Some(first + Duration::hours(1))
         );
         let skip = CronSchedule::parse("0 30 2 * * ?").unwrap();
         let spring = Utc.with_ymd_and_hms(2026, 3, 8, 5, 0, 0).unwrap();
         assert_eq!(
-            skip.next_after(spring, zone),
+            skip.next_after(spring, &zone),
             Some(Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).unwrap())
         );
     }
 
     #[test]
-    fn parses_5_and_6_field_cron_with_iana_timezone() {
-        let tz = parse_timezone(Some("Asia/Shanghai")).unwrap();
+    fn parses_5_and_6_field_cron_with_fixed_offset() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
         let sched = CronSchedule::parse("0 2 * * *").unwrap();
         // 2026-01-01 01:30:00+08:00 == 2025-12-31 17:30:00Z
         let from = Utc.with_ymd_and_hms(2025, 12, 31, 17, 30, 0).unwrap();
-        let runs = sched.preview_runs(from, tz, 2);
+        let runs = sched.preview_runs(from, &tz, 2);
         assert_eq!(
             runs,
             vec!["2026-01-01T02:00:00+08:00", "2026-01-02T02:00:00+08:00"]
         );
 
         let sched6 = CronSchedule::parse("30 */15 * * * ?").unwrap();
-        let next = sched6.next_after(from, tz).unwrap();
-        assert_eq!(next.with_timezone(&tz).minute(), 30);
-        assert_eq!(next.with_timezone(&tz).second(), 30);
+        let next = sched6.next_after(from, &tz).unwrap();
+        let local = tz.to_local(next).unwrap();
+        assert_eq!(local.minute(), 30);
+        assert_eq!(local.second(), 30);
     }
 
     #[test]
-    fn rejects_invalid_cron_and_timezone() {
+    fn rejects_invalid_cron_and_formats_unknown_timezone() {
         assert!(CronSchedule::parse("invalid").is_err());
         assert!(CronSchedule::parse("99 * * * *").is_err());
-        assert!(parse_timezone(Some("Mars/Olympus")).is_err());
+        let err = unknown_timezone_error("Mars/Olympus");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("Mars/Olympus"));
     }
 
     #[test]
@@ -495,7 +572,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 5).unwrap();
         let last_old = Utc.with_ymd_and_hms(2026, 1, 1, 9, 0, 0).unwrap();
         let last_fresh = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
-        assert!(sched.is_due(Tz::UTC, Some(last_old), now));
-        assert!(!sched.is_due(Tz::UTC, Some(last_fresh), now));
+        assert!(sched.is_due(&Utc, Some(last_old), now));
+        assert!(!sched.is_due(&Utc, Some(last_fresh), now));
     }
 }

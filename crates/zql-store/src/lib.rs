@@ -30,6 +30,7 @@ pub use crypto::{
 };
 pub use db::Store;
 pub use home::{AppHome, DesktopPaths};
+pub use migrations::LATEST_SCHEMA_VERSION;
 pub use zql_core;
 pub use mcp_repo::{McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings};
 pub use ops_repo::{
@@ -51,9 +52,9 @@ pub use rbac_repo::{
 };
 pub use sql_dev::{
     ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS,
-    FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, SqlCommandJobRecord,
-    SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
-    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
+    FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, NewSqlCommandLog,
+    SqlCommandJobRecord, SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery,
+    SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
     canonical_relation_key,
 };
 
@@ -2258,5 +2259,319 @@ mod tests {
             assert!(dst.get_connection_by_name("prod-orders (Imported)").unwrap().is_some());
             assert!(dst.get_connection_by_name("prod-orders (Imported 2)").unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn wal_read_pool_allows_concurrent_reads_while_writer_or_reader_busy() {
+        let dir = std::env::temp_dir().join(format!("zql-wal-rw-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let crypto = Arc::new(CryptoService::new("wal-rw-key"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).unwrap());
+        let conn = store.create_connection(&sample_conn_req("wal-conn")).unwrap();
+        store
+            .insert_sql_history(conn.id, "SELECT 1", "QUERY", "SUCCESS", 10, None, "alice")
+            .unwrap();
+        store
+            .append_audit_log(&NewAuditEvent {
+                actor: "alice".into(),
+                action: "SQL_QUERY".into(),
+                connection_id: Some(conn.id),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_schema_snapshot_target(conn.id, "public", "0 * * * *", "UTC", true, 10)
+            .unwrap();
+
+        // Confirm read-pool connection has query_only = ON
+        {
+            let rconn = store.lock_read_conn().unwrap();
+            let qo: i64 = rconn
+                .query_row("PRAGMA query_only", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(qo, 1);
+        }
+
+        // Hold writer mutex exclusively while another thread runs hot read queries: must not block.
+        let writer_guard = store.lock_conn().unwrap();
+        let store_r = store.clone();
+        let cid = conn.id;
+        let reader_thread = std::thread::spawn(move || {
+            assert_eq!(store_r.get_connection(cid).unwrap().name, "wal-conn");
+            assert_eq!(store_r.list_connections().unwrap().len(), 1);
+            assert_eq!(
+                store_r
+                    .list_sql_history(&SqlHistoryQuery {
+                        connection_id: Some(cid),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                store_r
+                    .query_audit_logs(&AuditLogQuery {
+                        actor: Some("alice".into()),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                store_r.verify_audit_chain().unwrap().status,
+                AuditChainStatus::Valid
+            );
+            assert_eq!(store_r.list_enabled_snapshot_targets().unwrap().len(), 1);
+        });
+        reader_thread.join().unwrap();
+        drop(writer_guard);
+
+        // Hold one reader connection busy while another thread both reads AND writes concurrently.
+        let busy_reader = store.lock_read_conn().unwrap();
+        let store_rw = store.clone();
+        let rw_thread = std::thread::spawn(move || {
+            assert_eq!(store_rw.get_connection(cid).unwrap().id, cid);
+            let appended = store_rw
+                .append_audit_log(&NewAuditEvent {
+                    actor: "bob".into(),
+                    action: "SQL_EXECUTE".into(),
+                    connection_id: Some(cid),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(appended.id > 0);
+        });
+        rw_thread.join().unwrap();
+        drop(busy_reader);
+
+        assert_eq!(store.verify_audit_chain().unwrap().checked_count, 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_query_plans_for_history_window_and_audit_logs() {
+        let store = Store::open_in_memory("idx-plan-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("plan-db")).unwrap();
+        store
+            .insert_sql_history(conn.id, "SELECT 1", "QUERY", "SUCCESS", 12, None, "alice")
+            .unwrap();
+        store
+            .append_audit_log(&NewAuditEvent {
+                actor: "alice".into(),
+                action: "SQL_QUERY".into(),
+                connection_id: Some(conn.id),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let explain = |sql: &str, vals: &[rusqlite::types::Value]| -> String {
+            let guard = store.lock_read_conn().unwrap();
+            let mut stmt = guard.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+        };
+
+        let (h_conn_sql, h_conn_vals) = sql_dev::build_sql_history_query_sql(&SqlHistoryQuery {
+            connection_id: Some(conn.id),
+            ..Default::default()
+        });
+        let h_conn_plan = explain(&h_conn_sql, &h_conn_vals);
+        assert!(
+            h_conn_plan.contains("idx_sql_history_conn_created"),
+            "expected idx_sql_history_conn_created, got: {h_conn_plan}"
+        );
+
+        let (h_actor_sql, h_actor_vals) = sql_dev::build_sql_history_query_sql(&SqlHistoryQuery {
+            actor: Some("alice".into()),
+            ..Default::default()
+        });
+        let h_actor_plan = explain(&h_actor_sql, &h_actor_vals);
+        assert!(
+            h_actor_plan.contains("idx_sql_history_actor"),
+            "expected idx_sql_history_actor, got: {h_actor_plan}"
+        );
+
+        let (win_scope, win_vals) =
+            sql_dev::build_history_window_scope(conn.id, None, "2020-01-01T00:00:00Z");
+        let win_plan = explain(&format!("SELECT COUNT(*) {win_scope}"), &win_vals);
+        assert!(
+            win_plan.contains("idx_sql_history_conn_created"),
+            "expected idx_sql_history_conn_created for history_window, got: {win_plan}"
+        );
+
+        // RFC3339 timezone offset & Z suffix both normalize to UTC and match stored rows accurately
+        let win_z = store
+            .history_window(conn.id, Some("alice"), "2020-01-01T00:00:00Z")
+            .unwrap();
+        let win_offset = store
+            .history_window(conn.id, Some("alice"), "2020-01-01T08:00:00+08:00")
+            .unwrap();
+        assert_eq!(win_z.summary.total, 1);
+        assert_eq!(win_offset.summary.total, 1);
+
+        let (a_act_sql, a_act_vals) = audit::build_audit_log_query_sql(
+            &AuditLogQuery {
+                action: Some("SQL_QUERY".into()),
+                ..Default::default()
+            },
+            100,
+            5000,
+        );
+        let a_act_plan = explain(&a_act_sql, &a_act_vals);
+        assert!(
+            a_act_plan.contains("idx_audit_log_action"),
+            "expected idx_audit_log_action, got: {a_act_plan}"
+        );
+
+        let (a_actor_sql, a_actor_vals) = audit::build_audit_log_query_sql(
+            &AuditLogQuery {
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+            100,
+            5000,
+        );
+        let a_actor_plan = explain(&a_actor_sql, &a_actor_vals);
+        assert!(
+            a_actor_plan.contains("idx_audit_log_actor"),
+            "expected idx_audit_log_actor, got: {a_actor_plan}"
+        );
+
+        let (a_conn_sql, a_conn_vals) = audit::build_audit_log_query_sql(
+            &AuditLogQuery {
+                connection_id: Some(conn.id),
+                ..Default::default()
+            },
+            100,
+            5000,
+        );
+        let a_conn_plan = explain(&a_conn_sql, &a_conn_vals);
+        assert!(
+            a_conn_plan.contains("idx_audit_log_conn"),
+            "expected idx_audit_log_conn, got: {a_conn_plan}"
+        );
+
+        let (a_ms_sql, a_ms_vals) = audit::build_audit_log_query_sql(
+            &AuditLogQuery {
+                from_ms: Some(1_000_000),
+                ..Default::default()
+            },
+            100,
+            5000,
+        );
+        let a_ms_plan = explain(&a_ms_sql, &a_ms_vals);
+        assert!(
+            a_ms_plan.contains("idx_audit_log_created"),
+            "expected idx_audit_log_created, got: {a_ms_plan}"
+        );
+    }
+
+    #[test]
+    fn migrations_user_version_fast_path_fresh_legacy_and_reopen() {
+        // 1. Fresh DB gets LATEST_SCHEMA_VERSION
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, LATEST_SCHEMA_VERSION);
+
+        // 2. Legacy DB (already has schema_migrations 1..=4, but user_version == 0) upgrades idempotently
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        let upgraded_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(upgraded_ver, LATEST_SCHEMA_VERSION);
+
+        // 3. Warm reopen short-circuits without performing any writes (succeeds even under query_only = ON)
+        conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn command_log_batch_and_list_enabled_snapshot_targets() {
+        let store = Store::open_in_memory("batch-snap-key").unwrap();
+        let c1 = store.create_connection(&sample_conn_req("snap-c1")).unwrap();
+        let c2 = store.create_connection(&sample_conn_req("snap-c2")).unwrap();
+
+        let job = store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                connection_id: c1.id,
+                connection_name: c1.name.clone(),
+                target_db_type: "postgresql".into(),
+                file_name: "batch.sql".into(),
+                file_path: "batch.sql".into(),
+                checksum_sha256: "abc".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "AUTOCOMMIT".into(),
+                end_of_file_action: "COMMIT".into(),
+                status: "RUNNING".into(),
+                actor: "desktop".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.create_sql_command_job(job.id, "CONTINUE").unwrap();
+
+        let batch = store
+            .append_sql_command_logs_batch(
+                job.id,
+                &[
+                    NewSqlCommandLog {
+                        kind: "OK",
+                        statement_index: Some(0),
+                        start_line: Some(1),
+                        end_line: Some(1),
+                        elapsed_ms: Some(3),
+                        text: "stmt 1 ok",
+                    },
+                    NewSqlCommandLog {
+                        kind: "ERROR",
+                        statement_index: Some(1),
+                        start_line: Some(2),
+                        end_line: Some(2),
+                        elapsed_ms: Some(5),
+                        text: "stmt 2 fail",
+                    },
+                    NewSqlCommandLog {
+                        kind: "ERROR",
+                        statement_index: Some(2),
+                        start_line: Some(3),
+                        end_line: Some(3),
+                        elapsed_ms: Some(4),
+                        text: "stmt 3 fail",
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].seq, 1);
+        assert_eq!(batch[2].seq, 3);
+        let cmd_job = store.sql_command_job(job.id).unwrap().unwrap();
+        assert_eq!(cmd_job.log_count, 3);
+        assert_eq!(cmd_job.failed_count, 2);
+        assert_eq!(cmd_job.first_failed_index, Some(1));
+
+        // list_enabled_snapshot_targets returns only enabled targets across all connections in 1 query
+        store
+            .upsert_schema_snapshot_target(c1.id, "public", "0 * * * *", "UTC", true, 10)
+            .unwrap();
+        store
+            .upsert_schema_snapshot_target(c1.id, "archive", "0 * * * *", "UTC", false, 10)
+            .unwrap();
+        store
+            .upsert_schema_snapshot_target(c2.id, "sales", "0 * * * *", "UTC", true, 5)
+            .unwrap();
+        let enabled = store.list_enabled_snapshot_targets().unwrap();
+        assert_eq!(enabled.len(), 2);
+        assert!(enabled.iter().all(|t| t.enabled));
     }
 }

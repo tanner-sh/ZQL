@@ -55,7 +55,10 @@ icon_assets!(
     ]
 );
 
-/// ZQL 桌面端组合资产源：`ZqlExtraIcons`（36 个按需图标）+ `gpui_kit::assets::Assets`（107 个默认组件图标）。
+/// ZQL 桌面端组合资产源：
+/// - `ZqlExtraIcons`（36 个按需 Lucide 图标）
+/// - ZQL 自有 12 个静态产品/品牌 SVG（11 数据库方言图标 + `zql-tray.svg`，供 `svg().path(...)` 零拷贝复用）
+/// - `gpui_kit::assets::Assets`（107 个默认组件图标）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ZqlAssets;
 
@@ -63,6 +66,12 @@ impl AssetSource for ZqlAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path.is_empty() {
             return Ok(None);
+        }
+        if path == zql_ui_shell::ZQL_BRAND_GLYPH_SVG_PATH {
+            return Ok(Some(Cow::Borrowed(zql_ui_shell::ZQL_BRAND_GLYPH_SVG)));
+        }
+        if let Some(bytes) = zql_ui_shell::load_db_type_svg(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         if let Some(bytes) = ZqlExtraIcons.load(path)? {
             return Ok(Some(bytes));
@@ -77,6 +86,14 @@ impl AssetSource for ZqlAssets {
         }
         for item in ZqlExtraIcons.list(path)? {
             merged.insert(item);
+        }
+        if zql_ui_shell::ZQL_BRAND_GLYPH_SVG_PATH.starts_with(path) {
+            merged.insert(zql_ui_shell::ZQL_BRAND_GLYPH_SVG_PATH.into());
+        }
+        for &(svg_path, _) in zql_ui_shell::ALL_DB_TYPE_SVG_ASSETS {
+            if svg_path.starts_with(path) {
+                merged.insert(svg_path.into());
+            }
         }
         Ok(merged.into_iter().collect())
     }
@@ -203,5 +220,25 @@ mod tests {
             duplicates.is_empty(),
             "ZqlExtraIcons duplicates icons already bundled in gpui_kit::assets::Assets: {duplicates:?}"
         );
+    }
+
+    #[test]
+    fn all_12_zql_static_brand_and_db_svgs_load_from_zql_assets_zero_copy() {
+        let brand = ZqlAssets
+            .load(zql_ui_shell::ZQL_BRAND_GLYPH_SVG_PATH)
+            .expect("load brand glyph")
+            .expect("brand glyph present");
+        assert!(matches!(brand, Cow::Borrowed(_)));
+        assert!(brand.windows(4).any(|w| w == b"<svg"));
+
+        for &db in zql_core::DbType::ALL {
+            let path = zql_ui_shell::db_type_icon_path(db);
+            let bytes = ZqlAssets
+                .load(path)
+                .expect("load db icon")
+                .unwrap_or_else(|| panic!("missing db svg asset for {db:?} at {path}"));
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            assert!(bytes.windows(4).any(|w| w == b"<svg"));
+        }
     }
 }

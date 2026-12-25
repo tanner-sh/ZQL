@@ -1152,6 +1152,32 @@ impl ResourceExplorerView {
         let fav_items: Vec<Arc<CatalogObjectItem>> = if fav_set.is_empty() {
             Vec::new()
         } else {
+            // O(N) 一次性为收藏夹建立注释索引，替代每条收藏线性扫描桶数组的 O(F×N) 复杂度。
+            let mut fav_comments: std::collections::HashMap<
+                (Option<SchemaObjectKind>, Option<&str>, String),
+                &str,
+            > = std::collections::HashMap::with_capacity(fav_set.len());
+            for (kind, bucket) in [
+                (None, &cat.tables),
+                (Some(SchemaObjectKind::View), &cat.views),
+                (
+                    Some(SchemaObjectKind::MaterializedView),
+                    &cat.materialized_views,
+                ),
+                (Some(SchemaObjectKind::Sequence), &cat.sequences),
+                (Some(SchemaObjectKind::Trigger), &cat.triggers),
+                (Some(SchemaObjectKind::Procedure), &cat.procedures),
+                (Some(SchemaObjectKind::Function), &cat.functions),
+            ] {
+                for it in bucket {
+                    if let Some(comment) = it.comment.as_deref() {
+                        let low = it.name.to_ascii_lowercase();
+                        if fav_set.contains(&(it.schema.as_deref(), low.clone())) {
+                            fav_comments.insert((kind, it.schema.as_deref(), low), comment);
+                        }
+                    }
+                }
+            }
             state
                 .favorite_objects
                 .iter()
@@ -1161,22 +1187,13 @@ impl ResourceExplorerView {
                 })
                 .map(|o| {
                     let kind = object_type_to_kind(&o.object_type);
-                    let bucket = match kind {
-                        None => &cat.tables,
-                        Some(SchemaObjectKind::View) => &cat.views,
-                        Some(SchemaObjectKind::MaterializedView) => &cat.materialized_views,
-                        Some(SchemaObjectKind::Sequence) => &cat.sequences,
-                        Some(SchemaObjectKind::Trigger) => &cat.triggers,
-                        Some(SchemaObjectKind::Procedure) => &cat.procedures,
-                        Some(SchemaObjectKind::Function) => &cat.functions,
-                    };
-                    let comment = bucket
-                        .iter()
-                        .find(|it| {
-                            it.schema == o.schema_name
-                                && it.name.eq_ignore_ascii_case(&o.object_name)
-                        })
-                        .and_then(|it| it.comment.clone());
+                    let comment = fav_comments
+                        .get(&(
+                            kind,
+                            o.schema_name.as_deref(),
+                            o.object_name.to_ascii_lowercase(),
+                        ))
+                        .map(|c| (*c).to_string());
                     Arc::new(CatalogObjectItem {
                         connection_id: o.connection_id,
                         schema: o.schema_name.clone(),

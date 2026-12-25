@@ -10,7 +10,11 @@ pub mod splitter;
 pub mod traits;
 pub mod type_mapping;
 
-pub use classifier::{ClassifiedStatement, DetailedStatementKind, RoutineHeader, SqlClassifier};
+pub use classifier::{
+    ClassifiedStatement, DetailedStatementKind, ParsedSqlBatch, ParsedStatement, RoutineHeader,
+    SqlClassifier, parse_dialect_ast,
+};
+pub use sqlparser::ast::Statement as SqlAstStatement;
 pub use dialects::{
     ClickHouseDialect, DamengDialect, DefaultDialect, DialectRegistry, H2Dialect, MariaDbDialect,
     MySqlDialect, OceanBaseMySqlDialect, OceanBaseOracleDialect, OracleDialect, PostgreSqlDialect,

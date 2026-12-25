@@ -8,6 +8,9 @@ struct Migration {
     sql: &'static str,
 }
 
+/// Latest applied SQLite schema version persisted in `PRAGMA user_version` for O(1) startup checks.
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -32,7 +35,15 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 /// Run all pending deterministic SQLite schema migrations and seed singleton settings rows.
+/// Fast-paths warm databases in a single `PRAGMA user_version` read once already at `LATEST_SCHEMA_VERSION`.
 pub fn run_migrations(conn: &mut Connection) -> ZqlResult<()> {
+    let current_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(sql_err)?;
+    if current_version == LATEST_SCHEMA_VERSION {
+        return Ok(());
+    }
+
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -87,6 +98,9 @@ pub fn run_migrations(conn: &mut Connection) -> ZqlResult<()> {
         params![&now],
     )
     .map_err(sql_err)?;
+
+    conn.execute_batch(&format!("PRAGMA user_version = {LATEST_SCHEMA_VERSION};"))
+        .map_err(sql_err)?;
 
     Ok(())
 }
