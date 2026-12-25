@@ -8,7 +8,6 @@ use crate::i18n::connections::{
     is_driver_or_501_diagnostic_message,
 };
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
-use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
@@ -540,7 +539,7 @@ pub struct ConnectionsPanelView {
     search_input: Entity<InputState>,
     group_filter_input: Entity<InputState>,
     env_filter: Option<Environment>,
-    env_filter_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<Environment>>>>>,
+    env_filter_select: Entity<SelectState<SearchableVec<EnvFilterSelectItem>>>,
     favorites_only: bool,
 
     // Add / Edit connection form
@@ -616,11 +615,12 @@ impl ConnectionsPanelView {
                 window,
                 cx,
             )
+            .searchable(false)
         });
         let sub_env_filter = cx.subscribe_in(
             &env_filter_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<Environment>>>>, _, cx| {
+            |this, _, ev: &SelectEvent<SearchableVec<EnvFilterSelectItem>>, _, cx| {
                 if let SelectEvent::Confirm(Some(env)) = ev {
                     this.env_filter = *env;
                     cx.notify();
@@ -2120,7 +2120,7 @@ impl ConnectionsPanelView {
                             Select::new(&self.env_filter_select)
                                 .id("conn-env-filter")
                                 .small()
-                                .menu_width(px(188.0)),
+                                .menu_width(px(204.0)),
                         ),
                     )
                     .child(
@@ -3352,7 +3352,7 @@ impl ConnectionsPanelView {
                                     Select::new(&self.env_filter_select)
                                         .id("conn-md-env-filter")
                                         .small()
-                                        .menu_width(px(188.0)),
+                                        .menu_width(px(204.0)),
                                 ),
                             )
                             .child(
@@ -3788,21 +3788,55 @@ impl Render for ConnectionsPanelView {
     }
 }
 
-fn build_env_filter_items(locale: Locale) -> Vec<PlainSelectItem<Option<Environment>>> {
+/// Environment filter option distinguishing compact trigger text (`All Envs` / `DEV` / `TEST` /
+/// `PROD`) from full descriptive dropdown menu labels (`All Environments` / `Development (DEV)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EnvFilterSelectItem {
+    value: Option<Environment>,
+    trigger_label: SharedString,
+    menu_label: SharedString,
+}
+
+impl SearchableListItem for EnvFilterSelectItem {
+    type Value = Option<Environment>;
+
+    fn title(&self) -> SharedString {
+        self.menu_label.clone()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        // Return the bare SharedString as an AnyElement so SelectState::display_title inherits
+        // identical trigger font size, line height, and light/dark foreground color.
+        Some(self.trigger_label.clone().into_any_element())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+fn build_env_filter_items(locale: Locale) -> Vec<EnvFilterSelectItem> {
     vec![
-        PlainSelectItem::new(None, ConnectionsMsg::EnvFilterAll.get(locale)),
-        PlainSelectItem::new(
-            Some(Environment::Dev),
-            ConnectionsMsg::EnvDevWithCode.get(locale),
-        ),
-        PlainSelectItem::new(
-            Some(Environment::Test),
-            ConnectionsMsg::EnvTestWithCode.get(locale),
-        ),
-        PlainSelectItem::new(
-            Some(Environment::Prod),
-            ConnectionsMsg::EnvProdWithCode.get(locale),
-        ),
+        EnvFilterSelectItem {
+            value: None,
+            trigger_label: ConnectionsMsg::EnvFilterAllCompact.get(locale).into(),
+            menu_label: ConnectionsMsg::EnvFilterAll.get(locale).into(),
+        },
+        EnvFilterSelectItem {
+            value: Some(Environment::Dev),
+            trigger_label: "DEV".into(),
+            menu_label: ConnectionsMsg::EnvDevWithCode.get(locale).into(),
+        },
+        EnvFilterSelectItem {
+            value: Some(Environment::Test),
+            trigger_label: "TEST".into(),
+            menu_label: ConnectionsMsg::EnvTestWithCode.get(locale).into(),
+        },
+        EnvFilterSelectItem {
+            value: Some(Environment::Prod),
+            trigger_label: "PROD".into(),
+            menu_label: ConnectionsMsg::EnvProdWithCode.get(locale).into(),
+        },
     ]
 }
 
@@ -4028,13 +4062,66 @@ mod tests {
                     Some(Environment::Prod),
                 ]
             );
+            let triggers: Vec<&str> = items.iter().map(|i| i.trigger_label.as_ref()).collect();
+            let menus: Vec<&str> = items.iter().map(|i| i.menu_label.as_ref()).collect();
+            match loc {
+                Locale::ZhCn => {
+                    assert_eq!(triggers, vec!["全部环境", "DEV", "TEST", "PROD"]);
+                    assert_eq!(
+                        menus,
+                        vec![
+                            "全部环境",
+                            "开发环境 (DEV)",
+                            "测试环境 (TEST)",
+                            "生产环境 (PROD)",
+                        ]
+                    );
+                }
+                Locale::ZhTw => {
+                    assert_eq!(triggers, vec!["全部環境", "DEV", "TEST", "PROD"]);
+                    assert_eq!(
+                        menus,
+                        vec![
+                            "全部環境",
+                            "開發環境 (DEV)",
+                            "測試環境 (TEST)",
+                            "正式環境 (PROD)",
+                        ]
+                    );
+                }
+                Locale::En => {
+                    assert_eq!(triggers, vec!["All Envs", "DEV", "TEST", "PROD"]);
+                    assert_eq!(
+                        menus,
+                        vec![
+                            "All Environments",
+                            "Development (DEV)",
+                            "Testing (TEST)",
+                            "Production (PROD)",
+                        ]
+                    );
+                }
+            }
             for item in &items {
-                assert!(!item.label.trim().is_empty());
+                assert!(!item.trigger_label.trim().is_empty());
+                assert!(!item.menu_label.trim().is_empty());
+                assert_eq!(item.title(), item.menu_label);
+                assert!(item.display_title().is_some());
                 if loc == Locale::En {
                     assert!(
-                        !contains_cjk(item.label.as_ref()),
-                        "English env filter item contains CJK: {:?}",
-                        item.label
+                        item.trigger_label.chars().count() <= 10,
+                        "English compact trigger label too long for 136px Select: {:?}",
+                        item.trigger_label
+                    );
+                    assert!(
+                        !contains_cjk(item.trigger_label.as_ref()),
+                        "English env filter trigger contains CJK: {:?}",
+                        item.trigger_label
+                    );
+                    assert!(
+                        !contains_cjk(item.menu_label.as_ref()),
+                        "English env filter menu label contains CJK: {:?}",
+                        item.menu_label
                     );
                 }
             }
