@@ -3,8 +3,9 @@ use crate::coordinator::{BackgroundTaskCoordinator, OperationGuard, OperationKin
 use crate::i18n::backup_restore as i18n;
 use crate::i18n::backup_restore::BackupRestoreMsg;
 use crate::native_tools::{
-    NativeToolKind, NativeToolLocator, OracleParfile, open_native_ssh_tunnel,
-    parse_and_validate_extra_args, redact_secrets,
+    MAX_NATIVE_STDERR_BYTES, NativeToolKind, NativeToolLocator, OracleParfile, finish_stderr_drain,
+    open_native_ssh_tunnel, parse_and_validate_extra_args, redact_secrets,
+    spawn_bounded_stderr_drain, validate_native_positional_arg, validate_oracle_parfile_token,
 };
 use crate::sql_file::{StreamingSqlFileReader, compute_file_checksum_and_charset};
 use crate::storage::BackupStorageRegistry;
@@ -13,7 +14,7 @@ use zql_core::{
     DbType, ErrorCode, ExecutionGuard, RestoreConflictMode, StatementKind, ZqlError, ZqlResult,
 };
 use zql_dialects::DialectRegistry;
-use zql_engine::EngineHub;
+use zql_engine::{EngineHub, sanitize_jdbc_url_for_display};
 use zql_store::{BackupHistoryRecord, NewAuditEvent, RestoreJobRecord, RestoreUploadRecord, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -171,7 +172,7 @@ impl RestoreService {
                 .is_some_and(|age| age.as_secs() < RESTORE_CACHE_TTL_SECS);
             let size_ok = history
                 .file_size
-                .map(|exp| exp as u64 == meta.len())
+                .map(|exp| u64::try_from(exp).is_ok_and(|u| u == meta.len()))
                 .unwrap_or(true);
             if fresh && size_ok {
                 return Ok(cached_path);
@@ -478,6 +479,14 @@ impl RestoreService {
         Ok(job)
     }
 
+    /// Persist a cancellation request (`CANCELLING` / `cancel_requested = 1` without overriding an
+    /// in-flight `COMMITTING` phase) and signal the coordinator token (R-19 / P-08).
+    pub async fn cancel_restore_job(&self, id: i64) -> ZqlResult<RestoreJobRecord> {
+        let updated = self.store.request_restore_job_cancel(id)?;
+        let _ = self.coordinator.cancel(&format!("restore:{id}")).await;
+        Ok(updated)
+    }
+
     async fn prepare(
         &self,
         req: &RestoreStartRequest,
@@ -607,7 +616,9 @@ impl RestoreService {
         drop(file);
         self.cleanup_cache_file_if_owned(&source_path_for_cache);
 
-        if let Err(err) = &result {
+        if let Err(err) = &result
+            && job.status != "UNKNOWN"
+        {
             job.status = if guard.is_cancelled() {
                 "CANCELLED"
             } else {
@@ -616,8 +627,12 @@ impl RestoreService {
             .into();
             job.message = Some(err.message.clone());
         }
-        job.cancel_requested = job.status == "CANCELLED";
-        job.phase = Some("FINISHED".into());
+        job.cancel_requested = job.cancel_requested || job.status == "CANCELLED";
+        if job.status == "UNKNOWN" {
+            job.phase = Some("UNKNOWN".into());
+        } else {
+            job.phase = Some("FINISHED".into());
+        }
         job.finished_at = Some(Utc::now().to_rfc3339());
         self.engine
             .metadata
@@ -625,16 +640,29 @@ impl RestoreService {
             .await;
         self.store.finish_restore_job(&job)?;
         guard.finish();
+        let audit_action = if job.status == "UNKNOWN" {
+            "RESTORE_COMMIT_UNKNOWN".to_string()
+        } else {
+            format!("RESTORE_{}", job.status)
+        };
+        let audit_detail = if job.status == "UNKNOWN" {
+            format!(
+                "statements={}, reason=commit_unknown",
+                job.progress_current
+            )
+        } else {
+            format!("statements={}", job.progress_current)
+        };
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: job.actor.clone(),
-            action: format!("RESTORE_{}", job.status),
+            action: audit_action,
             connection_id: Some(job.target_connection_id),
             target: Some(format!("restore:{}", job.id)),
-            detail: Some(format!("statements={}", job.progress_current)),
+            detail: Some(audit_detail),
             ..Default::default()
         });
         result?;
-        if job.cancel_requested {
+        if job.status == "CANCELLED" {
             return Err(ZqlError::new(
                 409,
                 ErrorCode::SqlCancelled,
@@ -660,9 +688,8 @@ impl RestoreService {
             .resolve_or_err(kind, native.tool_path.as_deref())
             .await?;
         let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(i18n::format_restore_parse_endpoint_failed(
-                &profile.jdbc_url,
-            ))
+            let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
+            ZqlError::bad_request(i18n::format_restore_parse_endpoint_failed(&safe_url))
         })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
@@ -704,7 +731,9 @@ impl RestoreService {
                     .or_else(|| ns_map.values().next().map(String::as_str))
                     .unwrap_or(&ep.database);
                 if !db_name.is_empty() {
-                    cmd.arg(db_name);
+                    validate_native_positional_arg("schemaName", db_name)?;
+                    // Terminate option parsing before positional database argument (P1-2)
+                    cmd.arg("--").arg(db_name);
                 }
                 let in_file = std::fs::File::open(source_path)
                     .map_err(|e| ZqlError::bad_request(i18n::format_restore_open_sql_failed(e)))?;
@@ -739,12 +768,13 @@ impl RestoreService {
                     .filter(|s| !s.is_empty())
                     .or_else(|| ns_map.values().next().map(String::as_str))
                 {
+                    validate_native_positional_arg("schemaName", schema)?;
                     cmd.arg("--schema").arg(schema);
                 }
                 for arg in &extra_args {
                     cmd.arg(arg);
                 }
-                cmd.arg(source_path);
+                cmd.arg("--").arg(source_path);
             }
             NativeToolKind::OracleImp => {
                 let connect_target = if _ssh_tunnel.is_some() {
@@ -779,6 +809,8 @@ impl RestoreService {
                 if ns_map.len() == 1
                     && let Some((from_u, to_u)) = ns_map.iter().next()
                 {
+                    validate_oracle_parfile_token("fromuser", from_u)?;
+                    validate_oracle_parfile_token("touser", to_u)?;
                     cmd.arg(format!("fromuser={from_u}"))
                         .arg(format!("touser={to_u}"));
                 }
@@ -801,11 +833,14 @@ impl RestoreService {
                 e,
             ))
         })?;
-        let stderr_handle = child.stderr.take();
+        // Concurrently drain piped stderr to EOF so verbose output cannot deadlock the child (P1-5).
+        let stderr_drain = spawn_bounded_stderr_drain(child.stderr.take(), MAX_NATIVE_STDERR_BYTES);
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_drain.abort();
                 return Err(ZqlError::new(
                     409,
                     ErrorCode::SqlCancelled,
@@ -816,10 +851,13 @@ impl RestoreService {
                 match res {
                     Ok(Ok(st)) => st,
                     Ok(Err(e)) => {
+                        stderr_drain.abort();
                         return Err(ZqlError::internal(i18n::format_restore_wait_native_failed(e)));
                     }
                     Err(_) => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        stderr_drain.abort();
                         return Err(ZqlError::new(
                             408,
                             ErrorCode::SqlTimeout,
@@ -830,12 +868,8 @@ impl RestoreService {
             }
         };
 
+        let err_text = finish_stderr_drain(stderr_drain).await;
         if !status.success() {
-            let mut err_text = String::new();
-            if let Some(mut se) = stderr_handle {
-                use tokio::io::AsyncReadExt;
-                let _ = se.read_to_string(&mut err_text).await;
-            }
             let secret_refs: Vec<&str> = [
                 Some(password.as_str()),
                 secrets.ssh_password.as_deref(),
@@ -910,8 +944,17 @@ impl RestoreService {
             }
         }
 
-        // Wrap in a transaction when the target dialect supports transactional DDL
-        let use_tx = dialect.supports_transactions() && !dialect.ddl_commits_implicitly();
+        // Wrap in a transaction whenever supported; for dialects whose DDL commits implicitly
+        // (MySQL/MariaDB/Oracle/DM), still wrap pure-DML and APPEND restores so failures roll back
+        // atomically (P-06).
+        let use_tx = should_use_restore_transaction(
+            dialect.as_ref(),
+            path,
+            profile.db_type,
+            &ns_map,
+            conflict_mode,
+            &overwrite_drops,
+        )?;
         if use_tx {
             session.begin_transaction().await?;
         }
@@ -952,10 +995,18 @@ impl RestoreService {
                 skipped_ddl += 1;
                 continue;
             }
-            if let Err(err) = session
-                .execute_update(&effective_sql, &[], 300, cancel.clone())
-                .await
-            {
+            // Route row-returning statements (e.g. SELECT / SQLite PRAGMA) via execute_query (P2-8)
+            let exec_res = if crate::statement_returns_rows(&effective_sql, profile.db_type) {
+                session
+                    .execute_query(&effective_sql, &[], 1, 300, cancel.clone())
+                    .await
+                    .map(|_| 0i64)
+            } else {
+                session
+                    .execute_update(&effective_sql, &[], 300, cancel.clone())
+                    .await
+            };
+            if let Err(err) = exec_res {
                 if is_legacy_skip {
                     done += 1;
                     continue;
@@ -990,24 +1041,31 @@ impl RestoreService {
             ));
         }
 
-        if use_tx {
-            if cancel.is_cancelled() || failure_msg.is_some() {
-                let _ = session.rollback_transaction().await;
-            } else if let Err(err) = session.commit_transaction().await {
-                failure_msg = Some(i18n::format_restore_commit_failed(&err.message));
-            }
-        }
-
-        req.status = if cancel.is_cancelled() {
-            "CANCELLED"
-        } else if failure_msg.is_some() {
-            "FAILED"
-        } else {
-            "SUCCESS"
-        }
-        .into();
         req.progress_current = done as i64;
         req.progress_total = total_seen as i64;
+
+        if use_tx {
+            finalize_restore_transaction(
+                &self.store,
+                session.as_ref(),
+                req,
+                &cancel,
+                Some(op_guard),
+                &mut failure_msg,
+            )
+            .await?;
+        } else {
+            req.status = if cancel.is_cancelled() {
+                "CANCELLED"
+            } else if failure_msg.is_some() {
+                "FAILED"
+            } else {
+                "SUCCESS"
+            }
+            .into();
+            req.cancel_requested = cancel.is_cancelled();
+        }
+
         req.message = failure_msg.or_else(|| {
             if skipped_ddl > 0 {
                 Some(i18n::format_restore_executed_with_skipped_ddl(
@@ -1020,6 +1078,97 @@ impl RestoreService {
         });
         Ok(())
     }
+}
+
+/// Decide whether a SQL restore should run inside an explicit transaction (P-06).
+pub(crate) fn should_use_restore_transaction(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    path: &Path,
+    db_type: DbType,
+    ns_map: &BTreeMap<String, String>,
+    conflict_mode: RestoreConflictMode,
+    overwrite_drops: &[String],
+) -> ZqlResult<bool> {
+    if !dialect.supports_transactions() {
+        return Ok(false);
+    }
+    if !dialect.ddl_commits_implicitly() {
+        return Ok(true);
+    }
+    if !overwrite_drops.is_empty() {
+        return Ok(false);
+    }
+    let (mut reader, _) = StreamingSqlFileReader::open(path, db_type, None)?;
+    while let Some(stmt) = reader.next_statement()? {
+        let effective = apply_namespace_mapping(&stmt.sql, ns_map);
+        if conflict_mode == RestoreConflictMode::Append && is_skippable_append_ddl(&effective) {
+            continue;
+        }
+        if zql_dialects::SqlClassifier::classify(&effective, db_type).kind == StatementKind::Ddl {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Commit or roll back a transactional restore with atomic `COMMITTING` phase handoff, ensuring
+/// late cancellations during commit never overwrite `SUCCESS`/`UNKNOWN` and `COMMIT` errors land
+/// in `UNKNOWN` with an explicit no-blind-retry warning (R-19).
+pub(crate) async fn finalize_restore_transaction(
+    store: &Store,
+    session: &dyn zql_engine::DbSession,
+    req: &mut RestoreJobRecord,
+    cancel: &tokio_util::sync::CancellationToken,
+    op_guard: Option<&OperationGuard>,
+    failure_msg: &mut Option<String>,
+) -> ZqlResult<()> {
+    if cancel.is_cancelled() || failure_msg.is_some() {
+        let _ = store.update_restore_phase(req.id, "ROLLING_BACK");
+        let _ = session.rollback_transaction().await;
+        req.status = if cancel.is_cancelled() {
+            "CANCELLED"
+        } else {
+            "FAILED"
+        }
+        .into();
+        req.cancel_requested = cancel.is_cancelled();
+        return Ok(());
+    }
+
+    // Atomically claim COMMITTING phase only if cancel_requested == 0 in SQLite.
+    let entered_committing = store.mark_restore_job_committing(req.id)?;
+    if !entered_committing {
+        let _ = store.update_restore_phase(req.id, "ROLLING_BACK");
+        let _ = session.rollback_transaction().await;
+        req.status = "CANCELLED".into();
+        req.phase = Some("CANCELLED".into());
+        req.cancel_requested = true;
+        *failure_msg = Some(BackupRestoreMsg::RestoreSqlCancelled.text().into());
+        return Ok(());
+    }
+
+    req.phase = Some("COMMITTING".into());
+    if let Some(guard) = op_guard {
+        let total = req.progress_total.max(1) as u64;
+        guard.update_progress(Some("COMMITTING"), total, Some(total)).await;
+    }
+
+    match session.commit_transaction().await {
+        Ok(()) => {
+            // Commit succeeded: do NOT overwrite status to CANCELLED even if cancel arrived mid-commit.
+            req.status = "SUCCESS".into();
+            req.phase = Some("FINISHED".into());
+            req.cancel_requested = cancel.is_cancelled();
+        }
+        Err(err) => {
+            // Commit failed/disconnected: outcome is ambiguous (UNKNOWN), must NOT be CANCELLED or FAILED.
+            req.status = "UNKNOWN".into();
+            req.phase = Some("UNKNOWN".into());
+            req.cancel_requested = cancel.is_cancelled();
+            *failure_msg = Some(i18n::format_restore_commit_unknown(&err.message));
+        }
+    }
+    Ok(())
 }
 
 pub fn detect_restore_file_format(path: &Path, explicit_format: Option<&str>) -> String {
@@ -1278,48 +1427,79 @@ pub(crate) fn parse_namespace_mapping(raw: Option<&str>) -> BTreeMap<String, Str
     map
 }
 
-/// Rewrite schema/namespace qualifiers in a SQL statement according to `ns_map` without altering
-/// string literals or SQL comments, and safely handling multi-byte UTF-8 characters.
-pub(crate) fn apply_namespace_mapping(sql: &str, ns_map: &BTreeMap<String, String>) -> String {
-    if ns_map.is_empty() {
-        return sql.to_string();
-    }
-    let mut out = sql.to_string();
-    for (src, dst) in ns_map {
-        if src == dst || src.is_empty() {
-            continue;
-        }
-        out = rewrite_schema_prefix_outside_literals(&out, src, dst);
-    }
-    out
+struct SchemaRewriteRule {
+    src: String,
+    dst: String,
+    src_dq: String,
+    dst_dq: String,
+    src_bt: String,
+    dst_bt: String,
+    src_br: String,
+    dst_br: String,
 }
 
-fn rewrite_schema_prefix_outside_literals(sql: &str, src: &str, dst: &str) -> String {
+/// Rewrite schema/namespace qualifiers in a SQL statement according to `ns_map` in a single pass
+/// (preventing chained/swap corruption like `a->b, b->a`), strictly escaping destination quotes,
+/// preserving string literals/comments, handling multi-byte UTF-8 safely, and avoiding clobbering
+/// bare table aliases in expression positions (P2-9).
+pub(crate) fn apply_namespace_mapping(sql: &str, ns_map: &BTreeMap<String, String>) -> String {
+    let mut rules: Vec<SchemaRewriteRule> = ns_map
+        .iter()
+        .filter(|(src, dst)| !src.is_empty() && src != dst)
+        .map(|(src, dst)| SchemaRewriteRule {
+            src: src.clone(),
+            dst: dst.clone(),
+            src_dq: format!("\"{}\".", src.replace('"', "\"\"")),
+            dst_dq: format!("\"{}\".", dst.replace('"', "\"\"")),
+            src_bt: format!("`{}`.", src.replace('`', "``")),
+            dst_bt: format!("`{}`.", dst.replace('`', "``")),
+            src_br: format!("[{}].", src.replace(']', "]]")),
+            dst_br: format!("[{}].", dst.replace(']', "]]")),
+        })
+        .collect();
+    if rules.is_empty() {
+        return sql.to_string();
+    }
+    // Longest-source-first so prefixes never shadow longer schema names in single-pass matching.
+    rules.sort_by(|a, b| b.src.len().cmp(&a.src.len()).then_with(|| a.src.cmp(&b.src)));
+
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-
-    let quoted_double = format!("\"{src}\".");
-    let quoted_backtick = format!("`{src}`.");
-    let quoted_bracket = format!("[{src}].");
+    let mut prev_word = String::new();
+    let mut prev_was_comma = false;
+    let mut in_table_list = false;
+    let mut after_join = false;
 
     while i < len {
         let rest = &sql[i..];
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        // Whitespace
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
 
         // Single-quoted string literal ('...' with '' and \')
         if ch == '\'' {
             out.push('\'');
             i += 1;
             while i < len {
-                let c = sql[i..].chars().next().unwrap();
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\\' && i < len {
-                    let next = sql[i..].chars().next().unwrap();
-                    out.push(next);
-                    i += next.len_utf8();
+                    if let Some(next) = sql[i..].chars().next() {
+                        out.push(next);
+                        i += next.len_utf8();
+                    }
                 } else if c == '\'' {
                     if i < len && bytes[i] == b'\'' {
                         out.push('\'');
@@ -1329,13 +1509,17 @@ fn rewrite_schema_prefix_outside_literals(sql: &str, src: &str, dst: &str) -> St
                     }
                 }
             }
+            prev_word.clear();
+            prev_was_comma = false;
             continue;
         }
 
         // Line comment (-- ...\n)
         if ch == '-' && i + 1 < len && bytes[i + 1] == b'-' {
             while i < len {
-                let c = sql[i..].chars().next().unwrap();
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\n' {
@@ -1355,59 +1539,226 @@ fn rewrite_schema_prefix_outside_literals(sql: &str, src: &str, dst: &str) -> St
                     i += 2;
                     break;
                 }
-                let c = sql[i..].chars().next().unwrap();
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(c);
                 i += c.len_utf8();
             }
             continue;
         }
 
-        // Quoted schema qualifiers outside literals/comments
-        if rest.starts_with(&quoted_double) {
-            out.push('"');
-            out.push_str(dst);
-            out.push_str("\".");
-            i += quoted_double.len();
-            continue;
-        }
-        if rest.starts_with(&quoted_backtick) {
-            out.push('`');
-            out.push_str(dst);
-            out.push_str("`.");
-            i += quoted_backtick.len();
-            continue;
-        }
-        if rest.starts_with(&quoted_bracket) {
-            out.push('[');
-            out.push_str(dst);
-            out.push_str("].");
-            i += quoted_bracket.len();
+        // Quoted schema qualifiers outside literals/comments (escaped & single-pass).
+        // Skip when preceded by `.` so a 3-part `"other"."src"."col"` table name matching
+        // a source schema is never rewritten as if it were a schema qualifier.
+        if ch == '"' || ch == '`' || ch == '[' {
+            let preceded_by_dot = sql[..i].trim_end().ends_with('.');
+            let mut matched = false;
+            if !preceded_by_dot {
+                for rule in &rules {
+                    let (src_q, dst_q) = match ch {
+                        '"' => (&rule.src_dq, &rule.dst_dq),
+                        '`' => (&rule.src_bt, &rule.dst_bt),
+                        _ => (&rule.src_br, &rule.dst_br),
+                    };
+                    if rest.starts_with(src_q.as_str()) {
+                        out.push_str(dst_q);
+                        i += src_q.len();
+                        prev_word.clear();
+                        prev_was_comma = false;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+            // Copy non-matching quoted identifier verbatim so internal dots/keywords don't confuse state
+            let close = if ch == '[' { ']' } else { ch };
+            out.push(ch);
+            i += ch.len_utf8();
+            while i < len {
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
+                out.push(c);
+                i += c.len_utf8();
+                if c == close {
+                    if i < len && sql[i..].starts_with(close) {
+                        out.push(close);
+                        i += close.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            prev_word.clear();
+            prev_was_comma = false;
             continue;
         }
 
-        // Unquoted schema qualifier `<src>.` with UTF-8 char-boundary safety
-        let end = i + src.len();
-        if end < len
-            && sql.is_char_boundary(end)
-            && sql[i..end].eq_ignore_ascii_case(src)
-            && bytes[end] == b'.'
-        {
-            let prev_is_ident = sql[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|pc| pc.is_alphanumeric() || pc == '_' || pc == '.');
-            if !prev_is_ident {
-                out.push_str(dst);
-                out.push('.');
-                i = end + 1;
-                continue;
+        // Unquoted identifier or keyword
+        if is_unquoted_ident_char(ch) {
+            let start = i;
+            while i < len {
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
+                if is_unquoted_ident_char(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
             }
+            let token = &sql[start..i];
+            let preceded_by_dot = sql[..start].ends_with('.');
+            let followed_by_dot = i < len && bytes[i] == b'.';
+
+            if !preceded_by_dot && followed_by_dot {
+                let is_three_part = has_second_dot_in_chain(sql, i + 1);
+                let in_schema_context = is_three_part
+                    || is_bare_schema_context_keyword(&prev_word, after_join)
+                    || (prev_was_comma && in_table_list);
+                if in_schema_context
+                    && let Some(rule) = rules.iter().find(|r| r.src.eq_ignore_ascii_case(token))
+                {
+                    if rule.dst.chars().all(is_unquoted_ident_char) {
+                        out.push_str(&rule.dst);
+                    } else {
+                        out.push('"');
+                        out.push_str(&rule.dst.replace('"', "\"\""));
+                        out.push('"');
+                    }
+                    out.push('.');
+                    i += 1; // consume '.'
+                    prev_word.clear();
+                    prev_was_comma = false;
+                    continue;
+                }
+            }
+
+            out.push_str(token);
+            let upper = token.to_ascii_uppercase();
+            match upper.as_str() {
+                "JOIN" => {
+                    after_join = true;
+                    in_table_list = true;
+                }
+                "FROM" | "TRUNCATE" => {
+                    in_table_list = true;
+                }
+                "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "COMMENT" => {
+                    after_join = false;
+                    in_table_list = false;
+                }
+                "WHERE" | "SET" | "VALUES" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "SELECT"
+                | "UNION" | "INTERSECT" | "EXCEPT" => {
+                    in_table_list = false;
+                }
+                "ON" if after_join => {
+                    in_table_list = false;
+                }
+                _ => {}
+            }
+            prev_word = upper;
+            prev_was_comma = false;
+            continue;
+        }
+
+        if ch == ';' {
+            prev_word.clear();
+            prev_was_comma = false;
+            in_table_list = false;
+            after_join = false;
+        } else if ch == ',' {
+            prev_was_comma = true;
+            prev_word.clear();
+        } else if ch != '.' {
+            prev_word.clear();
+            prev_was_comma = false;
         }
 
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+fn is_unquoted_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_bare_schema_context_keyword(prev_upper: &str, after_join: bool) -> bool {
+    match prev_upper {
+        "FROM"
+        | "JOIN"
+        | "INTO"
+        | "UPDATE"
+        | "TABLE"
+        | "VIEW"
+        | "INDEX"
+        | "SEQUENCE"
+        | "TRIGGER"
+        | "PROCEDURE"
+        | "FUNCTION"
+        | "PACKAGE"
+        | "TYPE"
+        | "REFERENCES"
+        | "TRUNCATE"
+        | "EXISTS"
+        | "ONLY"
+        | "SCHEMA"
+        | "SYNONYM"
+        | "BODY" => true,
+        "ON" => !after_join,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `sql[after_first_dot..]` starts with an identifier (quoted or bare)
+/// immediately followed by another `.` (i.e. a 3-part `schema.table.column` reference).
+fn has_second_dot_in_chain(sql: &str, after_first_dot: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    if after_first_dot >= len {
+        return false;
+    }
+    let mut j = after_first_dot;
+    let Some(first) = sql[j..].chars().next() else {
+        return false;
+    };
+    if first == '"' || first == '`' || first == '[' {
+        let close = if first == '[' { ']' } else { first };
+        j += first.len_utf8();
+        while j < len {
+            let Some(c) = sql[j..].chars().next() else {
+                return false;
+            };
+            j += c.len_utf8();
+            if c == close {
+                if j < len && sql[j..].starts_with(close) {
+                    j += close.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    } else if is_unquoted_ident_char(first) {
+        while j < len {
+            let Some(c) = sql[j..].chars().next() else {
+                break;
+            };
+            if is_unquoted_ident_char(c) {
+                j += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    } else {
+        return false;
+    }
+    j < len && bytes[j] == b'.'
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -1425,11 +1776,12 @@ mod tests {
     fn namespace_mapping_handles_utf8_safely_and_preserves_string_literals() {
         let mut map = BTreeMap::new();
         map.insert("src".into(), "dst".into());
-        let sql = "INSERT INTO \"src\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT src.列 FROM `src`.表 WHERE 备注 = '你好世界';";
+        let sql = "INSERT INTO \"src\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT src.列 FROM `src`.表 src WHERE 备注 = '你好世界';";
         let out = apply_namespace_mapping(sql, &map);
+        // Bare `src.列` is a table-alias column reference and must NOT be clobbered (P2-9)
         assert_eq!(
             out,
-            "INSERT INTO \"dst\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT dst.列 FROM `dst`.表 WHERE 备注 = '你好世界';"
+            "INSERT INTO \"dst\".用户表 (名称, 说明) VALUES ('中文\"src\".保留', 'src.不替换'); SELECT src.列 FROM `dst`.表 src WHERE 备注 = '你好世界';"
         );
 
         let mut cn_map = BTreeMap::new();
@@ -1439,5 +1791,350 @@ mod tests {
             apply_namespace_mapping(cn_sql, &cn_map),
             "SELECT * FROM 新库.订单 WHERE 描述 = '旧库.原文'"
         );
+    }
+
+    #[test]
+    fn namespace_mapping_escapes_quotes_handles_swaps_chains_and_protects_aliases() {
+        // P2-9: Simultaneous swap `a -> b, b -> a` and chain `c -> d, d -> e`
+        let mut swap_map = BTreeMap::new();
+        swap_map.insert("a".into(), "b".into());
+        swap_map.insert("b".into(), "a".into());
+        swap_map.insert("c".into(), "d".into());
+        swap_map.insert("d".into(), "e".into());
+        let swap_sql = "INSERT INTO a.t1 SELECT * FROM b.t2 JOIN c.t3 ON t1.id = t3.id UNION ALL SELECT * FROM d.t4;";
+        assert_eq!(
+            apply_namespace_mapping(swap_sql, &swap_map),
+            "INSERT INTO b.t1 SELECT * FROM a.t2 JOIN d.t3 ON t1.id = t3.id UNION ALL SELECT * FROM e.t4;"
+        );
+
+        // P2-9: Quote escaping for double-quote, backtick, and bracket identifiers
+        let mut quote_map = BTreeMap::new();
+        quote_map.insert("src".into(), "d\"s`t]x".into());
+        assert_eq!(
+            apply_namespace_mapping("INSERT INTO \"src\".t VALUES (1);", &quote_map),
+            "INSERT INTO \"d\"\"s`t]x\".t VALUES (1);"
+        );
+        assert_eq!(
+            apply_namespace_mapping("INSERT INTO `src`.t VALUES (1);", &quote_map),
+            "INSERT INTO `d\"s``t]x`.t VALUES (1);"
+        );
+        assert_eq!(
+            apply_namespace_mapping("INSERT INTO [src].t VALUES (1);", &quote_map),
+            "INSERT INTO [d\"s`t]]x].t VALUES (1);"
+        );
+
+        // P2-9: Bare table alias `src.col` is NOT rewritten, while object refs and 3-part `src.tbl.col` ARE rewritten
+        let mut alias_map = BTreeMap::new();
+        alias_map.insert("src".into(), "dst".into());
+        let alias_sql = "SELECT src.id, src.orders.total, \"other\".\"src\".\"col\" FROM src.orders src JOIN src.items b ON src.id = b.order_id WHERE src.status = 'ok';";
+        assert_eq!(
+            apply_namespace_mapping(alias_sql, &alias_map),
+            "SELECT src.id, dst.orders.total, \"other\".\"src\".\"col\" FROM dst.orders src JOIN dst.items b ON src.id = b.order_id WHERE src.status = 'ok';"
+        );
+    }
+
+    #[test]
+    fn restore_transaction_policy_enables_tx_for_pure_dml_and_append_on_implicit_ddl_dialects() {
+        let dir = tempfile::tempdir().unwrap();
+        let dml_file = dir.path().join("dml.sql");
+        std::fs::write(&dml_file, "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n").unwrap();
+        let ddl_and_dml_file = dir.path().join("ddl_dml.sql");
+        std::fs::write(
+            &ddl_and_dml_file,
+            "CREATE TABLE t (id INT);\nINSERT INTO t VALUES (1);\n",
+        )
+        .unwrap();
+
+        let reg = DialectRegistry::default();
+        let ns = BTreeMap::new();
+
+        // P-06: MySQL / Oracle / Dameng wrap pure DML and APPEND (skips CREATE TABLE) in a transaction
+        for db in [DbType::MySql, DbType::MariaDb, DbType::Oracle, DbType::Dameng] {
+            let dialect = reg.dialect_for(db, "");
+            assert!(
+                should_use_restore_transaction(
+                    dialect.as_ref(),
+                    &dml_file,
+                    db,
+                    &ns,
+                    RestoreConflictMode::Safe,
+                    &[],
+                )
+                .unwrap(),
+                "{db:?} pure DML restore must use transaction"
+            );
+            assert!(
+                should_use_restore_transaction(
+                    dialect.as_ref(),
+                    &ddl_and_dml_file,
+                    db,
+                    &ns,
+                    RestoreConflictMode::Append,
+                    &[],
+                )
+                .unwrap(),
+                "{db:?} APPEND restore skipping CREATE TABLE must use transaction"
+            );
+            assert!(
+                !should_use_restore_transaction(
+                    dialect.as_ref(),
+                    &ddl_and_dml_file,
+                    db,
+                    &ns,
+                    RestoreConflictMode::Safe,
+                    &[],
+                )
+                .unwrap(),
+                "{db:?} SAFE restore executing CREATE TABLE must disable implicit-DDL transaction"
+            );
+        }
+
+        // ClickHouse does not support transactions
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+        assert!(
+            !should_use_restore_transaction(
+                ch.as_ref(),
+                &dml_file,
+                DbType::ClickHouse,
+                &ns,
+                RestoreConflictMode::Safe,
+                &[],
+            )
+            .unwrap()
+        );
+    }
+
+    struct MockCommitSession {
+        fail_commit: bool,
+        cancel_during_commit: Option<tokio_util::sync::CancellationToken>,
+        rolled_back: std::sync::atomic::AtomicBool,
+        committed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl zql_engine::DbSession for MockCommitSession {
+        async fn ping(&self) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn server_info(&self) -> ZqlResult<zql_engine::DatabaseServerInfo> {
+            Ok(zql_engine::DatabaseServerInfo {
+                db_type: DbType::Sqlite,
+                product_name: "Mock".into(),
+                product_version: "1.0".into(),
+                driver_name: "mock".into(),
+                current_namespace: None,
+                current_user: None,
+            })
+        }
+        async fn execute_query(
+            &self,
+            _sql: &str,
+            _params: &[zql_core::CellValue],
+            _max_rows: usize,
+            _timeout_secs: u64,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> ZqlResult<zql_engine::RawQueryResult> {
+            Ok(zql_engine::RawQueryResult::default())
+        }
+        async fn execute_update(
+            &self,
+            _sql: &str,
+            _params: &[zql_core::CellValue],
+            _timeout_secs: u64,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> ZqlResult<i64> {
+            Ok(0)
+        }
+        async fn begin_transaction(&self) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn commit_transaction(&self) -> ZqlResult<()> {
+            if let Some(tok) = &self.cancel_during_commit {
+                tok.cancel();
+            }
+            if self.fail_commit {
+                Err(ZqlError::internal("connection reset during COMMIT"))
+            } else {
+                self.committed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        async fn rollback_transaction(&self) -> ZqlResult<()> {
+            self.rolled_back
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn current_namespace(&self) -> ZqlResult<Option<String>> {
+            Ok(None)
+        }
+        async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(
+            &self,
+            _namespace: Option<&str>,
+        ) -> ZqlResult<Vec<zql_engine::RawObjectSummary>> {
+            Ok(vec![])
+        }
+        async fn inspect_columns(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::ColumnInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_indexes(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::IndexInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_foreign_keys(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::ForeignKeyInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_ddl(
+            &self,
+            _namespace: Option<&str>,
+            _object_name: &str,
+        ) -> ZqlResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    fn make_test_restore_job(store: &Store) -> RestoreJobRecord {
+        let now = Utc::now().to_rfc3339();
+        let conn = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: format!("r19-conn-{}", uuid::Uuid::new_v4()),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                driver_mode: zql_core::DriverMode::Native,
+                username: String::new(),
+                password: None,
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        store
+            .insert_restore_job(&RestoreJobRecord {
+                id: 0,
+                source_kind: "UPLOAD".into(),
+                source_id: 1,
+                source_name: "r19.sql".into(),
+                source_file_path: "/tmp/r19.sql".into(),
+                source_checksum: None,
+                file_format: "SQL".into(),
+                source_db_type: Some("sqlite".into()),
+                target_connection_id: conn.id,
+                target_db_type: "sqlite".into(),
+                conflict_mode: "SAFE".into(),
+                namespace_mapping: None,
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                progress_current: 5,
+                progress_total: 5,
+                message: None,
+                cancel_requested: false,
+                actor: "tester".into(),
+                started_at: Some(now.clone()),
+                finished_at: None,
+                created_at: now,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn r19_restore_commit_state_machine_handles_committing_cancel_and_unknown_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = zql_store::AppHome::new(dir.path().to_path_buf());
+        let crypto = Arc::new(zql_store::CryptoService::new("restore-r19-test-key"));
+        let store = Store::open_with_crypto(home, crypto).unwrap();
+
+        // Case 1: Cancel already persisted in SQLite before COMMITTING -> rolls back and sets CANCELLED
+        let mut job1 = make_test_restore_job(&store);
+        let cancelling = store.request_restore_job_cancel(job1.id).unwrap();
+        assert_eq!(cancelling.status, "CANCELLING");
+        assert_eq!(cancelling.phase.as_deref(), Some("CANCELLING"));
+        assert!(cancelling.cancel_requested);
+
+        let sess1 = MockCommitSession {
+            fail_commit: false,
+            cancel_during_commit: None,
+            rolled_back: std::sync::atomic::AtomicBool::new(false),
+            committed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut msg1 = None;
+        finalize_restore_transaction(
+            &store,
+            &sess1,
+            &mut job1,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            &mut msg1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(job1.status, "CANCELLED");
+        assert!(sess1.rolled_back.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!sess1.committed.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Case 2: Late cancel fires DURING commit_transaction which succeeds -> stays SUCCESS (never CANCELLED)
+        let mut job2 = make_test_restore_job(&store);
+        let cancel2 = tokio_util::sync::CancellationToken::new();
+        let sess2 = MockCommitSession {
+            fail_commit: false,
+            cancel_during_commit: Some(cancel2.clone()),
+            rolled_back: std::sync::atomic::AtomicBool::new(false),
+            committed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut msg2 = None;
+        finalize_restore_transaction(&store, &sess2, &mut job2, &cancel2, None, &mut msg2)
+            .await
+            .unwrap();
+        assert_eq!(job2.status, "SUCCESS");
+        assert!(sess2.committed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!sess2.rolled_back.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Case 3: COMMIT fails/resets even if cancel fired mid-commit -> UNKNOWN terminal state with warning
+        let mut job3 = make_test_restore_job(&store);
+        let cancel3 = tokio_util::sync::CancellationToken::new();
+        let sess3 = MockCommitSession {
+            fail_commit: true,
+            cancel_during_commit: Some(cancel3.clone()),
+            rolled_back: std::sync::atomic::AtomicBool::new(false),
+            committed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut msg3 = None;
+        finalize_restore_transaction(&store, &sess3, &mut job3, &cancel3, None, &mut msg3)
+            .await
+            .unwrap();
+        assert_eq!(job3.status, "UNKNOWN");
+        assert_eq!(job3.phase.as_deref(), Some("UNKNOWN"));
+        let warn_msg = msg3.expect("must emit no-blind-retry warning");
+        assert!(
+            warn_msg.contains("COMMIT") || warn_msg.contains("UNKNOWN"),
+            "warning must explain COMMIT ambiguity: {warn_msg}"
+        );
+        job3.message = Some(warn_msg);
+        job3.finished_at = Some(Utc::now().to_rfc3339());
+        store.finish_restore_job(&job3).unwrap();
+        let persisted = store.get_restore_job(job3.id).unwrap();
+        assert_eq!(persisted.status, "UNKNOWN");
+        assert_eq!(persisted.phase.as_deref(), Some("UNKNOWN"));
     }
 }

@@ -16,7 +16,10 @@ pub const DEFAULT_SEARCH_TIME_BUDGET_SECS: u64 = 30;
 pub const MAX_SEARCH_KEYWORD_CHARS: usize = 256;
 pub const DEFAULT_SEARCH_MAX_HIT_TABLES: usize = 50;
 pub const MAX_SEARCH_SAMPLE_VALUE_CHARS: usize = 200;
-const UNBOUNDED_QUERY_TIMEOUT_SECS: u64 = 3600;
+/// Hard upper bounds enforced even when callers pass `None` or `Some(0)` to prevent OOM (P1-8).
+pub const HARD_MAX_SEARCH_TABLES: usize = 500;
+pub const HARD_MAX_SEARCH_ROWS_PER_TABLE: usize = 1_000;
+pub const HARD_MAX_SEARCH_TIME_BUDGET_SECS: u64 = 300;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -128,10 +131,24 @@ impl DataSearchService {
             .collect();
 
         let total_tables = base_tables.len();
-        // `None` or `Some(0)` means unlimited (no cap).
-        let max_tables = req.max_tables.filter(|&v| v > 0);
-        let max_rows = req.max_rows_per_table.filter(|&v| v > 0);
-        let budget = req.time_budget_secs.filter(|&v| v > 0).map(Duration::from_secs);
+        // Enforce bounded hard safety ceilings even when callers pass `None` or `Some(0)` (P1-8).
+        let max_tables = req
+            .max_tables
+            .filter(|&v| v > 0)
+            .map_or(HARD_MAX_SEARCH_TABLES, |v| v.min(HARD_MAX_SEARCH_TABLES));
+        let max_rows = req
+            .max_rows_per_table
+            .filter(|&v| v > 0)
+            .map_or(HARD_MAX_SEARCH_ROWS_PER_TABLE, |v| {
+                v.min(HARD_MAX_SEARCH_ROWS_PER_TABLE)
+            });
+        let budget = Duration::from_secs(
+            req.time_budget_secs
+                .filter(|&v| v > 0)
+                .map_or(HARD_MAX_SEARCH_TIME_BUDGET_SECS, |v| {
+                    v.min(HARD_MAX_SEARCH_TIME_BUDGET_SECS)
+                }),
+        );
 
         let started = Instant::now();
         let mut scanned_tables = 0usize;
@@ -141,11 +158,15 @@ impl DataSearchService {
         let mut warnings = Vec::new();
         let mut hits = Vec::new();
 
-        let (like_pat, escape_clause) =
-            build_search_like_pattern_mode(profile.db_type, &needle.to_lowercase(), exact);
-        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-        let pooled = self.engine.pools.borrow(profile.id).await?;
-
+        // Phase 1: Fetch all `metadata.object_detail()` BEFORE borrowing a pooled data session
+        // so `max_pool_size == 1` can never self-deadlock on cache miss (P1-8).
+        struct PreparedTable {
+            name: String,
+            effective_schema: Option<String>,
+            searchable_cols: Vec<String>,
+        }
+        let mut prepared_tables = Vec::with_capacity(base_tables.len().min(max_tables));
+        let mut metadata_candidates = 0usize;
         for table in base_tables {
             if cancel.is_cancelled() {
                 complete = false;
@@ -155,30 +176,30 @@ impl DataSearchService {
                 ));
                 break;
             }
-            if let Some(limit) = max_tables
-                && scanned_tables >= limit
-            {
+            if metadata_candidates >= max_tables {
                 complete = false;
-                stop_reason = Some(i18n::format_search_table_limit(limit, total_tables));
+                stop_reason = Some(i18n::format_search_table_limit(max_tables, total_tables));
                 break;
             }
-            if let Some(b) = budget
-                && started.elapsed() >= b
-            {
+            if started.elapsed() >= budget {
                 complete = false;
                 stop_reason = Some(i18n::format_search_time_budget(
-                    b.as_secs(),
+                    budget.as_secs(),
                     scanned_tables,
                     total_tables,
                 ));
                 break;
             }
 
-            let effective_schema = table.schema_name.as_deref().or(req.schema_name.as_deref());
+            let effective_schema = table
+                .schema_name
+                .as_deref()
+                .or(req.schema_name.as_deref())
+                .map(str::to_string);
             let detail = match self
                 .engine
                 .metadata
-                .object_detail(profile.id, effective_schema, &table.name)
+                .object_detail(profile.id, effective_schema.as_deref(), &table.name)
                 .await
             {
                 Ok(d) => d,
@@ -189,6 +210,7 @@ impl DataSearchService {
                     continue;
                 }
             };
+            metadata_candidates += 1;
 
             let mut searchable_cols = Vec::new();
             for col in &detail.columns {
@@ -201,15 +223,58 @@ impl DataSearchService {
                     searchable_cols.push(col.name.clone());
                 }
             }
-            if searchable_cols.is_empty() {
+            prepared_tables.push(PreparedTable {
+                name: table.name,
+                effective_schema,
+                searchable_cols,
+            });
+        }
+
+        // Phase 2: Borrow data session lazily and discard/mark broken after timeout or broken state (P1-8).
+        let (like_pat, escape_clause) =
+            build_search_like_pattern_mode(profile.db_type, &needle.to_lowercase(), exact);
+        let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let mut pooled_opt: Option<zql_engine::PooledSession> = None;
+
+        for table in prepared_tables {
+            if cancel.is_cancelled() {
+                complete = false;
+                stop_reason = Some(i18n::format_search_stopped_manually(
+                    scanned_tables,
+                    total_tables,
+                ));
+                break;
+            }
+            if scanned_tables >= max_tables {
+                complete = false;
+                stop_reason = Some(i18n::format_search_table_limit(max_tables, total_tables));
+                break;
+            }
+            if started.elapsed() >= budget {
+                complete = false;
+                stop_reason = Some(i18n::format_search_time_budget(
+                    budget.as_secs(),
+                    scanned_tables,
+                    total_tables,
+                ));
+                break;
+            }
+            if table.searchable_cols.is_empty() {
                 scanned_tables += 1;
                 continue;
             }
 
-            let qualified = dialect.qualified_name(effective_schema, &table.name);
-            let mut predicates = Vec::with_capacity(searchable_cols.len());
-            let mut drill_predicates = Vec::with_capacity(searchable_cols.len());
-            let mut binds = Vec::with_capacity(searchable_cols.len());
+            if pooled_opt.is_none() {
+                pooled_opt = Some(self.engine.pools.borrow(profile.id).await?);
+            }
+            let Some(pooled) = pooled_opt.as_mut() else {
+                break;
+            };
+
+            let qualified = dialect.qualified_name(table.effective_schema.as_deref(), &table.name);
+            let mut predicates = Vec::with_capacity(table.searchable_cols.len());
+            let mut drill_predicates = Vec::with_capacity(table.searchable_cols.len());
+            let mut binds = Vec::with_capacity(table.searchable_cols.len());
             let literal_pat = if profile.db_type == DbType::ClickHouse {
                 format!(
                     "'{}'",
@@ -219,7 +284,7 @@ impl DataSearchService {
                 dialect.script_literal(&CellValue::String(like_pat.clone()))
             };
 
-            for col in &searchable_cols {
+            for col in &table.searchable_cols {
                 let qcol = dialect.quote_identifier(col);
                 let text_expr = SqlResultPushdown::text_expression(dialect.as_ref(), &qcol);
                 binds.push(CellValue::String(like_pat.clone()));
@@ -230,7 +295,8 @@ impl DataSearchService {
                 ));
             }
 
-            let projection = searchable_cols
+            let projection = table
+                .searchable_cols
                 .iter()
                 .map(|c| dialect.quote_identifier(c))
                 .collect::<Vec<_>>()
@@ -239,42 +305,34 @@ impl DataSearchService {
                 "SELECT {projection} FROM {qualified} WHERE {}",
                 predicates.join(" OR ")
             );
-            let (query_sql, exec_max_rows) = match max_rows {
-                Some(limit) => {
-                    let fetch_limit = limit.saturating_add(1);
-                    (dialect.page_query(&base_select, fetch_limit, 0), fetch_limit)
-                }
-                None => (base_select, 0),
-            };
-            let query_timeout_secs = match budget {
-                Some(b) => b.saturating_sub(started.elapsed()).as_secs().max(1),
-                None => UNBOUNDED_QUERY_TIMEOUT_SECS,
-            };
+            let fetch_limit = max_rows.saturating_add(1);
+            let query_sql = dialect.page_query(&base_select, fetch_limit, 0);
+            let query_timeout_secs = budget.saturating_sub(started.elapsed()).as_secs().max(1);
 
             match pooled
                 .session()
                 .execute_query(
                     &query_sql,
                     &binds,
-                    exec_max_rows,
+                    fetch_limit,
                     query_timeout_secs,
                     cancel.clone(),
                 )
                 .await
             {
                 Ok(mut raw) => {
+                    crate::strip_pagination_helper_column(&mut raw, dialect.as_ref());
                     scanned_tables += 1;
                     if !raw.rows.is_empty() {
-                        let truncated = match max_rows {
-                            Some(limit) if raw.rows.len() > limit => {
-                                complete = false;
-                                if stop_reason.is_none() {
-                                    stop_reason = Some(i18n::format_search_sample_limit(limit));
-                                }
-                                raw.rows.truncate(limit);
-                                true
+                        let truncated = if raw.rows.len() > max_rows {
+                            complete = false;
+                            if stop_reason.is_none() {
+                                stop_reason = Some(i18n::format_search_sample_limit(max_rows));
                             }
-                            _ => false,
+                            raw.rows.truncate(max_rows);
+                            true
+                        } else {
+                            false
                         };
                         let needle_lower = needle.to_lowercase();
                         let mut matched_cols = Vec::new();
@@ -310,6 +368,14 @@ impl DataSearchService {
                     }
                 }
                 Err(e) => {
+                    // Discard/mark broken any session that timed out, cancelled, or became broken (P1-8).
+                    if e.code == ErrorCode::SqlTimeout
+                        || e.code == ErrorCode::SqlCancelled
+                        || pooled.is_broken()
+                    {
+                        pooled.mark_broken();
+                        pooled_opt = None;
+                    }
                     if cancel.is_cancelled() || e.code == ErrorCode::SqlCancelled {
                         complete = false;
                         stop_reason = Some(i18n::format_search_stopped_manually(

@@ -171,6 +171,11 @@ zql_core::define_messages! {
             "原生 MySQL 工具無法確保略過結構變更，不支援 APPEND，請使用 SQL 串流還原。",
             "The native MySQL CLI cannot guarantee skipping schema DDL and does not support APPEND; use streaming SQL restore instead."
         ),
+        RestoreCommitUnknownHint => (
+            "提交结果未知，请先人工核对目标数据库状态，切勿盲目重试。",
+            "提交結果未知，請先人工核對目標資料庫狀態，切勿盲目重試。",
+            "Commit outcome is unknown; inspect target database state manually before retrying and do not blindly retry."
+        ),
     }
 }
 
@@ -333,6 +338,51 @@ pub(crate) fn format_native_tool_override_failed(msg: &str) -> String {
         Locale::ZhCn => format!("指定路径无法执行：{msg}"),
         Locale::ZhTw => format!("指定路徑無法執行：{msg}"),
         Locale::En => format!("Configured executable path failed to run: {msg}"),
+    }
+}
+
+pub(crate) fn format_native_tool_name_not_allowed(
+    display_name: &str,
+    actual_name: &str,
+    allowed: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "指定的可执行文件名「{actual_name}」不在 {display_name} 允许列表（{allowed}）内，已拒绝执行。"
+        ),
+        Locale::ZhTw => format!(
+            "指定的可執行檔案名稱「{actual_name}」不在 {display_name} 允許清單（{allowed}）內，已拒絕執行。"
+        ),
+        Locale::En => format!(
+            "Configured executable name \"{actual_name}\" is not in the allowlist ({allowed}) for {display_name} and was rejected."
+        ),
+    }
+}
+
+pub(crate) fn format_native_arg_invalid(label: &str, value: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("原生工具参数 {label} 包含非法字符或选项前缀（{value}），已拒绝执行。"),
+        Locale::ZhTw => format!("原生工具參數 {label} 包含非法字元或選項前綴（{value}），已拒絕執行。"),
+        Locale::En => format!(
+            "Native tool parameter {label} contains illegal characters or an option prefix ({value}) and was rejected."
+        ),
+    }
+}
+
+pub(crate) fn format_native_probe_unrecognized_output(
+    display_name: &str,
+    code: Option<i32>,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            format!("{display_name} 版本探测失败（退出码 {code:?} 且输出不符合受控版本特征）。")
+        }
+        Locale::ZhTw => {
+            format!("{display_name} 版本探測失敗（結束代碼 {code:?} 且輸出不符合受控版本特徵）。")
+        }
+        Locale::En => format!(
+            "{display_name} version probe failed (exit code {code:?} and output did not match expected version signature)."
+        ),
     }
 }
 
@@ -665,11 +715,17 @@ pub(crate) fn format_restore_stmt_failed(stmt_num: usize, line: i64, err: impl D
     }
 }
 
-pub(crate) fn format_restore_commit_failed(err: impl Display) -> String {
+pub fn format_restore_commit_unknown(err: impl Display) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("提交恢复事务失败：{err}"),
-        Locale::ZhTw => format!("提交還原交易失敗：{err}"),
-        Locale::En => format!("Failed to commit restore transaction: {err}"),
+        Locale::ZhCn => format!(
+            "恢复事务提交结果未知（COMMIT 阶段异常：{err}）。目标库可能已提交部分或全部变更，请先人工核对目标库数据状态，切勿盲目重试恢复！"
+        ),
+        Locale::ZhTw => format!(
+            "還原交易提交結果未知（COMMIT 階段異常：{err}）。目標資料庫可能已提交部分或全部變更，請先人工核對目標資料庫資料狀態，切勿盲目重試還原！"
+        ),
+        Locale::En => format!(
+            "Restore transaction commit outcome is UNKNOWN (error during COMMIT: {err}). The target database may already have committed changes; inspect the target database manually and do NOT blindly retry restore."
+        ),
     }
 }
 

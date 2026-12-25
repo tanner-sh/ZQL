@@ -368,7 +368,7 @@ impl MigrationEngine {
             };
 
         let mut policy_warnings = Vec::new();
-        let target_db_type = if let Some(target_conn_id) = req.target_connection_id {
+        let (target_db_type, target_jdbc_url) = if let Some(target_conn_id) = req.target_connection_id {
             let target_conn = self.store.get_connection(target_conn_id)?;
             if target_conn.readonly {
                 policy_warnings.push(MigrationMsg::TargetReadonlyWarning.text().to_string());
@@ -382,11 +382,11 @@ impl MigrationEngine {
             {
                 policy_warnings.push(i18n::format_target_prod_warning(&target_conn.name));
             }
-            target_conn.db_type
+            (target_conn.db_type, target_conn.jdbc_url)
         } else if let Some(dt) = req.target_db_type {
-            dt
+            (dt, String::new())
         } else {
-            source_db_type
+            (source_db_type, String::new())
         };
 
         // Compute topological FK dependency order
@@ -430,6 +430,7 @@ impl MigrationEngine {
             table_assessments.push(build_table_assessment(
                 detail,
                 target_db_type,
+                &target_jdbc_url,
                 req.target_schema.as_deref(),
                 &req.options,
                 &self.dialects,
@@ -566,10 +567,11 @@ impl MigrationEngine {
         let op_key = format!("migration-job-{}", job.id);
         let op_guard = self
             .coordinator
-            .register_guarded(
+            .register_guarded_for_connections(
                 op_key.clone(),
                 OperationKind::Migration,
                 Some(req.target_connection_id),
+                &[req.source_connection_id],
                 i18n::format_direct_job_title(job.id),
                 assessment.tables.len() as u64,
             )
@@ -899,7 +901,8 @@ impl MigrationEngine {
                     .execute_query(&paged_sql, &[], MIGRATION_READ_CHUNK_SIZE, 300, cancel.clone())
                     .await
                 {
-                    Ok(qr) => {
+                    Ok(mut qr) => {
+                        crate::strip_pagination_helper_column(&mut qr, source_dialect.as_ref());
                         let page_len = qr.rows.len();
                         for r in &qr.rows {
                             let cells: Vec<ZqlbCell> = r
@@ -972,10 +975,6 @@ impl MigrationEngine {
         if let Some(profile_id) = req.storage_profile_id {
             let profile = self.store.get_storage_profile(profile_id)?;
             let secrets = self.store.get_storage_profile_secrets(profile_id)?;
-            let is_flat_storage = matches!(
-                profile.storage_type.to_ascii_uppercase().as_str(),
-                "LOCAL" | "SMB" | "NFS"
-            );
             let adapter = BackupStorageRegistry::for_profile(profile, secrets)?;
             let remote_rel = match req
                 .remote_path
@@ -983,8 +982,10 @@ impl MigrationEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(custom) => custom.to_string(),
-                None if is_flat_storage => file_name.clone(),
+                Some(custom) => {
+                    crate::storage::validate_remote_file_name(custom)?;
+                    custom.to_string()
+                }
                 None => file_name.clone(),
             };
             let stored = adapter.upload_atomic(&artifact_path, &remote_rel).await?;
@@ -1377,12 +1378,14 @@ impl MigrationEngine {
         let conflict_mode: MigrationConflictMode =
             serde_json::from_value(serde_json::Value::String(job.conflict_mode.clone()))
                 .map_err(|_| ZqlError::bad_request(MigrationMsg::InvalidConflictMode.text()))?;
+        let extra_conns: Vec<i64> = retry_source.as_ref().map(|s| s.id).into_iter().collect();
         let guard = self
             .coordinator
-            .register_guarded(
+            .register_guarded_for_connections(
                 format!("migration-job-{job_id}"),
                 OperationKind::Migration,
                 Some(target_conn_id),
+                &extra_conns,
                 i18n::format_retry_job_title(job_id),
                 failed_items.len() as u64,
             )
@@ -1397,6 +1400,22 @@ impl MigrationEngine {
         })?;
         let mut running = submit::RunningJob::new(&self.store, job_id);
         running.cancel = Some(cancel.clone());
+
+        // Pre-fetch real source table details for ordered pagination and column type hints (P2-11).
+        let mut retry_source_details: HashMap<String, ObjectDetail> = HashMap::new();
+        if let Some(src_conn) = retry_source.as_ref() {
+            for item in &failed_items {
+                if let Ok(detail) = self
+                    .engine
+                    .metadata
+                    .object_detail(src_conn.id, job.source_schema.as_deref(), &item.source_name)
+                    .await
+                {
+                    retry_source_details.insert(item.source_name.clone(), detail);
+                }
+            }
+        }
+
         for item in &failed_items {
             if cancel.is_cancelled() {
                 break;
@@ -1450,6 +1469,7 @@ impl MigrationEngine {
                 let src_conn = retry_source.as_ref().ok_or_else(|| {
                     ZqlError::bad_request(MigrationMsg::MissingSourceConnectionId.text())
                 })?;
+                let detail = retry_source_details.get(&item.source_name);
                 copy_table_direct(
                     &self.engine,
                     &self.dialects,
@@ -1458,7 +1478,7 @@ impl MigrationEngine {
                     &target_conn,
                     job.target_schema.as_deref(),
                     tbl,
-                    None,
+                    detail,
                     &options,
                     &cancel,
                 )
@@ -1475,7 +1495,12 @@ impl MigrationEngine {
             }
         }
 
+        // Re-run configured verification before finalizing retried migration job (P2-11).
+        let verification = self
+            .verify_before_finish(job_id, options.verification_level, &guard)
+            .await?;
         self.finalize_job_counts(job_id, cancel.is_cancelled())?;
+        guard.finish();
         let final_job = self.get_job(job_id)?;
         let final_items = self.list_job_items(job_id)?;
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -1498,7 +1523,7 @@ impl MigrationEngine {
             job: final_job,
             items: final_items,
             artifact: None,
-            verification: None,
+            verification,
         })
     }
 
@@ -1510,12 +1535,14 @@ impl MigrationEngine {
         level: VerificationLevel,
     ) -> ZqlResult<MigrationVerificationReport> {
         let job = self.get_job(job_id)?;
+        let extra_conns: Vec<i64> = job.source_connection_id.into_iter().collect();
         let guard = self
             .coordinator
-            .register_guarded(
+            .register_guarded_for_connections(
                 format!("migration-job-{job_id}"),
                 OperationKind::Migration,
                 job.target_connection_id,
+                &extra_conns,
                 i18n::format_verify_job_title(job_id),
                 job.total_items as u64,
             )
@@ -1891,7 +1918,9 @@ impl MigrationEngine {
     ) -> ZqlResult<TablePrepOutcome> {
         let target_conn_id = target.id;
         let target_db_type = target.db_type;
-        let target_dialect = self.dialects.dialect_for(target_db_type, "");
+        let target_dialect = self.dialects.dialect_for(target_db_type, &target.jdbc_url);
+        // Invalidate target metadata cache before existence check so Fail/Skip never rely on stale data (P2-12).
+        self.engine.metadata.invalidate_connection(target_conn_id).await;
         let existing = self
             .engine
             .metadata
@@ -1992,10 +2021,11 @@ impl MigrationEngine {
                     L2_SAMPLE_LIMIT,
                     0,
                 );
-                let qr = pooled
+                let mut qr = pooled
                     .session()
                     .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, cancel.clone())
                     .await?;
+                crate::strip_pagination_helper_column(&mut qr, dialect);
                 Some(accumulate_rows_digest(&qr.rows))
             }
             VerificationLevel::L3FullHash => {
@@ -2005,7 +2035,7 @@ impl MigrationEngine {
                 loop {
                     check_verification_cancelled(cancel)?;
                     let paged = dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
-                    let qr = pooled
+                    let mut qr = pooled
                         .session()
                         .execute_query(
                             &paged,
@@ -2015,6 +2045,7 @@ impl MigrationEngine {
                             cancel.clone(),
                         )
                         .await?;
+                    crate::strip_pagination_helper_column(&mut qr, dialect);
                     let page_len = qr.rows.len();
                     for row in &qr.rows {
                         check_verification_cancelled(cancel)?;
@@ -2123,11 +2154,12 @@ fn enforce_target_write_policy(
 fn build_table_assessment(
     detail: &ObjectDetail,
     target_db_type: DbType,
+    target_jdbc_url: &str,
     target_schema: Option<&str>,
     options: &MigrationOptions,
     dialects: &DialectRegistry,
 ) -> TableAssessment {
-    let target_dialect = dialects.dialect_for(target_db_type, "");
+    let target_dialect = dialects.dialect_for(target_db_type, target_jdbc_url);
     let target_name = options.identifier_case_policy.apply(&detail.name);
     let mut column_mappings = Vec::with_capacity(detail.columns.len());
     let mut col_defs = Vec::with_capacity(detail.columns.len());
@@ -2154,14 +2186,28 @@ fn build_table_assessment(
                 (mapped, false)
             };
 
-        let mut def = format!(
-            "{} {}",
-            target_dialect.quote_identifier(&target_col),
-            target_type
-        );
-        if !col.nullable {
-            def.push_str(" NOT NULL");
-        }
+        let def = if target_db_type == DbType::ClickHouse {
+            // ClickHouse columns are non-nullable by default; nullable non-PK columns wrap in Nullable(T).
+            let ch_type = if col.nullable
+                && !col.primary_key
+                && !target_type.trim().to_ascii_lowercase().starts_with("nullable(")
+            {
+                format!("Nullable({target_type})")
+            } else {
+                target_type.clone()
+            };
+            format!("{} {}", target_dialect.quote_identifier(&target_col), ch_type)
+        } else {
+            let mut d = format!(
+                "{} {}",
+                target_dialect.quote_identifier(&target_col),
+                target_type
+            );
+            if !col.nullable {
+                d.push_str(" NOT NULL");
+            }
+            d
+        };
         col_defs.push(def);
         if col.primary_key {
             pk_cols.push(target_dialect.quote_identifier(&target_col));
@@ -2177,40 +2223,56 @@ fn build_table_assessment(
         });
     }
 
-    if !pk_cols.is_empty() {
-        col_defs.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
-    }
-
     let qualified_target = qualify_table_name(target_dialect.as_ref(), target_schema, &target_name);
-    let target_create_ddl = format!(
-        "CREATE TABLE {} (\n  {}\n)",
-        qualified_target,
-        col_defs.join(",\n  ")
-    );
+    let target_create_ddl = if target_db_type == DbType::ClickHouse {
+        // ClickHouse requires MergeTree ENGINE + ORDER BY and forbids inline PRIMARY KEY in column list (P2-12).
+        let engine_clause = if pk_cols.is_empty() {
+            "ENGINE = MergeTree() ORDER BY tuple()".to_string()
+        } else {
+            let pk_list = pk_cols.join(", ");
+            format!("ENGINE = MergeTree() PRIMARY KEY ({pk_list}) ORDER BY ({pk_list})")
+        };
+        format!(
+            "CREATE TABLE {} (\n  {}\n) {engine_clause}",
+            qualified_target,
+            col_defs.join(",\n  ")
+        )
+    } else {
+        if !pk_cols.is_empty() {
+            col_defs.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
+        }
+        format!(
+            "CREATE TABLE {} (\n  {}\n)",
+            qualified_target,
+            col_defs.join(",\n  ")
+        )
+    };
 
     let mut target_index_ddls = Vec::new();
-    for idx in &detail.indexes {
-        if idx.primary_key_backing
-            || idx.name.to_ascii_lowercase().contains("primary")
-            || idx.columns.is_empty()
-        {
-            continue;
+    if target_db_type != DbType::ClickHouse {
+        for idx in &detail.indexes {
+            if idx.primary_key_backing
+                || idx.name.to_ascii_lowercase().contains("primary")
+                || idx.columns.is_empty()
+            {
+                continue;
+            }
+            let idx_name = options
+                .identifier_case_policy
+                .apply(&format!("idx_{}_{}", target_name, idx.name));
+            let cols: Vec<String> = idx
+                .columns
+                .iter()
+                .map(|c| target_dialect.quote_identifier(&options.identifier_case_policy.apply(c)))
+                .collect();
+            let unique_kw = if idx.unique { "UNIQUE " } else { "" };
+            target_index_ddls.push(format!(
+                "CREATE {unique_kw}INDEX {} ON {} ({})",
+                target_dialect.quote_identifier(&idx_name),
+                qualified_target,
+                cols.join(", ")
+            ));
         }
-        let idx_name = options
-            .identifier_case_policy
-            .apply(&format!("idx_{}_{}", target_name, idx.name));
-        let cols: Vec<String> = idx
-            .columns
-            .iter()
-            .map(|c| target_dialect.quote_identifier(&options.identifier_case_policy.apply(c)))
-            .collect();
-        let unique_kw = if idx.unique { "UNIQUE " } else { "" };
-        target_index_ddls.push(format!(
-            "CREATE {unique_kw}INDEX {} ON {} ({})",
-            target_dialect.quote_identifier(&idx_name),
-            qualified_target,
-            cols.join(", ")
-        ));
     }
 
     TableAssessment {
@@ -2274,11 +2336,12 @@ async fn copy_table_direct(
         let paged_sql = source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
         let pooled = engine.pools.borrow(source.id).await?;
         engine.pools.ensure_current(source)?;
-        let qr = pooled
+        let mut qr = pooled
             .session()
             .execute_query(&paged_sql, &[], MIGRATION_READ_CHUNK_SIZE, 300, cancel.clone())
             .await?;
         drop(pooled);
+        crate::strip_pagination_helper_column(&mut qr, source_dialect.as_ref());
         let page_len = qr.rows.len();
         if page_len == 0 {
             break;
@@ -2613,22 +2676,14 @@ fn format_cell_sql_literal(
             Ok(trimmed.to_string())
         }
         ZqlbCell::Bool(b) => Ok(format_bool_literal(*b, target)),
-        ZqlbCell::String(s)
-        | ZqlbCell::Date(s)
-        | ZqlbCell::Time(s)
-        | ZqlbCell::DateTime(s)
-        | ZqlbCell::Json(s)
-        | ZqlbCell::StreamClob(s) => Ok(dialect.script_literal(&CellValue::String(s.clone()))),
+        ZqlbCell::Date(s) | ZqlbCell::Time(s) | ZqlbCell::DateTime(s) => {
+            Ok(dialect.script_temporal_literal(s))
+        }
+        ZqlbCell::String(s) | ZqlbCell::Json(s) | ZqlbCell::StreamClob(s) => {
+            Ok(dialect.script_literal(&CellValue::String(s.clone())))
+        }
         ZqlbCell::Bytes(b) | ZqlbCell::StreamBlob(b) => {
-            let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
-            match target {
-                DbType::PostgreSql => Ok(format!("E'\\\\x{hex}'")),
-                DbType::SqlServer => Ok(format!("0x{hex}")),
-                DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
-                    Ok(format!("HEXTORAW('{hex}')"))
-                }
-                _ => Ok(format!("X'{hex}'")),
-            }
+            Ok(crate::format_script_binary_literal(dialect, target, b))
         }
     }
 }
@@ -3200,6 +3255,122 @@ mod tests {
         assert_ne!(
             accumulate_rows_digest(&mysql_rows),
             accumulate_rows_digest(&diff_rows)
+        );
+    }
+
+    #[test]
+    fn p2_12_cross_dialect_oracle_temporals_chunked_hextoraw_and_clickhouse_ddl() {
+        let reg = DialectRegistry::default();
+        let oracle = reg.dialect_for(DbType::Oracle, "");
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+
+        // Oracle Date / DateTime / TimestampTz literals
+        assert_eq!(
+            format_cell_sql_literal(
+                &ZqlbCell::Date("2026-04-19".into()),
+                None,
+                oracle.as_ref(),
+                DbType::Oracle,
+            )
+            .unwrap(),
+            "TO_DATE('2026-04-19', 'YYYY-MM-DD')"
+        );
+        let dt_lit = format_cell_sql_literal(
+            &ZqlbCell::DateTime("2026-04-19 10:20:30.123".into()),
+            None,
+            oracle.as_ref(),
+            DbType::Oracle,
+        )
+        .unwrap();
+        assert!(dt_lit.starts_with("TO_TIMESTAMP("), "got: {dt_lit}");
+
+        // Oracle > 2000B HEXTORAW chunking
+        let big = ZqlbCell::StreamBlob(vec![0xCD; 2_500]);
+        let ora_bin =
+            format_cell_sql_literal(&big, None, oracle.as_ref(), DbType::Oracle).unwrap();
+        assert!(ora_bin.contains(" || "), "Oracle >2000B blob must split with ||");
+        assert!(ora_bin.starts_with("HEXTORAW('"));
+
+        // ClickHouse binary literal uses unhex(...)
+        let ch_bin = format_cell_sql_literal(
+            &ZqlbCell::Bytes(vec![0x0A, 0xBC]),
+            None,
+            ch.as_ref(),
+            DbType::ClickHouse,
+        )
+        .unwrap();
+        assert_eq!(ch_bin, "unhex('0ABC')");
+
+        // ClickHouse DDL generation: Nullable, ENGINE = MergeTree(), ORDER BY, no CREATE INDEX
+        let detail = ObjectDetail {
+            schema_name: Some("src".into()),
+            name: "events".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "BIGINT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_value: None,
+                    extra: None,
+                    remarks: None,
+                },
+                ColumnInfo {
+                    name: "note".into(),
+                    type_name: "VARCHAR".into(),
+                    column_size: Some(128),
+                    decimal_digits: None,
+                    nullable: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_value: None,
+                    extra: None,
+                    remarks: None,
+                },
+            ],
+            primary_keys: vec!["id".into()],
+            indexes: vec![zql_core::IndexInfo {
+                name: "idx_note".into(),
+                unique: false,
+                columns: vec!["note".into()],
+                index_type: None,
+                primary_key_backing: false,
+            }],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: String::new(),
+        };
+        let assess = build_table_assessment(
+            &detail,
+            DbType::ClickHouse,
+            "http://127.0.0.1:8123/default",
+            Some("analytics"),
+            &MigrationOptions::default(),
+            &reg,
+        );
+        assert!(
+            assess.target_create_ddl.contains("ENGINE = MergeTree()"),
+            "ClickHouse DDL must declare MergeTree ENGINE: {}",
+            assess.target_create_ddl
+        );
+        assert!(
+            assess.target_create_ddl.contains("ORDER BY (`id`)"),
+            "ClickHouse DDL must declare ORDER BY: {}",
+            assess.target_create_ddl
+        );
+        assert!(
+            assess.target_create_ddl.contains("Nullable("),
+            "Nullable ClickHouse column must be wrapped in Nullable(...): {}",
+            assess.target_create_ddl
+        );
+        assert!(
+            assess.target_index_ddls.is_empty(),
+            "ClickHouse must not emit standard CREATE INDEX statements"
         );
     }
 }

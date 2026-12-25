@@ -301,3 +301,507 @@ async fn direct_csv_json_conflicts_and_managed_sql_import() {
         }
     }
 }
+
+#[tokio::test]
+async fn wave2b_paged_backup_fk_order_and_sqlite_pragma_select_in_restore_and_sql_file() {
+    let env = TestEnv::new("wave2b-paged-backup-pragma");
+    let (src_id, _) = env.create_sqlite_conn("paged-src", Environment::Dev, false);
+    let (dst_id, _) = env.create_sqlite_conn("paged-dst", Environment::Dev, false);
+
+    // Create child table BEFORE parent (alphabetically `a_child` < `z_parent`) to test FK topological sort (P3-1)
+    env.exec(src_id, "CREATE TABLE z_parent (id INTEGER PRIMARY KEY, label TEXT)")
+        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE a_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES z_parent(id), note TEXT)",
+    )
+    .await;
+    // Insert 1,200 rows (> LOGICAL_BACKUP_PAGE_SIZE = 1,000) to verify multi-page backup streaming (P1-6)
+    let mut parent_vals = Vec::with_capacity(1200);
+    let mut child_vals = Vec::with_capacity(1200);
+    for i in 1..=1200 {
+        parent_vals.push(format!("({i}, 'p-{i}')"));
+        child_vals.push(format!("({i}, {i}, 'c-{i}')"));
+    }
+    for chunk in parent_vals.chunks(200) {
+        env.exec(
+            src_id,
+            &format!("INSERT INTO z_parent (id, label) VALUES {}", chunk.join(",")),
+        )
+        .await;
+    }
+    for chunk in child_vals.chunks(200) {
+        env.exec(
+            src_id,
+            &format!(
+                "INSERT INTO a_child (id, parent_id, note) VALUES {}",
+                chunk.join(",")
+            ),
+        )
+        .await;
+    }
+
+    let task = env
+        .services
+        .store
+        .create_backup_task(&BackupTaskRequest {
+            name: "paged-fk-task".into(),
+            connection_id: src_id,
+            scope: "SCHEMA".into(),
+            schema_name: Some("main".into()),
+            table_name: None,
+            table_names: vec![],
+            backup_method: "LOGICAL".into(),
+            tool_path: None,
+            extra_args: None,
+            native_connect_name: None,
+            cron: None,
+            schedule_zone: None,
+            retention_count: None,
+            storage_profile_id: None,
+            remote_path: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let hist = env
+        .services
+        .ops
+        .backup
+        .run_task(task.id, "tester")
+        .await
+        .expect("paged backup");
+    assert_eq!(hist.status, "SUCCESS");
+    let sql_path = hist.file_path.clone().expect("local backup file");
+    let sql_content = std::fs::read_to_string(&sql_path).unwrap();
+    let parent_pos = sql_content.find("CREATE TABLE z_parent").unwrap();
+    let child_pos = sql_content.find("CREATE TABLE a_child").unwrap();
+    assert!(
+        parent_pos < child_pos,
+        "FK topological order must emit parent DDL before child DDL"
+    );
+
+    // Prepend row-returning PRAGMAs and SELECT valid inside a SQLite transaction to verify P2-8
+    let pragma_sql_path = env.root.join("restore_with_pragma.sql");
+    std::fs::write(
+        &pragma_sql_path,
+        format!("PRAGMA foreign_keys;\nPRAGMA user_version;\nSELECT 1;\n{sql_content}"),
+    )
+    .unwrap();
+
+    let restore_job = env
+        .services
+        .ops
+        .restore
+        .execute_restore(&RestoreStartRequest {
+            source_kind: "UPLOAD".into(),
+            source_id: 1,
+            source_name: "restore_with_pragma.sql".into(),
+            source_file_path: pragma_sql_path.display().to_string(),
+            target_connection_id: dst_id,
+            conflict_mode: "SAFE".into(),
+            namespace_mapping: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("restore with PRAGMA + SELECT + 1200 FK rows");
+    assert_eq!(restore_job.status, "SUCCESS");
+
+    let count_parent = env.query(dst_id, "SELECT COUNT(*) FROM z_parent").await;
+    let count_child = env.query(dst_id, "SELECT COUNT(*) FROM a_child").await;
+    assert_eq!(count_parent[0][0], CellValue::Int(1200));
+    assert_eq!(count_child[0][0], CellValue::Int(1200));
+
+    // P2-8: execute_file and run_command_window handle PRAGMA & SELECT without ExecuteReturnedResults
+    let sf_path = env.root.join("pragma_script.sql");
+    std::fs::write(
+        &sf_path,
+        "PRAGMA journal_mode = WAL;\nSELECT 42;\nCREATE TABLE sf_ok (id INTEGER PRIMARY KEY);\nINSERT INTO sf_ok VALUES (7);\n",
+    )
+    .unwrap();
+    let sf_rec = env
+        .services
+        .ops
+        .sql_file
+        .execute_file(&SqlFileSubmitRequest {
+            schema_name: None,
+            connection_id: dst_id,
+            file_name: "pragma_script.sql".into(),
+            file_path: sf_path.display().to_string(),
+            delimiter: None,
+            transaction_mode: ScriptTransactionMode::Autocommit,
+            end_of_file_action: ScriptEofAction::Commit,
+            production_confirmation: None,
+            unscoped_mutation_confirmed: false,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("sql_file with PRAGMA + SELECT");
+    assert_eq!(sf_rec.status, "SUCCESS");
+    assert_eq!(sf_rec.statement_done, 4);
+
+    let cw_view = env
+        .services
+        .ops
+        .sql_file
+        .run_command_window(&CommandWindowRequest {
+            connection_id: dst_id,
+            script: "PRAGMA journal_mode = WAL;\nSELECT id FROM sf_ok;".into(),
+            delimiter: None,
+            on_error: "STOP".into(),
+            production_confirmation: None,
+            unscoped_mutation_confirmed: false,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("command window with PRAGMA + SELECT");
+    assert_eq!(cw_view.execution.status, "SUCCESS");
+    assert_eq!(cw_view.job.failed_count, 0);
+}
+
+#[tokio::test]
+async fn wave2b_data_search_single_pool_no_deadlock_and_hard_caps() {
+    let env = TestEnv::new("wave2b-data-search-pool1");
+    env.services.store.update_remote_pool_settings(1).unwrap();
+    let (conn_id, _) = env.create_sqlite_conn("search-pool1", Environment::Dev, false);
+    env.exec(conn_id, "CREATE TABLE big_hits (id INTEGER PRIMARY KEY, txt TEXT)")
+        .await;
+    let mut vals = Vec::with_capacity(1100);
+    for i in 1..=1100 {
+        vals.push(format!("({i}, 'needle-match-{i}')"));
+    }
+    for chunk in vals.chunks(200) {
+        env.exec(
+            conn_id,
+            &format!("INSERT INTO big_hits (id, txt) VALUES {}", chunk.join(",")),
+        )
+        .await;
+    }
+
+    // Clear metadata cache to force uncached `object_detail` with `max_pool_size == 1` (P1-8)
+    env.services.engine.metadata.invalidate_connection(conn_id).await;
+
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        env.services.ops.data_search.search(&DataSearchRequest {
+            connection_id: conn_id,
+            schema_name: Some("main".into()),
+            keyword: "needle-match".into(),
+            max_tables: None,
+            max_rows_per_table: Some(0), // P1-8: 0 must fall back to HARD_MAX_SEARCH_ROWS_PER_TABLE (1000)
+            time_budget_secs: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        }),
+    )
+    .await
+    .expect("data_search must not self-deadlock on max_pool_size == 1")
+    .expect("search succeeds");
+
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(
+        res.hits[0].sample_rows.len(),
+        zql_ops::data_search::HARD_MAX_SEARCH_ROWS_PER_TABLE
+    );
+    assert!(res.hits[0].truncated_rows);
+    assert!(!res.complete);
+}
+
+#[tokio::test]
+async fn wave2b_migration_retry_runs_verification_and_data_transfer_blocks_sqlite_blob() {
+    let env = TestEnv::new("wave2b-mig-retry-and-transfer");
+    let (src_id, _) = env.create_sqlite_conn("mig-src", Environment::Dev, false);
+    let (dst_id, _) = env.create_sqlite_conn("mig-dst", Environment::Dev, false);
+
+    env.exec(src_id, "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)")
+        .await;
+    env.exec(src_id, "INSERT INTO orders VALUES (1, 'A'), (2, 'B')")
+        .await;
+
+    // Pre-create conflicting table on target so initial Fail run marks `orders` FAILED
+    env.exec(dst_id, "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)")
+        .await;
+    env.exec(dst_id, "INSERT INTO orders VALUES (99, 'OLD')")
+        .await;
+
+    let first = env
+        .services
+        .ops
+        .migration
+        .start_direct_migration(DirectMigrationRequest {
+            source_connection_id: src_id,
+            source_schema: Some("main".into()),
+            target_connection_id: dst_id,
+            target_schema: Some("main".into()),
+            tables: vec!["orders".into()],
+            conflict_mode: MigrationConflictMode::Fail,
+            options: MigrationOptions {
+                verification_level: VerificationLevel::L3FullHash,
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .expect("initial migration finishes with FAILED item");
+    assert_eq!(first.job.failed_items, 1);
+
+    // Drop the conflicting target table and retry — P2-11 must copy with real detail AND verify
+    env.exec(dst_id, "DROP TABLE orders").await;
+    let retried = env
+        .services
+        .ops
+        .migration
+        .retry_with_confirmations(first.job.id, "tester", None, None)
+        .await
+        .expect("retry succeeds");
+    assert_eq!(retried.job.status, "COMPLETED");
+    let verification = retried
+        .verification
+        .expect("P2-11: retry_with_confirmations must run verify_before_finish");
+    assert!(verification.passed);
+    assert_eq!(retried.job.verify_status.as_deref(), Some("PASSED"));
+    assert_eq!(env.query(dst_id, "SELECT COUNT(*) FROM orders").await[0][0], CellValue::Int(2));
+
+    // P2-13: DataTransferService rejects SQLite source BLOB column (previously bypassed when type_name == None)
+    env.exec(src_id, "CREATE TABLE blob_src (id INTEGER PRIMARY KEY, raw BLOB)")
+        .await;
+    env.exec(src_id, "INSERT INTO blob_src VALUES (1, X'DEADBEEF')")
+        .await;
+    env.exec(dst_id, "CREATE TABLE blob_dst (id INTEGER PRIMARY KEY, raw TEXT)")
+        .await;
+    let blob_err = env
+        .services
+        .ops
+        .data_transfer
+        .transfer(&DataTransferRequest {
+            source_connection_id: src_id,
+            source_schema: Some("main".into()),
+            source_table: Some("blob_src".into()),
+            source_sql: None,
+            target_connection_id: dst_id,
+            target_schema: Some("main".into()),
+            target_table: "blob_dst".into(),
+            conflict_mode: ImportConflictMode::Insert,
+            source_production_confirmation: None,
+            target_production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect_err("P2-13: SQLite BLOB source column must be rejected");
+    assert_eq!(blob_err.status, 400);
+}
+
+#[tokio::test]
+async fn wave2b_backup_mount_reuse_retention_scope_url_sanitization_and_cancel_persistence() {
+    use zql_store::{BackupHistoryRecord, StorageProfileRequest};
+
+    let env = TestEnv::new("wave2b-backup-safety");
+    let (src_id, _) = env.create_sqlite_conn("bak-src", Environment::Dev, false);
+    env.exec(src_id, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT)")
+        .await;
+    env.exec(src_id, "INSERT INTO t1 VALUES (1, 'hello')").await;
+
+    // P2-7: MountBackedStorage pointing at backups_dir must NOT delete the final backup file!
+    let backups_dir = env.services.store.home().backups_dir();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    let sp = env
+        .services
+        .store
+        .create_storage_profile(&StorageProfileRequest {
+            name: "mount-overlap".into(),
+            storage_type: "SMB".into(),
+            base_path: Some(backups_dir.display().to_string()),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let task = env
+        .services
+        .store
+        .create_backup_task(&BackupTaskRequest {
+            name: "mount-task".into(),
+            connection_id: src_id,
+            scope: "SCHEMA".into(),
+            schema_name: Some("main".into()),
+            table_name: None,
+            table_names: vec![],
+            backup_method: "LOGICAL".into(),
+            tool_path: None,
+            extra_args: None,
+            native_connect_name: None,
+            cron: None,
+            schedule_zone: None,
+            retention_count: Some(1),
+            storage_profile_id: Some(sp.id),
+            remote_path: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let hist = env
+        .services
+        .ops
+        .backup
+        .run_task(task.id, "tester")
+        .await
+        .expect("backup to overlapping MountBackedStorage");
+    assert_eq!(hist.status, "SUCCESS");
+    let remote = hist.remote_path.as_deref().expect("remote_path recorded");
+    assert!(
+        std::path::Path::new(remote).is_file(),
+        "P2-7: final backup file must survive when mount dir == backups_dir: {remote}"
+    );
+
+    // P2-15: prune_retention must refuse to delete a tampered file_path outside backups_dir
+    let outside_dir = tempfile::tempdir().unwrap();
+    let victim = outside_dir.path().join("do_not_delete.txt");
+    std::fs::write(&victim, b"precious").unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let _tampered = env
+        .services
+        .store
+        .insert_backup_history(&BackupHistoryRecord {
+            id: 0,
+            task_id: task.id,
+            connection_id: src_id,
+            status: "FAILED".into(),
+            message: Some("old failure".into()),
+            file_path: Some(victim.display().to_string()),
+            remote_path: None,
+            storage_profile_id: None,
+            staging_file_path: Some(victim.display().to_string()),
+            upload_status: None,
+            file_size: Some(8),
+            checksum_sha256: None,
+            cancel_requested: false,
+            started_at: now.clone(),
+            finished_at: Some(now.clone()),
+        })
+        .unwrap();
+    let _ = env
+        .services
+        .ops
+        .backup
+        .prune_retention(task.id, Some(1), Some(0))
+        .await;
+    assert!(
+        victim.exists(),
+        "P2-15: prune_retention must NOT delete files outside backups_dir"
+    );
+
+    // P-08: BackupService::cancel_run persists cancel_requested = true in SQLite
+    let running = env
+        .services
+        .store
+        .insert_backup_history(&BackupHistoryRecord {
+            id: 0,
+            task_id: task.id,
+            connection_id: src_id,
+            status: "RUNNING".into(),
+            message: None,
+            file_path: None,
+            remote_path: None,
+            storage_profile_id: None,
+            staging_file_path: None,
+            upload_status: None,
+            file_size: None,
+            checksum_sha256: None,
+            cancel_requested: false,
+            started_at: now,
+            finished_at: None,
+        })
+        .unwrap();
+    env.services.ops.backup.cancel_run(&running).await;
+    let after_cancel = env.services.store.get_backup_history(running.id).unwrap();
+    assert!(
+        after_cancel.cancel_requested,
+        "P-08: cancel_run must persist cancel_requested = true"
+    );
+
+    // P2-14: Invalid URL with inline password is redacted in backup endpoint parse errors
+    let bad_pg = env
+        .services
+        .store
+        .create_connection(&ConnectionRequest {
+            name: "bad-url-pg".into(),
+            db_type: DbType::PostgreSql,
+            jdbc_url: "jdbc:postgresql:broken?password=QuerySecret888&token=TokSecret999".into(),
+            username: "admin".into(),
+            password: Some("SecretField".into()),
+            environment: Environment::Dev,
+            readonly: false,
+            driver_mode: zql_core::DriverMode::Native,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: None,
+        })
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_pg_dump = env.root.join("pg_dump");
+        std::fs::write(&fake_pg_dump, "#!/bin/sh\necho 'pg_dump 16.0'\n").unwrap();
+        std::fs::set_permissions(&fake_pg_dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_task = env
+            .services
+            .store
+            .create_backup_task(&BackupTaskRequest {
+                name: "bad-url-task".into(),
+                connection_id: bad_pg.id,
+                scope: "DATABASE".into(),
+                schema_name: None,
+                table_name: None,
+                table_names: vec![],
+                backup_method: "PG_DUMP".into(),
+                tool_path: Some(fake_pg_dump.display().to_string()),
+                extra_args: None,
+                native_connect_name: None,
+                cron: None,
+                schedule_zone: None,
+                retention_count: None,
+                storage_profile_id: None,
+                remote_path: None,
+                enabled: true,
+            })
+            .unwrap();
+        let failed_hist = env
+            .services
+            .ops
+            .backup
+            .run_task(bad_task.id, "tester")
+            .await
+            .expect("run_task records failure in BackupHistoryRecord");
+        assert_eq!(failed_hist.status, "FAILED");
+        let msg = failed_hist.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("***"),
+            "P2-14: backup error must contain redacted URL placeholder, got: {msg}"
+        );
+        assert!(
+            !msg.contains("QuerySecret888") && !msg.contains("TokSecret999"),
+            "P2-14: backup error must redact secrets from URL, got: {msg}"
+        );
+    }
+
+    // P-07: Concurrent snapshot captures on same (connection_id, schema) serialize cleanly
+    let (r1, r2) = tokio::join!(
+        env.services
+            .ops
+            .snapshots
+            .capture(src_id, "main", None, "tester"),
+        env.services
+            .ops
+            .snapshots
+            .capture(src_id, "main", None, "tester"),
+    );
+    let (s1, _) = r1.expect("snapshot 1");
+    let (s2, _) = r2.expect("snapshot 2");
+    assert_eq!(s1.snapshot.id, s2.snapshot.id, "identical concurrent snapshots should deduplicate");
+    assert!(s1.deduplicated != s2.deduplicated, "exactly one concurrent capture should be deduplicated");
+}

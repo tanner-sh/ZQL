@@ -2196,9 +2196,13 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
         })
         .unwrap();
 
-    // Mock pg_restore binary recording argv
+    // Mock pg_restore binary recording argv (P1-14: basename must be in allowlist)
     let pg_log = env.root.join("pg_restore_args.txt");
-    let mock_pg = env.root.join("mock_pg_restore.sh");
+    let bad_pg = env.root.join("mock_pg_restore.sh");
+    std::fs::write(&bad_pg, "#!/bin/sh\necho 'pg_restore 16.0'\n").unwrap();
+    std::fs::set_permissions(&bad_pg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_pg = env.root.join("pg_restore");
     std::fs::write(
         &mock_pg,
         format!(
@@ -2212,6 +2216,33 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
     let dump_path = env.root.join("sample.dump");
     std::fs::write(&dump_path, b"PGDMP\x01\x0e\x00mock-custom-dump").unwrap();
     assert_eq!(zql_ops::detect_restore_file_format(&dump_path, None), "PG_DUMP");
+
+    // P1-14: Disallowed executable basename must be rejected before spawning
+    let bad_err = env
+        .services
+        .ops
+        .restore
+        .execute_restore_with_options(
+            &RestoreStartRequest {
+                source_kind: "UPLOAD".into(),
+                source_id: 1,
+                source_name: "sample.dump".into(),
+                source_file_path: dump_path.display().to_string(),
+                target_connection_id: pg_conn.id,
+                conflict_mode: "OVERWRITE".into(),
+                namespace_mapping: None,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            },
+            true,
+            &zql_ops::RestoreNativeOptions {
+                tool_path: Some(bad_pg.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("disallowed basename mock_pg_restore.sh must be rejected");
+    assert_eq!(bad_err.status, 400);
 
     let pg_pf = env
         .services
@@ -2259,7 +2290,7 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
     // Mock Oracle imp binary verifying parfile usage & zero password in argv
     let ora_log = env.root.join("ora_imp_args.txt");
     let ora_par_copy = env.root.join("ora_par_content.txt");
-    let mock_imp = env.root.join("mock_imp.sh");
+    let mock_imp = env.root.join("imp");
     std::fs::write(
         &mock_imp,
         format!(

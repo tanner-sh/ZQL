@@ -2,22 +2,28 @@ use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::i18n::backup_restore as i18n;
 use crate::i18n::backup_restore::BackupRestoreMsg;
 use crate::native_tools::{
-    NativeToolKind, NativeToolLocator, OracleParfile, open_native_ssh_tunnel,
-    parse_and_validate_extra_args, redact_secrets,
+    MAX_NATIVE_STDERR_BYTES, NativeToolKind, NativeToolLocator, OracleParfile, finish_stderr_drain,
+    open_native_ssh_tunnel, parse_and_validate_extra_args, redact_secrets,
+    spawn_bounded_stderr_drain, validate_native_positional_arg, validate_oracle_parfile_token,
 };
 use crate::storage::BackupStorageRegistry;
+use base64::Engine as _;
 use chrono::{Duration, Utc};
 use zql_core::cron_eval::{parse_timezone, CronSchedule};
-use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ZqlError, ZqlResult};
+use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
+use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ObjectDetail, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
-use zql_engine::{uses_postgres_wire_protocol, EngineHub};
+use zql_engine::{sanitize_jdbc_url_for_display, uses_postgres_wire_protocol, EngineHub};
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+const LOGICAL_BACKUP_PAGE_SIZE: usize = 1_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -176,7 +182,34 @@ impl BackupService {
     }
 
     pub async fn cancel_run(&self, rec: &BackupHistoryRecord) -> bool {
-        self.coordinator.cancel(&format!("backup:{}:{}", rec.task_id, rec.started_at)).await
+        let cancelled = self
+            .coordinator
+            .cancel(&format!("backup:{}:{}", rec.task_id, rec.started_at))
+            .await;
+        if cancelled
+            || matches!(
+                rec.status.to_ascii_uppercase().as_str(),
+                "RUNNING" | "QUEUED"
+            )
+        {
+            if rec.id > 0 {
+                let _ = self.store.request_backup_history_cancel(rec.id);
+            } else {
+                let _ = self.store.request_backup_task_cancel(rec.task_id);
+            }
+        }
+        cancelled
+    }
+
+    /// Persist `cancel_requested = 1` on active backup history rows for `task_id` and signal all
+    /// in-flight coordinator handles for that task (P-08).
+    pub async fn cancel_task_runs(&self, task_id: i64) -> ZqlResult<usize> {
+        let persisted = self.store.request_backup_task_cancel(task_id)?;
+        let cancelled = self
+            .coordinator
+            .cancel_by_prefix(&format!("backup:{task_id}:"))
+            .await;
+        Ok(persisted.max(cancelled))
     }
 
     async fn prepare_run(&self, task_id: i64) -> ZqlResult<BackupRun> {
@@ -343,7 +376,7 @@ impl BackupService {
         self.engine.pools.ensure_current(profile)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let schema = task.schema_name.as_deref();
-        let tables: Vec<String> = if !task.table_names.is_empty() {
+        let mut tables: Vec<String> = if !task.table_names.is_empty() {
             task.table_names.clone()
         } else if let Some(t) = task.table_name.as_deref().filter(|s| !s.is_empty()) {
             vec![t.to_string()]
@@ -357,6 +390,48 @@ impl BackupService {
                 .map(|o| o.name)
                 .collect()
         };
+
+        // Pre-fetch table metadata (before borrowing any data session to avoid max_pool_size=1
+        // self-deadlock) for FK topological ordering (P3-1), deterministic ORDER BY pagination,
+        // and declared column type hints (P1-6 / R-14).
+        let mut table_details: HashMap<String, ObjectDetail> = HashMap::new();
+        for table in &tables {
+            if let Ok(detail) = self
+                .engine
+                .metadata
+                .object_detail(profile.id, schema, table)
+                .await
+            {
+                table_details.insert(table.to_ascii_lowercase(), detail);
+            }
+        }
+        if tables.len() > 1 {
+            let nodes: Vec<ExportOrderNode> = tables
+                .iter()
+                .map(|name| ExportOrderNode {
+                    key: name.to_ascii_lowercase(),
+                    kind: "TABLE".into(),
+                    name: name.clone(),
+                })
+                .collect();
+            let mut edges = Vec::new();
+            for name in &tables {
+                let dep_key = name.to_ascii_lowercase();
+                if let Some(detail) = table_details.get(&dep_key) {
+                    for fk in &detail.foreign_keys {
+                        let ref_key = fk.referenced_table.to_ascii_lowercase();
+                        if ref_key != dep_key && table_details.contains_key(&ref_key) {
+                            edges.push(ExportOrderEdge {
+                                dependent: dep_key.clone(),
+                                dependency: ref_key,
+                            });
+                        }
+                    }
+                }
+            }
+            let ordered = order_schema_export(&nodes, &edges);
+            tables = ordered.ordered.into_iter().map(|n| n.name).collect();
+        }
 
         let mut file = std::fs::File::create(dest)
             .map_err(|e| ZqlError::internal(i18n::format_backup_create_file_failed(e)))?;
@@ -403,47 +478,130 @@ impl BackupService {
             write_chunk(&format!("-- Table: {}\n{}\n", table.replace(['\r','\n'], " "), ddl.trim_end_matches(';')))?;
             write_chunk(&format!("{sep}\n\n"))?;
 
+            let detail_opt = table_details.get(&table.to_ascii_lowercase());
+            let declared_col_types: HashMap<String, String> = detail_opt
+                .map(|d| {
+                    d.columns
+                        .iter()
+                        .map(|c| (c.name.to_ascii_lowercase(), c.type_name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
             let pooled = self.engine.pools.borrow(profile.id).await?;
             self.engine.pools.ensure_current(profile)?;
             let qualified = dialect.qualified_name(schema, table);
-            let projection = if profile.db_type == DbType::Sqlite {
-                // SQLite 同列可混存文本和二进制，必须在驱动转成显示字符串之前逐值标记。
+            let sqlite_cols = if profile.db_type == DbType::Sqlite {
                 pooled.session().inspect_columns(schema, table).await?
-                    .into_iter()
+            } else {
+                Vec::new()
+            };
+            let order_by_cols = build_backup_order_by_clause(
+                dialect.as_ref(),
+                profile.db_type,
+                detail_opt,
+                &sqlite_cols,
+            );
+            let select_sql = if profile.db_type == DbType::Sqlite && !sqlite_cols.is_empty() {
+                // SQLite 同列可混存文本和二进制，必须在驱动转成显示字符串之前逐值标记。
+                let projection = sqlite_cols
+                    .iter()
                     .map(|column| {
                         let q = dialect.quote_identifier(&column.name);
-                        format!("CASE typeof({q}) WHEN 'blob' THEN 'B'||hex({q}) WHEN 'text' THEN 'T'||{q} ELSE {q} END AS {q}")
+                        format!(
+                            "CASE typeof(_zql_bak.{q}) WHEN 'blob' THEN 'B'||hex(_zql_bak.{q}) WHEN 'text' THEN 'T'||_zql_bak.{q} ELSE _zql_bak.{q} END AS {q}"
+                        )
                     })
                     .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                "*".into()
-            };
-            let select_sql = format!("SELECT {projection} FROM {qualified}");
-            let raw = pooled
-                .session()
-                .execute_query(&select_sql, &[], 0, 3600, cancel.clone())
-                .await?;
-            if !raw.columns.is_empty() && !raw.rows.is_empty() {
-                let col_list = raw
-                    .columns
-                    .iter()
-                    .map(|c| dialect.quote_identifier(&c.label))
-                    .collect::<Vec<_>>()
                     .join(", ");
+                if order_by_cols.is_empty() {
+                    format!("SELECT {projection} FROM {qualified} AS _zql_bak")
+                } else {
+                    let prefixed_order = order_by_cols
+                        .iter()
+                        .map(|q| format!("_zql_bak.{q}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "SELECT {projection} FROM {qualified} AS _zql_bak ORDER BY {prefixed_order}"
+                    )
+                }
+            } else if order_by_cols.is_empty() {
+                format!("SELECT * FROM {qualified}")
+            } else {
+                format!(
+                    "SELECT * FROM {qualified} ORDER BY {}",
+                    order_by_cols.join(", ")
+                )
+            };
+
+            // Stream rows in bounded pages instead of loading the entire table into RAM (P1-6).
+            let mut offset = 0usize;
+            let mut wrote_any_rows = false;
+            let mut col_list = String::new();
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        BackupRestoreMsg::BackupCancelled.text(),
+                    ));
+                }
+                let paged_sql = dialect.page_query(&select_sql, LOGICAL_BACKUP_PAGE_SIZE, offset);
+                let mut raw = pooled
+                    .session()
+                    .execute_query(
+                        &paged_sql,
+                        &[],
+                        LOGICAL_BACKUP_PAGE_SIZE,
+                        3600,
+                        cancel.clone(),
+                    )
+                    .await?;
+                crate::strip_pagination_helper_column(&mut raw, dialect.as_ref());
+                let page_rows = raw.rows.len();
+                if page_rows == 0 || raw.columns.is_empty() {
+                    break;
+                }
+                if !wrote_any_rows {
+                    col_list = raw
+                        .columns
+                        .iter()
+                        .map(|c| dialect.quote_identifier(&c.label))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    wrote_any_rows = true;
+                }
                 for chunk in raw.rows.chunks(batch_size) {
                     let tuples: Vec<String> = chunk
                         .iter()
                         .map(|r| {
-                            let vals = raw.columns.iter().enumerate()
+                            let vals = raw
+                                .columns
+                                .iter()
+                                .enumerate()
                                 .map(|(i, col)| {
                                     let value = r.get(i).ok_or_else(|| {
                                         ZqlError::internal(
                                             BackupRestoreMsg::BackupRowMissingColumn.text(),
                                         )
                                     })?;
-                                    backup_literal(profile.db_type, col.type_name.as_deref(), value, &*dialect)
+                                    let effective_type = col
+                                        .type_name
+                                        .as_deref()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .or_else(|| {
+                                            declared_col_types
+                                                .get(&col.label.to_ascii_lowercase())
+                                                .map(String::as_str)
+                                        });
+                                    backup_literal(
+                                        profile.db_type,
+                                        effective_type,
+                                        value,
+                                        dialect.as_ref(),
+                                    )
                                 })
                                 .collect::<ZqlResult<Vec<_>>>()?
                                 .join(", ");
@@ -455,6 +613,12 @@ impl BackupService {
                         tuples.join(", ")
                     ))?;
                 }
+                offset += page_rows;
+                if page_rows < LOGICAL_BACKUP_PAGE_SIZE {
+                    break;
+                }
+            }
+            if wrote_any_rows {
                 write_chunk("\n")?;
             }
         }
@@ -488,7 +652,8 @@ impl BackupService {
             .resolve_or_err(kind, task.tool_path.as_deref())
             .await?;
         let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(i18n::format_backup_parse_endpoint_failed(&profile.jdbc_url))
+            let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
+            ZqlError::bad_request(i18n::format_backup_parse_endpoint_failed(&safe_url))
         })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
@@ -524,16 +689,27 @@ impl BackupService {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&ep.database);
+                let mut positional: Vec<&str> = Vec::new();
                 if !db_name.is_empty() {
-                    cmd.arg(db_name);
+                    validate_native_positional_arg("schemaName", db_name)?;
+                    positional.push(db_name);
                 }
                 for tbl in &task.table_names {
-                    cmd.arg(tbl);
+                    validate_native_positional_arg("tableNames", tbl)?;
+                    positional.push(tbl.as_str());
                 }
                 if task.table_names.is_empty()
                     && let Some(t) = task.table_name.as_deref().filter(|s| !s.is_empty())
                 {
-                    cmd.arg(t);
+                    validate_native_positional_arg("tableName", t)?;
+                    positional.push(t);
+                }
+                if !positional.is_empty() {
+                    // Explicit `--` terminates option parsing to block CLI option injection (P1-2)
+                    cmd.arg("--");
+                    for pos in positional {
+                        cmd.arg(pos);
+                    }
                 }
                 let out_file = std::fs::File::create(dest)
                     .map_err(|e| ZqlError::internal(i18n::format_backup_create_native_file_failed(e)))?;
@@ -558,14 +734,17 @@ impl BackupService {
                     cmd.env("PGPASSWORD", &password);
                 }
                 if let Some(schema) = task.schema_name.as_deref().filter(|s| !s.is_empty()) {
+                    validate_native_positional_arg("schemaName", schema)?;
                     cmd.arg("--schema").arg(schema);
                 }
                 for tbl in &task.table_names {
+                    validate_native_positional_arg("tableNames", tbl)?;
                     cmd.arg("-t").arg(tbl);
                 }
                 if task.table_names.is_empty()
                     && let Some(t) = task.table_name.as_deref().filter(|s| !s.is_empty())
                 {
+                    validate_native_positional_arg("tableName", t)?;
                     cmd.arg("-t").arg(t);
                 }
                 for arg in &extra_args {
@@ -593,11 +772,16 @@ impl BackupService {
                 cmd.arg(format!("parfile={}", parfile.path().display()));
                 cmd.arg(format!("file={}", dest.display()));
                 if let Some(schema) = task.schema_name.as_deref().filter(|s| !s.is_empty()) {
+                    validate_oracle_parfile_token("schemaName", schema)?;
                     cmd.arg(format!("owner={schema}"));
                 }
                 if !task.table_names.is_empty() {
+                    for tbl in &task.table_names {
+                        validate_oracle_parfile_token("tableNames", tbl)?;
+                    }
                     cmd.arg(format!("tables=({})", task.table_names.join(",")));
                 } else if let Some(t) = task.table_name.as_deref().filter(|s| !s.is_empty()) {
+                    validate_oracle_parfile_token("tableName", t)?;
                     cmd.arg(format!("tables=({t})"));
                 }
                 for arg in &extra_args {
@@ -620,11 +804,15 @@ impl BackupService {
                 e,
             ))
         })?;
-        let stderr_handle = child.stderr.take();
+        // Concurrently drain piped stderr to EOF while child executes so verbose native tools
+        // cannot deadlock on a full OS pipe buffer (P1-5).
+        let stderr_drain = spawn_bounded_stderr_drain(child.stderr.take(), MAX_NATIVE_STDERR_BYTES);
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_drain.abort();
                 return Err(ZqlError::new(
                     409,
                     zql_core::ErrorCode::SqlCancelled,
@@ -635,10 +823,13 @@ impl BackupService {
                 match res {
                     Ok(Ok(st)) => st,
                     Ok(Err(e)) => {
+                        stderr_drain.abort();
                         return Err(ZqlError::internal(i18n::format_backup_wait_native_failed(e)));
                     }
                     Err(_) => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        stderr_drain.abort();
                         return Err(ZqlError::new(
                             408,
                             zql_core::ErrorCode::SqlTimeout,
@@ -649,12 +840,8 @@ impl BackupService {
             }
         };
 
+        let err_text = finish_stderr_drain(stderr_drain).await;
         if !status.success() {
-            let mut err_text = String::new();
-            if let Some(mut se) = stderr_handle {
-                use tokio::io::AsyncReadExt;
-                let _ = se.read_to_string(&mut err_text).await;
-            }
             let secret_refs: Vec<&str> = [
                 Some(password.as_str()),
                 secrets.ssh_password.as_deref(),
@@ -766,7 +953,7 @@ impl BackupService {
             stream_file_sha256_head_and_tail(&file.path).await?;
         let size_ok = history
             .file_size
-            .map(|exp| exp as u64 == actual_size)
+            .map(|exp| u64::try_from(exp).is_ok_and(|u| u == actual_size))
             .unwrap_or(true);
         let hash_ok = history
             .checksum_sha256
@@ -819,6 +1006,7 @@ impl BackupService {
             .filter(|&d| d > 0)
             .map(|d| Utc::now() - Duration::days(i64::from(d)));
 
+        let backups_root = std::fs::canonicalize(self.store.home().backups_dir()).ok();
         let mut pruned = 0usize;
         let mut completed_seen = 0usize;
         for old in history {
@@ -850,11 +1038,12 @@ impl BackupService {
                 continue;
             }
 
+            // Defense-in-depth (P2-15): only remove local backup/staging files confirmed inside `backups_dir`.
             if let Some(p) = old.file_path.as_deref() {
-                let _ = std::fs::remove_file(p);
+                remove_file_if_within_root(p, backups_root.as_deref());
             }
             if let Some(sp) = old.staging_file_path.as_deref() {
-                let _ = std::fs::remove_file(sp);
+                remove_file_if_within_root(sp, backups_root.as_deref());
             }
             if let (Some(sp_id), Some(rp)) = (old.storage_profile_id, old.remote_path.as_deref())
                 && let (Ok(profile), Ok(secrets)) = (
@@ -879,14 +1068,121 @@ impl BackupService {
     }
 }
 
+fn remove_file_if_within_root(raw_path: &str, root_canon: Option<&Path>) {
+    let Some(root) = root_canon else {
+        return;
+    };
+    if let Ok(canon) = std::fs::canonicalize(raw_path)
+        && canon.is_file()
+        && canon.starts_with(root)
+    {
+        let _ = std::fs::remove_file(&canon);
+    }
+}
+
+fn build_backup_order_by_clause(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    db_type: DbType,
+    detail: Option<&ObjectDetail>,
+    sqlite_cols: &[zql_core::ColumnInfo],
+) -> Vec<String> {
+    if let Some(d) = detail {
+        if !d.primary_keys.is_empty() {
+            return d
+                .primary_keys
+                .iter()
+                .map(|c| dialect.quote_identifier(c))
+                .collect();
+        }
+        let pk_from_cols: Vec<String> = d
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| dialect.quote_identifier(&c.name))
+            .collect();
+        if !pk_from_cols.is_empty() {
+            return pk_from_cols;
+        }
+        let non_lob: Vec<String> = d
+            .columns
+            .iter()
+            .filter(|c| !crate::diff::is_binary_or_lob(&c.type_name))
+            .map(|c| dialect.quote_identifier(&c.name))
+            .collect();
+        if !non_lob.is_empty() {
+            return non_lob;
+        }
+    }
+    if db_type == DbType::Sqlite && !sqlite_cols.is_empty() {
+        let pks: Vec<String> = sqlite_cols
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| dialect.quote_identifier(&c.name))
+            .collect();
+        if !pks.is_empty() {
+            return pks;
+        }
+    }
+    Vec::new()
+}
+
+fn is_binary_column_type(type_name: &str) -> bool {
+    let upper = type_name.trim().to_ascii_uppercase();
+    let base = upper.split(['(', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "BLOB"
+            | "TINYBLOB"
+            | "MEDIUMBLOB"
+            | "LONGBLOB"
+            | "BINARY"
+            | "VARBINARY"
+            | "BYTEA"
+            | "RAW"
+            | "IMAGE"
+    ) || upper.starts_with("BINARY LARGE OBJECT")
+        || upper.starts_with("BINARY VARYING")
+        || upper.starts_with("LONG RAW")
+}
+
+fn is_temporal_column_type(type_name: &str) -> bool {
+    let upper = type_name.trim().to_ascii_uppercase();
+    let base = upper.split(['(', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "DATE" | "TIME" | "DATETIME" | "DATETIME2" | "SMALLDATETIME" | "TIMESTAMP" | "TIMESTAMPTZ"
+    ) || upper.starts_with("TIMESTAMP")
+        || upper.starts_with("DATETIME")
+}
+
+fn decode_driver_binary_value(raw: &str) -> Option<Vec<u8>> {
+    if let Some(b64) = raw.strip_prefix("base64:") {
+        return base64::engine::general_purpose::STANDARD.decode(b64).ok();
+    }
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .or_else(|| raw.strip_prefix("\\x"))
+        .or_else(|| raw.strip_prefix("\\X"))?;
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
 fn backup_literal(
     db_type: DbType,
     type_name: Option<&str>,
     value: &CellValue,
     dialect: &dyn zql_dialects::DatabaseDialect,
 ) -> ZqlResult<String> {
-    let binary = match (db_type, value) {
-        (_, CellValue::Null) => return Ok("NULL".into()),
+    match (db_type, value) {
+        (_, CellValue::Null) => Ok("NULL".into()),
         (DbType::Sqlite, CellValue::String(s)) => {
             if let Some(text) = s.strip_prefix('T') {
                 if text.contains('\0') {
@@ -895,22 +1191,28 @@ fn backup_literal(
                 }
                 return Ok(dialect.script_literal(&CellValue::String(text.into())));
             }
-            s.strip_prefix('B')
+            let hex = s
+                .strip_prefix('B')
+                .filter(|h| h.len().is_multiple_of(2) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    ZqlError::bad_request(BackupRestoreMsg::BackupBinaryLiteralFailed.text())
+                })?;
+            Ok(format!("X'{hex}'"))
         }
-        (_, _) if type_name.is_some_and(|t| matches!(
-            t.to_ascii_uppercase().as_str(), "BLOB" | "BINARY LARGE OBJECT"
-        )) => match (db_type, value) {
-            (DbType::H2, CellValue::String(s)) => s.strip_prefix("0x"),
-            _ => None,
-        },
-        _ => return Ok(dialect.script_literal(value)),
-    };
-    let hex = binary
-        .filter(|s| s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            ZqlError::bad_request(BackupRestoreMsg::BackupBinaryLiteralFailed.text())
-        })?;
-    Ok(format!("X'{hex}'"))
+        (_, CellValue::String(s)) if type_name.is_some_and(is_binary_column_type) => {
+            let bytes = decode_driver_binary_value(s).ok_or_else(|| {
+                ZqlError::bad_request(BackupRestoreMsg::BackupBinaryLiteralFailed.text())
+            })?;
+            Ok(crate::format_script_binary_literal(dialect, db_type, &bytes))
+        }
+        (_, _) if type_name.is_some_and(is_binary_column_type) => Err(ZqlError::bad_request(
+            BackupRestoreMsg::BackupBinaryLiteralFailed.text(),
+        )),
+        (_, CellValue::String(s)) if type_name.is_some_and(is_temporal_column_type) => {
+            Ok(dialect.script_temporal_literal(s))
+        }
+        _ => Ok(dialect.script_literal(value)),
+    }
 }
 
 fn pg_dump_has_explicit_format(args: &[String]) -> bool {
@@ -1128,5 +1430,130 @@ mod tests {
                 "CREATE SEQUENCE IF NOT EXISTS \"analytics\".\"order_code_seq\"",
             ]
         );
+    }
+
+    #[test]
+    fn backup_literal_handles_all_dialect_binaries_mysql_backslashes_and_oracle_temporals() {
+        let reg = DialectRegistry::default();
+
+        // MySQL: binary column + backslash escape safety (R-14)
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        assert_eq!(
+            backup_literal(
+                DbType::MySql,
+                Some("VARBINARY(16)"),
+                &CellValue::String("0xDEADBEEF".into()),
+                mysql.as_ref(),
+            )
+            .unwrap(),
+            "X'DEADBEEF'"
+        );
+        let mysql_bs = backup_literal(
+            DbType::MySql,
+            Some("VARCHAR(64)"),
+            &CellValue::String(r"C:\path\to\file".into()),
+            mysql.as_ref(),
+        )
+        .unwrap();
+        assert!(
+            mysql_bs.starts_with("_utf8mb4 X'"),
+            "MySQL backslash literal must be NO_BACKSLASH_ESCAPES-safe, got: {mysql_bs}"
+        );
+
+        // PostgreSQL BYTEA
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        assert_eq!(
+            backup_literal(
+                DbType::PostgreSql,
+                Some("bytea"),
+                &CellValue::String("\\x0102ff".into()),
+                pg.as_ref(),
+            )
+            .unwrap(),
+            "E'\\\\x0102FF'::bytea"
+        );
+
+        // SQL Server VARBINARY
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        assert_eq!(
+            backup_literal(
+                DbType::SqlServer,
+                Some("VARBINARY"),
+                &CellValue::String("0xCAFE".into()),
+                mssql.as_ref(),
+            )
+            .unwrap(),
+            "0xCAFE"
+        );
+
+        // Oracle RAW/BLOB (<= 2000B & > 2000B chunked) and DATE/TIMESTAMP/TIMESTAMPTZ
+        let oracle = reg.dialect_for(DbType::Oracle, "");
+        assert_eq!(
+            backup_literal(
+                DbType::Oracle,
+                Some("BLOB"),
+                &CellValue::String("0x0102".into()),
+                oracle.as_ref(),
+            )
+            .unwrap(),
+            "HEXTORAW('0102')"
+        );
+        let big_hex = format!("0x{}", "AA".repeat(2_500));
+        let big_lit = backup_literal(
+            DbType::Oracle,
+            Some("BLOB"),
+            &CellValue::String(big_hex),
+            oracle.as_ref(),
+        )
+        .unwrap();
+        assert!(big_lit.contains(" || "), "Oracle >2000B blob must chunk with ||");
+        assert_eq!(
+            backup_literal(
+                DbType::Oracle,
+                Some("DATE"),
+                &CellValue::String("2026-04-19".into()),
+                oracle.as_ref(),
+            )
+            .unwrap(),
+            "TO_DATE('2026-04-19', 'YYYY-MM-DD')"
+        );
+        let ts_lit = backup_literal(
+            DbType::Oracle,
+            Some("TIMESTAMP"),
+            &CellValue::String("2026-04-19 12:34:56.789".into()),
+            oracle.as_ref(),
+        )
+        .unwrap();
+        assert!(ts_lit.starts_with("TO_TIMESTAMP("), "got: {ts_lit}");
+
+        // ClickHouse binary
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+        assert_eq!(
+            backup_literal(
+                DbType::ClickHouse,
+                Some("BINARY"),
+                &CellValue::String("0xBEEF".into()),
+                ch.as_ref(),
+            )
+            .unwrap(),
+            "unhex('BEEF')"
+        );
+    }
+
+    #[test]
+    fn remove_file_if_within_root_blocks_out_of_scope_files() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let inside_file = root_dir.path().join("inside.sql");
+        let outside_file = outside_dir.path().join("outside.sql");
+        std::fs::write(&inside_file, b"ok").unwrap();
+        std::fs::write(&outside_file, b"keep").unwrap();
+
+        let root_canon = std::fs::canonicalize(root_dir.path()).unwrap();
+        remove_file_if_within_root(outside_file.to_str().unwrap(), Some(&root_canon));
+        assert!(outside_file.exists(), "P2-15: must never delete file outside backups_dir");
+
+        remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon));
+        assert!(!inside_file.exists(), "file inside backups_dir should be removed");
     }
 }

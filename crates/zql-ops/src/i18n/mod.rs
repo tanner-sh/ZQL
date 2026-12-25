@@ -114,6 +114,7 @@ mod tests {
         assert_trilingual_formatter("sftp_sub", || format_sftp_request_subsystem_failed("eof"));
         assert_trilingual_formatter("sftp_init", || format_sftp_init_session_failed("eof"));
         assert_trilingual_formatter("sftp_rddir", || format_sftp_read_dir_failed("/bak", "perm"));
+        assert_trilingual_formatter("sftp_mkdir", || format_sftp_mkdir_failed("/bak/sub", "perm"));
         assert_trilingual_formatter("sftp_probe", || format_sftp_probe_ok("10.0.0.1", 22, "/bak"));
         assert_trilingual_formatter("open_staging", || format_open_local_staging_failed("io"));
         assert_trilingual_formatter("sftp_tmp", || format_sftp_create_temp_failed("io"));
@@ -133,6 +134,7 @@ mod tests {
         assert_trilingual_formatter("ftp_login", || format_ftp_login_failed("530"));
         assert_trilingual_formatter("ftp_bin", || format_ftp_binary_mode_failed("500"));
         assert_trilingual_formatter("ftp_cwd", || format_ftp_cwd_failed("550"));
+        assert_trilingual_formatter("ftp_mkdir", || format_ftp_mkdir_failed("bak", "550"));
         assert_trilingual_formatter("ftp_probe", || format_ftp_probe_ok("10.0.0.1", 21, "/"));
         assert_trilingual_formatter("ftp_up", || format_ftp_upload_failed("io"));
         assert_trilingual_formatter("ftp_rn", || format_ftp_rename_failed("io"));
@@ -228,6 +230,13 @@ mod tests {
         assert_trilingual_formatter("bk_read", || format_backup_file_read_failed("io"));
         assert_trilingual_formatter("nt_unavail", || format_native_tool_unavailable("pg_dump", "missing"));
         assert_trilingual_formatter("nt_ov", || format_native_tool_override_failed("perm"));
+        assert_trilingual_formatter("nt_name", || {
+            format_native_tool_name_not_allowed("mysqldump", "sh", "mysqldump / mariadb-dump")
+        });
+        assert_trilingual_formatter("nt_arg", || format_native_arg_invalid("schema", "--bad"));
+        assert_trilingual_formatter("nt_probe_sig", || {
+            format_native_probe_unrecognized_output("pg_dump", Some(1))
+        });
         assert_trilingual_formatter("nt_nf", || format_native_tool_not_found("mysqldump / mariadb-dump"));
         assert_trilingual_formatter("nt_to", || format_native_probe_timeout(3));
         assert_trilingual_formatter("nt_ec", || format_native_probe_exit_code(Some(127)));
@@ -271,7 +280,7 @@ mod tests {
         assert_trilingual_formatter("rs_ok", || format_restore_native_success("pg_restore"));
         assert_trilingual_formatter("rs_drop", || format_restore_overwrite_drop_failed("locked"));
         assert_trilingual_formatter("rs_stmt", || format_restore_stmt_failed(3, 12, "syntax"));
-        assert_trilingual_formatter("rs_cmt", || format_restore_commit_failed("closed"));
+        assert_trilingual_formatter("rs_cmt_unk", || format_restore_commit_unknown("reset by peer"));
         assert_trilingual_formatter("rs_done_skip", || {
             format_restore_executed_with_skipped_ddl(5, 1)
         });

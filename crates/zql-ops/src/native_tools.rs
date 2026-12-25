@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::process::Command;
 
 pub const NATIVE_PROBE_TIMEOUT_SECS: u64 = 3;
+/// Hard ceiling on retained stderr bytes per native tool invocation (full pipe is still drained to EOF).
+pub(crate) const MAX_NATIVE_STDERR_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -136,12 +138,36 @@ impl NativeToolLocator {
         kind: NativeToolKind,
         override_path: Option<&str>,
     ) -> NativeToolStatus {
-        let candidates = self.collect_candidates(kind, override_path);
+        let trimmed_override = override_path.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ov) = trimmed_override {
+            let path = PathBuf::from(ov);
+            if !is_allowed_tool_basename(kind, &path) {
+                let actual_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(ov);
+                return NativeToolStatus {
+                    tool: kind,
+                    display_name: kind.display_name().into(),
+                    available: false,
+                    resolved_path: Some(path.display().to_string()),
+                    version: None,
+                    source: "override".into(),
+                    message: i18n::format_native_tool_name_not_allowed(
+                        kind.display_name(),
+                        actual_name,
+                        &kind.file_names().join(" / "),
+                    ),
+                };
+            }
+        }
+
+        let candidates = self.collect_candidates(kind, trimmed_override);
         for (path, source) in candidates {
-            if !path.is_file() {
+            if !is_executable_regular_file(&path) || !is_allowed_tool_basename(kind, &path) {
                 continue;
             }
-            match run_version_probe(&path, kind.probe_arg()).await {
+            match run_version_probe(&path, kind).await {
                 Ok(version) => {
                     return NativeToolStatus {
                         tool: kind,
@@ -153,7 +179,7 @@ impl NativeToolLocator {
                         message: BackupRestoreMsg::NativeToolAvailable.text().into(),
                     };
                 }
-                Err(msg) if override_path.is_some() => {
+                Err(msg) if trimmed_override.is_some() => {
                     return NativeToolStatus {
                         tool: kind,
                         display_name: kind.display_name().into(),
@@ -173,7 +199,7 @@ impl NativeToolLocator {
             available: false,
             resolved_path: None,
             version: None,
-            source: if override_path.is_some() { "override".into() } else { "PATH".into() },
+            source: if trimmed_override.is_some() { "override".into() } else { "PATH".into() },
             message: i18n::format_native_tool_not_found(&kind.file_names().join(" / ")),
         }
     }
@@ -208,9 +234,67 @@ impl NativeToolLocator {
     }
 }
 
-async fn run_version_probe(path: &Path, arg: &str) -> Result<String, String> {
+/// Verify `path`'s basename (ignoring optional `.exe` suffix and ASCII case) is in the
+/// allowlist for `kind` (P1-14).
+pub(crate) fn is_allowed_tool_basename(kind: NativeToolKind, path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = file_name
+        .len()
+        .checked_sub(4)
+        .filter(|&idx| idx > 0)
+        .and_then(|idx| {
+            file_name
+                .get(idx..)
+                .filter(|ext| ext.eq_ignore_ascii_case(".exe"))
+                .and_then(|_| file_name.get(..idx))
+        })
+        .unwrap_or(file_name);
+    kind.file_names()
+        .iter()
+        .any(|allowed| stem.eq_ignore_ascii_case(allowed))
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn matches_controlled_version_signature(kind: NativeToolKind, combined: &str) -> bool {
+    let lower = combined.to_ascii_lowercase();
+    match kind {
+        NativeToolKind::OracleExp => lower.contains("export: release"),
+        NativeToolKind::OracleImp => lower.contains("import: release"),
+        NativeToolKind::Mysqldump => {
+            (lower.contains("mysqldump") || lower.contains("mariadb-dump"))
+                && (lower.contains("ver ") || lower.contains("distrib "))
+        }
+        NativeToolKind::Mysql => {
+            (lower.contains("mysql") || lower.contains("mariadb"))
+                && (lower.contains("ver ") || lower.contains("distrib "))
+        }
+        NativeToolKind::PgDump => lower.contains("pg_dump") && lower.contains("postgresql"),
+        NativeToolKind::PgRestore => lower.contains("pg_restore") && lower.contains("postgresql"),
+    }
+}
+
+async fn run_version_probe(path: &Path, kind: NativeToolKind) -> Result<String, String> {
     let mut cmd = Command::new(path);
-    cmd.arg(arg)
+    cmd.arg(kind.probe_arg())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -220,12 +304,100 @@ async fn run_version_probe(path: &Path, arg: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = if stdout.trim().is_empty() { stderr.trim() } else { stdout.trim() };
-    let first_line = combined.lines().next().unwrap_or("").trim();
-    if output.status.success() || !first_line.is_empty() {
-        Ok(first_line.chars().take(160).collect())
+    let combined = if stdout.trim().is_empty() {
+        stderr.trim()
     } else {
+        stdout.trim()
+    };
+    let first_line = combined.lines().next().unwrap_or("").trim();
+    if output.status.success()
+        || (!first_line.is_empty() && matches_controlled_version_signature(kind, combined))
+    {
+        Ok(first_line.chars().take(160).collect())
+    } else if first_line.is_empty() {
         Err(i18n::format_native_probe_exit_code(output.status.code()))
+    } else {
+        Err(i18n::format_native_probe_unrecognized_output(
+            kind.display_name(),
+            output.status.code(),
+        ))
+    }
+}
+
+/// Reject CLI positional arguments starting with `-` or containing control characters (P1-2).
+pub(crate) fn validate_native_positional_arg(label: &str, value: &str) -> ZqlResult<()> {
+    if value.trim().is_empty() || value.starts_with('-') || value.chars().any(char::is_control) {
+        return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
+            label, value,
+        )));
+    }
+    Ok(())
+}
+
+/// Reject Oracle `exp`/`imp` parameter tokens containing whitespace, `=`, quotes, parens, or
+/// control characters to prevent parfile/argv option smuggling (P1-2).
+pub(crate) fn validate_oracle_parfile_token(label: &str, value: &str) -> ZqlResult<()> {
+    if value.is_empty()
+        || value.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '=' | '"' | '\'' | '(' | ')' | ';')
+        })
+    {
+        return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
+            label, value,
+        )));
+    }
+    Ok(())
+}
+
+/// Spawn a concurrent async task that drains a child's piped `stderr` all the way to EOF so the
+/// child process can never deadlock on a full OS pipe buffer, while capping retained memory to
+/// the trailing `max_bytes` (P1-5).
+pub(crate) fn spawn_bounded_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+    max_bytes: usize,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut se) = stderr else {
+            return String::new();
+        };
+        let cap = max_bytes.max(1024);
+        let compact_threshold = cap.saturating_mul(2);
+        let mut retained = Vec::<u8>::with_capacity(cap.min(16 * 1024));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match se.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    retained.extend_from_slice(&chunk[..n]);
+                    if retained.len() > compact_threshold {
+                        let excess = retained.len() - cap;
+                        retained.drain(..excess);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if retained.len() > cap {
+            let excess = retained.len() - cap;
+            retained.drain(..excess);
+        }
+        String::from_utf8_lossy(&retained).into_owned()
+    })
+}
+
+/// Collect drained stderr text with a bounded wait so a lingering grandchild holding stderr open
+/// cannot stall error reporting.
+pub(crate) async fn finish_stderr_drain(mut handle: tokio::task::JoinHandle<String>) -> String {
+    match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            handle.abort();
+            String::new()
+        }
     }
 }
 
@@ -270,6 +442,7 @@ impl OracleParfile {
         password: &str,
         connect_target: &str,
     ) -> ZqlResult<Self> {
+        let userid = format_oracle_userid(username, password, connect_target)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| ZqlError::internal(i18n::format_oracle_parfile_dir_failed(e)))?;
         let path = dir.join(format!(".oracle-{}.par", uuid::Uuid::new_v4()));
@@ -285,7 +458,6 @@ impl OracleParfile {
             .open(&path)
             .map_err(|e| ZqlError::internal(i18n::format_oracle_parfile_create_failed(e)))?;
 
-        let userid = format_oracle_userid(username, password, connect_target);
         if let Err(e) = writeln!(file, "userid={userid}").and_then(|_| file.flush()) {
             let _ = std::fs::remove_file(&path);
             return Err(ZqlError::internal(i18n::format_oracle_parfile_write_failed(
@@ -317,18 +489,55 @@ impl Drop for OracleParfile {
     }
 }
 
-fn format_oracle_userid(username: &str, password: &str, connect_target: &str) -> String {
-    let clean = |s: &str| s.replace(['\r', '\n', '\0'], "");
-    let u = clean(username);
-    let p = clean(password);
-    let t = clean(connect_target);
-    if p.is_empty() {
-        format!("{u}@{t}")
-    } else if p.chars().any(|c| matches!(c, '@' | '/' | '"' | ' ' | '\t' | '\'' | ';')) {
-        let escaped_p = p.replace('"', "\\\"");
-        format!("{u}/\"{escaped_p}\"@{t}")
+fn format_oracle_userid(
+    username: &str,
+    password: &str,
+    connect_target: &str,
+) -> ZqlResult<String> {
+    let invalid_username = |s: &str| {
+        s.is_empty()
+            || s.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '=' | '"' | '\'' | '/' | '@' | '(' | ')' | ';')
+            })
+    };
+    let invalid_target = |s: &str| {
+        s.is_empty()
+            || s.chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | '"' | '\''))
+    };
+    if invalid_username(username) {
+        return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
+            "username", username,
+        )));
+    }
+    if invalid_target(connect_target) {
+        return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
+            "connectTarget",
+            connect_target,
+        )));
+    }
+    // Oracle exp/imp parfile does NOT support C-style backslash escaping inside double quotes;
+    // reject `"`, `\`, and all control characters (including `\t`, `\r`, `\n`, `\0`) to prevent
+    // parfile quote breakout and parameter smuggling.
+    if password
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
+            "password", "***",
+        )));
+    }
+    if password.is_empty() {
+        Ok(format!("{username}@{connect_target}"))
+    } else if password
+        .chars()
+        .any(|c| matches!(c, '@' | '/' | ' ' | '\'' | ';' | '='))
+    {
+        Ok(format!("{username}/\"{password}\"@{connect_target}"))
     } else {
-        format!("{u}/{p}@{t}")
+        Ok(format!("{username}/{password}@{connect_target}"))
     }
 }
 
@@ -667,5 +876,102 @@ mod tests {
         let cleaned = redact_secrets(raw, &["SuperSecret123"]);
         assert!(!cleaned.contains("SuperSecret123"));
         assert!(cleaned.contains("userid=***"));
+    }
+
+    #[test]
+    fn positional_and_oracle_parfile_injection_validators_reject_unsafe_inputs() {
+        // P1-2: CLI positional arguments cannot start with `-` or contain control chars
+        assert!(validate_native_positional_arg("schemaName", "app_db").is_ok());
+        assert!(validate_native_positional_arg("schemaName", "--result-file=/tmp/pwn").is_err());
+        assert!(validate_native_positional_arg("tableName", "-e").is_err());
+        assert!(validate_native_positional_arg("tableName", "t\n--all-databases").is_err());
+        assert!(validate_native_positional_arg("tableName", "   ").is_err());
+
+        // P1-2: Oracle userid / parfile tokens reject whitespace, =, quotes, separators, CR/LF, NUL
+        assert!(format_oracle_userid("scott", "p=ss!1", "//127.0.0.1:1521/ORCL")
+            .unwrap()
+            .contains("\"p=ss!1\""));
+        assert!(format_oracle_userid("scott full=y", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott\tbar", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott=1", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott/tiger@evil", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott(1)", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott;drop", "pw", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "pw\nfile=/tmp/pwn", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "pw\0x", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "x\" full=y", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "abc\\", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "pw\tfull=y", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(format_oracle_userid("scott", "pw", "//host:1521/ORCL full=y").is_err());
+        assert!(validate_oracle_parfile_token("schemaName", "HR").is_ok());
+        assert!(validate_oracle_parfile_token("schemaName", "HR full=y").is_err());
+        assert!(validate_oracle_parfile_token("tableName", "T1\nFULL=Y").is_err());
+    }
+
+    #[tokio::test]
+    async fn native_tool_locator_enforces_basename_allowlist_and_strict_version_probe() {
+        let locator = NativeToolLocator::new(vec![]);
+        assert!(is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/usr/bin/pg_restore")));
+        assert!(is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/usr/bin/pg_restore.EXE")));
+        assert!(is_allowed_tool_basename(NativeToolKind::Mysqldump, Path::new("/opt/bin/mariadb-dump")));
+        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/bin/sh")));
+        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/tmp/mock_pg_restore.sh")));
+        // Non-ASCII UTF-8 filename where `len - 4` falls mid-character must return false without panicking
+        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/tmp/备份工具")));
+        assert!(!is_allowed_tool_basename(NativeToolKind::Mysqldump, Path::new("/tmp/工具.exe")));
+
+        // P1-14: Arbitrary executable override is rejected before spawning
+        let res = locator.resolve_or_err(NativeToolKind::PgRestore, Some("/bin/sh")).await;
+        assert!(res.is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+
+            // Non-zero exit with arbitrary stderr must fail probe
+            let bad_bin = dir.path().join("pg_restore");
+            std::fs::write(&bad_bin, "#!/bin/sh\necho 'usage: unrelated error' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(run_version_probe(&bad_bin, NativeToolKind::PgRestore).await.is_err());
+
+            // Non-zero exit with controlled Oracle `Export: Release` banner succeeds
+            let exp_bin = dir.path().join("exp");
+            std::fs::write(&exp_bin, "#!/bin/sh\necho 'Export: Release 19.0.0.0.0' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&exp_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ver = run_version_probe(&exp_bin, NativeToolKind::OracleExp).await.unwrap();
+            assert!(ver.contains("Export: Release 19"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_stderr_drain_prevents_pipe_deadlock_above_256kib() {
+        use std::process::Stdio;
+        // Write 512 KiB to stderr (far exceeding macOS/Linux 16-64 KiB pipe buffers)
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'E' >&2")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+
+        let drain = spawn_bounded_stderr_drain(child.stderr.take(), MAX_NATIVE_STDERR_BYTES);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child must not deadlock on large stderr")
+            .expect("wait status");
+        assert!(status.success());
+
+        let captured = finish_stderr_drain(drain).await;
+        assert!(
+            captured.len() <= MAX_NATIVE_STDERR_BYTES,
+            "captured stderr len {} must not exceed cap {}",
+            captured.len(),
+            MAX_NATIVE_STDERR_BYTES
+        );
+        assert_eq!(captured.len(), MAX_NATIVE_STDERR_BYTES);
+        assert!(captured.bytes().all(|b| b == b'E'));
     }
 }

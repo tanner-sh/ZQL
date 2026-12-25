@@ -64,6 +64,15 @@ impl MigrationEngine {
         let mut cleanup = TempPackage::new(path.clone());
         match (&storage, bytes) {
             (Some((id, remote)), None) => {
+                if remote.trim().is_empty()
+                    || remote.contains("..")
+                    || remote.contains(['\\', '\0', '\r', '\n'])
+                    || remote.chars().any(char::is_control)
+                {
+                    return Err(ZqlError::bad_request(
+                        crate::i18n::storage::StorageMsg::RemotePathInvalid.text(),
+                    ));
+                }
                 let adapter = BackupStorageRegistry::for_profile(
                     self.store.get_storage_profile(*id)?,
                     self.store.get_storage_profile_secrets(*id)?,
