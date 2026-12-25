@@ -8,7 +8,7 @@
 
 ## 1. 工作区拓扑与严格无环依赖
 
-全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.0.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
+全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.1.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 | `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：10 个顶层子命令、交互式 REPL、Profile 配置与 HTTP 客户端 |
 | `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`、`WorkbenchEvent`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
-| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal`、`ErDiagramView` |
+| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal` |
 | `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义）与 `AccessTokenModal` |
 | `zql-app` | 除 `zql-cli` 外全部内部 Crate | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合与退出保护 |
 
@@ -203,7 +203,7 @@
 - 生产、只读、Schema 标识跟随活动执行标签。未提交表编辑在翻页、刷新、排序与关闭时受确认保护。提交成功即移除已提交批次。小文件本地暂存限普通插入，跳过与更新冲突策略直接交给引擎。
 - 每个数据目录由进程持有 `runtime/app.guard` 的系统独占锁。退出保留锁文件，移除 `runtime/app.lock` 中的实例信息。判断实例存活以锁的持有状态为准。
 - **单一状态总线**：`zql-ui-shell` 维护共享 `Entity<AppState>`（含当前连接、标签页列表、`HeaderDockState`、抽屉状态、后台任务摘要、主题模式）并通过 `WorkbenchEvent` 在视图间广播事件。
-- **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`ErDiagram`、`Management`（原生管理工作区标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
+- **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`Tool(WorkspaceToolKind)`（独立运维与数据工具工作区标签，如连接管理/备份/诊断/对比/导出迁移/数据检索/审计，不绑定单一数据库连接）、`Management`（原生系统设置标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
 - SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
 - `AppState::apply_set_catalog` 按连接递增目录版本。对象有替换时需通过该方法发布，即使对象总数未变。编辑器在共享状态通知时只比较本连接的方言、目录版本和完整性。输入、激活标签、分隔符变化和元数据失效仍有各自的更新入口。
 - 表数据右键菜单通过页版本和行标识读取当前暂存值。换页、提交确认或冲突重定位后旧目标失效。单格编辑的撤销记录保留该列先前的暂存状态，结构和批量操作仍按快照撤销，提交确认使用独立快照。

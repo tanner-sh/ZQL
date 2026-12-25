@@ -44,13 +44,23 @@
 
 ---
 
-## 2. `gpui-kit 1.0.0`（`gpui 0.3.0`）避坑与高频 API 备忘
+## 2. `gpui-kit 1.1.0`（`gpui 0.3.0`）避坑、统一规范原语与高频 API 备忘
 
-根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }`（含 `runtime_shaders`、诊断状态色与内置 JSON 高亮，无须完整 Xcode；SQL 编辑器统一由纯 Rust `zql_ui_shell::configure_sql_editor` / `SqlHighlightHandle` 提供 11 方言增量高亮，不启用 `tree-sitter-sql`；无头测试用 `features = ["test-support"]`）。
+根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }`（含 `runtime_shaders`、诊断状态色与内置 JSON 高亮，无须完整 Xcode；SQL 编辑器统一由纯 Rust `zql_ui_shell::configure_sql_editor` / `SqlHighlightHandle` 提供 11 方言增量高亮，不启用 `tree-sitter-sql`；无头测试用 `features = ["test-support"]`）。
 
-### 2.1 必踩坑与 0.2.x → 0.3.0 / 1.0.0 破坏性变更
+### 2.0 `zql-ui-shell` 统一规范组件层（跨 UI Crate 强制复用）
 
-1. **入口与资源**：`gpui 0.3.0` 不再提供 `Application::new()`，必须使用 `gpui_kit::application().with_assets(gpui_kit::assets::Assets)`，否则图标空白；初始化调用 `gpui_kit::init(cx)`。
+`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 禁止横向互依，也禁止各自重复造轮子，以下通用控件统一从 `zql_ui_shell` 引入：
+- **主题同步（140/140 全量色槽 + `focus_ring = false`）**：`apply_theme_colors` 与 `apply_gpui_theme_state` 全量映射 `gpui-kit` `ThemeColor` 全部 140 个字段并关闭 `theme.focus_ring`（避免 `.overflow_hidden()` 裁切 3px 外扩焦环），同时校准暗色 `theme.colors.input` 以消除 `input_background()` 的半透明灰雾。由 `zql-ui-shell` 源码守卫测试强制防退化。
+- **图标与工具栏按钮**：统一使用 `zql_icon_button(id, icon)` / `zql_tool_button(id, icon, label)`（基于 `Button::ghost().small().compact()`、`CONTROL_SM = 24px`、统一 `ICON_SM = 14px`、静息 `text_secondary` / 悬停 `text`），禁止裸 `div()` 手写图标按钮。
+- **分段控件**：统一使用 `SegmentedControl`（`SegmentedSize::Sm`/`Md`、`SegmentedTone::Normal`/`Accent`/`Danger`/`SemanticDot`/`Tinted`，内置 keyed `track_focus` + 键盘回车/空格触发与统一 `.on_click()`）或 `segmented_trough` + `segmented_item`。
+- **单轨顶层浮层壳（严禁混用 `gpui-kit Dialog/Sheet`）**：全仓弹窗与抽屉统一坚守单轨 `window_overlay`（`OVERLAY_WORKSPACE_PRIORITY=4 < OVERLAY_ROOT_PRIORITY=6 < OVERLAY_CONFIRM_PRIORITY=9 < POPUP_PRIORITY=100 < TOOLTIP_PRIORITY=200`），使用 `ModalShell` / `DrawerShell`（统一 52px 页头、主体、52px 吸底操作栏、125ms 过渡），导出与乐观并发冲突弹窗复用 `render_export_modal` / `render_conflict_modal`。
+- **卡片、表单、工具栏、表头、分割线、连接选择器与 18px 徽标**：统一使用 `zql_ui_shell` 导出的 `settings_card`/`section_card`/`form_section`/`group_header`/`modal_header`/`action_bar`/`callout_box`/`callout_row`/`form_row`/`form_cell`/`field_label`/`labeled_field`/`readonly_field_box`/`workspace_toolbar`/`sub_toolbar`/`panel_toolbar`/`table_head_strip`/`metadata_row`/`list_row`/`flat_row`/`diff_line_row`、`hairline_v`/`hairline_h`/`hairline_h_subtle`（基于 `gpui-kit Separator`）、`progress_bar`（基于 `gpui-kit Progress`）、`connection_select_trigger`（实时读主题绘制方言 SVG + 环境徽标），以及严格 `BADGE_HEIGHT = 18px` 的 `tinted_badge`/`neutral_badge`/`mono_code_badge`/`task_kind_badge`。
+- **禁止链式双 `.border_color()` 覆盖**：GPUI 单元素仅存单一 `border_color`，需要淡色外框 + 左侧色轨时必须使用 `.relative()` 外框 + 内部 `.absolute().left_0().top_0().bottom_0().w(px(2.0))` 独立色轨元素。
+
+### 2.1 必踩坑与 0.2.x → 0.3.0 / 1.x 破坏性变更
+
+1. **入口与资源**：`gpui 0.3.0` 不再提供 `Application::new()`，必须使用 `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets)`（默认 `Assets` 仅嵌入 107 个图标，使用全量 `assets::IconName` 必须挂载 `AllAssets` 或 `icon_assets!`），否则图标空白；初始化调用 `gpui_kit::init(cx)`。
 2. **窗口异步打开与自动 `Root`**：`gpui_kit::open_window(...)` 返回 `Task<Result<...>>`，必须 `.detach()` 或 `.detach_and_log_err(cx)`（丢弃 Task 会取消开窗）；且它已自动包裹 `Root`，**禁止重复套 `Root::new`**，也不再存在手动 `Root::render_dialog_layer` 等方法（由 `RootPlugin` 自动渲染弹层与通知）。
 3. **单一实体模型**：已移除 `Model<T>` / `View<T>` / `ViewContext<T>`，全仓统一为 `Entity<T>`、`App`、`Window`、`Context<T>`。
 4. **`actions!` 宏**：仅依赖 `gpui-kit` 时，必须使用 **`gpui_kit::actions!`**（不要写 `gpui::actions!`），确保展开到 `$crate::Action`。
@@ -64,7 +74,7 @@
 
 - **滚动与虚拟列表**：引入 `ScrollableElement`，直接用 `.overflow_y_scrollbar()` / `.overflow_x_scrollbar()`；定高虚拟列表用 `gpui_kit::uniform_list(...)`，变高用 `v_virtual_list(...)`。
 - **右键与下拉菜单**：`ContextMenuExt::context_menu` 与 `DropdownMenu::dropdown_menu`，配合 `PopupMenu` / `PopupMenuItem`。
-- **弹层与轻提示**：通过 `WindowExt` 调用 `window.open_dialog`、`window.open_alert_dialog`、`window.open_sheet_at`、`window.push_notification`。
+- **弹层与轻提示**：业务弹窗/抽屉统一使用 `zql_ui_shell::{ModalShell, DrawerShell}`（单轨 `window_overlay` 优先级 `4 < 6 < 9 < 100`，严禁混用 `window.open_dialog`/`open_sheet_at` 盖死 `TypedConfirmationModal`）；瞬态轻提示可使用 `window.push_notification`。
 - **剪贴板与快捷键提示**：`cx.write_to_clipboard(ClipboardItem::new_string(...))`、`Kbd::label("⌘↵")`。
 
 ### 2.3 GPUI Taffy 布局常见陷阱
