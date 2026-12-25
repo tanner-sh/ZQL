@@ -40,7 +40,7 @@ zql-ui-table = { path = "crates/zql-ui-table" }
 zql-ui-mgmt = { path = "crates/zql-ui-mgmt" }
 
 # GPUI + UI Components (includes runtime_shaders + StatusColors/JSON support; SQL uses pure-Rust ZqlSqlHighlighter)
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
