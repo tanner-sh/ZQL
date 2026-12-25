@@ -13,7 +13,6 @@ pub(crate) struct Plan {
     owner: (Option<i64>, String),
     request: MigrationAssessRequest,
     assessment: MigrationAssessment,
-    mode: String,
     options: Value,
     versions: Vec<(i64, String)>,
 }
@@ -102,6 +101,7 @@ pub(super) async fn post_migration_assess(
     Json(mut raw): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
+    ctx.require_authenticated()?;
     if !raw.is_object() {
         return Err(ZqlError::bad_request(ApiMsg::MigrationRequestInvalid.text()).into());
     }
@@ -148,6 +148,7 @@ pub(super) async fn post_migration_assess(
         }
     }
     request.options.production_confirmation = extract_production_confirmation(&h);
+    request.options.source_production_confirmation = extract_source_production_confirmation(&h);
     let a = s.services.ops.migration.assess(&request).await?;
     request.options.production_confirmation = None;
     request.options.source_production_confirmation = None;
@@ -185,7 +186,6 @@ pub(super) async fn post_migration_assess(
             owner: caller(&ctx),
             request,
             assessment: a,
-            mode,
             options,
             versions,
         }),
@@ -194,6 +194,7 @@ pub(super) async fn post_migration_assess(
 }
 
 async fn load_plan(s: &ServerState, ctx: &AuthContext, token: &str) -> ZqlResult<Arc<Plan>> {
+    ctx.require_authenticated()?;
     let plan = s
         .migration_plans
         .lock()
@@ -274,6 +275,7 @@ pub(super) async fn start_migration(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&s, &h, true)?;
+    ctx.require_authenticated()?;
     let Some(token) = body["planToken"].as_str() else {
         let direct = serde_json::from_value(body)
             .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationAssessRequired.text()))?;
@@ -308,24 +310,32 @@ pub(super) async fn start_migration(
             .unwrap_or_else(|| json!("FAIL")),
     )
     .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationConflictModeUnsupported.text()))?;
-    let header = extract_production_confirmation(&h);
+    let target_header = extract_production_confirmation(&h);
+    let source_header = extract_source_production_confirmation(&h);
     r.options.source_production_confirmation = body["sourceProductionConfirmation"]
         .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .map(str::to_owned)
-        .or_else(|| header.clone());
+        .or(source_header);
     if let Some(id) = r.source_connection_id {
         let profile = s.services.store.get_connection(id)?;
-        ExecutionGuard::check_production(&profile, r.options.source_production_confirmation.as_deref())?;
+        ExecutionGuard::check_production(
+            &profile,
+            r.options.source_production_confirmation.as_deref(),
+        )?;
         s.services.engine.metadata.invalidate_connection(id).await;
     }
-    r.options.production_confirmation = body[if plan.mode == "EXPORT_ARTIFACT" {
-        "sourceProductionConfirmation"
+    r.options.production_confirmation = if r.target_connection_id.is_some() {
+        body["targetProductionConfirmation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or(target_header)
     } else {
-        "targetProductionConfirmation"
-    }]
-    .as_str()
-    .map(str::to_owned)
-    .or(header);
+        None
+    };
     if let Some(id) = r.target_connection_id {
         let profile = s.services.store.get_connection(id)?;
         ExecutionGuard::check_execution(
@@ -410,6 +420,7 @@ pub(super) async fn cancel_migration(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
+    ctx.require_authenticated()?;
     let engine = &s.services.ops.migration;
     let j = engine.get_job(id)?;
     check_migration_access(&s, &ctx, &j)?;

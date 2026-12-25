@@ -50,13 +50,7 @@ pub(super) async fn delete_backup_task(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_authenticated()?;
-    let task = state.services.store.get_backup_task(id)?;
-    ctx.require_permissions(
-        &state.services.store,
-        task.connection_id,
-        &[Perm::BackupRestore],
-    )?;
+    check_task(&state, &ctx, id, true)?;
     ensure_idle(&state, id)?;
     state.services.ops.backup.delete_task(id, &ctx.actor)?;
     Ok(StatusCode::NO_CONTENT)
@@ -186,8 +180,10 @@ pub(super) async fn toggle_backup_task(
 
 fn history_view(row: &BackupHistoryRecord) -> Value {
     let mut value = json!(row);
-    for field in ["filePath", "stagingFilePath", "remotePath"] {
-        value.as_object_mut().unwrap().remove(field);
+    if let Some(obj) = value.as_object_mut() {
+        for field in ["filePath", "stagingFilePath", "remotePath"] {
+            obj.remove(field);
+        }
     }
     value
 }
@@ -422,10 +418,13 @@ async fn download(state: &ServerState, row: &BackupHistoryRecord) -> ApiResult<R
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"backup-{}.sql\"", row.id)).unwrap(),
-    );
+    if let Ok(disposition) =
+        HeaderValue::from_str(&format!("attachment; filename=\"backup-{}.sql\"", row.id))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+    }
     Ok(response)
 }
 

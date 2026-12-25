@@ -28,6 +28,10 @@ pub const SESSION_COOKIE_NAME: &str = "zql_session";
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
 const DEFAULT_SESSION_TTL_HOURS: i64 = 12;
 pub const DEFAULT_MAX_SESSIONS: usize = 10_000;
+pub const DEFAULT_MAX_MCP_SESSIONS: usize = 2_000;
+pub const DEFAULT_MAX_MCP_SESSIONS_PER_AGENT: usize = 200;
+pub const DEFAULT_MCP_SESSION_TTL_MINUTES: i32 = 60;
+pub const DEFAULT_MAX_SSE_STREAMS: usize = 128;
 pub const DEFAULT_SSE_MAX_DURATION_SECS: u64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,19 +172,39 @@ pub struct McpSession {
     pub last_used_at: DateTime<Utc>,
 }
 
-#[derive(Default)]
 pub struct McpSessionStore {
     sessions: RwLock<HashMap<String, McpSession>>,
+    max_sessions: usize,
+    max_per_agent: usize,
+}
+
+impl Default for McpSessionStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_MCP_SESSIONS, DEFAULT_MAX_MCP_SESSIONS_PER_AGENT)
+    }
 }
 
 impl McpSessionStore {
+    pub fn with_capacity(max_sessions: usize, max_per_agent: usize) -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            max_sessions: max_sessions.max(1),
+            max_per_agent: max_per_agent.max(1),
+        }
+    }
+
     pub fn invalidate(&self, agent: Option<&str>) {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         sessions.retain(|_, session| agent.is_some_and(|id| id != session.agent_id));
     }
 
     pub fn create(&self, agent_id: &str) -> McpSession {
+        self.create_with_ttl(agent_id, DEFAULT_MCP_SESSION_TTL_MINUTES)
+    }
+
+    pub fn create_with_ttl(&self, agent_id: &str, ttl_minutes: i32) -> McpSession {
         let now = Utc::now();
+        let ttl = Duration::minutes(i64::from(ttl_minutes.max(1)));
         let sess = McpSession {
             id: Uuid::new_v4().to_string(),
             agent_id: agent_id.to_string(),
@@ -188,9 +212,59 @@ impl McpSessionStore {
             last_used_at: now,
         };
         if let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, s| now - s.last_used_at <= ttl);
+            // Enforce per-agent LRU cap
+            loop {
+                let agent_count = guard.values().filter(|s| s.agent_id == agent_id).count();
+                if agent_count < self.max_per_agent {
+                    break;
+                }
+                if let Some(oldest_id) = guard
+                    .iter()
+                    .filter(|(_, s)| s.agent_id == agent_id)
+                    .min_by_key(|(_, s)| s.last_used_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_id);
+                } else {
+                    break;
+                }
+            }
+            // Enforce global LRU cap
+            while guard.len() >= self.max_sessions {
+                if let Some(oldest_id) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_id);
+                } else {
+                    break;
+                }
+            }
             guard.insert(sess.id.clone(), sess.clone());
         }
         sess
+    }
+
+    pub fn prune_expired(&self, ttl_minutes: i32) -> usize {
+        let ttl = Duration::minutes(i64::from(ttl_minutes.max(1)));
+        let now = Utc::now();
+        if let Ok(mut guard) = self.sessions.write() {
+            let before = guard.len();
+            guard.retain(|_, s| now - s.last_used_at <= ttl);
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn touch(&self, session_id: &str, agent_id: &str, ttl_minutes: i32) -> ZqlResult<()> {
@@ -250,6 +324,15 @@ impl Drop for ExecutionScopeGuard {
     }
 }
 
+/// In-flight MCP tool execution cancellation handle scoped by unique invocation token
+/// so concurrent requests reusing the same JSON-RPC `id` never overwrite or remove each other.
+#[derive(Clone, Debug)]
+pub struct InflightMcpCall {
+    pub token: Uuid,
+    pub cancel: CancellationToken,
+    pub exec_id: String,
+}
+
 /// Shared Axum router state.
 #[derive(Clone)]
 pub struct ServerState {
@@ -258,13 +341,15 @@ pub struct ServerState {
     pub auth_mode: AuthMode,
     pub sessions: Arc<SessionStore>,
     pub mcp_sessions: Arc<McpSessionStore>,
-    pub mcp_inflight: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub mcp_inflight: Arc<Mutex<HashMap<String, Vec<InflightMcpCall>>>>,
     /// Maps active manual transaction UUID -> `connection_id` for PAT/RBAC scope checks.
     pub tx_connections: Arc<RwLock<HashMap<String, i64>>>,
     /// Maps background script record ID -> coordinator operation ID for cancellation.
     pub(crate) migration_plans: crate::api::migration::PlanCache,
     pub(crate) restore_plans: Arc<Mutex<HashMap<String, (i64, String)>>>,
     pub script_op_ids: Arc<RwLock<HashMap<i64, String>>>,
+    /// Maps uploaded SQL file execution ID -> optional `schemaName` preserved until execution completes.
+    pub(crate) sql_file_schemas: Arc<StdMutex<HashMap<i64, String>>>,
     /// Maps in-flight server SQL `execution_id` -> owning `(connection_id, actor)` for cancel checks.
     pub execution_connections: Arc<RwLock<HashMap<String, TrackedExecution>>>,
     /// Trusted proxy IP/CIDR list (`ZQL_TRUSTED_PROXIES`).
@@ -279,6 +364,10 @@ pub struct ServerState {
     pub shutdown_token: CancellationToken,
     /// Max lifetime of a single SSE stream before sending reconnect hint (default 30 min).
     pub sse_max_duration: std::time::Duration,
+    /// Concurrency cap shared across `/api` and `/mcp` SSE endpoints.
+    pub sse_permits: Arc<tokio::sync::Semaphore>,
+    /// Whether this server rejects non-loopback `Host` headers to prevent DNS Rebinding.
+    pub loopback_only: bool,
     /// In-flight SQL file IDs currently being claimed/started (prevents concurrent double-start).
     pub(crate) claiming_sql_files: Arc<StdMutex<HashSet<i64>>>,
     /// SQL file IDs currently synchronizing `sql_command_log` right after `execute_existing`.
@@ -300,6 +389,7 @@ impl ServerState {
             migration_plans: Default::default(),
             restore_plans: Default::default(),
             script_op_ids: Arc::new(RwLock::new(HashMap::new())),
+            sql_file_schemas: Arc::new(StdMutex::new(HashMap::new())),
             execution_connections: Arc::new(RwLock::new(HashMap::new())),
             trusted_proxies: Arc::new(TrustedProxies::from_env()),
             login_limiter: Arc::new(LoginRateLimiter::default()),
@@ -307,10 +397,17 @@ impl ServerState {
             static_dir: static_dir_from_env(),
             shutdown_token: CancellationToken::new(),
             sse_max_duration: std::time::Duration::from_secs(DEFAULT_SSE_MAX_DURATION_SECS),
+            sse_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_SSE_STREAMS)),
+            loopback_only: mode == ServerMode::Desktop,
             claiming_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             finalizing_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             default_locale: None,
         }
+    }
+
+    pub fn with_max_sse_streams(mut self, max_streams: usize) -> Self {
+        self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max_streams.max(1)));
+        self
     }
 
     /// Register an in-flight SQL execution's owning connection and actor until the returned guard drops.
@@ -363,7 +460,7 @@ impl std::fmt::Debug for AuthContext {
             .field("actor", &self.actor)
             .field("user", &self.user)
             .field("pat", &self.pat)
-            .field("session_id", &self.session_id)
+            .field("has_session", &self.session_id.is_some())
             .field("has_csrf", &self.csrf_token.is_some())
             .finish()
     }
@@ -793,7 +890,9 @@ pub fn resolve_auth_context(
                 .get(CSRF_HEADER_NAME)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim);
-            if provided_csrf != Some(sess.csrf_token.as_str()) {
+            let csrf_valid = provided_csrf
+                .is_some_and(|p| constant_time_eq(p.as_bytes(), sess.csrf_token.as_bytes()));
+            if !csrf_valid {
                 let _ = append_audit_with_context(
                     &store,
                     NewAuditEvent {
@@ -862,16 +961,36 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-/// Extract URL-decoded `X-Production-Confirmation` header if present.
-pub fn extract_production_confirmation(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get("x-production-confirmation")
-        .and_then(|v| v.to_str().ok())?
-        .trim();
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn extract_decoded_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(name).and_then(|v| v.to_str().ok())?.trim();
     if raw.is_empty() {
         return None;
     }
-    Some(percent_decode(raw))
+    let decoded = percent_decode(raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Extract URL-decoded and trimmed `X-Production-Confirmation` header if present.
+pub fn extract_production_confirmation(headers: &HeaderMap) -> Option<String> {
+    extract_decoded_header(headers, "x-production-confirmation")
+}
+
+/// Extract URL-decoded and trimmed `X-Source-Production-Confirmation` header if present.
+pub fn extract_source_production_confirmation(headers: &HeaderMap) -> Option<String> {
+    extract_decoded_header(headers, "x-source-production-confirmation")
 }
 
 fn percent_decode(input: &str) -> String {
@@ -906,7 +1025,26 @@ impl From<ZqlError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(self.0)).into_response()
+        let retry_after = if self.0.code == ErrorCode::RemotePoolExhausted {
+            let secs = self
+                .0
+                .details
+                .as_ref()
+                .and_then(|d| d.get("retryAfterSeconds"))
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(1, 3600))
+                .unwrap_or(5);
+            axum::http::HeaderValue::from_str(&secs.to_string())
+                .ok()
+                .or_else(|| Some(axum::http::HeaderValue::from_static("5")))
+        } else {
+            None
+        };
+        let mut resp = (status, Json(self.0)).into_response();
+        if let Some(hv) = retry_after {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
+        }
+        resp
     }
 }
 
@@ -961,5 +1099,73 @@ mod cancellation_scope_tests {
         assert!(store.get(&s1.session_id).is_none());
         assert!(store.get(&s2.session_id).is_some());
         assert!(store.get(&s3.session_id).is_some());
+    }
+
+    #[test]
+    fn mcp_session_store_enforces_global_and_per_agent_caps_and_prunes() {
+        let store = McpSessionStore::with_capacity(3, 2);
+        let a1 = store.create_with_ttl("agent-a", 60);
+        let a2 = store.create_with_ttl("agent-a", 60);
+        let a3 = store.create_with_ttl("agent-a", 60);
+        // Per-agent cap = 2 evicted a1
+        assert_eq!(store.len(), 2);
+        assert!(store.touch(&a1.id, "agent-a", 60).is_err());
+        assert!(store.touch(&a2.id, "agent-a", 60).is_ok());
+        assert!(store.touch(&a3.id, "agent-a", 60).is_ok());
+
+        // Global cap = 3 evicts globally oldest across agents
+        let b1 = store.create_with_ttl("agent-b", 60);
+        assert_eq!(store.len(), 3);
+        let b2 = store.create_with_ttl("agent-b", 60);
+        assert_eq!(store.len(), 3);
+        assert!(store.touch(&b1.id, "agent-b", 60).is_ok());
+        assert!(store.touch(&b2.id, "agent-b", 60).is_ok());
+
+        // Debug redacts session_id
+        let ctx = AuthContext {
+            authenticated: true,
+            auth_type: "SESSION".into(),
+            actor: "alice".into(),
+            user: None,
+            pat: None,
+            session_id: Some("secret-session-uuid".into()),
+            csrf_token: Some("secret-csrf".into()),
+            store: None,
+        };
+        let dbg = format!("{ctx:?}");
+        assert!(!dbg.contains("secret-session-uuid"));
+        assert!(!dbg.contains("secret-csrf"));
+        assert!(dbg.contains("has_session: true"));
+    }
+
+    #[test]
+    fn source_production_confirmation_percent_decodes_and_trims() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-source-production-confirmation",
+            axum::http::HeaderValue::from_static("%20%E7%94%9F%E4%BA%A7%E5%BA%93A%20"),
+        );
+        assert_eq!(
+            extract_source_production_confirmation(&h).as_deref(),
+            Some("生产库A")
+        );
+        h.insert(
+            "x-source-production-confirmation",
+            axum::http::HeaderValue::from_static("   "),
+        );
+        assert_eq!(extract_source_production_confirmation(&h), None);
+    }
+
+    #[test]
+    fn remote_pool_exhausted_api_error_sets_retry_after_header() {
+        let err = ZqlError::new(503, ErrorCode::RemotePoolExhausted, "pool busy");
+        let resp = ApiError(err).into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 }

@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use std::path::{Component, Path, PathBuf};
 
@@ -8,6 +8,32 @@ use crate::auth::{ServerMode, ServerState};
 use crate::i18n::web::WebMsg;
 
 pub const STATIC_DIR_ENV: &str = "ZQL_WEB_STATIC_DIR";
+
+/// Default Content-Security-Policy for the embedded zero-build Web UI and hosted static SPA.
+/// Allows inline `<script>` / `<style>` used by `web_ui/index.html` while blocking external
+/// origins, plugins, base hijacking, cross-origin form submission, and clickjacking frames.
+const DEFAULT_WEB_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+fn apply_security_headers(headers: &mut HeaderMap, include_csp: bool) {
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if include_csp {
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(DEFAULT_WEB_CSP),
+        );
+    }
+}
 
 /// Pure-Rust embedded zero-Node Web workbench & admin console HTML.
 pub const EMBEDDED_WEB_INDEX_HTML: &str = include_str!("web_ui/index.html");
@@ -36,12 +62,14 @@ pub async fn web_static_fallback(State(state): State<ServerState>, uri: Uri) -> 
             "message": WebMsg::ApiPathNotFound.text(),
         })
         .to_string();
-        return (
+        let mut resp = (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
             body,
         )
             .into_response();
+        apply_security_headers(resp.headers_mut(), false);
+        return resp;
     }
 
     if state.mode != ServerMode::Web {
@@ -65,6 +93,7 @@ fn serve_embedded_index() -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache"),
     );
+    apply_security_headers(resp.headers_mut(), true);
     resp
 }
 
@@ -120,6 +149,7 @@ async fn stream_static_file(path: &Path, immutable: bool) -> Response {
     };
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    apply_security_headers(resp.headers_mut(), mime.starts_with("text/html"));
     resp
 }
 

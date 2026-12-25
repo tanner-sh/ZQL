@@ -68,13 +68,7 @@ pub(super) async fn transfer_data(
         .or_else(|| extract_production_confirmation(&headers));
     req.source_production_confirmation = req
         .source_production_confirmation
-        .or_else(|| {
-            headers
-                .get("x-source-production-confirmation")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        })
-        .or_else(|| extract_production_confirmation(&headers));
+        .or_else(|| extract_source_production_confirmation(&headers));
     let result = state.services.ops.data_transfer.transfer(&req).await?;
     Ok(Json(json!(result)))
 }
@@ -101,13 +95,7 @@ pub(super) async fn prepare_transfer_data(
         .or_else(|| extract_production_confirmation(&headers));
     req.source_production_confirmation = req
         .source_production_confirmation
-        .or_else(|| {
-            headers
-                .get("x-source-production-confirmation")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        })
-        .or_else(|| extract_production_confirmation(&headers));
+        .or_else(|| extract_source_production_confirmation(&headers));
     let prepared = state
         .services
         .ops

@@ -288,6 +288,15 @@ mod tests {
             mcp::format_invalid_object_key("bad")
         });
         assert_trilingual_formatter("mcp_env", || mcp::format_invalid_environment("qa"));
+        assert_trilingual_formatter("mcp_filters", || {
+            mcp::format_invalid_browse_filters("missing field `column`")
+        });
+        assert_trilingual_formatter("mcp_sorts", || {
+            mcp::format_invalid_browse_sorts("missing field `direction`")
+        });
+        assert_trilingual_formatter("mcp_method", || {
+            mcp::format_mcp_unsupported_method("foo/bar")
+        });
 
         // api formatters
         assert_trilingual_formatter("api_drv_probe", || {

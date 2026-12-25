@@ -57,6 +57,9 @@ impl Default for ZqlServerConfig {
     }
 }
 
+/// Default hard timeout for graceful server shutdown before aborting stalled connections.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Extended server options for standalone `zql-web` deployments and security customization.
 #[derive(Clone)]
 pub struct ZqlServerOptions {
@@ -66,6 +69,7 @@ pub struct ZqlServerOptions {
     pub trusted_proxies: Option<TrustedProxies>,
     pub cookie_secure: Option<bool>,
     pub sse_max_duration: Option<Duration>,
+    pub max_sse_streams: Option<usize>,
     pub login_limiter: Option<Arc<LoginRateLimiter>>,
     pub default_locale: Option<zql_core::i18n::Locale>,
 }
@@ -79,6 +83,7 @@ impl From<ZqlServerConfig> for ZqlServerOptions {
             trusted_proxies: None,
             cookie_secure: None,
             sse_max_duration: None,
+            max_sse_streams: None,
             login_limiter: None,
             default_locale: None,
         }
@@ -102,7 +107,35 @@ pub fn build_router(state: ServerState) -> Router {
                 error = %err,
                 "Invalid CORS configuration; falling back to same-origin default policy"
             );
-            build_router_with_cors(state, &[]).expect("same-origin default CORS is always valid")
+            build_router_with_cors(state.clone(), &[]).unwrap_or_else(|_| {
+                let mut fallback = Router::new()
+                    .merge(api::api_router())
+                    .merge(mcp::mcp_router());
+                if state.mode == ServerMode::Web {
+                    fallback = fallback.fallback(web_static::web_static_fallback);
+                }
+                let guard_cfg = security::HostOriginGuardConfig {
+                    mode: state.mode,
+                    loopback_only: state.loopback_only,
+                    allowed_origins: Arc::new(Vec::new()),
+                    trusted_proxies: state.trusted_proxies.clone(),
+                };
+                fallback
+                    .layer(middleware::from_fn_with_state(
+                        guard_cfg,
+                        security::host_and_origin_guard_middleware,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        state.clone(),
+                        i18n::locale_middleware,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        state.clone(),
+                        security::audit_context_middleware,
+                    ))
+                    .layer(TraceLayer::new_for_http())
+                    .with_state(state)
+            })
         }
     }
 }
@@ -113,6 +146,12 @@ pub fn build_router_with_cors(
     cors_allowed_origins: &[String],
 ) -> ZqlResult<Router> {
     let cors = security::build_cors_layer(state.mode, state.auth_mode, cors_allowed_origins)?;
+    let guard_cfg = security::HostOriginGuardConfig {
+        mode: state.mode,
+        loopback_only: state.loopback_only,
+        allowed_origins: Arc::new(security::normalize_allowed_origins(cors_allowed_origins)),
+        trusted_proxies: state.trusted_proxies.clone(),
+    };
 
     let mut router = Router::new()
         .merge(api::api_router())
@@ -123,6 +162,10 @@ pub fn build_router_with_cors(
     }
 
     Ok(router
+        .layer(middleware::from_fn_with_state(
+            guard_cfg,
+            security::host_and_origin_guard_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             i18n::locale_middleware,
@@ -167,13 +210,28 @@ impl ServerHandle {
         self.shutdown_token.clone()
     }
 
-    /// Gracefully stop the HTTP server, close active SSE streams, and remove `cli-endpoint.json`.
-    pub async fn shutdown(mut self) {
+    /// Gracefully stop the HTTP server, close active SSE streams, and remove `cli-endpoint.json`,
+    /// enforcing a hard timeout fallback (`DEFAULT_SHUTDOWN_TIMEOUT`) so hung non-SSE requests
+    /// never deadlock shutdown.
+    pub async fn shutdown(self) {
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_TIMEOUT).await;
+    }
+
+    /// Gracefully stop the HTTP server with an explicit hard timeout fallback before aborting.
+    pub async fn shutdown_with_timeout(mut self, timeout: Duration) {
         self.shutdown_token.cancel();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.join_handle.take() {
+        if let Some(mut handle) = self.join_handle.take()
+            && tokio::time::timeout(timeout, &mut handle).await.is_err()
+        {
+            tracing::warn!(
+                target: "zql_server",
+                timeout_ms = timeout.as_millis() as u64,
+                "HTTP server graceful shutdown timed out; aborting stalled server task"
+            );
+            handle.abort();
             let _ = handle.await;
         }
         self.endpoint_guard.cleanup();
@@ -236,12 +294,17 @@ impl ZqlServer {
         if let Some(sse_dur) = options.sse_max_duration {
             state.sse_max_duration = sse_dur;
         }
+        if let Some(max_sse) = options.max_sse_streams {
+            state = state.with_max_sse_streams(max_sse);
+        }
         if let Some(limiter) = options.login_limiter {
             state.login_limiter = limiter;
         }
         if let Some(locale) = options.default_locale {
             state.default_locale = Some(locale);
         }
+        state.loopback_only = config.mode == ServerMode::Desktop
+            || (bind_addr.ip().is_loopback() && state.trusted_proxies.is_empty());
 
         // Validate CORS & build router before binding listener so bad config fails cleanly
         let router = build_router_with_cors(state.clone(), &cors_origins)?;
@@ -264,7 +327,7 @@ impl ZqlServer {
         let port = local_addr.port();
         let endpoint_guard = if config.write_cli_endpoint {
             let ep_path = services.store.home().cli_endpoint_path();
-            EndpointFileGuard::write(ep_path, port)?
+            EndpointFileGuard::write_for_addr(ep_path, local_addr)?
         } else {
             EndpointFileGuard::noop(port)
         };
@@ -273,6 +336,9 @@ impl ZqlServer {
 
         let shutdown_token = state.shutdown_token.clone();
         let sessions_for_prune = state.sessions.clone();
+        let mcp_sessions_for_prune = state.mcp_sessions.clone();
+        let tx_connections_for_prune = state.tx_connections.clone();
+        let services_for_prune = services.clone();
         let prune_cancel = shutdown_token.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
@@ -283,6 +349,13 @@ impl ZqlServer {
                     _ = prune_cancel.cancelled() => break,
                     _ = interval.tick() => {
                         let _ = sessions_for_prune.prune_expired();
+                        let ttl_minutes = services_for_prune
+                            .store
+                            .get_mcp_settings()
+                            .map(|s| s.session_ttl_minutes)
+                            .unwrap_or(auth::DEFAULT_MCP_SESSION_TTL_MINUTES);
+                        let _ = mcp_sessions_for_prune.prune_expired(ttl_minutes);
+                        prune_stale_tx_connections(&services_for_prune, &tx_connections_for_prune).await;
                     }
                 }
             }
@@ -323,5 +396,46 @@ impl ZqlServer {
             join_handle: Some(join_handle),
             endpoint_guard,
         })
+    }
+}
+
+/// Remove entries from `ServerState::tx_connections` whose transactions have already ended or
+/// been reaped by idle timeout in `zql-engine` (P2-5).
+pub(crate) async fn prune_stale_tx_connections(
+    services: &Arc<AppServices>,
+    tx_connections: &Arc<std::sync::RwLock<std::collections::HashMap<String, i64>>>,
+) -> usize {
+    services.engine.sql.reap_idle_transactions().await;
+    let conn_ids: Vec<i64> = {
+        let Ok(guard) = tx_connections.read() else {
+            return 0;
+        };
+        if guard.is_empty() {
+            return 0;
+        }
+        let mut unique: Vec<i64> = guard.values().copied().collect();
+        unique.sort_unstable();
+        unique.dedup();
+        unique
+    };
+
+    let mut live_ids = std::collections::HashSet::new();
+    for cid in conn_ids {
+        for tx in services
+            .engine
+            .sql
+            .active_transactions_for_connection(cid)
+            .await
+        {
+            live_ids.insert(tx.id);
+        }
+    }
+
+    if let Ok(mut guard) = tx_connections.write() {
+        let before = guard.len();
+        guard.retain(|tx_id, _| live_ids.contains(tx_id));
+        before.saturating_sub(guard.len())
+    } else {
+        0
     }
 }

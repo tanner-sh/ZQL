@@ -51,6 +51,16 @@ zql_core::define_messages! {
             "ZQL_CORS_ALLOWED_ORIGINS 不允許萬用字元 `*`，請指定明確的 Origin 白名單。",
             "Wildcard `*` is not allowed in ZQL_CORS_ALLOWED_ORIGINS. Specify explicit allowed origins."
         ),
+        HostNotAllowedLoopback => (
+            "当前服务仅允许通过本地回环 Host（127.0.0.1 / localhost / [::1]）访问。",
+            "目前服務僅允許透過本機迴路 Host（127.0.0.1 / localhost / [::1]）存取。",
+            "This loopback server only accepts requests targeting localhost, 127.0.0.1, or [::1]."
+        ),
+        CrossOriginRequestForbidden => (
+            "已拒绝未在允许白名单内的跨站写请求（Origin / Sec-Fetch-Site 校验失败）。",
+            "已拒絕未在允許白名單內的跨站寫入請求（Origin / Sec-Fetch-Site 驗證失敗）。",
+            "Cross-origin write request rejected (Origin / Sec-Fetch-Site not allowed)."
+        ),
     }
 }
 
