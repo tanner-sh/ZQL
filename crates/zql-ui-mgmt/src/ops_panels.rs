@@ -1,3 +1,10 @@
+use crate::i18n::ops::{
+    OpsMsg, format_active_sessions_header, format_active_sessions_pill,
+    format_blocked_sessions_pill, format_blocking_chain_header, format_blocking_downstream,
+    format_blocking_node_meta, format_blocking_roots_pill, format_capability_pill,
+    format_deadlock_cycle_alert, format_kill_session_action, format_kill_session_desc,
+    format_kill_session_title, format_programmable_matrix_header, format_session_killed,
+};
 use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
 };
@@ -18,8 +25,9 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::blocking_chain::{
-    BlockingNode, is_long_running, order_sessions, session_duration_label,
+    BlockingNode, is_long_running, order_sessions, session_duration_label_for,
 };
+use zql_core::i18n::Locale;
 use zql_engine::{CapabilityReport, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
@@ -135,10 +143,13 @@ impl SessionsPanelView {
     }
 
     fn kill_session(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
-            return;
+        let (conn_id, profile, locale) = {
+            let st = self.app_state.read(cx);
+            let Some(cid) = st.active_connection_id else {
+                return;
+            };
+            (cid, st.connection_by_id(cid).cloned(), st.locale())
         };
-        let profile = self.app_state.read(cx).connection_by_id(conn_id).cloned();
         let services = self.services.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
@@ -147,8 +158,8 @@ impl SessionsPanelView {
             let confirmed = request_confirmation(
                 app_state.clone(),
                 ConfirmationPrompt::DangerAction {
-                    title: format!("终止数据库会话 #{session_id}"),
-                    description: format!("确认强制终止会话 {session_id}？未提交事务将被回滚。"),
+                    title: format_kill_session_title(&session_id, locale),
+                    description: format_kill_session_desc(&session_id, locale),
                     confirm_text: session_id.clone(),
                 },
                 cx,
@@ -160,7 +171,7 @@ impl SessionsPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("终止会话 #{session_id}"),
+                format_kill_session_action(&session_id, locale),
                 None,
                 cx,
             )
@@ -181,7 +192,8 @@ impl SessionsPanelView {
             .await;
             update_weak(&weak, cx, |this, window, cx| match res {
                 Ok(_) => {
-                    this.status_msg = Some((true, format!("已终止会话 {session_id}")));
+                    let cur_locale = this.app_state.read(cx).locale();
+                    this.status_msg = Some((true, format_session_killed(&session_id, cur_locale)));
                     this.reload(window, cx);
                 }
                 Err(err) => {
@@ -193,7 +205,12 @@ impl SessionsPanelView {
         .detach();
     }
 
-    fn render_blocking_node(node: &BlockingNode, depth: usize, tokens: &ThemeTokens) -> AnyElement {
+    fn render_blocking_node(
+        node: &BlockingNode,
+        depth: usize,
+        locale: Locale,
+        tokens: &ThemeTokens,
+    ) -> AnyElement {
         let indent = (depth as f32) * 18.0;
         let is_root = depth == 0;
         let user_txt = node
@@ -210,7 +227,7 @@ impl SessionsPanelView {
         let children: Vec<AnyElement> = node
             .children
             .iter()
-            .map(|c| Self::render_blocking_node(c, depth + 1, tokens))
+            .map(|c| Self::render_blocking_node(c, depth + 1, locale, tokens))
             .collect();
 
         div()
@@ -257,7 +274,7 @@ impl SessionsPanelView {
                             ))
                             .when(is_root, |d| {
                                 d.child(soft_pill(
-                                    format!("阻塞下游 {} 个会话", node.blocked_count),
+                                    format_blocking_downstream(node.blocked_count, locale),
                                     tokens.danger,
                                     tokens,
                                 ))
@@ -267,10 +284,11 @@ impl SessionsPanelView {
                                     .flex_shrink_0()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "用户: {user_txt} · 等待: {}s · 对象: {}",
+                                    .child(format_blocking_node_meta(
+                                        &user_txt,
                                         node.wait_seconds.unwrap_or(0),
-                                        node.wait_object.as_deref().unwrap_or("-")
+                                        node.wait_object.as_deref().unwrap_or("-"),
+                                        locale,
                                     )),
                             )
                             .when(!sql_txt.is_empty(), |d| {
@@ -295,7 +313,10 @@ impl SessionsPanelView {
 
 impl Render for SessionsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         let toolbar_left = if let Some(ref ov) = self.overview
             && ov.page.supported
         {
@@ -306,17 +327,17 @@ impl Render for SessionsPanelView {
                 .min_w_0()
                 .overflow_hidden()
                 .child(soft_pill(
-                    format!("活动会话 {}", ov.page.sessions.len()),
+                    format_active_sessions_pill(ov.page.sessions.len(), locale),
                     tokens.primary,
                     &tokens,
                 ))
                 .child(neutral_pill(
-                    format!("阻塞根 {}", ov.blocking.trees.len()),
+                    format_blocking_roots_pill(ov.blocking.trees.len(), locale),
                     &tokens,
                 ))
                 .when(ov.blocking.blocked_sessions > 0, |d| {
                     d.child(soft_pill(
-                        format!("被阻塞 {}", ov.blocking.blocked_sessions),
+                        format_blocked_sessions_pill(ov.blocking.blocked_sessions, locale),
                         tokens.danger,
                         &tokens,
                     ))
@@ -329,7 +350,7 @@ impl Render for SessionsPanelView {
                 .truncate()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("按当前连接实时采集活动会话、长耗时语句与锁等待拓扑")
+                .child(OpsMsg::SessionsToolbarHint.get(locale))
                 .into_any_element()
         };
 
@@ -343,18 +364,19 @@ impl Render for SessionsPanelView {
                     .secondary()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .label("刷新会话")
+                    .label(OpsMsg::SessionsRefreshBtn.get(locale))
                     .loading(self.loading)
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             );
 
         let body = if self.loading {
-            PanelLoading::render("正在采集活动会话与锁等待图...", &tokens).into_any_element()
+            PanelLoading::render(OpsMsg::SessionsLoading.get(locale), &tokens).into_any_element()
         } else if let Some(ref err) = self.error {
-            ErrorBanner::render(
+            ErrorBanner::render_for(
                 "sess-retry",
                 err.clone(),
                 Some(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                locale,
                 &tokens,
             )
             .into_any_element()
@@ -365,7 +387,7 @@ impl Render for SessionsPanelView {
                     ov.page
                         .message
                         .clone()
-                        .unwrap_or_else(|| "当前方言不支持会话监控".into()),
+                        .unwrap_or_else(|| OpsMsg::SessionsUnsupported.get(locale).into()),
                     None,
                     &tokens,
                 )
@@ -389,9 +411,9 @@ impl Render for SessionsPanelView {
                                 d.child(callout_row(
                                     IconName::TriangleAlert,
                                     tokens.danger,
-                                    format!(
-                                        "检测到相互等待死锁环（涉及会话：{}）",
-                                        blocking.cycle_session_ids.join(", ")
+                                    format_deadlock_cycle_alert(
+                                        &blocking.cycle_session_ids.join(", "),
+                                        locale,
                                     ),
                                 ))
                             })
@@ -399,10 +421,10 @@ impl Render for SessionsPanelView {
                             .child(
                                 section_card(&tokens)
                                     .child(group_header(
-                                        format!(
-                                            "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
+                                        format_blocking_chain_header(
                                             blocking.trees.len(),
-                                            blocking.blocked_sessions
+                                            blocking.blocked_sessions,
+                                            locale,
                                         ),
                                         None,
                                         None,
@@ -421,21 +443,18 @@ impl Render for SessionsPanelView {
                                             div()
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child("当前未检测到锁阻塞链。"),
+                                                .child(OpsMsg::SessionsNoBlockingChains.get(locale)),
                                         )
                                     })
-                                    .children(
-                                        blocking
-                                            .trees
-                                            .iter()
-                                            .map(|n| Self::render_blocking_node(n, 0, &tokens)),
-                                    ),
+                                    .children(blocking.trees.iter().map(|n| {
+                                        Self::render_blocking_node(n, 0, locale, &tokens)
+                                    })),
                             )
                             // Active sessions table
                             .child(
                                 section_card(&tokens)
                                     .child(group_header(
-                                        format!("活动会话列表 ({})", ordered.len()),
+                                        format_active_sessions_header(ordered.len(), locale),
                                         None,
                                         None,
                                         &tokens,
@@ -444,7 +463,7 @@ impl Render for SessionsPanelView {
                                         let sid = s.session_id.clone().unwrap_or_default();
                                         let sid_kill = sid.clone();
                                         let long_run = is_long_running(&s);
-                                        let dur = session_duration_label(&s);
+                                        let dur = session_duration_label_for(&s, locale);
                                         flat_row(&tokens)
                                             .child(
                                                 div()
@@ -466,7 +485,8 @@ impl Render for SessionsPanelView {
                                                             ))
                                                             .when(long_run, |d| {
                                                                 d.child(soft_pill(
-                                                                    "长耗时",
+                                                                    OpsMsg::SessionsLongRunning
+                                                                        .get(locale),
                                                                     tokens.warning,
                                                                     &tokens,
                                                                 ))
@@ -523,7 +543,7 @@ impl Render for SessionsPanelView {
                                                     Button::new(("sess-kill", i))
                                                         .danger()
                                                         .small()
-                                                        .label("终止会话")
+                                                        .label(OpsMsg::SessionsKillBtn.get(locale))
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.kill_session(
@@ -541,8 +561,13 @@ impl Render for SessionsPanelView {
                     .into_any_element()
             }
         } else {
-            PanelEmpty::render(IconName::Server, "请选择连接查看会话", None, &tokens)
-                .into_any_element()
+            PanelEmpty::render(
+                IconName::Server,
+                OpsMsg::SessionsSelectConnEmpty.get(locale),
+                None,
+                &tokens,
+            )
+            .into_any_element()
         };
 
         div()
@@ -632,7 +657,10 @@ impl ServerInfoPanelView {
 
 impl Render for ServerInfoPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         let toolbar = div()
             .w_full()
             .max_w(px(MGMT_CONTENT_MAX_W))
@@ -650,26 +678,27 @@ impl Render for ServerInfoPanelView {
                             .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("实时探测当前活动连接的实例版本、驱动运行时与方言能力矩阵"),
+                            .child(OpsMsg::ServerInfoToolbarHint.get(locale)),
                     )
                     .child(
                         Button::new("si-refresh")
                             .secondary()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("刷新")
+                            .label(OpsMsg::ServerInfoRefreshBtn.get(locale))
                             .loading(self.loading)
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             );
 
         let body = if self.loading {
-            PanelLoading::render("正在探测服务器版本与能力矩阵...", &tokens).into_any_element()
+            PanelLoading::render(OpsMsg::ServerInfoLoading.get(locale), &tokens).into_any_element()
         } else if let Some(ref err) = self.error {
-            ErrorBanner::render(
+            ErrorBanner::render_for(
                 "si-retry",
                 err.clone(),
                 Some(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                locale,
                 &tokens,
             )
             .into_any_element()
@@ -677,10 +706,11 @@ impl Render for ServerInfoPanelView {
             let si = rep.server_info.as_ref();
             let caps = &rep.capabilities;
             let bool_pill = |label: &'static str, ok: bool| {
+                let text = format_capability_pill(label, ok, locale);
                 if ok {
-                    soft_pill(format!("{label} · 支持"), tokens.success, &tokens)
+                    soft_pill(text, tokens.success, &tokens)
                 } else {
-                    neutral_pill(format!("{label} · 不支持"), &tokens)
+                    neutral_pill(text, &tokens)
                 }
             };
             let kv_cell = |label: &'static str, value: String| {
@@ -712,7 +742,7 @@ impl Render for ServerInfoPanelView {
                 .child(
                     centered_content()
                         .child(
-                            form_section("实例与驱动概览", None, &tokens)
+                            form_section(OpsMsg::ServerInfoOverviewTitle.get(locale), None, &tokens)
                                 .child(
                                     form_row()
                                         .child(
@@ -723,7 +753,10 @@ impl Render for ServerInfoPanelView {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_muted,
                                                         ))
-                                                        .child("数据库方言"),
+                                                        .child(
+                                                            OpsMsg::ServerInfoDialectLabel
+                                                                .get(locale),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -744,12 +777,12 @@ impl Render for ServerInfoPanelView {
                                                                 .text_color(ThemeTokens::color(
                                                                     tokens.text,
                                                                 ))
-                                                                .child(rep.db_type.label()),
+                                                                .child(rep.db_type.label_for(locale)),
                                                         ),
                                                 ),
                                         )
                                         .child(kv_cell(
-                                            "产品名称",
+                                            OpsMsg::ServerInfoProductName.get(locale),
                                             si.map(|s| s.product_name.clone())
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or_else(|| "-".into()),
@@ -758,13 +791,13 @@ impl Render for ServerInfoPanelView {
                                 .child(
                                     form_row()
                                         .child(kv_cell(
-                                            "服务器版本",
+                                            OpsMsg::ServerInfoVersion.get(locale),
                                             si.map(|s| s.product_version.clone())
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or_else(|| "-".into()),
                                         ))
                                         .child(kv_cell(
-                                            "驱动运行时",
+                                            OpsMsg::ServerInfoDriverRuntime.get(locale),
                                             si.map(|s| s.driver_name.clone())
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or_else(|| "-".into()),
@@ -779,23 +812,38 @@ impl Render for ServerInfoPanelView {
                                             div()
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child("核心工作区能力"),
+                                                .child(OpsMsg::ServerInfoCoreCaps.get(locale)),
                                         )
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap(px(SPACE_SM))
-                                                .child(bool_pill("表数据浏览", caps.table_browse))
-                                                .child(bool_pill("行内数据编辑", caps.table_edit))
-                                                .child(bool_pill("可视化表设计", caps.table_design))
-                                                .child(bool_pill("EXPLAIN 执行计划", caps.explain)),
+                                                .child(bool_pill(
+                                                    OpsMsg::ServerInfoCapBrowse.get(locale),
+                                                    caps.table_browse,
+                                                ))
+                                                .child(bool_pill(
+                                                    OpsMsg::ServerInfoCapEdit.get(locale),
+                                                    caps.table_edit,
+                                                ))
+                                                .child(bool_pill(
+                                                    OpsMsg::ServerInfoCapDesign.get(locale),
+                                                    caps.table_design,
+                                                ))
+                                                .child(bool_pill(
+                                                    OpsMsg::ServerInfoCapExplain.get(locale),
+                                                    caps.explain,
+                                                )),
                                         ),
                                 ),
                         )
                         .child(
                             form_section(
-                                format!("可编程对象能力矩阵 ({})", caps.schema_objects.len()),
+                                format_programmable_matrix_header(
+                                    caps.schema_objects.len(),
+                                    locale,
+                                ),
                                 None,
                                 &tokens,
                             )
@@ -803,7 +851,7 @@ impl Render for ServerInfoPanelView {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("当前数据库方言未声明可编程对象能力。")
+                                    .child(OpsMsg::ServerInfoNoProgrammable.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -814,19 +862,38 @@ impl Render for ServerInfoPanelView {
                                         let op_pills = so.operations.iter().map(|o| {
                                             let raw = format!("{o:?}");
                                             match raw.as_str() {
-                                                "List" => neutral_pill("列表", &tokens),
-                                                "Detail" => neutral_pill("详情", &tokens),
-                                                "Source" => neutral_pill("源码", &tokens),
-                                                "Create" => {
-                                                    soft_pill("新建", tokens.primary, &tokens)
-                                                }
-                                                "Alter" | "Replace" => {
-                                                    soft_pill("修改", tokens.primary, &tokens)
-                                                }
-                                                "Invoke" | "Execute" => {
-                                                    soft_pill("调用", tokens.primary, &tokens)
-                                                }
-                                                "Drop" => soft_pill("删除", tokens.danger, &tokens),
+                                                "List" => neutral_pill(
+                                                    OpsMsg::OpList.get(locale),
+                                                    &tokens,
+                                                ),
+                                                "Detail" => neutral_pill(
+                                                    OpsMsg::OpDetail.get(locale),
+                                                    &tokens,
+                                                ),
+                                                "Source" => neutral_pill(
+                                                    OpsMsg::OpSource.get(locale),
+                                                    &tokens,
+                                                ),
+                                                "Create" => soft_pill(
+                                                    OpsMsg::OpCreate.get(locale),
+                                                    tokens.primary,
+                                                    &tokens,
+                                                ),
+                                                "Alter" | "Replace" => soft_pill(
+                                                    OpsMsg::OpAlter.get(locale),
+                                                    tokens.primary,
+                                                    &tokens,
+                                                ),
+                                                "Invoke" | "Execute" => soft_pill(
+                                                    OpsMsg::OpInvoke.get(locale),
+                                                    tokens.primary,
+                                                    &tokens,
+                                                ),
+                                                "Drop" => soft_pill(
+                                                    OpsMsg::OpDrop.get(locale),
+                                                    tokens.danger,
+                                                    &tokens,
+                                                ),
                                                 other => neutral_pill(other.to_string(), &tokens),
                                             }
                                         });
@@ -852,7 +919,7 @@ impl Render for ServerInfoPanelView {
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text,
                                                             ))
-                                                            .child(so.kind.label()),
+                                                            .child(so.kind.label_for(locale)),
                                                     ),
                                             )
                                             .child(
@@ -870,8 +937,13 @@ impl Render for ServerInfoPanelView {
                 )
                 .into_any_element()
         } else {
-            PanelEmpty::render(IconName::Info, "请选择连接查看服务器信息", None, &tokens)
-                .into_any_element()
+            PanelEmpty::render(
+                IconName::Info,
+                OpsMsg::ServerInfoSelectConnEmpty.get(locale),
+                None,
+                &tokens,
+            )
+            .into_any_element()
         };
 
         div()

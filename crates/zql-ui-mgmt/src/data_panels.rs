@@ -1,3 +1,4 @@
+use crate::i18n::data::{self as i18n, DataMsg};
 use crate::runtime::{
     delete_scheduled_query, delete_schema_snapshot, delete_snapshot_target,
     ensure_production_confirmation, list_scheduled_queries, list_scheduled_query_runs,
@@ -30,7 +31,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use zql_core::{
     ConnectionProfile, DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind,
-    WorkspaceStatus,
+    WorkspaceStatus, i18n::Locale,
 };
 use zql_ops::{
     AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
@@ -46,9 +47,8 @@ use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
     ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
-    connection_env_badge, connection_menu_item, inline_feedback_banner, null_pill, readonly_badge,
-    segmented_text_item,
-    segmented_trough, type_chip,
+    connection_env_badge, connection_menu_item_for, inline_feedback_banner, null_pill,
+    readonly_badge_for, segmented_text_item, segmented_trough, type_chip,
 };
 
 fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
@@ -62,15 +62,21 @@ fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
     }
 }
 
-fn export_run_status_pill(status: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::Div {
+fn export_run_status_pill(
+    status: Option<&str>,
+    locale: Locale,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
     let raw = status.map(str::trim).filter(|s| !s.is_empty());
     let Some(s) = raw else {
-        return neutral_pill("未运行", tokens);
+        return neutral_pill(DataMsg::StatusNotRun.get(locale), tokens);
     };
     match s.to_ascii_uppercase().as_str() {
-        "SUCCESS" | "COMPLETED" | "OK" => soft_pill("成功", tokens.success, tokens),
-        "FAILED" | "ERROR" => soft_pill("失败", tokens.danger, tokens),
-        "RUNNING" => soft_pill("执行中", tokens.primary, tokens),
+        "SUCCESS" | "COMPLETED" | "OK" => {
+            soft_pill(DataMsg::StatusSuccess.get(locale), tokens.success, tokens)
+        }
+        "FAILED" | "ERROR" => soft_pill(DataMsg::StatusFailed.get(locale), tokens.danger, tokens),
+        "RUNNING" => soft_pill(DataMsg::StatusRunning.get(locale), tokens.primary, tokens),
         _ => neutral_pill(s.to_string(), tokens),
     }
 }
@@ -171,6 +177,7 @@ fn conn_select_control<V: 'static>(
     id: &'static str,
     selected_id: Option<i64>,
     connections: &[ConnectionProfile],
+    locale: Locale,
     tokens: &ThemeTokens,
     entity: Entity<V>,
     on_pick: impl Fn(i64, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -203,12 +210,14 @@ fn conn_select_control<V: 'static>(
                 .child(
                     selected
                         .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "请选择数据库连接".to_string()),
+                        .unwrap_or_else(|| {
+                            DataMsg::SelectConnectionPlaceholder.get(locale).to_string()
+                        }),
                 ),
         )
         .when_some(selected, |d, c| {
             d.child(connection_env_badge(c.environment, &c.tags, tokens))
-                .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
+                .when(c.readonly, |d2| d2.child(readonly_badge_for(locale, tokens)))
         });
 
     let list = connections.to_vec();
@@ -224,20 +233,24 @@ fn conn_select_control<V: 'static>(
                 .scrollable(true)
                 .check_side(Side::Right);
             if list.is_empty() {
-                menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
+                menu = menu.item(
+                    PopupMenuItem::new(DataMsg::NoConnectionsAvailable.get(locale)).disabled(true),
+                );
             } else {
                 for c in &list {
                     let cid = c.id;
                     let checked = selected_id == Some(cid);
                     let ent = entity.clone();
                     let cb = on_pick.clone();
-                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
-                        move |_, window, cx| {
-                            ent.update(cx, |this, cx| {
-                                cb(cid, this, window, cx);
-                            });
-                        },
-                    ));
+                    menu = menu.item(
+                        connection_menu_item_for(c, false, checked, locale).on_click(
+                            move |_, window, cx| {
+                                ent.update(cx, |this, cx| {
+                                    cb(cid, this, window, cx);
+                                });
+                            },
+                        ),
+                    );
                 }
             }
             menu
@@ -261,7 +274,7 @@ pub struct SchemaDiffPanelView {
     ddl_editor: Option<Entity<EditorState>>,
     busy: bool,
     error: Option<String>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SchemaDiffPanelView {
@@ -271,29 +284,61 @@ impl SchemaDiffPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active = app_state.read(cx).active_connection_id;
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (active, locale) = {
+            let st = app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.source_schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SchemaDiffSrcSchemaPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.target_schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SchemaDiffDstSchemaPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         Self {
             services,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
-            source_schema_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("留空使用源连接默认 Schema")),
-            target_schema_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("留空使用目标连接默认 Schema")),
+            source_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::SchemaDiffSrcSchemaPlaceholder.get(locale))
+            }),
+            target_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::SchemaDiffDstSchemaPlaceholder.get(locale))
+            }),
             include_drops: false,
             result: None,
             ddl_editor: None,
             busy: false,
             error: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         }
     }
 
     fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
-            self.error = Some("请选择源连接和目标连接。".into());
+            self.error = Some(DataMsg::ErrSelectSourceAndTargetConn.get(locale).into());
             cx.notify();
             return;
         };
@@ -363,15 +408,16 @@ impl SchemaDiffPanelView {
 
 impl Render for SchemaDiffPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (st.tokens(), st.locale(), st.connections.clone())
         };
         let entity = cx.entity().clone();
         let src_picker = conn_select_control(
             "sd-src-conn",
             self.source_conn_id,
             &connections,
+            locale,
             &tokens,
             entity.clone(),
             |id, this: &mut Self, _, cx| {
@@ -383,6 +429,7 @@ impl Render for SchemaDiffPanelView {
             "sd-dst-conn",
             self.target_conn_id,
             &connections,
+            locale,
             &tokens,
             entity,
             |id, this: &mut Self, _, cx| {
@@ -416,7 +463,7 @@ impl Render for SchemaDiffPanelView {
                                         Checkbox::new("sd-include-drops")
                                             .small()
                                             .checked(self.include_drops)
-                                            .label("包含删表 / 删列语句 (DROP，默认关闭)")
+                                            .label(DataMsg::SchemaDiffIncludeDrops.get(locale))
                                             .on_click(cx.listener(
                                                 |this, checked: &bool, _, cx| {
                                                     this.include_drops = *checked;
@@ -437,7 +484,10 @@ impl Render for SchemaDiffPanelView {
                                                         .outline()
                                                         .small()
                                                         .icon(IconName::Copy)
-                                                        .label("复制 DDL")
+                                                        .label(
+                                                            DataMsg::SchemaDiffBtnCopyDdl
+                                                                .get(locale),
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 ClipboardItem::new_string(
@@ -451,7 +501,10 @@ impl Render for SchemaDiffPanelView {
                                                         .secondary()
                                                         .small()
                                                         .icon(IconName::FileCode)
-                                                        .label("发送到 SQL 工作台")
+                                                        .label(
+                                                            DataMsg::BtnSendToSqlWorkbench
+                                                                .get(locale),
+                                                        )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 let sc = {
@@ -467,11 +520,15 @@ impl Render for SchemaDiffPanelView {
                                                                         Some(v)
                                                                     }
                                                                 };
+                                                                let loc =
+                                                                    this.app_state.read(cx).locale();
                                                                 send_sql_to_workbench(
                                                                     &this.app_state,
                                                                     dst_cid,
                                                                     sc,
-                                                                    "结构差异迁移 DDL".into(),
+                                                                    DataMsg::SchemaDiffMigrationTabTitle
+                                                                        .get(loc)
+                                                                        .to_string(),
                                                                     script.clone(),
                                                                     cx,
                                                                 );
@@ -484,7 +541,7 @@ impl Render for SchemaDiffPanelView {
                                                     .primary()
                                                     .small()
                                                     .icon(IconName::Play)
-                                                    .label("开始结构对比")
+                                                    .label(DataMsg::SchemaDiffBtnCompare.get(locale))
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -497,9 +554,14 @@ impl Render for SchemaDiffPanelView {
                             // Symmetric 2-column Source vs Target grid
                             .child(
                                 form_row()
-                                    .child(labeled_field("源数据库连接 *", src_picker, None, &tokens))
                                     .child(labeled_field(
-                                        "目标数据库连接 *",
+                                        DataMsg::LabelSourceConnRequired.get(locale),
+                                        src_picker,
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        DataMsg::LabelTargetConnRequired.get(locale),
                                         dst_picker,
                                         None,
                                         &tokens,
@@ -508,13 +570,13 @@ impl Render for SchemaDiffPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "源 Schema（可选）",
+                                        DataMsg::LabelSourceSchemaOptional.get(locale),
                                         Input::new(&self.source_schema_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "目标 Schema（可选）",
+                                        DataMsg::LabelTargetSchemaOptional.get(locale),
                                         Input::new(&self.target_schema_input).into_any_element(),
                                         None,
                                         &tokens,
@@ -532,7 +594,7 @@ impl Render for SchemaDiffPanelView {
                             .collect();
                         section_card(&tokens)
                             .child(group_header(
-                                "结构差异结果",
+                                DataMsg::SchemaDiffResultHeading.get(locale),
                                 None,
                                 Some(
                                     div()
@@ -540,22 +602,34 @@ impl Render for SchemaDiffPanelView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .child(soft_pill(
-                                            format!("新增 {}", res.added_tables),
+                                            i18n::format_schema_diff_added(
+                                                res.added_tables,
+                                                locale,
+                                            ),
                                             tokens.success,
                                             &tokens,
                                         ))
                                         .child(soft_pill(
-                                            format!("修改 {}", res.modified_tables),
+                                            i18n::format_schema_diff_modified(
+                                                res.modified_tables,
+                                                locale,
+                                            ),
                                             tokens.warning,
                                             &tokens,
                                         ))
                                         .child(soft_pill(
-                                            format!("删除 {}", res.removed_tables),
+                                            i18n::format_schema_diff_removed(
+                                                res.removed_tables,
+                                                locale,
+                                            ),
                                             tokens.danger,
                                             &tokens,
                                         ))
                                         .child(neutral_pill(
-                                            format!("一致 {}", res.identical_tables),
+                                            i18n::format_schema_diff_identical(
+                                                res.identical_tables,
+                                                locale,
+                                            ),
                                             &tokens,
                                         ))
                                         .into_any_element(),
@@ -587,10 +661,12 @@ impl Render for SchemaDiffPanelView {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.warning,
                                                         ))
-                                                        .child(format!(
-                                                            "结构对比告警 ({})",
-                                                            res.warnings.len()
-                                                        )),
+                                                        .child(
+                                                            i18n::format_schema_diff_warnings_heading(
+                                                                res.warnings.len(),
+                                                                locale,
+                                                            ),
+                                                        ),
                                                 ),
                                         )
                                         .children(res.warnings.iter().map(|w| {
@@ -606,10 +682,10 @@ impl Render for SchemaDiffPanelView {
                             .child(if diff_items.is_empty() {
                                 data_empty_block(
                                     IconName::CircleCheck,
-                                    "源库与目标库表结构完全一致",
-                                    format!(
-                                        "共比对 {} 张表，未检测到表、列或索引差异",
-                                        res.identical_tables
+                                    DataMsg::SchemaDiffIdenticalTitle.get(locale),
+                                    i18n::format_schema_diff_identical_subtitle(
+                                        res.identical_tables,
+                                        locale,
                                     ),
                                     &tokens,
                                 )
@@ -623,19 +699,19 @@ impl Render for SchemaDiffPanelView {
                                         let (status_lbl, badge_fg, row_bg, rail_color) =
                                             match item.status.as_str() {
                                                 "ADDED" | "ONLY_IN_SOURCE" => (
-                                                    "新增表",
+                                                    DataMsg::SchemaDiffStatusAdded.get(locale),
                                                     tokens.success,
                                                     tokens.diff_add_bg,
                                                     tokens.success,
                                                 ),
                                                 "REMOVED" | "ONLY_IN_TARGET" => (
-                                                    "目标多余表",
+                                                    DataMsg::SchemaDiffStatusRemoved.get(locale),
                                                     tokens.danger,
                                                     tokens.diff_del_bg,
                                                     tokens.danger,
                                                 ),
                                                 _ => (
-                                                    "结构变更",
+                                                    DataMsg::SchemaDiffStatusModified.get(locale),
                                                     tokens.warning,
                                                     tokens.row_update_bg,
                                                     tokens.warning,
@@ -697,8 +773,8 @@ impl Render for SchemaDiffPanelView {
                     } else {
                         data_empty_block(
                             IconName::Layers,
-                            "选择源库与目标库后开始结构对比",
-                            "支持跨连接或跨 Schema 比对表、列、主键与索引差异，并自动生成增量迁移 DDL",
+                            DataMsg::SchemaDiffEmptyTitle.get(locale),
+                            DataMsg::SchemaDiffEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()
@@ -706,7 +782,12 @@ impl Render for SchemaDiffPanelView {
                     .when_some(self.ddl_editor.clone(), |d, ed| {
                         d.child(
                             section_card(&tokens)
-                                .child(group_header("迁移 DDL 脚本预览", None, None, &tokens))
+                                .child(group_header(
+                                    DataMsg::SchemaDiffDdlPreviewHeading.get(locale),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
                                 .child(
                                     div().h(px(220.0)).child(
                                         Editor::new(&ed).h_full().bordered(true).readonly(true),
@@ -781,7 +862,7 @@ pub struct SchemaSnapshotsPanelView {
     drift_target_id: Option<i64>,
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SchemaSnapshotsPanelView {
@@ -791,21 +872,50 @@ impl SchemaSnapshotsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (last_connection_id, default_sc) = {
+        let (last_connection_id, default_sc, locale) = {
             let state = app_state.read(cx);
-            (state.active_connection_id, infer_default_snapshot_schema(state))
+            (
+                state.active_connection_id,
+                infer_default_snapshot_schema(state),
+                state.locale(),
+            )
         };
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SnapshotsSchemaPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.label_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SnapshotsLabelPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             schema_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Schema / 数据库名称")
+                    .placeholder(DataMsg::SnapshotsSchemaPlaceholder.get(locale))
                     .default_value(default_sc.clone())
             }),
             label_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("例如 v1.2 发布前基线（可选）")
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::SnapshotsLabelPlaceholder.get(locale))
             }),
             cron_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("0 3 * * *").default_value("0 3 * * *")),
@@ -826,7 +936,7 @@ impl SchemaSnapshotsPanelView {
             drift_target_id: None,
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         };
         view.reload(cx);
         view
@@ -872,19 +982,18 @@ impl SchemaSnapshotsPanelView {
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok((cap, _)) => {
                         this.status_msg = Some((
                             true,
                             if cap.deduplicated {
-                                format!(
-                                    "结构未变化，已推进快照 #{} 最近观测时间 (last_seen_at)",
-                                    cap.snapshot.id
-                                )
+                                i18n::format_snapshot_deduplicated(cap.snapshot.id, locale)
                             } else {
-                                format!(
-                                    "已捕获新快照 #{}（{} 张表）",
-                                    cap.snapshot.id, cap.snapshot.table_count
+                                i18n::format_snapshot_captured(
+                                    cap.snapshot.id,
+                                    cap.snapshot.table_count,
+                                    locale,
                                 )
                             },
                         ));
@@ -899,7 +1008,11 @@ impl SchemaSnapshotsPanelView {
     }
 
     fn save_target(&mut self, cx: &mut Context<Self>) {
-        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+        let (cid_opt, locale) = {
+            let st = self.app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let Some(cid) = cid_opt else {
             return;
         };
         let schema = self.schema_input.read(cx).value().trim().to_string();
@@ -926,8 +1039,10 @@ impl SchemaSnapshotsPanelView {
             .save_target(cid, &schema, &cron, &tz, true, keep, "desktop")
         {
             Ok(_) => {
-                self.status_msg =
-                    Some((true, format!("已保存定时快照策略：{schema} ({cron} · {tz})")));
+                self.status_msg = Some((
+                    true,
+                    i18n::format_snapshot_target_saved(&schema, &cron, &tz, locale),
+                ));
                 self.reload(cx);
             }
             Err(err) => {
@@ -942,6 +1057,7 @@ impl SchemaSnapshotsPanelView {
         target: &SchemaSnapshotTargetRecord,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         match self.services.ops.snapshots.save_target(
             target.connection_id,
             &target.schema_name,
@@ -954,10 +1070,10 @@ impl SchemaSnapshotsPanelView {
             Ok(updated) => {
                 self.status_msg = Some((
                     true,
-                    format!(
-                        "已{}定时快照策略「{}」",
-                        if updated.enabled { "启用" } else { "停用" },
-                        updated.schema_name
+                    i18n::format_snapshot_target_toggled(
+                        updated.enabled,
+                        &updated.schema_name,
+                        locale,
                     ),
                 ));
                 self.reload(cx);
@@ -975,6 +1091,7 @@ impl SchemaSnapshotsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         self.schema_input.update(cx, |i, cx| {
             i.set_value(target.schema_name.clone(), window, cx);
         });
@@ -988,10 +1105,7 @@ impl SchemaSnapshotsPanelView {
         });
         self.status_msg = Some((
             true,
-            format!(
-                "已载入定时快照目标「{}」，修改后点击「保存定时策略」即可更新",
-                target.schema_name
-            ),
+            i18n::format_snapshot_target_loaded(&target.schema_name, locale),
         ));
         cx.notify();
     }
@@ -1036,10 +1150,11 @@ impl SchemaSnapshotsPanelView {
 
 impl Render for SchemaSnapshotsPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, cid, inferred) = {
+        let (tokens, locale, cid, inferred) = {
             let state = self.app_state.read(cx);
             (
                 state.tokens(),
+                state.locale(),
                 state.active_connection_id,
                 infer_default_snapshot_schema(state),
             )
@@ -1088,23 +1203,33 @@ impl Render for SchemaSnapshotsPanelView {
                                             .min_w_0()
                                             .flex_wrap()
                                             .child(neutral_pill(
-                                                format!("{} 份快照", self.snapshots.len()),
+                                                i18n::format_snapshot_count_pill(
+                                                    self.snapshots.len(),
+                                                    locale,
+                                                ),
                                                 &tokens,
                                             ))
                                             .child(neutral_pill(
-                                                format!("{} 个定时策略", self.targets.len()),
+                                                i18n::format_snapshot_target_count_pill(
+                                                    self.targets.len(),
+                                                    locale,
+                                                ),
                                                 &tokens,
                                             ))
                                             .when_some(a_opt, |d, aid| {
                                                 d.child(soft_pill(
-                                                    format!("基线 A: #{aid}"),
+                                                    i18n::format_snapshot_baseline_a_pill(
+                                                        aid, locale,
+                                                    ),
                                                     tokens.primary,
                                                     &tokens,
                                                 ))
                                             })
                                             .when_some(b_opt, |d, bid| {
                                                 d.child(soft_pill(
-                                                    format!("目标 B: #{bid}"),
+                                                    i18n::format_snapshot_target_b_pill(
+                                                        bid, locale,
+                                                    ),
                                                     tokens.warning,
                                                     &tokens,
                                                 ))
@@ -1123,7 +1248,10 @@ impl Render for SchemaSnapshotsPanelView {
                                                     Button::new("snap-compare-ab")
                                                         .secondary()
                                                         .small()
-                                                        .label("对比快照 A ↔ B")
+                                                        .label(
+                                                            DataMsg::SnapshotsBtnCompareAb
+                                                                .get(locale),
+                                                        )
                                                         .loading(self.busy)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -1142,7 +1270,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                     .outline()
                                                     .small()
                                                     .icon(IconName::RefreshCw)
-                                                    .label("刷新")
+                                                    .label(DataMsg::BtnRefresh.get(locale))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.reload(cx);
                                                     })),
@@ -1152,7 +1280,9 @@ impl Render for SchemaSnapshotsPanelView {
                                                     .primary()
                                                     .small()
                                                     .icon(IconName::Save)
-                                                    .label("捕获当前快照")
+                                                    .label(
+                                                        DataMsg::SnapshotsBtnCapture.get(locale),
+                                                    )
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -1165,13 +1295,13 @@ impl Render for SchemaSnapshotsPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "Schema / 数据库名称 *",
+                                        DataMsg::SnapshotsLabelSchemaRequired.get(locale),
                                         Input::new(&self.schema_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "快照备注标签（可选）",
+                                        DataMsg::SnapshotsLabelNoteOptional.get(locale),
                                         Input::new(&self.label_input).into_any_element(),
                                         None,
                                         &tokens,
@@ -1182,14 +1312,14 @@ impl Render for SchemaSnapshotsPanelView {
                     .child(
                         section_card(&tokens)
                             .child(group_header(
-                                "定时基线策略",
-                                Some("按 Cron 周期自动采集结构快照并按 SHA-256 去重归档".into()),
+                                DataMsg::SnapshotsScheduleHeading.get(locale),
+                                Some(DataMsg::SnapshotsScheduleSubtitle.get(locale).into()),
                                 Some(
                                     Button::new("snap-save-target")
                                         .secondary()
                                         .small()
                                         .icon(IconName::Clock)
-                                        .label("保存定时策略")
+                                        .label(DataMsg::SnapshotsBtnSaveTarget.get(locale))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save_target(cx);
                                         }))
@@ -1200,20 +1330,20 @@ impl Render for SchemaSnapshotsPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "Cron 表达式",
+                                        DataMsg::SnapshotsLabelCron.get(locale),
                                         Input::new(&self.cron_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "调度时区",
+                                        DataMsg::LabelTimezone.get(locale),
                                         Input::new(&self.tz_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(
                                         div().w(px(140.0)).flex_shrink_0().child(labeled_field(
-                                            "保留份数",
+                                            DataMsg::SnapshotsLabelKeepCount.get(locale),
                                             Input::new(&self.keep_input).into_any_element(),
                                             None,
                                             &tokens,
@@ -1237,9 +1367,16 @@ impl Render for SchemaSnapshotsPanelView {
                                                     .min_w_0()
                                                     .flex_1()
                                                     .child(if enabled {
-                                                        soft_pill("已启用", tokens.success, &tokens)
+                                                        soft_pill(
+                                                            DataMsg::StatusEnabled.get(locale),
+                                                            tokens.success,
+                                                            &tokens,
+                                                        )
                                                     } else {
-                                                        neutral_pill("已停用", &tokens)
+                                                        neutral_pill(
+                                                            DataMsg::StatusDisabled.get(locale),
+                                                            &tokens,
+                                                        )
                                                     })
                                                     .child(
                                                         div()
@@ -1262,7 +1399,10 @@ impl Render for SchemaSnapshotsPanelView {
                                                         &tokens,
                                                     ))
                                                     .child(neutral_pill(
-                                                        format!("最多保留 {} 份", t.keep_snapshots),
+                                                        i18n::format_snapshot_keep_pill(
+                                                            t.keep_snapshots,
+                                                            locale,
+                                                        ),
                                                         &tokens,
                                                     )),
                                             )
@@ -1277,7 +1417,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Pencil)
-                                                            .label("编辑")
+                                                            .label(DataMsg::BtnEdit.get(locale))
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     this.edit_target(
@@ -1296,13 +1436,15 @@ impl Render for SchemaSnapshotsPanelView {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
                                                                     let t1 = t_toggle.clone();
-                                                                    menu.min_w(px(176.0))
+                                                                    menu.min_w(px(196.0))
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if enabled {
-                                                                                    "停用定时策略"
+                                                                                    DataMsg::SnapshotsMenuDisableTarget
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "启用定时策略"
+                                                                                    DataMsg::SnapshotsMenuEnableTarget
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .on_click(
@@ -1319,7 +1461,8 @@ impl Render for SchemaSnapshotsPanelView {
                                                                         .separator()
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "删除定时策略",
+                                                                                DataMsg::SnapshotsMenuDeleteTarget
+                                                                                    .get(locale),
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
@@ -1347,20 +1490,20 @@ impl Render for SchemaSnapshotsPanelView {
                     })
                     .when_some(self.drift.clone(), |d, dr| {
                         let cmp_title = match self.drift_target_id {
-                            Some(tid) => format!(
-                                "双快照对比（基线 #{} ↔ 目标 #{} · 新增 {} / 修改 {} / 删除 {}）",
+                            Some(tid) => i18n::format_snapshot_pair_diff_title(
                                 dr.baseline_id,
                                 tid,
                                 dr.diff.added_tables,
                                 dr.diff.modified_tables,
-                                dr.diff.removed_tables
+                                dr.diff.removed_tables,
+                                locale,
                             ),
-                            None => format!(
-                                "结构漂移诊断（基线 #{} ↔ 当前实时库 · 新增 {} / 修改 {} / 删除 {}）",
+                            None => i18n::format_snapshot_live_drift_title(
                                 dr.baseline_id,
                                 dr.diff.added_tables,
                                 dr.diff.modified_tables,
-                                dr.diff.removed_tables
+                                dr.diff.removed_tables,
+                                locale,
                             ),
                         };
                         let changed_tables: Vec<_> = dr
@@ -1389,7 +1532,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             Button::new("snap-close-drift")
                                                 .ghost()
                                                 .small()
-                                                .label("收起")
+                                                .label(DataMsg::BtnCollapse.get(locale))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.drift = None;
                                                     cx.notify();
@@ -1397,10 +1540,23 @@ impl Render for SchemaSnapshotsPanelView {
                                         ),
                                 )
                                 .children(changed_tables.into_iter().take(20).map(|t| {
-                                    let (c, row_bg) = match t.status.as_str() {
-                                        "ADDED" => (tokens.success, tokens.diff_add_bg),
-                                        "REMOVED" => (tokens.danger, tokens.diff_del_bg),
-                                        _ => (tokens.warning, tokens.row_update_bg),
+                                    let (status_lbl, c, row_bg) = match t.status.as_str() {
+                                        "ADDED" => (
+                                            DataMsg::DriftStatusAdded.get(locale).to_string(),
+                                            tokens.success,
+                                            tokens.diff_add_bg,
+                                        ),
+                                        "REMOVED" => (
+                                            DataMsg::DriftStatusRemoved.get(locale).to_string(),
+                                            tokens.danger,
+                                            tokens.diff_del_bg,
+                                        ),
+                                        "MODIFIED" => (
+                                            DataMsg::DriftStatusModified.get(locale).to_string(),
+                                            tokens.warning,
+                                            tokens.row_update_bg,
+                                        ),
+                                        _ => (t.status, tokens.warning, tokens.row_update_bg),
                                     };
                                     div()
                                         .px(px(SPACE_MD))
@@ -1413,7 +1569,7 @@ impl Render for SchemaSnapshotsPanelView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .text_size(px(FONT_SM))
-                                        .child(soft_pill(t.status, c, &tokens))
+                                        .child(soft_pill(status_lbl, c, &tokens))
                                         .child(
                                             div()
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1441,7 +1597,10 @@ impl Render for SchemaSnapshotsPanelView {
                     .child(
                         section_card(&tokens)
                             .child(group_header(
-                                format!("去重快照时间线 ({})", self.snapshots.len()),
+                                i18n::format_snapshot_timeline_heading(
+                                    self.snapshots.len(),
+                                    locale,
+                                ),
                                 None,
                                 None,
                                 &tokens,
@@ -1449,8 +1608,8 @@ impl Render for SchemaSnapshotsPanelView {
                             .child(if self.snapshots.is_empty() {
                                 data_empty_block(
                                     IconName::Clock,
-                                    "暂无结构快照记录",
-                                    "确认上方 Schema 名称后点击右上角「捕获当前快照」，即可保存去重结构基线并诊断漂移",
+                                    DataMsg::SnapshotsEmptyTitle.get(locale),
+                                    DataMsg::SnapshotsEmptySubtitle.get(locale),
                                     &tokens,
                                 )
                                 .into_any_element()
@@ -1495,7 +1654,10 @@ impl Render for SchemaSnapshotsPanelView {
                                                                     .child(s.schema_name.clone()),
                                                             )
                                                             .child(neutral_pill(
-                                                                format!("{} 张表", s.table_count),
+                                                                i18n::format_table_count_pill(
+                                                                    s.table_count,
+                                                                    locale,
+                                                                ),
                                                                 &tokens,
                                                             ))
                                                             .when_some(
@@ -1510,14 +1672,16 @@ impl Render for SchemaSnapshotsPanelView {
                                                             )
                                                             .when(is_a, |d| {
                                                                 d.child(soft_pill(
-                                                                    "基线 A",
+                                                                    DataMsg::SnapshotsBadgeBaselineA
+                                                                        .get(locale),
                                                                     tokens.primary,
                                                                     &tokens,
                                                                 ))
                                                             })
                                                             .when(is_b, |d| {
                                                                 d.child(soft_pill(
-                                                                    "目标 B",
+                                                                    DataMsg::SnapshotsBadgeTargetB
+                                                                        .get(locale),
                                                                     tokens.warning,
                                                                     &tokens,
                                                                 ))
@@ -1530,14 +1694,14 @@ impl Render for SchemaSnapshotsPanelView {
                                                                 tokens.text_secondary,
                                                             ))
                                                             .truncate()
-                                                            .child(format!(
-                                                                "首次捕获：{} · 最近观测：{} · SHA-256：{}",
-                                                                s.captured_at,
-                                                                s.last_seen_at,
+                                                            .child(i18n::format_snapshot_meta_line(
+                                                                &s.captured_at,
+                                                                &s.last_seen_at,
                                                                 &s.checksum_sha256[..s
                                                                     .checksum_sha256
                                                                     .len()
-                                                                    .min(12)]
+                                                                    .min(12)],
+                                                                locale,
                                                             )),
                                                     ),
                                             )
@@ -1551,7 +1715,10 @@ impl Render for SchemaSnapshotsPanelView {
                                                         Button::new(("snap-drift", sid as usize))
                                                             .secondary()
                                                             .small()
-                                                            .label("与当前漂移")
+                                                            .label(
+                                                                DataMsg::SnapshotsBtnDriftLive
+                                                                    .get(locale),
+                                                            )
                                                             .loading(self.busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -1566,19 +1733,24 @@ impl Render for SchemaSnapshotsPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Ellipsis)
-                                                            .tooltip("基线选择与管理")
+                                                            .tooltip(
+                                                                DataMsg::SnapshotsTooltipMore
+                                                                    .get(locale),
+                                                            )
                                                             .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
                                                                     let e3 = ent_menu.clone();
-                                                                    menu.min_w(px(184.0))
+                                                                    menu.min_w(px(200.0))
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if is_a {
-                                                                                    "取消基线 A"
+                                                                                    DataMsg::SnapshotsMenuClearA
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "设为对比基线 A"
+                                                                                    DataMsg::SnapshotsMenuSetA
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .checked(is_a)
@@ -1597,9 +1769,11 @@ impl Render for SchemaSnapshotsPanelView {
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if is_b {
-                                                                                    "取消目标 B"
+                                                                                    DataMsg::SnapshotsMenuClearB
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "设为对比目标 B"
+                                                                                    DataMsg::SnapshotsMenuSetB
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .checked(is_b)
@@ -1618,7 +1792,8 @@ impl Render for SchemaSnapshotsPanelView {
                                                                         .separator()
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "删除历史快照",
+                                                                                DataMsg::SnapshotsMenuDeleteSnapshot
+                                                                                    .get(locale),
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
@@ -1626,6 +1801,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                                                     e3.update(
                                                                                         cx,
                                                                                         |this, cx| {
+                                                                                            let loc = this.app_state.read(cx).locale();
                                                                                             if let Err(e) = delete_schema_snapshot(&this.services.store, sid) {
                                                                                                 this.status_msg = Some((false, e.message));
                                                                                             } else {
@@ -1635,7 +1811,10 @@ impl Render for SchemaSnapshotsPanelView {
                                                                                                 if this.compare_target_id == Some(sid) {
                                                                                                     this.compare_target_id = None;
                                                                                                 }
-                                                                                                this.status_msg = Some((true, format!("已删除历史快照 #{sid}")));
+                                                                                                this.status_msg = Some((
+                                                                                                    true,
+                                                                                                    i18n::format_snapshot_deleted(sid, loc),
+                                                                                                ));
                                                                                             }
                                                                                             this.reload(cx);
                                                                                         },
@@ -1675,7 +1854,7 @@ pub struct DataDiffPanelView {
     sync_editor: Option<Entity<EditorState>>,
     busy: bool,
     error: Option<String>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DataDiffPanelView {
@@ -1685,17 +1864,70 @@ impl DataDiffPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active = app_state.read(cx).active_connection_id;
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (active, locale) = {
+            let st = app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.src_schema.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::DataDiffSchemaPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.src_table.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::DataDiffTablePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.dst_schema.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::DataDiffSchemaPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.dst_table.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::DataDiffTablePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         Self {
             services,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
-            src_schema: cx.new(|cx| InputState::new(window, cx).placeholder("默认 Schema")),
-            src_table: cx.new(|cx| InputState::new(window, cx).placeholder("例如 orders")),
-            dst_schema: cx.new(|cx| InputState::new(window, cx).placeholder("默认 Schema")),
-            dst_table: cx.new(|cx| InputState::new(window, cx).placeholder("例如 orders")),
+            src_schema: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::DataDiffSchemaPlaceholder.get(locale))
+            }),
+            src_table: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::DataDiffTablePlaceholder.get(locale))
+            }),
+            dst_schema: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::DataDiffSchemaPlaceholder.get(locale))
+            }),
+            dst_table: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::DataDiffTablePlaceholder.get(locale))
+            }),
             include_delete: false,
             kind_filter: None,
             visible_limit: 150,
@@ -1703,13 +1935,14 @@ impl DataDiffPanelView {
             sync_editor: None,
             busy: false,
             error: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         }
     }
 
     fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
-            self.error = Some("请选择源连接和目标连接。".into());
+            self.error = Some(DataMsg::ErrSelectSourceAndTargetConn.get(locale).into());
             cx.notify();
             return;
         };
@@ -1720,7 +1953,7 @@ impl DataDiffPanelView {
         let st = self.src_table.read(cx).value().trim().to_string();
         let dt = self.dst_table.read(cx).value().trim().to_string();
         if st.is_empty() || dt.is_empty() {
-            self.error = Some("请填写源表名和目标表名。".into());
+            self.error = Some(DataMsg::ErrDataDiffTablesRequired.get(locale).into());
             cx.notify();
             return;
         }
@@ -1780,15 +2013,16 @@ impl DataDiffPanelView {
 
 impl Render for DataDiffPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (st.tokens(), st.locale(), st.connections.clone())
         };
         let entity = cx.entity().clone();
         let src_picker = conn_select_control(
             "dd-src-conn",
             self.source_conn_id,
             &connections,
+            locale,
             &tokens,
             entity.clone(),
             |id, this: &mut Self, _, cx| {
@@ -1800,6 +2034,7 @@ impl Render for DataDiffPanelView {
             "dd-dst-conn",
             self.target_conn_id,
             &connections,
+            locale,
             &tokens,
             entity,
             |id, this: &mut Self, _, cx| {
@@ -1834,7 +2069,7 @@ impl Render for DataDiffPanelView {
                                         Checkbox::new("dd-inc-del")
                                             .small()
                                             .checked(self.include_delete)
-                                            .label("同步脚本包含 DELETE 语句（默认关闭防误删）")
+                                            .label(DataMsg::DataDiffIncludeDelete.get(locale))
                                             .on_click(cx.listener(
                                                 |this, checked: &bool, _, cx| {
                                                     this.include_delete = *checked;
@@ -1854,14 +2089,21 @@ impl Render for DataDiffPanelView {
                                                         .secondary()
                                                         .small()
                                                         .icon(IconName::FileCode)
-                                                        .label("发送到 SQL 工作台")
+                                                        .label(
+                                                            DataMsg::BtnSendToSqlWorkbench
+                                                                .get(locale),
+                                                        )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
+                                                                let loc =
+                                                                    this.app_state.read(cx).locale();
                                                                 send_sql_to_workbench(
                                                                     &this.app_state,
                                                                     dst_cid,
                                                                     None,
-                                                                    "数据差异同步脚本".into(),
+                                                                    DataMsg::DataDiffSyncTabTitle
+                                                                        .get(loc)
+                                                                        .to_string(),
                                                                     script.clone(),
                                                                     cx,
                                                                 );
@@ -1874,7 +2116,7 @@ impl Render for DataDiffPanelView {
                                                     .primary()
                                                     .small()
                                                     .icon(IconName::Play)
-                                                    .label("开始数据对比")
+                                                    .label(DataMsg::DataDiffBtnCompare.get(locale))
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -1886,9 +2128,14 @@ impl Render for DataDiffPanelView {
                             )
                             .child(
                                 form_row()
-                                    .child(labeled_field("源数据库连接 *", src_picker, None, &tokens))
                                     .child(labeled_field(
-                                        "目标数据库连接 *",
+                                        DataMsg::LabelSourceConnRequired.get(locale),
+                                        src_picker,
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        DataMsg::LabelTargetConnRequired.get(locale),
                                         dst_picker,
                                         None,
                                         &tokens,
@@ -1905,9 +2152,10 @@ impl Render for DataDiffPanelView {
                                                 .items_start()
                                                 .gap(px(SPACE_MD))
                                                 .child(
-                                                    div().w(px(156.0)).flex_shrink_0().child(
+                                                    div().w(px(196.0)).flex_shrink_0().child(
                                                         labeled_field(
-                                                            "源 Schema（可选）",
+                                                            DataMsg::DataDiffSourceSchemaLabel
+                                                                .get(locale),
                                                             Input::new(&self.src_schema)
                                                                 .into_any_element(),
                                                             None,
@@ -1916,7 +2164,7 @@ impl Render for DataDiffPanelView {
                                                     ),
                                                 )
                                                 .child(labeled_field(
-                                                    "源表名 *",
+                                                    DataMsg::LabelSourceTableRequired.get(locale),
                                                     Input::new(&self.src_table).into_any_element(),
                                                     None,
                                                     &tokens,
@@ -1932,9 +2180,10 @@ impl Render for DataDiffPanelView {
                                                 .items_start()
                                                 .gap(px(SPACE_MD))
                                                 .child(
-                                                    div().w(px(156.0)).flex_shrink_0().child(
+                                                    div().w(px(196.0)).flex_shrink_0().child(
                                                         labeled_field(
-                                                            "目标 Schema（可选）",
+                                                            DataMsg::DataDiffTargetSchemaLabel
+                                                                .get(locale),
                                                             Input::new(&self.dst_schema)
                                                                 .into_any_element(),
                                                             None,
@@ -1943,7 +2192,7 @@ impl Render for DataDiffPanelView {
                                                     ),
                                                 )
                                                 .child(labeled_field(
-                                                    "目标表名 *",
+                                                    DataMsg::LabelTargetTableRequired.get(locale),
                                                     Input::new(&self.dst_table).into_any_element(),
                                                     None,
                                                     &tokens,
@@ -1974,15 +2223,24 @@ impl Render for DataDiffPanelView {
 
                         let filter_trough = segmented_trough(&tokens).children(
                             [
-                                (None, format!("全部 ({})", res.changes.len())),
+                                (None, i18n::format_filter_all(res.changes.len(), locale)),
                                 (
                                     Some("SOURCE_ONLY"),
-                                    format!("仅源表 ({})", res.source_only_count),
+                                    i18n::format_data_diff_source_only_tab(
+                                        res.source_only_count,
+                                        locale,
+                                    ),
                                 ),
-                                (Some("MODIFIED"), format!("差异行 ({})", res.modified_count)),
+                                (
+                                    Some("MODIFIED"),
+                                    i18n::format_data_diff_modified_tab(res.modified_count, locale),
+                                ),
                                 (
                                     Some("TARGET_ONLY"),
-                                    format!("仅目标 ({})", res.target_only_count),
+                                    i18n::format_data_diff_target_only_tab(
+                                        res.target_only_count,
+                                        locale,
+                                    ),
                                 ),
                             ]
                             .into_iter()
@@ -2008,7 +2266,10 @@ impl Render for DataDiffPanelView {
                                     .flex_wrap()
                                     .child(filter_trough)
                                     .child(neutral_pill(
-                                        format!("一致 {} 行", res.identical_count),
+                                        i18n::format_data_diff_identical_pill(
+                                            res.identical_count,
+                                            locale,
+                                        ),
                                         &tokens,
                                     )),
                             )
@@ -2016,9 +2277,9 @@ impl Render for DataDiffPanelView {
                                 d2.child(callout_row(
                                     IconName::TriangleAlert,
                                     tokens.warning,
-                                    format!(
-                                        "差异结果已达单次展示阈值：仅展示前 {} 条明细与同步语句，上方计数仍为全量统计。",
-                                        res.changes.len()
+                                    i18n::format_data_diff_truncated_notice(
+                                        res.changes.len(),
+                                        locale,
                                     ),
                                 ))
                             })
@@ -2038,9 +2299,9 @@ impl Render for DataDiffPanelView {
                                 d2.child(callout_row(
                                     IconName::Info,
                                     tokens.warning,
-                                    format!(
-                                        "已跳过二进制/LOB 列：{}",
-                                        res.skipped_columns.join(", ")
+                                    i18n::format_data_diff_skipped_lob(
+                                        &res.skipped_columns.join(", "),
+                                        locale,
                                     ),
                                 ))
                             })
@@ -2064,29 +2325,33 @@ impl Render for DataDiffPanelView {
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(div().w(px(96.0)).flex_shrink_0().child("差异类型"))
+                                            .child(
+                                                div()
+                                                    .w(px(108.0))
+                                                    .flex_shrink_0()
+                                                    .child(DataMsg::DataDiffColDiffType.get(locale)),
+                                            )
                                             .child(
                                                 div()
                                                     .w(px(180.0))
                                                     .flex_shrink_0()
                                                     .truncate()
-                                                    .child(format!(
-                                                        "主键 ({})",
-                                                        res.key_columns.join(", ")
+                                                    .child(i18n::format_data_diff_pk_header(
+                                                        &res.key_columns.join(", "),
+                                                        locale,
                                                     )),
                                             )
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child("逐列值对比（源值 → 目标值，变更列高亮）"),
+                                                div().flex_1().min_w_0().child(
+                                                    DataMsg::DataDiffColValuesCompare.get(locale),
+                                                ),
                                             ),
                                     )
                                     .child(if shown_changes.is_empty() {
                                         data_empty_block(
                                             IconName::CircleCheck,
-                                            "当前筛选条件下无差异行",
-                                            "源表与目标表在所选维度的数据完全一致",
+                                            DataMsg::DataDiffFilteredEmptyTitle.get(locale),
+                                            DataMsg::DataDiffFilteredEmptySubtitle.get(locale),
                                             &tokens,
                                         )
                                         .into_any_element()
@@ -2103,17 +2368,20 @@ impl Render for DataDiffPanelView {
                                                         let (badge_txt, badge_color, row_bg) =
                                                             match ch.kind.as_str() {
                                                                 "SOURCE_ONLY" => (
-                                                                    "仅源表",
+                                                                    DataMsg::DataDiffKindSourceOnly
+                                                                        .get(locale),
                                                                     tokens.success,
                                                                     tokens.diff_add_bg,
                                                                 ),
                                                                 "TARGET_ONLY" => (
-                                                                    "仅目标",
+                                                                    DataMsg::DataDiffKindTargetOnly
+                                                                        .get(locale),
                                                                     tokens.danger,
                                                                     tokens.diff_del_bg,
                                                                 ),
                                                                 _ => (
-                                                                    "已修改",
+                                                                    DataMsg::DataDiffKindModified
+                                                                        .get(locale),
                                                                     tokens.warning,
                                                                     tokens.row_update_bg,
                                                                 ),
@@ -2159,7 +2427,7 @@ impl Render for DataDiffPanelView {
                                                             .gap(px(SPACE_LG))
                                                             .child(
                                                                 div()
-                                                                    .w(px(96.0))
+                                                                    .w(px(108.0))
                                                                     .flex_shrink_0()
                                                                     .child(soft_pill(
                                                                         badge_txt,
@@ -2336,9 +2604,10 @@ impl Render for DataDiffPanelView {
                                                     Button::new("dd-load-more-rows")
                                                         .ghost()
                                                         .small()
-                                                        .label(format!(
-                                                            "加载更多差异行（已显示 {} / {}）",
-                                                            self.visible_limit, total_filtered
+                                                        .label(i18n::format_data_diff_load_more(
+                                                            self.visible_limit,
+                                                            total_filtered,
+                                                            locale,
                                                         ))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.visible_limit += 150;
@@ -2352,8 +2621,8 @@ impl Render for DataDiffPanelView {
                     } else {
                         data_empty_block(
                             IconName::Table2,
-                            "配置源表与目标表后执行主键哈希对比",
-                            "支持跨数据库方言按主键比对新增、修改与缺失行，并一键生成同步 DML 脚本",
+                            DataMsg::DataDiffEmptyTitle.get(locale),
+                            DataMsg::DataDiffEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()
@@ -2361,7 +2630,12 @@ impl Render for DataDiffPanelView {
                     .when_some(self.sync_editor.clone(), |d, ed| {
                         d.child(
                             section_card(&tokens)
-                                .child(group_header("数据同步脚本预览", None, None, &tokens))
+                                .child(group_header(
+                                    DataMsg::DataDiffSyncPreviewHeading.get(locale),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
                                 .child(
                                     div().h(px(210.0)).child(
                                         Editor::new(&ed).h_full().bordered(true).readonly(true),
@@ -2399,10 +2673,13 @@ impl SchemaExportPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_sc = app_state.read(cx).explorer_schema.clone().unwrap_or_default();
+        let (default_sc, locale) = {
+            let st = app_state.read(cx);
+            (st.explorer_schema.clone().unwrap_or_default(), st.locale())
+        };
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("过滤对象名...")
+                .placeholder(DataMsg::SchemaExportFilterPlaceholder.get(locale))
                 .clean_on_escape()
         });
         let search_sub = cx.subscribe_in(&search_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -2411,12 +2688,36 @@ impl SchemaExportPanelView {
             }
         });
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SchemaExportFilterPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderDefaultSchema.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             schema_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("默认 Schema")
+                    .placeholder(DataMsg::PlaceholderDefaultSchema.get(locale))
                     .default_value(default_sc)
             }),
             search_input,
@@ -2427,7 +2728,7 @@ impl SchemaExportPanelView {
             ddl_editor: None,
             busy: false,
             status_msg: None,
-            _subscriptions: vec![search_sub, app_state_sub],
+            _subscriptions: vec![search_sub, app_state_sub, lang_sub],
         };
         view.load_candidates(window, cx);
         view
@@ -2494,15 +2795,16 @@ impl SchemaExportPanelView {
             .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(resp) => {
                         let script = resp.script.clone();
                         this.status_msg = Some((
                             true,
-                            format!(
-                                "已按外键拓扑序导出 {} 个对象（循环依赖组 {}）",
+                            i18n::format_schema_export_done(
                                 resp.items.len(),
-                                resp.cycles.len()
+                                resp.cycles.len(),
+                                locale,
                             ),
                         ));
                         let db_type = this
@@ -2531,8 +2833,10 @@ impl SchemaExportPanelView {
 
 impl Render for SchemaExportPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
-        let cid = self.app_state.read(cx).active_connection_id.unwrap_or(0);
+        let (tokens, locale, cid) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale(), st.active_connection_id.unwrap_or(0))
+        };
         let export_script_opt = self.result.as_ref().map(|r| r.script.clone());
 
         let kw = self.search_input.read(cx).value().trim().to_ascii_lowercase();
@@ -2580,7 +2884,7 @@ impl Render for SchemaExportPanelView {
                                         .min_w_0()
                                         .flex_wrap()
                                         .child(inline_field(
-                                            "Schema",
+                                            DataMsg::LabelSchema.get(locale),
                                             div()
                                                 .w(px(148.0))
                                                 .child(Input::new(&self.schema_input).small())
@@ -2592,7 +2896,9 @@ impl Render for SchemaExportPanelView {
                                             .outline()
                                             .small()
                                             .icon(IconName::RefreshCw)
-                                            .label("刷新对象")
+                                            .label(
+                                                DataMsg::SchemaExportBtnRefreshObjects.get(locale),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.load_candidates(window, cx);
                                             })),
@@ -2620,7 +2926,9 @@ impl Render for SchemaExportPanelView {
                                                 .outline()
                                                 .small()
                                                 .icon(IconName::Download)
-                                                .label("另存为 .sql…")
+                                                .label(
+                                                    DataMsg::SchemaExportBtnSaveSql.get(locale),
+                                                )
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         let data = script_save.clone();
@@ -2667,16 +2975,20 @@ impl Render for SchemaExportPanelView {
                                                                 &weak,
                                                                 cx,
                                                                 |this, _, cx| {
+                                                                    let loc = this
+                                                                        .app_state
+                                                                        .read(cx)
+                                                                        .locale();
                                                                     match res {
                                                                         Ok(p) => {
                                                                             let ps = p.display().to_string();
-                                                                            let msg = format!("已保存至 {ps}");
+                                                                            let msg = i18n::format_saved_to_path(&ps, loc);
                                                                             this.status_msg = Some((true, msg.clone()));
                                                                             this.app_state.update(cx, |s, cx| {
                                                                                 s.remember_export_dir(&p, cx);
                                                                                 s.push_notification(
                                                                                     zql_ui_shell::NotificationKind::Success,
-                                                                                    "导出 Schema DDL",
+                                                                                    DataMsg::SchemaExportNotifTitle.get(loc),
                                                                                     msg,
                                                                                     Some(ps),
                                                                                     cx,
@@ -2703,13 +3015,18 @@ impl Render for SchemaExportPanelView {
                                                 .secondary()
                                                 .small()
                                                 .icon(IconName::FileCode)
-                                                .label("在 SQL 工作台打开")
+                                                .label(
+                                                    DataMsg::SchemaExportBtnOpenSql.get(locale),
+                                                )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let loc = this.app_state.read(cx).locale();
                                                     send_sql_to_workbench(
                                                         &this.app_state,
                                                         cid,
                                                         None,
-                                                        "Schema 批量导出 DDL".into(),
+                                                        DataMsg::SchemaExportTabTitle
+                                                            .get(loc)
+                                                            .to_string(),
                                                         script.clone(),
                                                         cx,
                                                     );
@@ -2721,7 +3038,7 @@ impl Render for SchemaExportPanelView {
                                             .primary()
                                             .small()
                                             .icon(IconName::Download)
-                                            .label("生成拓扑序 DDL")
+                                            .label(DataMsg::SchemaExportBtnGenerate.get(locale))
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.run_export(window, cx);
@@ -2737,8 +3054,8 @@ impl Render for SchemaExportPanelView {
                     .child(if self.candidates.is_empty() {
                         data_empty_block(
                             IconName::Database,
-                            "当前 Schema 暂无可导出对象",
-                            "确认上方 Schema 名称后点击「刷新对象」即可加载表、视图与可编程对象",
+                            DataMsg::SchemaExportEmptyTitle.get(locale),
+                            DataMsg::SchemaExportEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()
@@ -2748,7 +3065,7 @@ impl Render for SchemaExportPanelView {
                                 .child(
                                     toolbar_segmented_item(
                                         "se-ty-all",
-                                        format!("全部 ({total_count})"),
+                                        i18n::format_filter_all(total_count, locale),
                                         self.type_filter.is_none(),
                                         &tokens,
                                     )
@@ -2771,7 +3088,9 @@ impl Render for SchemaExportPanelView {
                             let cur_label = self
                                 .type_filter
                                 .clone()
-                                .unwrap_or_else(|| format!("全部类型 ({total_count})"));
+                                .unwrap_or_else(|| {
+                                    i18n::format_all_types_count(total_count, locale)
+                                });
                             let cur_flt = self.type_filter.clone();
                             Button::new("se-ty-dropdown")
                                 .outline()
@@ -2780,15 +3099,18 @@ impl Render for SchemaExportPanelView {
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                     let e_all = entity.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("全部类型 ({total_count})"))
-                                            .checked(cur_flt.is_none())
-                                            .on_click(move |_, _, cx| {
-                                                e_all.update(cx, |this, cx| {
-                                                    this.type_filter = None;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                    menu = menu.min_w(px(180.0)).item(
+                                        PopupMenuItem::new(i18n::format_all_types_count(
+                                            total_count,
+                                            locale,
+                                        ))
+                                        .checked(cur_flt.is_none())
+                                        .on_click(move |_, _, cx| {
+                                            e_all.update(cx, |this, cx| {
+                                                this.type_filter = None;
+                                                cx.notify();
+                                            });
+                                        }),
                                     );
                                     for ty in &available_types {
                                         let ty_v = ty.clone();
@@ -2834,15 +3156,22 @@ impl Render for SchemaExportPanelView {
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
-                                                    .child(format!(
-                                                        "已选 {sel_count} / 匹配 {filtered_count}（不选默认导出全部）"
-                                                    )),
+                                                    .child(
+                                                        i18n::format_schema_export_selection_summary(
+                                                            sel_count,
+                                                            filtered_count,
+                                                            locale,
+                                                        ),
+                                                    ),
                                             )
                                             .child(
                                                 Button::new("se-sel-all")
                                                     .ghost()
                                                     .small()
-                                                    .label("全选当前")
+                                                    .label(
+                                                        DataMsg::SchemaExportBtnSelectAll
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         for n in &filtered_names_all {
                                                             this.selected.insert(n.clone());
@@ -2854,7 +3183,10 @@ impl Render for SchemaExportPanelView {
                                                 Button::new("se-sel-clear")
                                                     .ghost()
                                                     .small()
-                                                    .label("清空选择")
+                                                    .label(
+                                                        DataMsg::SchemaExportBtnClearSelection
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.selected.clear();
                                                         cx.notify();
@@ -2930,7 +3262,12 @@ impl Render for SchemaExportPanelView {
                     .when_some(self.ddl_editor.clone(), |d, ed| {
                         d.child(
                             section_card(&tokens)
-                                .child(group_header("导出拓扑序 DDL 预览", None, None, &tokens))
+                                .child(group_header(
+                                    DataMsg::SchemaExportDdlPreviewHeading.get(locale),
+                                    None,
+                                    None,
+                                    &tokens,
+                                ))
                                 .child(
                                     div().h(px(240.0)).child(
                                         Editor::new(&ed).h_full().bordered(true).readonly(true),
@@ -2961,7 +3298,7 @@ pub struct ScheduledExportsPanelView {
     runs: Vec<ScheduledQueryRunRecord>,
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ScheduledExportsPanelView {
@@ -2971,14 +3308,34 @@ impl ScheduledExportsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let locale = app_state.read(cx).locale();
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.name_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::ScheduledNamePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             editing_task_id: None,
             task_enabled: true,
-            name_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 每日订单汇总报表")),
+            name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::ScheduledNamePlaceholder.get(locale))
+            }),
             cron_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("0 8 * * *").default_value("0 8 * * *")),
             tz_input: cx.new(|cx| {
@@ -2997,7 +3354,7 @@ impl ScheduledExportsPanelView {
             runs: Vec::new(),
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         };
         view.reload(cx);
         view
@@ -3011,12 +3368,13 @@ impl ScheduledExportsPanelView {
     }
 
     fn preview_cron(&mut self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let cron = self.cron_input.read(cx).value().trim().to_string();
         let tz = self.tz_input.read(cx).value().trim().to_string();
         match preview_cron_schedule(&cron, (!tz.is_empty()).then_some(tz.as_str()), 5) {
             Ok(runs) => {
                 self.cron_preview = runs;
-                self.status_msg = Some((true, "Cron 表达式有效，已计算最近 5 次触发时间".into()));
+                self.status_msg = Some((true, DataMsg::ScheduledCronValidMsg.get(locale).into()));
             }
             Err(e) => {
                 self.cron_preview.clear();
@@ -3032,6 +3390,7 @@ impl ScheduledExportsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         self.editing_task_id = Some(task.id);
         self.task_enabled = task.enabled;
         self.format = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
@@ -3044,7 +3403,10 @@ impl ScheduledExportsPanelView {
         });
         self.sql_editor
             .update(cx, |e, cx| e.set_value(task.sql_text.clone(), window, cx));
-        self.status_msg = Some((true, format!("正在编辑定时导出「{}」", task.name)));
+        self.status_msg = Some((
+            true,
+            i18n::format_scheduled_editing_status(&task.name, locale),
+        ));
         cx.notify();
     }
 
@@ -3062,11 +3424,10 @@ impl ScheduledExportsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(task.connection_id)
-            .cloned();
+        let (profile, locale) = {
+            let st = self.app_state.read(cx);
+            (st.connection_by_id(task.connection_id).cloned(), st.locale())
+        };
         let next_enabled = !task.enabled;
         let fmt = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
         let services = self.services.clone();
@@ -3076,11 +3437,7 @@ impl ScheduledExportsPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!(
-                    "{}定时导出任务 ({})",
-                    if next_enabled { "启用" } else { "停用" },
-                    task.name
-                ),
+                i18n::format_scheduled_export_toggle_action(next_enabled, &task.name, locale),
                 None,
                 cx,
             )
@@ -3108,15 +3465,12 @@ impl ScheduledExportsPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(rec) => {
                         this.status_msg = Some((
                             true,
-                            format!(
-                                "已{}定时导出「{}」",
-                                if rec.enabled { "启用" } else { "停用" },
-                                rec.name
-                            ),
+                            i18n::format_scheduled_export_toggled(rec.enabled, &rec.name, loc),
                         ));
                         this.reload(cx);
                     }
@@ -3129,7 +3483,11 @@ impl ScheduledExportsPanelView {
     }
 
     fn save_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cid) = self.app_state.read(cx).active_connection_id else {
+        let (cid_opt, locale) = {
+            let st = self.app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let Some(cid) = cid_opt else {
             return;
         };
         let name = self.name_input.read(cx).value().trim().to_string();
@@ -3140,7 +3498,7 @@ impl ScheduledExportsPanelView {
         };
         let sql_text = self.sql_editor.read(cx).value().trim().to_string();
         if name.is_empty() || sql_text.is_empty() {
-            self.status_msg = Some((false, "任务名称和只读 SELECT 语句不能为空。".into()));
+            self.status_msg = Some((false, DataMsg::ErrScheduledNameOrSqlEmpty.get(locale).into()));
             cx.notify();
             return;
         }
@@ -3161,11 +3519,8 @@ impl ScheduledExportsPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!(
-                    "{}定时导出任务 ({name})",
-                    if editing_id.is_some() { "更新" } else { "创建" }
-                ),
-                Some("生产环境定时导出需在保存时完成名称确认。".into()),
+                i18n::format_scheduled_export_save_action(editing_id.is_some(), &name, locale),
+                Some(DataMsg::ScheduledProdSaveDetail.get(locale).to_string()),
                 cx,
             )
             .await
@@ -3193,14 +3548,17 @@ impl ScheduledExportsPanelView {
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(rec) => {
-                        let verb = if editing_id.is_some() {
-                            "已更新"
-                        } else {
-                            "已创建"
-                        };
-                        this.status_msg = Some((true, format!("{verb}定时导出「{}」", rec.name)));
+                        this.status_msg = Some((
+                            true,
+                            i18n::format_scheduled_export_saved(
+                                editing_id.is_some(),
+                                &rec.name,
+                                loc,
+                            ),
+                        ));
                         this.reset_form(window, cx);
                         this.reload(cx);
                     }
@@ -3224,14 +3582,15 @@ impl ScheduledExportsPanelView {
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(run) => {
                         this.status_msg = Some((
                             run.status == "SUCCESS",
-                            format!(
-                                "导出完成：{}（{}）",
+                            i18n::format_scheduled_run_done(
                                 run.file_path.as_deref().unwrap_or("-"),
-                                run.status
+                                &run.status,
+                                loc,
                             ),
                         ));
                         this.reload(cx);
@@ -3247,14 +3606,20 @@ impl ScheduledExportsPanelView {
 
 impl Render for ScheduledExportsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         let fmts = [
-            (ExportFormat::Csv, "CSV · 逗号分隔表格 (.csv)"),
-            (ExportFormat::Json, "JSON · 结构化数组 (.json)"),
-            (ExportFormat::Sql, "SQL · INSERT 脚本 (.sql)"),
-            (ExportFormat::Xml, "XML · 标记文档 (.xml)"),
-            (ExportFormat::Markdown, "Markdown · 文本表格 (.md)"),
-            (ExportFormat::Xlsx, "Excel · 工作簿 (.xlsx)"),
+            (ExportFormat::Csv, DataMsg::ExportFmtCsv.get(locale)),
+            (ExportFormat::Json, DataMsg::ExportFmtJson.get(locale)),
+            (ExportFormat::Sql, DataMsg::ExportFmtSql.get(locale)),
+            (ExportFormat::Xml, DataMsg::ExportFmtXml.get(locale)),
+            (
+                ExportFormat::Markdown,
+                DataMsg::ExportFmtMarkdown.get(locale),
+            ),
+            (ExportFormat::Xlsx, DataMsg::ExportFmtXlsx.get(locale)),
         ];
         let cur_fmt = self.format;
         let cur_fmt_label = fmts
@@ -3280,7 +3645,7 @@ impl Render for ScheduledExportsPanelView {
                     .child(cur_fmt_label),
             )
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(240.0));
+                menu = menu.min_w(px(260.0));
                 for (f, lbl) in fmts {
                     let ent = ent_fmt.clone();
                     menu = menu.item(
@@ -3300,7 +3665,7 @@ impl Render for ScheduledExportsPanelView {
         let cur_tz = self.tz_input.read(cx).value().trim().to_string();
         let tz_dropdown = Button::new("sq-tz-preset")
             .outline()
-            .label("常用时区")
+            .label(DataMsg::ScheduledBtnCommonTimezones.get(locale))
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                 menu = menu.min_w(px(196.0));
@@ -3351,12 +3716,13 @@ impl Render for ScheduledExportsPanelView {
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child(if self.editing_task_id.is_some() {
-                                                "正在编辑定时导出任务（仅允许只读 SELECT 查询）"
+                                                DataMsg::ScheduledToolbarEditingHint
+                                                    .get(locale)
                                                     .to_string()
                                             } else {
-                                                format!(
-                                                    "共 {} 个定时任务 · 单任务自动保留最近 30 份导出产物",
-                                                    self.tasks.len()
+                                                i18n::format_scheduled_toolbar_summary(
+                                                    self.tasks.len(),
+                                                    locale,
                                                 )
                                             }),
                                     )
@@ -3371,7 +3737,10 @@ impl Render for ScheduledExportsPanelView {
                                                     Button::new("sq-cancel-edit")
                                                         .ghost()
                                                         .small()
-                                                        .label("取消编辑")
+                                                        .label(
+                                                            DataMsg::ScheduledBtnCancelEdit
+                                                                .get(locale),
+                                                        )
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.reset_form(window, cx);
@@ -3384,7 +3753,10 @@ impl Render for ScheduledExportsPanelView {
                                                     .outline()
                                                     .small()
                                                     .icon(IconName::Clock)
-                                                    .label("Cron 预览")
+                                                    .label(
+                                                        DataMsg::ScheduledBtnCronPreview
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.preview_cron(cx);
                                                     })),
@@ -3399,9 +3771,9 @@ impl Render for ScheduledExportsPanelView {
                                                         IconName::Plus
                                                     })
                                                     .label(if self.editing_task_id.is_some() {
-                                                        "更新定时导出"
+                                                        DataMsg::ScheduledBtnUpdate.get(locale)
                                                     } else {
-                                                        "创建定时导出"
+                                                        DataMsg::ScheduledBtnCreate.get(locale)
                                                     })
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -3414,13 +3786,13 @@ impl Render for ScheduledExportsPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "任务名称 *",
+                                        DataMsg::ScheduledLabelTaskNameRequired.get(locale),
                                         Input::new(&self.name_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "导出文件格式",
+                                        DataMsg::ScheduledLabelExportFormat.get(locale),
                                         fmt_dropdown.into_any_element(),
                                         None,
                                         &tokens,
@@ -3429,13 +3801,13 @@ impl Render for ScheduledExportsPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "Cron 调度表达式 *",
+                                        DataMsg::ScheduledLabelCronRequired.get(locale),
                                         Input::new(&self.cron_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "调度时区",
+                                        DataMsg::LabelTimezone.get(locale),
                                         div()
                                             .w_full()
                                             .min_w_0()
@@ -3458,11 +3830,14 @@ impl Render for ScheduledExportsPanelView {
                                 d.child(callout_row(
                                     IconName::Clock,
                                     tokens.primary,
-                                    format!("后续 5 次触发：{}", self.cron_preview.join("  ·  ")),
+                                    i18n::format_scheduled_cron_next_runs(
+                                        &self.cron_preview.join("  ·  "),
+                                        locale,
+                                    ),
                                 ))
                             })
                             .child(labeled_field(
-                                "只读查询 SQL (SELECT) *",
+                                DataMsg::ScheduledLabelReadonlySqlRequired.get(locale),
                                 div()
                                     .h(px(108.0))
                                     .child(Editor::new(&self.sql_editor).h_full().bordered(true))
@@ -3478,7 +3853,7 @@ impl Render for ScheduledExportsPanelView {
                     .child(
                         section_card(&tokens)
                             .child(group_header(
-                                format!("定时导出任务 ({})", self.tasks.len()),
+                                i18n::format_scheduled_tasks_heading(self.tasks.len(), locale),
                                 None,
                                 None,
                                 &tokens,
@@ -3486,8 +3861,8 @@ impl Render for ScheduledExportsPanelView {
                             .child(if self.tasks.is_empty() {
                                 data_empty_block(
                                     IconName::Clock,
-                                    "暂无定时查询导出任务",
-                                    "配置上方 Cron 周期、导出格式与只读查询后点击右上角「创建定时导出」",
+                                    DataMsg::ScheduledEmptyTitle.get(locale),
+                                    DataMsg::ScheduledEmptySubtitle.get(locale),
                                     &tokens,
                                 )
                                 .into_any_element()
@@ -3530,12 +3905,17 @@ impl Render for ScheduledExportsPanelView {
                                                             )
                                                             .child(if enabled {
                                                                 soft_pill(
-                                                                    "已启用",
+                                                                    DataMsg::StatusEnabled
+                                                                        .get(locale),
                                                                     tokens.success,
                                                                     &tokens,
                                                                 )
                                                             } else {
-                                                                neutral_pill("已停用", &tokens)
+                                                                neutral_pill(
+                                                                    DataMsg::StatusDisabled
+                                                                        .get(locale),
+                                                                    &tokens,
+                                                                )
                                                             })
                                                             .child(soft_pill(
                                                                 t.export_format.to_uppercase(),
@@ -3547,6 +3927,7 @@ impl Render for ScheduledExportsPanelView {
                                                             ))
                                                             .child(export_run_status_pill(
                                                                 t.last_status.as_deref(),
+                                                                locale,
                                                                 &tokens,
                                                             )),
                                                     )
@@ -3587,7 +3968,10 @@ impl Render for ScheduledExportsPanelView {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::Play)
-                                                            .label("立即执行")
+                                                            .label(
+                                                                DataMsg::ScheduledBtnRunNow
+                                                                    .get(locale),
+                                                            )
                                                             .loading(self.busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -3604,7 +3988,7 @@ impl Render for ScheduledExportsPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Pencil)
-                                                            .label("编辑")
+                                                            .label(DataMsg::BtnEdit.get(locale))
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     this.begin_edit_task(
@@ -3623,13 +4007,15 @@ impl Render for ScheduledExportsPanelView {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
                                                                     let t1 = task_toggle.clone();
-                                                                    menu.min_w(px(168.0))
+                                                                    menu.min_w(px(204.0))
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if enabled {
-                                                                                    "停用定时任务"
+                                                                                    DataMsg::ScheduledMenuDisableTask
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "启用定时任务"
+                                                                                    DataMsg::ScheduledMenuEnableTask
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .on_click(
@@ -3646,7 +4032,8 @@ impl Render for ScheduledExportsPanelView {
                                                                         .separator()
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "删除定时任务",
+                                                                                DataMsg::ScheduledMenuDeleteTask
+                                                                                    .get(locale),
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .on_click(
@@ -3673,7 +4060,10 @@ impl Render for ScheduledExportsPanelView {
                         d.child(
                             section_card(&tokens)
                                 .child(group_header(
-                                    format!("最近导出产物 ({})", self.runs.len()),
+                                    i18n::format_scheduled_artifacts_heading(
+                                        self.runs.len(),
+                                        locale,
+                                    ),
                                     None,
                                     None,
                                     &tokens,
@@ -3706,6 +4096,7 @@ impl Render for ScheduledExportsPanelView {
                                                 )
                                                 .child(export_run_status_pill(
                                                     Some(&r.status),
+                                                    locale,
                                                     &tokens,
                                                 ))
                                                 .child(neutral_pill(
@@ -3739,7 +4130,10 @@ impl Render for ScheduledExportsPanelView {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::ExternalLink)
-                                                            .label("打开文件")
+                                                            .label(
+                                                                DataMsg::ScheduledBtnOpenFile
+                                                                    .get(locale),
+                                                            )
                                                             .on_click(move |_, _, cx| {
                                                                 cx.open_with_system(&PathBuf::from(
                                                                     &fp_open,
@@ -3751,7 +4145,10 @@ impl Render for ScheduledExportsPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Download)
-                                                            .label("下载另存")
+                                                            .label(
+                                                                DataMsg::ScheduledBtnDownloadSave
+                                                                    .get(locale),
+                                                            )
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     let src =
@@ -3789,16 +4186,20 @@ impl Render for ScheduledExportsPanelView {
                                                                                 &weak,
                                                                                 cx,
                                                                                 |this, _, cx| {
+                                                                                    let loc = this
+                                                                                        .app_state
+                                                                                        .read(cx)
+                                                                                        .locale();
                                                                                     match res {
                                                                                         Ok(p) => {
                                                                                             let ps = p.display().to_string();
-                                                                                            let msg = format!("已下载保存至 {ps}");
+                                                                                            let msg = i18n::format_downloaded_to_path(&ps, loc);
                                                                                             this.status_msg = Some((true, msg.clone()));
                                                                                             this.app_state.update(cx, |s, cx| {
                                                                                                 s.remember_export_dir(&p, cx);
                                                                                                 s.push_notification(
                                                                                                     zql_ui_shell::NotificationKind::Success,
-                                                                                                    "下载导出产物",
+                                                                                                    DataMsg::ScheduledDownloadNotifTitle.get(loc),
                                                                                                     msg,
                                                                                                     Some(ps),
                                                                                                     cx,
@@ -3808,8 +4209,9 @@ impl Render for ScheduledExportsPanelView {
                                                                                         Err(e) => {
                                                                                             this.status_msg = Some((
                                                                                                 false,
-                                                                                                format!(
-                                                                                                    "保存失败：{e}"
+                                                                                                i18n::format_save_failed(
+                                                                                                    &e.to_string(),
+                                                                                                    loc,
                                                                                                 ),
                                                                                             ))
                                                                                         }
@@ -3829,7 +4231,10 @@ impl Render for ScheduledExportsPanelView {
                                                         .ghost()
                                                         .small()
                                                         .icon(IconName::Copy)
-                                                        .tooltip("复制产物路径")
+                                                        .tooltip(
+                                                            DataMsg::ScheduledTooltipCopyArtifactPath
+                                                                .get(locale),
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 ClipboardItem::new_string(
@@ -3871,7 +4276,7 @@ pub struct DataTransferPanelView {
     result: Option<DataTransferResult>,
     busy: bool,
     error: Option<String>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DataTransferPanelView {
@@ -3881,23 +4286,76 @@ impl DataTransferPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active = app_state.read(cx).active_connection_id;
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (active, locale) = {
+            let st = app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.src_schema.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderLeaveBlankDefaultSchema.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.src_table.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::TransferTablePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.dst_schema.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderLeaveBlankDefaultSchema.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.dst_table.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::TransferTablePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
             use_sql_source: false,
-            src_schema: cx.new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
-            src_table: cx.new(|cx| InputState::new(window, cx).placeholder("输入或从右侧选表")),
+            src_schema: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::PlaceholderLeaveBlankDefaultSchema.get(locale))
+            }),
+            src_table: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::TransferTablePlaceholder.get(locale))
+            }),
             src_sql: cx.new(|cx| {
                 zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
                     .line_number(true)
                     .default_value("SELECT * FROM orders")
             }),
-            dst_schema: cx.new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
-            dst_table: cx.new(|cx| InputState::new(window, cx).placeholder("输入或从右侧选表")),
+            dst_schema: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::PlaceholderLeaveBlankDefaultSchema.get(locale))
+            }),
+            dst_table: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::TransferTablePlaceholder.get(locale))
+            }),
             src_schemas: Vec::new(),
             src_tables: Vec::new(),
             dst_schemas: Vec::new(),
@@ -3908,7 +4366,7 @@ impl DataTransferPanelView {
             result: None,
             busy: false,
             error: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         };
         if let Some(cid) = active {
             view.load_metadata(true, cid, None, window, cx);
@@ -3970,8 +4428,9 @@ impl DataTransferPanelView {
     }
 
     fn build_request(&self, cx: &Context<Self>) -> Result<DataTransferRequest, String> {
+        let locale = self.app_state.read(cx).locale();
         let (Some(src), Some(dst)) = (self.source_conn_id, self.target_conn_id) else {
-            return Err("请选择源连接和目标连接。".into());
+            return Err(DataMsg::ErrSelectSourceAndTargetConn.get(locale).into());
         };
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
@@ -3979,7 +4438,7 @@ impl DataTransferPanelView {
         };
         let dst_table = self.dst_table.read(cx).value().trim().to_string();
         if dst_table.is_empty() {
-            return Err("目标表名不能为空。".into());
+            return Err(DataMsg::ErrTransferTargetTableEmpty.get(locale).into());
         }
         let source_table = if self.use_sql_source {
             None
@@ -4016,16 +4475,14 @@ impl DataTransferPanelView {
                 return;
             }
         };
-        let src_profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(req.source_connection_id)
-            .cloned();
-        let dst_profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(req.target_connection_id)
-            .cloned();
+        let (src_profile, dst_profile, locale) = {
+            let st = self.app_state.read(cx);
+            (
+                st.connection_by_id(req.source_connection_id).cloned(),
+                st.connection_by_id(req.target_connection_id).cloned(),
+                st.locale(),
+            )
+        };
 
         self.busy = true;
         self.error = None;
@@ -4043,7 +4500,7 @@ impl DataTransferPanelView {
             let src_prod_confirm = match ensure_production_confirmation(
                 app_state.clone(),
                 src_profile,
-                "跨连接数据传输（准备脚本 — 读取生产源库）".to_string(),
+                DataMsg::TransferProdPrepareReadAction.get(locale),
                 None,
                 cx,
             )
@@ -4061,7 +4518,7 @@ impl DataTransferPanelView {
             let dst_prod_confirm = match ensure_production_confirmation(
                 app_state,
                 dst_profile,
-                format!("跨连接数据传输（准备脚本 → {dst_table}）"),
+                i18n::format_transfer_prod_prepare_write_action(&dst_table, locale),
                 None,
                 cx,
             )
@@ -4085,15 +4542,17 @@ impl DataTransferPanelView {
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(prep) => {
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Info,
-                                    text: format!(
-                                        "传输脚本已准备就绪（任务 #{}，暂存 {} 行），可确认后启动后台执行",
-                                        prep.execution.id, prep.rows_staged
+                                    text: i18n::format_transfer_prepared_status(
+                                        prep.execution.id,
+                                        prep.rows_staged,
+                                        loc,
                                     ),
                                     detail: None,
                                 },
@@ -4116,11 +4575,10 @@ impl DataTransferPanelView {
         };
         let exec_id = prep.execution.id;
         let dst_conn_id = prep.execution.connection_id;
-        let dst_profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(dst_conn_id)
-            .cloned();
+        let (dst_profile, locale) = {
+            let st = self.app_state.read(cx);
+            (st.connection_by_id(dst_conn_id).cloned(), st.locale())
+        };
         let dst_name = dst_profile
             .as_ref()
             .map(|p| p.name.clone())
@@ -4139,10 +4597,10 @@ impl DataTransferPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state.clone(),
                 dst_profile,
-                format!("执行跨连接传输脚本（任务 #{exec_id}）"),
-                Some(format!(
-                    "即将流式执行已落盘传输脚本 {}。",
-                    prep.execution.file_name
+                i18n::format_transfer_exec_prod_action(exec_id, locale),
+                Some(i18n::format_transfer_exec_prod_detail(
+                    &prep.execution.file_name,
+                    locale,
                 )),
                 cx,
             )
@@ -4211,6 +4669,7 @@ impl DataTransferPanelView {
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(rec) => {
                         let ok = rec.status == "SUCCESS";
@@ -4222,9 +4681,11 @@ impl DataTransferPanelView {
                                     } else {
                                         StatusKind::Error
                                     },
-                                    text: format!(
-                                        "两阶段传输任务 #{} 完成（{}）：已执行 {} 条语句",
-                                        rec.id, rec.status, rec.statement_done
+                                    text: i18n::format_transfer_two_stage_done(
+                                        rec.id,
+                                        &rec.status,
+                                        rec.statement_done,
+                                        loc,
                                     ),
                                     detail: None,
                                 },
@@ -4250,16 +4711,14 @@ impl DataTransferPanelView {
                 return;
             }
         };
-        let src_profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(req.source_connection_id)
-            .cloned();
-        let dst_profile = self
-            .app_state
-            .read(cx)
-            .connection_by_id(req.target_connection_id)
-            .cloned();
+        let (src_profile, dst_profile, locale) = {
+            let st = self.app_state.read(cx);
+            (
+                st.connection_by_id(req.source_connection_id).cloned(),
+                st.connection_by_id(req.target_connection_id).cloned(),
+                st.locale(),
+            )
+        };
         let dst_table = req.target_table.clone();
 
         self.busy = true;
@@ -4275,7 +4734,7 @@ impl DataTransferPanelView {
             let src_prod_confirm = match ensure_production_confirmation(
                 app_state.clone(),
                 src_profile,
-                "跨连接数据传输（读取生产源库）".to_string(),
+                DataMsg::TransferProdDirectReadAction.get(locale),
                 None,
                 cx,
             )
@@ -4293,7 +4752,7 @@ impl DataTransferPanelView {
             let dst_prod_confirm = match ensure_production_confirmation(
                 app_state,
                 dst_profile,
-                format!("跨连接数据传输 → {dst_table}"),
+                i18n::format_transfer_prod_direct_write_action(&dst_table, locale),
                 None,
                 cx,
             )
@@ -4333,7 +4792,7 @@ impl Render for DataTransferPanelView {
             .prepared_task
             .as_ref()
             .map(|p| format!("sqlfile:{}", p.execution.id));
-        let (tokens, connections, active_transfer) = {
+        let (tokens, locale, connections, active_transfer) = {
             let st = self.app_state.read(cx);
             let active_op = st
                 .active_operations
@@ -4346,13 +4805,14 @@ impl Render for DataTransferPanelView {
                             .is_some_and(|op| t.task_id == op)
                 })
                 .cloned();
-            (st.tokens(), st.connections.clone(), active_op)
+            (st.tokens(), st.locale(), st.connections.clone(), active_op)
         };
         let entity = cx.entity().clone();
         let src_picker = conn_select_control(
             "dt-src-conn",
             self.source_conn_id,
             &connections,
+            locale,
             &tokens,
             entity.clone(),
             |id, this: &mut Self, window, cx| {
@@ -4365,6 +4825,7 @@ impl Render for DataTransferPanelView {
             "dt-dst-conn",
             self.target_conn_id,
             &connections,
+            locale,
             &tokens,
             entity.clone(),
             |id, this: &mut Self, window, cx| {
@@ -4396,7 +4857,7 @@ impl Render for DataTransferPanelView {
 
         let source_object_cell = if self.use_sql_source {
             form_cell().child(labeled_field(
-                "自定义源查询 SQL (SELECT) *",
+                DataMsg::TransferLabelCustomSqlRequired.get(locale),
                 div()
                     .h(px(136.0))
                     .child(Editor::new(&self.src_sql).h_full().bordered(true))
@@ -4408,7 +4869,7 @@ impl Render for DataTransferPanelView {
             form_cell()
                 .gap(px(SPACE_LG))
                 .child(labeled_field(
-                    "源 Schema（可选）",
+                    DataMsg::LabelSourceSchemaOptional.get(locale),
                     div()
                         .w_full()
                         .min_w_0()
@@ -4420,13 +4881,17 @@ impl Render for DataTransferPanelView {
                             Button::new("dt-src-sc-pick")
                                 .outline()
                                 .icon(IconName::ChevronDown)
-                                .tooltip("选择源 Schema")
+                                .tooltip(DataMsg::TransferTooltipPickSourceSchema.get(locale))
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                     menu =
-                                        menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
+                                        menu.min_w(px(204.0)).max_h(px(260.0)).scrollable(true);
                                     if src_schemas_menu.is_empty() {
-                                        menu = menu
-                                            .item(PopupMenuItem::new("暂无 Schema").disabled(true));
+                                        menu = menu.item(
+                                            PopupMenuItem::new(
+                                                DataMsg::TransferNoSchemasAvailable.get(locale),
+                                            )
+                                            .disabled(true),
+                                        );
                                     } else {
                                         for sc in &src_schemas_menu {
                                             let sc_v = sc.clone();
@@ -4465,7 +4930,7 @@ impl Render for DataTransferPanelView {
                     &tokens,
                 ))
                 .child(labeled_field(
-                    "源表名 *",
+                    DataMsg::LabelSourceTableRequired.get(locale),
                     div()
                         .w_full()
                         .min_w_0()
@@ -4476,14 +4941,18 @@ impl Render for DataTransferPanelView {
                         .child(
                             Button::new("dt-src-tbl-pick")
                                 .outline()
-                                .label("选表")
+                                .label(DataMsg::TransferBtnPickTable.get(locale))
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                     menu =
                                         menu.min_w(px(220.0)).max_h(px(300.0)).scrollable(true);
                                     if src_tables_menu.is_empty() {
-                                        menu = menu
-                                            .item(PopupMenuItem::new("暂无可选表").disabled(true));
+                                        menu = menu.item(
+                                            PopupMenuItem::new(
+                                                DataMsg::TransferNoTablesAvailable.get(locale),
+                                            )
+                                            .disabled(true),
+                                        );
                                     } else {
                                         for tbl in &src_tables_menu {
                                             let tbl_v = tbl.clone();
@@ -4517,7 +4986,7 @@ impl Render for DataTransferPanelView {
         let target_object_cell = form_cell()
             .gap(px(SPACE_LG))
             .child(labeled_field(
-                "目标 Schema（可选）",
+                DataMsg::LabelTargetSchemaOptional.get(locale),
                 div()
                     .w_full()
                     .min_w_0()
@@ -4529,12 +4998,16 @@ impl Render for DataTransferPanelView {
                         Button::new("dt-dst-sc-pick")
                             .outline()
                             .icon(IconName::ChevronDown)
-                            .tooltip("选择目标 Schema")
+                            .tooltip(DataMsg::TransferTooltipPickTargetSchema.get(locale))
                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                menu = menu.min_w(px(180.0)).max_h(px(260.0)).scrollable(true);
+                                menu = menu.min_w(px(204.0)).max_h(px(260.0)).scrollable(true);
                                 if dst_schemas_menu.is_empty() {
-                                    menu =
-                                        menu.item(PopupMenuItem::new("暂无 Schema").disabled(true));
+                                    menu = menu.item(
+                                        PopupMenuItem::new(
+                                            DataMsg::TransferNoSchemasAvailable.get(locale),
+                                        )
+                                        .disabled(true),
+                                    );
                                 } else {
                                     for sc in &dst_schemas_menu {
                                         let sc_v = sc.clone();
@@ -4569,7 +5042,7 @@ impl Render for DataTransferPanelView {
                 &tokens,
             ))
             .child(labeled_field(
-                "目标表名 *",
+                DataMsg::LabelTargetTableRequired.get(locale),
                 div()
                     .w_full()
                     .min_w_0()
@@ -4580,13 +5053,17 @@ impl Render for DataTransferPanelView {
                     .child(
                         Button::new("dt-dst-tbl-pick")
                             .outline()
-                            .label("选表")
+                            .label(DataMsg::TransferBtnPickTable.get(locale))
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                 menu = menu.min_w(px(220.0)).max_h(px(300.0)).scrollable(true);
                                 if dst_tables_menu.is_empty() {
-                                    menu =
-                                        menu.item(PopupMenuItem::new("暂无可选表").disabled(true));
+                                    menu = menu.item(
+                                        PopupMenuItem::new(
+                                            DataMsg::TransferNoTablesAvailable.get(locale),
+                                        )
+                                        .disabled(true),
+                                    );
                                 } else {
                                     for tbl in &dst_tables_menu {
                                         let tbl_v = tbl.clone();
@@ -4634,9 +5111,7 @@ impl Render for DataTransferPanelView {
                                             .truncate()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(
-                                                "支持两阶段流式落盘预检（推荐）或在线直接流式传输",
-                                            ),
+                                            .child(DataMsg::TransferToolbarHint.get(locale)),
                                     )
                                     .child(
                                         div()
@@ -4649,7 +5124,7 @@ impl Render for DataTransferPanelView {
                                                     .outline()
                                                     .small()
                                                     .icon(IconName::Play)
-                                                    .label("直接传输")
+                                                    .label(DataMsg::TransferBtnDirect.get(locale))
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -4664,9 +5139,11 @@ impl Render for DataTransferPanelView {
                                                     .when(stage2_pending, |b| b.secondary())
                                                     .icon(IconName::FileCode)
                                                     .label(if stage2_pending {
-                                                        "重新生成脚本"
+                                                        DataMsg::TransferBtnRegenerateScript
+                                                            .get(locale)
                                                     } else {
-                                                        "准备流式脚本 (阶段 1)"
+                                                        DataMsg::TransferBtnPrepareStage1
+                                                            .get(locale)
                                                     })
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
@@ -4679,9 +5156,14 @@ impl Render for DataTransferPanelView {
                             )
                             .child(
                                 form_row()
-                                    .child(labeled_field("源数据库连接 *", src_picker, None, &tokens))
                                     .child(labeled_field(
-                                        "目标数据库连接 *",
+                                        DataMsg::LabelSourceConnRequired.get(locale),
+                                        src_picker,
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        DataMsg::LabelTargetConnRequired.get(locale),
                                         dst_picker,
                                         None,
                                         &tokens,
@@ -4690,13 +5172,13 @@ impl Render for DataTransferPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "源数据读取方式",
+                                        DataMsg::TransferLabelSourceMode.get(locale),
                                         segmented_trough(&tokens)
                                             .w_full()
                                             .child(
                                                 segmented_text_item(
                                                     "dt-mode-tbl",
-                                                    "源表直传",
+                                                    DataMsg::TransferModeTable.get(locale),
                                                     !self.use_sql_source,
                                                     false,
                                                     &tokens,
@@ -4710,7 +5192,7 @@ impl Render for DataTransferPanelView {
                                             .child(
                                                 segmented_text_item(
                                                     "dt-mode-sql",
-                                                    "自定义 SELECT 查询",
+                                                    DataMsg::TransferModeCustomSql.get(locale),
                                                     self.use_sql_source,
                                                     false,
                                                     &tokens,
@@ -4726,7 +5208,7 @@ impl Render for DataTransferPanelView {
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "目标写入冲突策略",
+                                        DataMsg::TransferLabelConflictMode.get(locale),
                                         segmented_trough(&tokens)
                                             .w_full()
                                             .children(
@@ -4781,7 +5263,10 @@ impl Render for DataTransferPanelView {
                                                 .items_center()
                                                 .gap(px(SPACE_SM))
                                                 .child(soft_pill(
-                                                    format!("任务 #{}", prep.execution.id),
+                                                    i18n::format_transfer_task_pill(
+                                                        prep.execution.id,
+                                                        locale,
+                                                    ),
                                                     tokens.primary,
                                                     &tokens,
                                                 ))
@@ -4792,14 +5277,16 @@ impl Render for DataTransferPanelView {
                                                             gpui_kit::FontWeight::SEMIBOLD,
                                                         )
                                                         .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(format!(
-                                                            "阶段 1 脚本已落盘（{} 行 · {} · {} ms）",
-                                                            prep.rows_staged,
-                                                            format_byte_size(
-                                                                prep.file_size.max(0) as u64,
+                                                        .child(
+                                                            i18n::format_transfer_stage1_ready_title(
+                                                                prep.rows_staged,
+                                                                &format_byte_size(
+                                                                    prep.file_size.max(0) as u64,
+                                                                ),
+                                                                prep.elapsed_ms,
+                                                                locale,
                                                             ),
-                                                            prep.elapsed_ms
-                                                        )),
+                                                        ),
                                                 ),
                                         )
                                         .child(
@@ -4812,7 +5299,10 @@ impl Render for DataTransferPanelView {
                                                         .ghost()
                                                         .small()
                                                         .icon(IconName::Copy)
-                                                        .label("复制路径")
+                                                        .label(
+                                                            DataMsg::TransferBtnCopyScriptPath
+                                                                .get(locale),
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 ClipboardItem::new_string(
@@ -4828,9 +5318,11 @@ impl Render for DataTransferPanelView {
                                                         .when(already_done, |b| b.secondary())
                                                         .icon(IconName::Play)
                                                         .label(if already_done {
-                                                            "已执行"
+                                                            DataMsg::TransferBtnExecuted
+                                                                .get(locale)
                                                         } else {
-                                                            "启动后台执行 (阶段 2)"
+                                                            DataMsg::TransferBtnExecuteStage2
+                                                                .get(locale)
                                                         })
                                                         .disabled(self.busy || already_done)
                                                         .loading(self.busy)
@@ -4848,7 +5340,10 @@ impl Render for DataTransferPanelView {
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
                                         .truncate()
-                                        .child(format!("脚本文件：{}", prep.file_path)),
+                                        .child(i18n::format_transfer_script_file_line(
+                                            &prep.file_path,
+                                            locale,
+                                        )),
                                 )
                                 .child({
                                     let extra_matched = prep.matched_columns.len().saturating_sub(14);
@@ -4863,7 +5358,9 @@ impl Render for DataTransferPanelView {
                                                 .text_color(ThemeTokens::color(
                                                     tokens.text_secondary,
                                                 ))
-                                                .child("列映射："),
+                                                .child(
+                                                    DataMsg::TransferColumnMappingLabel.get(locale),
+                                                ),
                                         )
                                         .children(
                                             prep.matched_columns
@@ -4873,14 +5370,19 @@ impl Render for DataTransferPanelView {
                                         )
                                         .when(extra_matched > 0, |d2| {
                                             d2.child(neutral_pill(
-                                                format!("+{extra_matched} 匹配列"),
+                                                i18n::format_transfer_more_matched_cols(
+                                                    extra_matched,
+                                                    locale,
+                                                ),
                                                 &tokens,
                                             ))
                                         })
                                         .children(prep.skipped_source_columns.iter().take(8).map(
                                             |c| {
                                                 soft_pill(
-                                                    format!("跳过 {c}"),
+                                                    i18n::format_transfer_skipped_col_pill(
+                                                        c, locale,
+                                                    ),
                                                     tokens.warning,
                                                     &tokens,
                                                 )
@@ -4893,16 +5395,13 @@ impl Render for DataTransferPanelView {
                         let ok = rec.status == "SUCCESS";
                         d.child(inline_feedback_banner(
                             ok,
-                            format!(
-                                "后台传输任务 #{} 结束（{}）：已执行 {} 条语句（{}）{}",
+                            i18n::format_transfer_bg_finished(
                                 rec.id,
-                                rec.status,
+                                &rec.status,
                                 rec.statement_done,
-                                rec.file_name,
-                                rec.message
-                                    .as_deref()
-                                    .map(|e| format!(" · {e}"))
-                                    .unwrap_or_default()
+                                &rec.file_name,
+                                rec.message.as_deref(),
+                                locale,
                             ),
                             &tokens,
                         ))
@@ -4912,7 +5411,9 @@ impl Render for DataTransferPanelView {
                         let pct_lbl = op
                             .progress_pct
                             .map(|p| format!("{p}%"))
-                            .unwrap_or_else(|| "传输中".into());
+                            .unwrap_or_else(|| {
+                                DataMsg::TransferProgressRunning.get(locale).to_string()
+                            });
                         let tid = op.task_id.clone();
                         d.child(
                             callout_box(tokens.primary)
@@ -4946,7 +5447,7 @@ impl Render for DataTransferPanelView {
                                                 .danger()
                                                 .small()
                                                 .icon(IconName::Square)
-                                                .label("取消传输")
+                                                .label(DataMsg::TransferBtnCancel.get(locale))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.app_state.update(cx, |_, cx| {
                                                         cx.emit(
@@ -4972,16 +5473,12 @@ impl Render for DataTransferPanelView {
                     .when_some(self.result.clone(), |d, r| {
                         d.child(inline_feedback_banner(
                             true,
-                            format!(
-                                "传输完成：共写入 {} 行（耗时 {} ms）· 匹配列: {} · 跳过列: {}",
+                            i18n::format_transfer_completed(
                                 r.rows_transferred,
                                 r.elapsed_ms,
-                                r.matched_columns.join(", "),
-                                if r.skipped_source_columns.is_empty() {
-                                    "无".into()
-                                } else {
-                                    r.skipped_source_columns.join(", ")
-                                }
+                                &r.matched_columns,
+                                &r.skipped_source_columns,
+                                locale,
                             ),
                             &tokens,
                         ))
@@ -5011,10 +5508,14 @@ pub struct DataSearchPanelView {
     response: Option<DataSearchResponse>,
     busy: bool,
     error: Option<String>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
-fn parse_optional_positive_usize(raw: &str, label: &str) -> Result<Option<usize>, String> {
+fn parse_optional_positive_usize(
+    raw: &str,
+    label: &str,
+    locale: Locale,
+) -> Result<Option<usize>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "0" {
         return Ok(None);
@@ -5022,10 +5523,14 @@ fn parse_optional_positive_usize(raw: &str, label: &str) -> Result<Option<usize>
     trimmed
         .parse::<usize>()
         .map(|v| (v > 0).then_some(v))
-        .map_err(|_| format!("{label}需填写正整数，或留空表示不限制。"))
+        .map_err(|_| i18n::format_positive_int_required(label, locale))
 }
 
-fn parse_optional_positive_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+fn parse_optional_positive_u64(
+    raw: &str,
+    label: &str,
+    locale: Locale,
+) -> Result<Option<u64>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "0" {
         return Ok(None);
@@ -5033,7 +5538,7 @@ fn parse_optional_positive_u64(raw: &str, label: &str) -> Result<Option<u64>, St
     trimmed
         .parse::<u64>()
         .map(|v| (v > 0).then_some(v))
-        .map_err(|_| format!("{label}需填写正整数，或留空表示不限制。"))
+        .map_err(|_| i18n::format_positive_int_required(label, locale))
 }
 
 impl DataSearchPanelView {
@@ -5044,10 +5549,11 @@ impl DataSearchPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let pending_target = app_state.update(cx, |s, _| s.pending_data_search_target.take());
-        let (initial_cid, initial_schema) = {
+        let (initial_cid, initial_schema, locale) = {
             let s = app_state.read(cx);
+            let loc = s.locale();
             if let Some((cid, sc)) = pending_target {
-                (Some(cid), sc.filter(|v| !v.trim().is_empty()))
+                (Some(cid), sc.filter(|v| !v.trim().is_empty()), loc)
             } else {
                 let cid = s
                     .active_connection_id
@@ -5059,11 +5565,11 @@ impl DataSearchPanelView {
                 } else {
                     None
                 };
-                (cid, sc)
+                (cid, sc, loc)
             }
         };
 
-        let _app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
             let pending = app_state.update(cx, |s, _| s.pending_data_search_target.take());
             if let Some((cid, sc)) = pending {
                 this.apply_target(cid, sc.filter(|v| !v.trim().is_empty()), window, cx);
@@ -5082,6 +5588,44 @@ impl DataSearchPanelView {
             }
             cx.notify();
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.keyword_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::SearchKeywordPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.max_tables_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderUnlimited.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.max_rows_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderUnlimited.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.time_budget_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DataMsg::PlaceholderUnlimited.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
 
         let mut view = Self {
             services,
@@ -5092,16 +5636,24 @@ impl DataSearchPanelView {
             schemas_loading: false,
             last_search_connection_id: initial_cid,
             last_search_schema: None,
-            keyword_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("输入要检索的字段值关键字...")),
-            max_tables_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
-            max_rows_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
-            time_budget_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
+            keyword_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(DataMsg::SearchKeywordPlaceholder.get(locale))
+            }),
+            max_tables_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(DataMsg::PlaceholderUnlimited.get(locale))
+            }),
+            max_rows_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(DataMsg::PlaceholderUnlimited.get(locale))
+            }),
+            time_budget_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(DataMsg::PlaceholderUnlimited.get(locale))
+            }),
             cancel_token: None,
             response: None,
             busy: false,
             error: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         };
         if let Some(cid) = initial_cid {
             view.load_schemas(cid, window, cx);
@@ -5177,11 +5729,12 @@ impl DataSearchPanelView {
     fn stop_search(&mut self, cx: &mut Context<Self>) {
         if let Some(token) = &self.cancel_token {
             token.cancel();
+            let locale = self.app_state.read(cx).locale();
             self.app_state.update(cx, |s, cx| {
                 s.set_status(
                     WorkspaceStatus {
                         kind: StatusKind::Info,
-                        text: "正在停止全库数据检索...".into(),
+                        text: DataMsg::SearchStoppingStatus.get(locale).into(),
                         detail: None,
                     },
                     cx,
@@ -5195,20 +5748,22 @@ impl DataSearchPanelView {
         if self.busy {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         let Some(cid) = self.selected_connection_id else {
-            self.error = Some("请先选择要检索的数据库连接。".into());
+            self.error = Some(DataMsg::ErrSearchSelectConn.get(locale).into());
             cx.notify();
             return;
         };
         let keyword = self.keyword_input.read(cx).value().trim().to_string();
         if keyword.is_empty() {
-            self.error = Some("检索关键字不能为空。".into());
+            self.error = Some(DataMsg::ErrSearchKeywordEmpty.get(locale).into());
             cx.notify();
             return;
         }
         let max_tables = match parse_optional_positive_usize(
             &self.max_tables_input.read(cx).value(),
-            "扫描表数上限",
+            DataMsg::SearchLabelMaxTables.get(locale),
+            locale,
         ) {
             Ok(v) => v,
             Err(msg) => {
@@ -5219,7 +5774,8 @@ impl DataSearchPanelView {
         };
         let max_rows = match parse_optional_positive_usize(
             &self.max_rows_input.read(cx).value(),
-            "每表采样行数",
+            DataMsg::SearchLabelMaxRows.get(locale),
+            locale,
         ) {
             Ok(v) => v,
             Err(msg) => {
@@ -5230,7 +5786,8 @@ impl DataSearchPanelView {
         };
         let time_budget = match parse_optional_positive_u64(
             &self.time_budget_input.read(cx).value(),
-            "时间预算（秒）",
+            DataMsg::SearchLabelTimeBudget.get(locale),
+            locale,
         ) {
             Ok(v) => v,
             Err(msg) => {
@@ -5263,8 +5820,8 @@ impl DataSearchPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("全库数据检索 ({keyword})"),
-                Some("将在目标连接 / Schema 下扫描基础表以检索匹配值。".into()),
+                i18n::format_search_prod_action(&keyword, locale),
+                Some(DataMsg::SearchProdDetail.get(locale).to_string()),
                 cx,
             )
             .await
@@ -5305,18 +5862,19 @@ impl DataSearchPanelView {
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 this.cancel_token = None;
+                let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(resp) => {
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Info,
-                                    text: format!(
-                                        "数据检索完成：扫描 {}/{} 张表，命中 {} 张表（{} ms）",
+                                    text: i18n::format_search_done_status(
                                         resp.scanned_tables,
                                         resp.total_tables,
                                         resp.hits.len(),
-                                        resp.elapsed_ms
+                                        resp.elapsed_ms,
+                                        loc,
                                     ),
                                     detail: None,
                                 },
@@ -5336,9 +5894,9 @@ impl DataSearchPanelView {
 
 impl Render for DataSearchPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let s = self.app_state.read(cx);
-            (s.tokens(), s.connections.clone())
+            (s.tokens(), s.locale(), s.connections.clone())
         };
         let drill_cid = self
             .last_search_connection_id
@@ -5346,32 +5904,34 @@ impl Render for DataSearchPanelView {
             .unwrap_or(0);
         let drill_schema = self.last_search_schema.clone();
         let summary_txt = match &self.response {
-            Some(resp) => format!(
-                "已扫描 {}/{} 张表 · 命中 {} 张表（{} ms）",
+            Some(resp) => i18n::format_search_toolbar_summary(
                 resp.scanned_tables,
                 resp.total_tables,
                 resp.hits.len(),
-                resp.elapsed_ms
+                resp.elapsed_ms,
+                locale,
             ),
-            None => "自动跳过视图与二进制/LOB 列，默认不限制表数、行数与时间预算，可随时停止"
-                .to_string(),
+            None => DataMsg::SearchToolbarDefaultHint.get(locale).to_string(),
         };
 
         let conn_picker = conn_select_control(
             "ds-conn-pick",
             self.selected_connection_id,
             &connections,
+            locale,
             &tokens,
             cx.entity(),
             |cid, this, window, cx| this.select_connection(cid, window, cx),
         );
 
         let schema_label = if self.schemas_loading {
-            "加载 Schema 中...".to_string()
+            DataMsg::SearchLoadingSchemas.get(locale).to_string()
         } else {
-            self.selected_schema
-                .clone()
-                .unwrap_or_else(|| "默认 Schema（不限定）".to_string())
+            self.selected_schema.clone().unwrap_or_else(|| {
+                DataMsg::SearchDefaultSchemaUnbounded
+                    .get(locale)
+                    .to_string()
+            })
         };
         let schema_muted = self.selected_schema.is_none() || self.schemas_loading;
         let schemas = self.available_schemas.clone();
@@ -5400,7 +5960,7 @@ impl Render for DataSearchPanelView {
                 menu = menu.min_w(px(220.0)).max_h(px(320.0)).scrollable(true);
                 let ent_default = entity.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("默认 Schema（不限定）")
+                    PopupMenuItem::new(DataMsg::SearchDefaultSchemaUnbounded.get(locale))
                         .checked(current_schema.is_none())
                         .on_click(move |_, _, cx| {
                             ent_default.update(cx, |this, cx| {
@@ -5469,7 +6029,7 @@ impl Render for DataSearchPanelView {
                                                         .danger()
                                                         .small()
                                                         .icon(IconName::Square)
-                                                        .label("停止检索")
+                                                        .label(DataMsg::SearchBtnStop.get(locale))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.stop_search(cx);
                                                         })),
@@ -5480,7 +6040,7 @@ impl Render for DataSearchPanelView {
                                                     .primary()
                                                     .small()
                                                     .icon(IconName::Search)
-                                                    .label("开始检索")
+                                                    .label(DataMsg::SearchBtnStart.get(locale))
                                                     .loading(self.busy)
                                                     .disabled(self.selected_connection_id.is_none())
                                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -5492,13 +6052,13 @@ impl Render for DataSearchPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "数据库连接 *",
+                                        DataMsg::SearchLabelConnectionRequired.get(locale),
                                         conn_picker,
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "限定 Schema（可选）",
+                                        DataMsg::SearchLabelScopeSchemaOptional.get(locale),
                                         schema_picker,
                                         None,
                                         &tokens,
@@ -5506,7 +6066,7 @@ impl Render for DataSearchPanelView {
                             )
                             .child(
                                 form_row().child(labeled_field(
-                                    "检索关键字 *",
+                                    DataMsg::SearchLabelKeywordRequired.get(locale),
                                     Input::new(&self.keyword_input)
                                         .cleanable(true)
                                         .into_any_element(),
@@ -5517,19 +6077,19 @@ impl Render for DataSearchPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "扫描表数上限",
+                                        DataMsg::SearchLabelMaxTables.get(locale),
                                         Input::new(&self.max_tables_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "每表采样行数",
+                                        DataMsg::SearchLabelMaxRows.get(locale),
                                         Input::new(&self.max_rows_input).into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
-                                        "时间预算（秒）",
+                                        DataMsg::SearchLabelTimeBudget.get(locale),
                                         Input::new(&self.time_budget_input).into_any_element(),
                                         None,
                                         &tokens,
@@ -5545,13 +6105,15 @@ impl Render for DataSearchPanelView {
                                 d2.child(callout_row(
                                     IconName::TriangleAlert,
                                     tokens.warning,
-                                    resp.stop_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "本次检索未完整覆盖所有基础表。".into()),
+                                    resp.stop_reason.clone().unwrap_or_else(|| {
+                                        DataMsg::SearchIncompleteDefaultNotice
+                                            .get(locale)
+                                            .into()
+                                    }),
                                 ))
                             })
                             .child(group_header(
-                                format!("检索结果（命中 {} 张表）", resp.hits.len()),
+                                i18n::format_search_results_heading(resp.hits.len(), locale),
                                 None,
                                 None,
                                 &tokens,
@@ -5559,10 +6121,12 @@ impl Render for DataSearchPanelView {
                             .child(if resp.hits.is_empty() {
                                 data_empty_block(
                                     IconName::Search,
-                                    "未检索到包含该关键字的数据行",
-                                    format!(
-                                        "已扫描 {}/{} 张表（耗时 {} ms）",
-                                        resp.scanned_tables, resp.total_tables, resp.elapsed_ms
+                                    DataMsg::SearchNoHitsTitle.get(locale),
+                                    i18n::format_search_no_hits_subtitle(
+                                        resp.scanned_tables,
+                                        resp.total_tables,
+                                        resp.elapsed_ms,
+                                        locale,
                                     ),
                                     &tokens,
                                 )
@@ -5573,7 +6137,7 @@ impl Render for DataSearchPanelView {
                                     .flex_col()
                                     .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
                                         let sql = hit.drill_down_sql.clone();
-                                        let tbl_title = format!("检索命中: {}", hit.table_name);
+                                        let tbl_name_for_title = hit.table_name.clone();
                                         let drill_schema_row = drill_schema.clone();
                                         list_row(("ds-hit-row", i), false, &tokens)
                                             .min_h(px(ROW_LIST_TWO_LINE))
@@ -5602,9 +6166,9 @@ impl Render for DataSearchPanelView {
                                                                     .child(hit.table_name),
                                                             )
                                                             .child(soft_pill(
-                                                                format!(
-                                                                    "{} 命中行",
-                                                                    hit.sample_rows.len()
+                                                                i18n::format_search_hit_rows_pill(
+                                                                    hit.sample_rows.len(),
+                                                                    locale,
                                                                 ),
                                                                 tokens.primary,
                                                                 &tokens,
@@ -5624,7 +6188,10 @@ impl Render for DataSearchPanelView {
                                                                     .text_color(ThemeTokens::color(
                                                                         tokens.text_secondary,
                                                                     ))
-                                                                    .child("命中列："),
+                                                                    .child(
+                                                                        DataMsg::SearchMatchedColumnsLabel
+                                                                            .get(locale),
+                                                                    ),
                                                             )
                                                             .children(
                                                                 hit.matched_columns
@@ -5651,13 +6218,17 @@ impl Render for DataSearchPanelView {
                                                     .secondary()
                                                     .small()
                                                     .icon(IconName::FileCode)
-                                                    .label("打开钻取查询")
+                                                    .label(DataMsg::SearchBtnDrillDown.get(locale))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let loc = this.app_state.read(cx).locale();
                                                         send_sql_to_workbench(
                                                             &this.app_state,
                                                             drill_cid,
                                                             drill_schema_row.clone(),
-                                                            tbl_title.clone(),
+                                                            i18n::format_search_drill_tab_title(
+                                                                &tbl_name_for_title,
+                                                                loc,
+                                                            ),
                                                             sql.clone(),
                                                             cx,
                                                         );
@@ -5670,8 +6241,8 @@ impl Render for DataSearchPanelView {
                     } else {
                         data_empty_block(
                             IconName::Search,
-                            "选择数据库连接并输入关键字开始检索",
-                            "默认不限制表数、行数与时间预算，命中目标表后可一键跳转至 SQL 工作台执行钻取查询",
+                            DataMsg::SearchEmptyTitle.get(locale),
+                            DataMsg::SearchEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()

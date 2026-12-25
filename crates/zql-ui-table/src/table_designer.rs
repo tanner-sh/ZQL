@@ -1,4 +1,15 @@
 use crate::{
+    i18n::{
+        TableDesignerMsg,
+        table_designer::{
+            format_diff_added_badge, format_diff_alter_col_new, format_diff_alter_col_old,
+            format_diff_idx_new, format_diff_idx_old, format_diff_removed_badge,
+            format_executed_ddl_status, format_nn_count, format_no_inline_comments_badge,
+            format_outbound_fk_heading, format_pk_columns, format_prod_alter_action,
+            format_sub_tab_columns, format_sub_tab_constraints, format_sub_tab_diff,
+            format_sub_tab_indexes, format_target_ddl_heading, format_uq_count,
+        },
+    },
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
     style::{
         DiffLineKind, constraint_toggle_pill, diff_line_row, group_header, metadata_row,
@@ -20,11 +31,12 @@ use gpui_kit::{
 use zql_core::{
     ColumnDesign, DbType, ErrorCode, ForeignKeyInfo, IndexDesign, ObjectDetail, StatusKind,
     TableDesignRequest, WorkspaceStatus,
+    i18n::{Locale, current_locale},
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, hairline_v,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, hairline_v,
     inline_feedback_banner, key_badge, segmented_trough, tinted_badge,
 };
 use std::sync::Arc;
@@ -310,6 +322,10 @@ impl TableDesignDraft {
     /// Compute structured `-` / `+` change lines comparing `initial_*` against the current draft
     /// so the DDL Diff sub-view renders high-contrast `diff_del_bg` / `diff_add_bg` rows.
     pub fn compute_structural_diff(&self) -> Vec<(DiffLineKind, String)> {
+        self.compute_structural_diff_for(current_locale())
+    }
+
+    pub fn compute_structural_diff_for(&self, locale: Locale) -> Vec<(DiffLineKind, String)> {
         fn fmt_col(c: &DraftColumnSpec) -> String {
             let mut parts = vec![c.name.trim().to_string(), c.type_name.trim().to_string()];
             if c.primary_key {
@@ -354,11 +370,11 @@ impl TableDesignDraft {
             {
                 lines.push((
                     DiffLineKind::Remove,
-                    format!("ALTER COLUMN (旧) {}", fmt_col(init)),
+                    format_diff_alter_col_old(&fmt_col(init), locale),
                 ));
                 lines.push((
                     DiffLineKind::Add,
-                    format!("ALTER COLUMN (新) {}", fmt_col(col)),
+                    format_diff_alter_col_new(&fmt_col(col), locale),
                 ));
             }
         }
@@ -377,7 +393,7 @@ impl TableDesignDraft {
         if init_order != cur_order && lines.is_empty() {
             lines.push((
                 DiffLineKind::Add,
-                "REORDER COLUMNS（列顺序已调整）".to_string(),
+                TableDesignerMsg::DiffReorderColumns.get(locale).to_string(),
             ));
         }
 
@@ -392,8 +408,14 @@ impl TableDesignDraft {
             } else if let Some(init) = self.initial_indexes.iter().find(|i| i.id == idx.id)
                 && init != idx
             {
-                lines.push((DiffLineKind::Remove, format!("INDEX (旧) {}", fmt_idx(init))));
-                lines.push((DiffLineKind::Add, format!("INDEX (新) {}", fmt_idx(idx))));
+                lines.push((
+                    DiffLineKind::Remove,
+                    format_diff_idx_old(&fmt_idx(init), locale),
+                ));
+                lines.push((
+                    DiffLineKind::Add,
+                    format_diff_idx_new(&fmt_idx(idx), locale),
+                ));
             }
         }
         lines
@@ -492,7 +514,7 @@ pub struct TableDefinitionEditor {
     stale_warning: Option<String>,
     error_message: Option<String>,
     busy: bool,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 pub type TableDefinitionEditorView = TableDefinitionEditor;
@@ -510,7 +532,17 @@ impl TableDefinitionEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let draft = TableDesignDraft::from_object_detail(db_type, detail);
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.refresh_input_placeholders(*locale, window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let mut editor = Self {
             engine,
             app_state,
@@ -525,10 +557,59 @@ impl TableDefinitionEditor {
             stale_warning: None,
             error_message: None,
             busy: false,
-            _app_state_sub,
+            _subs: vec![app_state_sub, lang_sub],
         };
         editor.rebuild_inputs(window, cx);
         editor
+    }
+
+    fn refresh_input_placeholders(
+        &self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for inp in &self.col_inputs {
+            let is_existing = self
+                .draft
+                .columns
+                .iter()
+                .find(|c| c.id == inp.id)
+                .is_some_and(|c| c.original_name.is_some());
+            inp.name.update(cx, |i, cx| {
+                i.set_placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale), window, cx);
+            });
+            inp.type_name.update(cx, |i, cx| {
+                i.set_placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale), window, cx);
+            });
+            inp.default_value.update(cx, |i, cx| {
+                i.set_placeholder(
+                    TableDesignerMsg::ColDefaultPlaceholder.get(locale),
+                    window,
+                    cx,
+                );
+            });
+            let cmt_ph = if is_existing {
+                TableDesignerMsg::ColCommentExistingPlaceholder.get(locale)
+            } else {
+                TableDesignerMsg::ColCommentNewPlaceholder.get(locale)
+            };
+            inp.comment.update(cx, |i, cx| {
+                i.set_placeholder(cmt_ph, window, cx);
+            });
+        }
+        for inp in &self.idx_inputs {
+            inp.name.update(cx, |i, cx| {
+                i.set_placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale), window, cx);
+            });
+            inp.columns_csv.update(cx, |i, cx| {
+                i.set_placeholder(
+                    TableDesignerMsg::IdxColumnsPlaceholder.get(locale),
+                    window,
+                    cx,
+                );
+            });
+        }
     }
 
     pub fn reload_from_detail(
@@ -554,27 +635,33 @@ impl TableDefinitionEditor {
     }
 
     fn rebuild_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.col_inputs.clear();
         for col in &self.draft.columns {
             let id = col.id;
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名")
+                    .placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale))
                     .default_value(col.name.clone())
             });
             let type_name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("类型")
+                    .placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale))
                     .default_value(col.type_name.clone())
             });
             let default_value = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("默认值")
+                    .placeholder(TableDesignerMsg::ColDefaultPlaceholder.get(locale))
                     .default_value(col.default_value.clone().unwrap_or_default())
             });
+            let comment_ph = if col.original_name.is_some() {
+                TableDesignerMsg::ColCommentExistingPlaceholder.get(locale)
+            } else {
+                TableDesignerMsg::ColCommentNewPlaceholder.get(locale)
+            };
             let comment = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列注释（留空则清除）")
+                    .placeholder(comment_ph)
                     .default_value(col.comment_value.clone())
             });
             self.col_inputs.push(ColumnRowInputs {
@@ -591,12 +678,12 @@ impl TableDefinitionEditor {
             let id = idx.id;
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("索引名")
+                    .placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale))
                     .default_value(idx.name.clone())
             });
             let columns_csv = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名（逗号分隔）")
+                    .placeholder(TableDesignerMsg::IdxColumnsPlaceholder.get(locale))
                     .default_value(idx.columns.join(", "))
             });
             self.idx_inputs.push(IndexRowInputs {
@@ -633,7 +720,7 @@ impl TableDefinitionEditor {
                     .columns_csv
                     .read(cx)
                     .value()
-                    .split([',', '，'])
+                    .split([',', '\u{FF0C}'])
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
@@ -646,21 +733,28 @@ impl TableDefinitionEditor {
     }
 
     fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.sync_from_inputs(cx);
         let id = self.draft.add_column();
         if let Some(col) = self.draft.columns.iter().find(|c| c.id == id) {
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名")
+                    .placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale))
                     .default_value(col.name.clone())
             });
             let type_name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("类型")
+                    .placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale))
                     .default_value(col.type_name.clone())
             });
-            let default_value = cx.new(|cx| InputState::new(window, cx).placeholder("默认值"));
-            let comment = cx.new(|cx| InputState::new(window, cx).placeholder("列注释"));
+            let default_value = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(TableDesignerMsg::ColDefaultPlaceholder.get(locale))
+            });
+            let comment = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(TableDesignerMsg::ColCommentNewPlaceholder.get(locale))
+            });
             self.col_inputs.push(ColumnRowInputs {
                 id,
                 name,
@@ -693,17 +787,18 @@ impl TableDefinitionEditor {
     }
 
     fn add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.sync_from_inputs(cx);
         let id = self.draft.add_index();
         if let Some(idx) = self.draft.indexes.iter().find(|i| i.id == id) {
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("索引名")
+                    .placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale))
                     .default_value(idx.name.clone())
             });
             let columns_csv = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名（逗号分隔）")
+                    .placeholder(TableDesignerMsg::IdxColumnsPlaceholder.get(locale))
                     .default_value(idx.columns.join(", "))
             });
             self.idx_inputs.push(IndexRowInputs {
@@ -745,9 +840,10 @@ impl TableDefinitionEditor {
                 this.busy = false;
                 match res {
                     Ok(resp) => {
+                        let loc = this.app_state.read(cx).locale();
                         this.preview_statements = resp.statements.clone();
                         let sql = if resp.statements.is_empty() {
-                            "-- 未检测到表结构变更".to_string()
+                            TableDesignerMsg::NoChangesSqlComment.get(loc).to_string()
                         } else {
                             resp.statements.join(";\n") + ";"
                         };
@@ -787,6 +883,7 @@ impl TableDefinitionEditor {
         self.stale_warning = None;
         cx.notify();
 
+        let locale = self.app_state.read(cx).locale();
         let profile = self
             .app_state
             .read(cx)
@@ -802,8 +899,8 @@ impl TableDefinitionEditor {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("执行表结构设计变更 ({table})"),
-                Some("此操作将执行 ALTER TABLE DDL 并修改目标表结构。".into()),
+                format_prod_alter_action(&table, locale),
+                Some(TableDesignerMsg::ProdAlterDetail.get(locale).into()),
                 cx,
             )
             .await
@@ -828,13 +925,14 @@ impl TableDefinitionEditor {
                 this.busy = false;
                 match res {
                     Ok(resp) => {
+                        let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!(
-                                        "表结构变更已执行（{} 条 DDL）",
-                                        resp.statements.len()
+                                    text: format_executed_ddl_status(
+                                        resp.statements.len(),
+                                        status_locale,
                                     ),
                                     detail: None,
                                 },
@@ -861,7 +959,10 @@ impl TableDefinitionEditor {
 
 impl Render for TableDefinitionEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let show_comments = supports_column_comments(self.draft.db_type);
         let col_count = self.draft.columns.len();
         let idx_count = self.draft.indexes.len();
@@ -873,7 +974,7 @@ impl Render for TableDefinitionEditor {
             .iter()
             .filter(|c| !c.nullable || c.primary_key)
             .count();
-        let diff_lines = self.draft.compute_structural_diff();
+        let diff_lines = self.draft.compute_structural_diff_for(locale);
         let diff_count = diff_lines.len();
         let active_sub = self.active_sub_tab;
 
@@ -882,7 +983,7 @@ impl Render for TableDefinitionEditor {
             .child(
                 segmented_sm_tinted_item(
                     "td-sub-cols",
-                    format!("列 ({col_count})"),
+                    format_sub_tab_columns(col_count, locale),
                     active_sub == DesignerSubTab::Columns,
                     Some(tokens.object_table),
                     &tokens,
@@ -899,7 +1000,7 @@ impl Render for TableDefinitionEditor {
             .child(
                 segmented_sm_tinted_item(
                     "td-sub-idxs",
-                    format!("索引 ({idx_count})"),
+                    format_sub_tab_indexes(idx_count, locale),
                     active_sub == DesignerSubTab::Indexes,
                     Some(tokens.object_routine),
                     &tokens,
@@ -916,7 +1017,7 @@ impl Render for TableDefinitionEditor {
             .child(
                 segmented_sm_tinted_item(
                     "td-sub-fks",
-                    format!("外键与约束 ({})", fk_count + pk_count),
+                    format_sub_tab_constraints(fk_count + pk_count, locale),
                     active_sub == DesignerSubTab::Constraints,
                     Some(tokens.primary),
                     &tokens,
@@ -934,9 +1035,9 @@ impl Render for TableDefinitionEditor {
                 segmented_sm_tinted_item(
                     "td-sub-diff",
                     if diff_count > 0 {
-                        format!("变更 Diff ({diff_count})")
+                        format_sub_tab_diff(diff_count, locale)
                     } else {
-                        "DDL 预览".to_string()
+                        TableDesignerMsg::SubTabDdlPreview.get(locale).to_string()
                     },
                     active_sub == DesignerSubTab::DiffDdl,
                     Some(if diff_count > 0 {
@@ -1090,7 +1191,11 @@ impl Render for TableDefinitionEditor {
                             constraint_toggle_pill(
                                 ("td-null", col_id),
                                 None,
-                                if is_nullable { "可空" } else { "NN 非空" },
+                                if is_nullable {
+                                    TableDesignerMsg::ToggleNullable.get(locale)
+                                } else {
+                                    TableDesignerMsg::ToggleNotNull.get(locale)
+                                },
                                 !is_nullable,
                                 is_pk,
                                 tokens.danger,
@@ -1119,7 +1224,7 @@ impl Render for TableDefinitionEditor {
                             constraint_toggle_pill(
                                 ("td-ai", col_id),
                                 None,
-                                "AI 自增",
+                                TableDesignerMsg::ToggleAutoInc.get(locale),
                                 is_ai,
                                 false,
                                 tokens.object_matview,
@@ -1174,17 +1279,35 @@ impl Render for TableDefinitionEditor {
         let idx_head = (!self.draft.indexes.is_empty()).then(|| {
             table_head_strip(&tokens)
                 .gap(px(SPACE_MD))
-                .child(div().w(px(184.0)).flex_shrink_0().child("索引名"))
-                .child(div().w(px(136.0)).flex_shrink_0().child("索引类型"))
-                .child(div().flex_1().min_w_0().child("包含列（逗号分隔）"))
+                .child(
+                    div()
+                        .w(px(184.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(TableDesignerMsg::IdxHeaderName.get(locale)),
+                )
+                .child(
+                    div()
+                        .w(px(148.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(TableDesignerMsg::IdxHeaderType.get(locale)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(TableDesignerMsg::IdxHeaderColumns.get(locale)),
+                )
                 .child(div().w(px(32.0)).flex_shrink_0())
         });
 
         let idx_empty = self.draft.indexes.is_empty().then(|| {
             PanelEmpty::render(
                 IconName::Key,
-                "当前表暂无二级索引",
-                Some("点击右上角「添加索引」新建普通或唯一（UQ）二级索引。".into()),
+                TableDesignerMsg::IdxEmptyTitle.get(locale),
+                Some(TableDesignerMsg::IdxEmptyDesc.get(locale).into()),
                 &tokens,
             )
         });
@@ -1239,12 +1362,12 @@ impl Render for TableDefinitionEditor {
                         .child(Input::new(&inp.name).small()),
                 )
                 .child(
-                    div().w(px(136.0)).flex_shrink_0().child(
+                    div().w(px(148.0)).flex_shrink_0().child(
                         segmented_trough(&tokens)
                             .child(
                                 segmented_sm_tinted_item(
                                     ("td-idx-norm", idx_id),
-                                    "普通",
+                                    TableDesignerMsg::IdxNormal.get(locale),
                                     !is_unique,
                                     None,
                                     &tokens,
@@ -1266,7 +1389,7 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 segmented_sm_tinted_item(
                                     ("td-idx-uniq", idx_id),
-                                    "UQ 唯一",
+                                    TableDesignerMsg::IdxUnique.get(locale),
                                     is_unique,
                                     Some(tokens.object_routine),
                                     &tokens,
@@ -1313,15 +1436,63 @@ impl Render for TableDefinitionEditor {
                 .child(
                     table_head_strip(&tokens)
                         .gap(px(SPACE_SM))
-                        .child(div().w(px(56.0)).flex_shrink_0().child("顺序"))
-                        .child(div().w(px(164.0)).flex_shrink_0().child("列名"))
-                        .child(div().w(px(136.0)).flex_shrink_0().child("数据类型"))
-                        .child(div().w(px(62.0)).flex_shrink_0().child("主键"))
-                        .child(div().w(px(68.0)).flex_shrink_0().child("非空"))
-                        .child(div().w(px(68.0)).flex_shrink_0().child("自增"))
-                        .child(div().w(px(120.0)).flex_shrink_0().child("默认值"))
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderOrder.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(164.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderName.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderType.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(62.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderPk.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(68.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderNotNull.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(68.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderAutoInc.get(locale)),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(TableDesignerMsg::ColHeaderDefault.get(locale)),
+                        )
                         .when(show_comments, |d| {
-                            d.child(div().flex_1().min_w_0().child("列注释（清空即移除注释）"))
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(TableDesignerMsg::ColHeaderCommentClear.get(locale)),
+                            )
                         })
                         .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
                         .child(div().w(px(32.0)).flex_shrink_0()),
@@ -1368,9 +1539,9 @@ impl Render for TableDefinitionEditor {
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text))
                                     .child(if pk_cols.is_empty() {
-                                        "未定义主键".to_string()
+                                        TableDesignerMsg::NoPrimaryKey.get(locale).to_string()
                                     } else {
-                                        format!("主键列：{}", pk_cols.join(", "))
+                                        format_pk_columns(&pk_cols.join(", "), locale)
                                     }),
                             )
                             .child(hairline_v(12.0, &tokens))
@@ -1379,7 +1550,7 @@ impl Render for TableDefinitionEditor {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("非空约束 {nn_count} 列")),
+                                    .child(format_nn_count(nn_count, locale)),
                             )
                             .child(hairline_v(12.0, &tokens))
                             .child(key_badge("UQ", &tokens))
@@ -1387,7 +1558,7 @@ impl Render for TableDefinitionEditor {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("唯一索引 {} 项", uq_idxs.len())),
+                                    .child(format_uq_count(uq_idxs.len(), locale)),
                             ),
                     )
                     .child(
@@ -1395,8 +1566,8 @@ impl Render for TableDefinitionEditor {
                             .flex()
                             .flex_col()
                             .child(group_header(
-                                format!("出向外键约束 ({})", self.foreign_keys.len()),
-                                Some("复合外键与 CHECK 约束请通过 SQL 工作台精确执行 ALTER TABLE DDL".into()),
+                                format_outbound_fk_heading(self.foreign_keys.len(), locale),
+                                Some(TableDesignerMsg::OutboundFkHint.get(locale).into()),
                                 None,
                                 &tokens,
                             ))
@@ -1405,7 +1576,7 @@ impl Render for TableDefinitionEditor {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("当前表暂无出向外键约束。")
+                                    .child(TableDesignerMsg::NoOutboundFks.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -1475,7 +1646,7 @@ impl Render for TableDefinitionEditor {
                             .flex_col()
                             .gap(px(SPACE_SM))
                             .child(group_header(
-                                "结构草稿变更 Diff 对照",
+                                TableDesignerMsg::DiffSectionTitle.get(locale),
                                 None,
                                 Some(
                                     div()
@@ -1483,12 +1654,12 @@ impl Render for TableDefinitionEditor {
                                         .items_center()
                                         .gap(px(SPACE_XS))
                                         .child(tinted_badge(
-                                            format!("+{add_cnt} 新增/新态"),
+                                            format_diff_added_badge(add_cnt, locale),
                                             tokens.success,
                                             &tokens,
                                         ))
                                         .child(tinted_badge(
-                                            format!("-{del_cnt} 移除/旧态"),
+                                            format_diff_removed_badge(del_cnt, locale),
                                             tokens.danger,
                                             &tokens,
                                         ))
@@ -1501,7 +1672,7 @@ impl Render for TableDefinitionEditor {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("当前草稿与线上表结构一致，尚未产生未提交结构变更。")
+                                    .child(TableDesignerMsg::DiffEmptyHint.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -1525,10 +1696,10 @@ impl Render for TableDefinitionEditor {
                             .flex_col()
                             .gap(px(SPACE_SM))
                             .child(group_header(
-                                format!(
-                                    "目标方言可执行 DDL 预览（{} · {} 条语句）",
-                                    self.draft.db_type.label(),
-                                    self.preview_statements.len()
+                                format_target_ddl_heading(
+                                    self.draft.db_type.label_for(locale),
+                                    self.preview_statements.len(),
+                                    locale,
                                 ),
                                 None,
                                 Some(
@@ -1536,7 +1707,7 @@ impl Render for TableDefinitionEditor {
                                         .outline()
                                         .small()
                                         .icon(IconName::RefreshCw)
-                                        .label("生成最新 DDL")
+                                        .label(TableDesignerMsg::BtnGenerateDdl.get(locale))
                                         .loading(self.busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.preview_ddl(window, cx);
@@ -1586,7 +1757,7 @@ impl Render for TableDefinitionEditor {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("点击右上角「预览 DDL」或「生成最新 DDL」向数据库方言引擎请求精确 ALTER TABLE 语句。")
+                                    .child(TableDesignerMsg::PreviewDdlPrompt.get(locale))
                                     .into_any_element()
                             }),
                     )
@@ -1619,7 +1790,7 @@ impl Render for TableDefinitionEditor {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("添加列")
+                                        .label(TableDesignerMsg::BtnAddColumn.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_column(window, cx);
                                         })),
@@ -1631,7 +1802,7 @@ impl Render for TableDefinitionEditor {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("添加索引")
+                                        .label(TableDesignerMsg::BtnAddIndex.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_index(window, cx);
                                         })),
@@ -1639,7 +1810,10 @@ impl Render for TableDefinitionEditor {
                             })
                             .when(!show_comments, |d| {
                                 d.child(tinted_badge(
-                                    format!("{} 无内联注释", self.draft.db_type.label()),
+                                    format_no_inline_comments_badge(
+                                        self.draft.db_type.label_for(locale),
+                                        locale,
+                                    ),
                                     tokens.text_muted,
                                     &tokens,
                                 ))
@@ -1655,7 +1829,7 @@ impl Render for TableDefinitionEditor {
                                 Button::new("td-reset")
                                     .ghost()
                                     .small()
-                                    .label("重置草稿")
+                                    .label(TableDesignerMsg::BtnResetDraft.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.draft.reset();
                                         this.rebuild_inputs(window, cx);
@@ -1671,7 +1845,7 @@ impl Render for TableDefinitionEditor {
                                     .secondary()
                                     .small()
                                     .icon(IconName::Eye)
-                                    .label("预览 DDL")
+                                    .label(TableDesignerMsg::BtnPreviewDdl.get(locale))
                                     .loading(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.preview_ddl(window, cx);
@@ -1682,7 +1856,7 @@ impl Render for TableDefinitionEditor {
                                     .primary()
                                     .small()
                                     .icon(IconName::Save)
-                                    .label("执行表结构变更")
+                                    .label(TableDesignerMsg::BtnExecuteDesign.get(locale))
                                     .loading(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.execute_design(window, cx);
@@ -1736,7 +1910,7 @@ impl Render for TableDefinitionEditor {
                                 .warning()
                                 .small()
                                 .icon(IconName::RefreshCw)
-                                .label("重新加载最新结构")
+                                .label(TableDesignerMsg::BtnReloadStale.get(locale))
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(TableDesignerEvent::ReloadRequested);
                                 })),

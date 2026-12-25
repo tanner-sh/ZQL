@@ -8,6 +8,7 @@ pub mod drawers;
 pub mod editor;
 pub mod explain;
 pub mod export_modal;
+pub mod i18n;
 pub mod params_modal;
 pub mod result_grid;
 pub mod style;

@@ -138,10 +138,10 @@ pub(super) async fn templates(
 ) -> ApiResult<Json<Value>> {
     admin(&state, &headers, false)?;
     Ok(Json(json!([
-        {"key":"READ_ONLY","name":"只读分析","description":"浏览元数据、执行查询、导出结果","permissions":&ALL[..3]},
-        {"key":"DEVELOPER","name":"开发人员","description":"读写数据并维护表结构","permissions":&ALL[..5]},
-        {"key":"OPERATIONS","name":"运维人员","description":"维护数据库并执行备份恢复","permissions":&ALL[..6]},
-        {"key":"CONNECTION_OWNER","name":"连接管理员","description":"管理指定连接的所有功能","permissions":[Perm::ConnectionAdmin]}
+        {"key":"READ_ONLY","name":ApiMsg::TemplateReadOnlyName.text(),"description":ApiMsg::TemplateReadOnlyDesc.text(),"permissions":&ALL[..3]},
+        {"key":"DEVELOPER","name":ApiMsg::TemplateDeveloperName.text(),"description":ApiMsg::TemplateDeveloperDesc.text(),"permissions":&ALL[..5]},
+        {"key":"OPERATIONS","name":ApiMsg::TemplateOperationsName.text(),"description":ApiMsg::TemplateOperationsDesc.text(),"permissions":&ALL[..6]},
+        {"key":"CONNECTION_OWNER","name":ApiMsg::TemplateConnectionOwnerName.text(),"description":ApiMsg::TemplateConnectionOwnerDesc.text(),"permissions":[Perm::ConnectionAdmin]}
     ])))
 }
 fn policy_response(state: &ServerState, id: i64) -> ApiResult<Json<Value>> {
@@ -190,7 +190,7 @@ pub(super) async fn my_permissions(
     {
         let id = text
             .parse::<i64>()
-            .map_err(|_| ZqlError::bad_request("连接编号无效。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::InvalidConnectionId.text()))?;
         if !connections.iter().any(|c| c.id == id) || !ctx.has_connection_scope(id) {
             result[id.to_string()] = json!([]);
             continue;
@@ -233,7 +233,7 @@ pub(super) fn validate_scope(
     ids: &[i64],
 ) -> ApiResult<()> {
     if !matches!(scope, "ALL" | "SELECTED") || (scope == "SELECTED") == ids.is_empty() {
-        return Err(ZqlError::bad_request("令牌范围与连接列表不符。").into());
+        return Err(ZqlError::bad_request(ApiMsg::TokenScopeMismatch.text()).into());
     }
     for &id in ids {
         state.services.store.get_connection(id)?;
@@ -245,7 +245,7 @@ pub(super) fn validate_scope(
         {
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                "不能授权无权访问的连接。",
+                ApiMsg::TokenGrantUnauthorizedConnection.text(),
             )
             .into());
         }
@@ -317,7 +317,7 @@ pub(super) async fn change_token_scope(
     let user = ctx
         .user
         .as_ref()
-        .ok_or_else(|| ZqlError::bad_request("修改令牌需要登录。"))?;
+        .ok_or_else(|| ZqlError::bad_request(ApiMsg::LoginRequiredToModifyToken.text()))?;
     let scope = input.connection_scope.to_ascii_uppercase();
     let ids = input.connection_ids.unwrap_or_default();
     validate_scope(&state, user, &scope, &ids)?;
@@ -331,7 +331,7 @@ pub(super) async fn change_token_scope(
         .list_user_access_tokens(user.id)?
         .into_iter()
         .find(|t| t.id == id)
-        .ok_or_else(|| ZqlError::bad_request("令牌不存在。"))?;
+        .ok_or_else(|| ZqlError::bad_request(ApiMsg::TokenNotFound.text()))?;
     let result = token_view(user, &token);
     audit(&state, ctx, "TOKEN_UPDATE_SCOPE", id);
     Ok(Json(result))
@@ -356,7 +356,7 @@ pub(super) async fn test_alert(
             actor: ctx.actor,
             action: "AUDIT_ALERT_TEST".into(),
             target: Some("audit:webhook".into()),
-            detail: Some("管理员发送测试安全告警".into()),
+            detail: Some("reason=admin_test_alert".into()),
             ..Default::default()
         },
     )?;

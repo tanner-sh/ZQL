@@ -70,9 +70,17 @@ pub async fn ensure_production_confirmation(
         action_label: action_label.into(),
         detail,
     };
-    match request_confirmation(app_state, prompt, cx).await {
+    match request_confirmation(app_state.clone(), prompt, cx).await {
         Some(res) => Ok(Some(res.typed_text)),
-        None => Err(ZqlError::bad_request("已取消生产环境操作。")),
+        None => {
+            let mut locale = zql_core::i18n::current_locale();
+            app_state.update(cx, |state, _| {
+                locale = state.locale();
+            });
+            Err(ZqlError::bad_request(
+                crate::i18n::CommonMsg::ProdActionCancelled.get(locale),
+            ))
+        }
     }
 }
 

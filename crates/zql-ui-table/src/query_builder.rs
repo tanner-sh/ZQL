@@ -1,5 +1,12 @@
-use crate::style::{
-    action_bar, clause_section_header, form_cell, form_row, modal_header, segmented_sm_tinted_item,
+use crate::{
+    i18n::{
+        CommonMsg, QueryBuilderMsg,
+        query_builder::{format_filter_section_title, format_sort_section_title},
+    },
+    style::{
+        action_bar, clause_section_header, form_cell, form_row, modal_header,
+        segmented_sm_tinted_item,
+    },
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -18,11 +25,12 @@ use gpui_kit::{
 use zql_core::{
     ColumnInfo, FilterLogic, FilterOperator, SortDirection, TableFilterRule, TableQuery,
     TableSortRule,
+    i18n::{Locale, current_locale},
 };
 use zql_ui_shell::{
     AppState, DRAWER_FORM_WIDTH, FONT_SM, FONT_XS, OVERLAY_WORKSPACE_PRIORITY, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_drawer_panel, segmented_trough,
-    shortcuts::CloseModal, tinted_badge, window_overlay,
+    SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, animate_drawer_panel,
+    segmented_trough, shortcuts::CloseModal, tinted_badge, window_overlay,
 };
 use std::sync::Arc;
 
@@ -161,24 +169,29 @@ pub const ALL_FILTER_OPERATORS: &[FilterOperator] = &[
     FilterOperator::IsNotNull,
 ];
 
-/// Localized zh-CN label for each of the 14 filter operators.
-pub fn filter_operator_label(op: FilterOperator) -> &'static str {
+/// Localized label for each of the 14 filter operators in an explicit [`Locale`].
+pub fn filter_operator_label_for(op: FilterOperator, locale: Locale) -> &'static str {
     match op {
-        FilterOperator::Eq => "等于 (=)",
-        FilterOperator::Ne => "不等于 (!=)",
-        FilterOperator::Contains => "包含 (LIKE)",
-        FilterOperator::NotContains => "不包含 (NOT LIKE)",
-        FilterOperator::StartsWith => "前缀匹配",
-        FilterOperator::EndsWith => "后缀匹配",
-        FilterOperator::Gt => "大于 (>)",
-        FilterOperator::Gte => "大于等于 (>=)",
-        FilterOperator::Lt => "小于 (<)",
-        FilterOperator::Lte => "小于等于 (<=)",
-        FilterOperator::Between => "区间 (BETWEEN)",
-        FilterOperator::In => "集合 (IN)",
-        FilterOperator::IsNull => "为空 (IS NULL)",
-        FilterOperator::IsNotNull => "非空 (IS NOT NULL)",
+        FilterOperator::Eq => QueryBuilderMsg::OpEq.get(locale),
+        FilterOperator::Ne => QueryBuilderMsg::OpNe.get(locale),
+        FilterOperator::Contains => QueryBuilderMsg::OpContains.get(locale),
+        FilterOperator::NotContains => QueryBuilderMsg::OpNotContains.get(locale),
+        FilterOperator::StartsWith => QueryBuilderMsg::OpStartsWith.get(locale),
+        FilterOperator::EndsWith => QueryBuilderMsg::OpEndsWith.get(locale),
+        FilterOperator::Gt => QueryBuilderMsg::OpGt.get(locale),
+        FilterOperator::Gte => QueryBuilderMsg::OpGte.get(locale),
+        FilterOperator::Lt => QueryBuilderMsg::OpLt.get(locale),
+        FilterOperator::Lte => QueryBuilderMsg::OpLte.get(locale),
+        FilterOperator::Between => QueryBuilderMsg::OpBetween.get(locale),
+        FilterOperator::In => QueryBuilderMsg::OpIn.get(locale),
+        FilterOperator::IsNull => QueryBuilderMsg::OpIsNull.get(locale),
+        FilterOperator::IsNotNull => QueryBuilderMsg::OpIsNotNull.get(locale),
     }
+}
+
+/// Localized label for each of the 14 filter operators using [`current_locale`].
+pub fn filter_operator_label(op: FilterOperator) -> &'static str {
+    filter_operator_label_for(op, current_locale())
 }
 
 /// Number of value inputs required for a given operator.
@@ -201,7 +214,7 @@ pub fn filter_operator_arity(op: FilterOperator) -> FilterValueArity {
 
 /// Parse a comma-separated list of values for `FilterOperator::In`.
 pub fn parse_in_values(raw: &str) -> Vec<String> {
-    raw.split([',', '，', '\n'])
+    raw.split([',', '\u{FF0C}', '\n'])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
@@ -242,6 +255,7 @@ pub struct TableQueryBuilderDrawer {
     on_apply: Option<OnApplyQuery>,
     on_close: Option<OnCloseDrawer>,
     _app_state_sub: Option<Subscription>,
+    _lang_sub: Option<Subscription>,
 }
 
 impl TableQueryBuilderDrawer {
@@ -259,12 +273,52 @@ impl TableQueryBuilderDrawer {
             on_apply: None,
             on_close: None,
             _app_state_sub: None,
+            _lang_sub: None,
         }
     }
 
     pub(crate) fn ensure_app_state_observed(&mut self, cx: &mut Context<Self>) {
         if self._app_state_sub.is_none() {
             self._app_state_sub = Some(cx.observe(&self.app_state, |_, _, cx| cx.notify()));
+        }
+    }
+
+    fn ensure_lang_subscribed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._lang_sub.is_none() {
+            self._lang_sub = Some(cx.subscribe_in(
+                &self.app_state,
+                window,
+                |this, _, ev: &WorkbenchEvent, window, cx| {
+                    if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                        this.refresh_input_placeholders(*locale, window, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+    }
+
+    fn refresh_input_placeholders(
+        &self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for row in &self.filters {
+            row.value_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    QueryBuilderMsg::FilterValuePlaceholder.get(locale),
+                    window,
+                    cx,
+                );
+            });
+            row.second_value_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    QueryBuilderMsg::FilterSecondValuePlaceholder.get(locale),
+                    window,
+                    cx,
+                );
+            });
         }
     }
 
@@ -285,6 +339,8 @@ impl TableQueryBuilderDrawer {
         cx: &mut Context<Self>,
     ) {
         self.ensure_app_state_observed(cx);
+        self.ensure_lang_subscribed(window, cx);
+        let locale = self.app_state.read(cx).locale();
         self.columns = columns.iter().map(|c| c.name.clone()).collect();
         self.filter_logic = query.filter_logic;
         self.filters.clear();
@@ -300,12 +356,12 @@ impl TableQueryBuilderDrawer {
             let initial_second = rule.second_value.clone().unwrap_or_default();
             let value_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("筛选值...")
+                    .placeholder(QueryBuilderMsg::FilterValuePlaceholder.get(locale))
                     .default_value(initial_val)
             });
             let second_value_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("结束值...")
+                    .placeholder(QueryBuilderMsg::FilterSecondValuePlaceholder.get(locale))
                     .default_value(initial_second)
             });
             self.filters.push(DraftFilterRow {
@@ -345,10 +401,17 @@ impl TableQueryBuilderDrawer {
     }
 
     fn add_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let default_col = self.columns.first().cloned().unwrap_or_default();
         let id = self.alloc_id();
-        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选值..."));
-        let second_value_input = cx.new(|cx| InputState::new(window, cx).placeholder("结束值..."));
+        let value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(QueryBuilderMsg::FilterValuePlaceholder.get(locale))
+        });
+        let second_value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(QueryBuilderMsg::FilterSecondValuePlaceholder.get(locale))
+        });
         self.filters.push(DraftFilterRow {
             id,
             column: default_col,
@@ -484,7 +547,11 @@ impl Render for TableQueryBuilderDrawer {
             self.was_open = true;
             window.focus(&fh, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        self.ensure_lang_subscribed(window, cx);
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let columns = self.columns.clone();
         let entity = cx.entity().clone();
 
@@ -507,9 +574,13 @@ impl Render for TableQueryBuilderDrawer {
                     .gap(px(SPACE_XS))
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("条件组合逻辑")
+                    .child(QueryBuilderMsg::LogicLabel.get(locale))
                     .child(tinted_badge(
-                        if is_and { "AND 交集" } else { "OR 并集" },
+                        if is_and {
+                            QueryBuilderMsg::LogicAndBadge.get(locale)
+                        } else {
+                            QueryBuilderMsg::LogicOrBadge.get(locale)
+                        },
                         logic_accent,
                         &tokens,
                     )),
@@ -519,7 +590,7 @@ impl Render for TableQueryBuilderDrawer {
                     .child(
                         segmented_sm_tinted_item(
                             "qb-logic-and",
-                            "满足全部 (AND)",
+                            QueryBuilderMsg::LogicAndOption.get(locale),
                             is_and,
                             Some(tokens.code_keyword),
                             &tokens,
@@ -535,7 +606,7 @@ impl Render for TableQueryBuilderDrawer {
                     .child(
                         segmented_sm_tinted_item(
                             "qb-logic-or",
-                            "满足任一 (OR)",
+                            QueryBuilderMsg::LogicOrOption.get(locale),
                             !is_and,
                             Some(tokens.warning),
                             &tokens,
@@ -555,11 +626,11 @@ impl Render for TableQueryBuilderDrawer {
         let filter_cards = self.filters.iter().enumerate().map(|(idx, row)| {
             let row_id = row.id;
             let col_label: SharedString = if row.column.is_empty() {
-                "选择列".into()
+                QueryBuilderMsg::SelectColumn.get(locale).into()
             } else {
                 row.column.clone().into()
             };
-            let op_label: SharedString = filter_operator_label(row.operator).into();
+            let op_label: SharedString = filter_operator_label_for(row.operator, locale).into();
             let arity = filter_operator_arity(row.operator);
 
             let cols_for_menu = columns.clone();
@@ -634,23 +705,25 @@ impl Render for TableQueryBuilderDrawer {
                                     .dropdown_caret(true)
                                     .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                                         menu =
-                                            menu.min_w(px(180.0)).max_h(px(320.0)).scrollable(true);
+                                            menu.min_w(px(210.0)).max_h(px(320.0)).scrollable(true);
                                         for &op in ALL_FILTER_OPERATORS {
                                             let e = ent_op.clone();
                                             menu = menu.item(
-                                                PopupMenuItem::new(filter_operator_label(op))
-                                                    .on_click(move |_, _, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            if let Some(r) = this
-                                                                .filters
-                                                                .iter_mut()
-                                                                .find(|r| r.id == row_id)
-                                                            {
-                                                                r.operator = op;
-                                                                cx.notify();
-                                                            }
-                                                        });
-                                                    }),
+                                                PopupMenuItem::new(filter_operator_label_for(
+                                                    op, locale,
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        if let Some(r) = this
+                                                            .filters
+                                                            .iter_mut()
+                                                            .find(|r| r.id == row_id)
+                                                        {
+                                                            r.operator = op;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
                                             );
                                         }
                                         menu
@@ -662,7 +735,7 @@ impl Render for TableQueryBuilderDrawer {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Trash)
-                                .tooltip("移除此筛选条件")
+                                .tooltip(QueryBuilderMsg::RemoveFilterTooltip.get(locale))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.remove_filter_rule(row_id, cx);
                                 })),
@@ -675,7 +748,7 @@ impl Render for TableQueryBuilderDrawer {
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("此操作符无需输入比较值"),
+                            .child(QueryBuilderMsg::NoValueRequired.get(locale)),
                     );
                 }
                 FilterValueArity::Single => {
@@ -693,7 +766,7 @@ impl Render for TableQueryBuilderDrawer {
                                     .flex_shrink_0()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("至"),
+                                    .child(QueryBuilderMsg::BetweenTo.get(locale)),
                             )
                             .child(
                                 div()
@@ -708,7 +781,7 @@ impl Render for TableQueryBuilderDrawer {
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("多个值请使用英文逗号 `,` 分隔"),
+                            .child(QueryBuilderMsg::InValuesHint.get(locale)),
                     );
                 }
             }
@@ -720,7 +793,7 @@ impl Render for TableQueryBuilderDrawer {
         let sort_cards = self.sorts.iter().enumerate().map(|(idx, sort)| {
             let row_id = sort.id;
             let col_label: SharedString = if sort.column.is_empty() {
-                "选择排序列".into()
+                QueryBuilderMsg::SelectSortColumn.get(locale).into()
             } else {
                 sort.column.clone().into()
             };
@@ -873,14 +946,14 @@ impl Render for TableQueryBuilderDrawer {
                 .py(px(SPACE_SM))
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("尚未添加筛选条件，点击右上角「添加筛选」新建规则。")
+                .child(QueryBuilderMsg::EmptyFiltersHint.get(locale))
         });
         let sort_empty_hint = self.sorts.is_empty().then(|| {
             div()
                 .py(px(SPACE_SM))
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("尚未配置排序规则，默认按数据库返回顺序展示。")
+                .child(QueryBuilderMsg::EmptySortsHint.get(locale))
         });
 
         let draft_query = self.build_query(cx);
@@ -931,12 +1004,16 @@ impl Render for TableQueryBuilderDrawer {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
-                            .child(tinted_badge("SQL 预览", tokens.code_keyword, &tokens))
+                            .child(tinted_badge(
+                                QueryBuilderMsg::SqlPreviewBadge.get(locale),
+                                tokens.code_keyword,
+                                &tokens,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(FONT_XS))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("实时子句生成"),
+                                    .child(QueryBuilderMsg::SqlPreviewLive.get(locale)),
                             ),
                     )
                     .child(
@@ -944,7 +1021,7 @@ impl Render for TableQueryBuilderDrawer {
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
-                            .label("复制")
+                            .label(CommonMsg::Copy.get(locale))
                             .disabled(!has_sql_preview)
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -970,7 +1047,7 @@ impl Render for TableQueryBuilderDrawer {
                     .child(if has_sql_preview {
                         sql_preview
                     } else {
-                        "-- 未设置过滤或排序条件（返回默认表序）".to_string()
+                        QueryBuilderMsg::SqlPreviewEmptyComment.get(locale).to_string()
                     }),
             );
 
@@ -1007,7 +1084,7 @@ impl Render for TableQueryBuilderDrawer {
                     // Header
                     .child(modal_header(
                         IconName::ListFilter,
-                        "筛选与排序构建器",
+                        QueryBuilderMsg::Title.get(locale),
                         Button::new("qb-close-btn")
                             .ghost()
                             .small()
@@ -1039,14 +1116,20 @@ impl Render for TableQueryBuilderDrawer {
                                             .gap(px(SPACE_MD))
                                             .child(clause_section_header(
                                                 QueryClauseKind::Where.keyword(),
-                                                format!("筛选条件 ({})", self.filters.len()),
+                                                format_filter_section_title(
+                                                    self.filters.len(),
+                                                    locale,
+                                                ),
                                                 QueryClauseKind::Where.accent(&tokens),
                                                 Some(
                                                     Button::new("qb-add-filter")
                                                         .ghost()
                                                         .small()
                                                         .icon(IconName::Plus)
-                                                        .label("添加筛选")
+                                                        .label(
+                                                            QueryBuilderMsg::BtnAddFilter
+                                                                .get(locale),
+                                                        )
                                                         .disabled(self.columns.is_empty())
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
@@ -1069,14 +1152,16 @@ impl Render for TableQueryBuilderDrawer {
                                             .gap(px(SPACE_MD))
                                             .child(clause_section_header(
                                                 QueryClauseKind::OrderBy.keyword(),
-                                                format!("多列排序 ({})", self.sorts.len()),
+                                                format_sort_section_title(self.sorts.len(), locale),
                                                 QueryClauseKind::OrderBy.accent(&tokens),
                                                 Some(
                                                     Button::new("qb-add-sort")
                                                         .ghost()
                                                         .small()
                                                         .icon(IconName::Plus)
-                                                        .label("添加排序")
+                                                        .label(
+                                                            QueryBuilderMsg::BtnAddSort.get(locale),
+                                                        )
                                                         .disabled(self.columns.is_empty())
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.add_sort_rule(cx);
@@ -1097,7 +1182,7 @@ impl Render for TableQueryBuilderDrawer {
                             .child(
                                 Button::new("qb-reset-btn")
                                     .ghost()
-                                    .label("重置全部")
+                                    .label(QueryBuilderMsg::BtnResetAll.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reset_all(cx);
                                     })),
@@ -1110,7 +1195,7 @@ impl Render for TableQueryBuilderDrawer {
                                     .child(
                                         Button::new("qb-cancel-btn")
                                             .ghost()
-                                            .label("取消")
+                                            .label(CommonMsg::Cancel.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close(window, cx);
                                             })),
@@ -1119,7 +1204,7 @@ impl Render for TableQueryBuilderDrawer {
                                         Button::new("qb-apply-btn")
                                             .primary()
                                             .icon(IconName::Check)
-                                            .label("应用查询")
+                                            .label(QueryBuilderMsg::BtnApplyQuery.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.apply(window, cx);
                                             })),
@@ -1146,6 +1231,13 @@ mod tests {
         assert_eq!(filter_operator_arity(FilterOperator::Contains), FilterValueArity::Single);
         for &op in ALL_FILTER_OPERATORS {
             assert!(!filter_operator_label(op).is_empty());
+            for &loc in Locale::ALL {
+                let lbl = filter_operator_label_for(op, loc);
+                assert!(!lbl.is_empty());
+                if loc == Locale::En {
+                    assert!(!zql_core::i18n::contains_cjk(lbl), "CJK in En op: {lbl}");
+                }
+            }
         }
     }
 

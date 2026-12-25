@@ -166,7 +166,9 @@ pub(super) async fn update_scheduled_query(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     let old = accessible_task(&state, &ctx, id)?;
     if old.connection_id != req.connection_id {
-        return Err(ZqlError::bad_request("不能改变定时任务所属的连接。").into());
+        return Err(
+            ZqlError::bad_request(ApiMsg::ScheduledQueryCannotChangeConnection.text()).into(),
+        );
     }
     req.actor = Some(ctx.actor);
     req.production_confirmation = req
@@ -232,8 +234,12 @@ pub(super) async fn download_scheduled_query(
             .services
             .store
             .scheduled_query_download(id, run_id, task.connection_id)?;
-    let missing =
-        || ZqlError::not_found(ErrorCode::ArtifactFileMissing, "导出文件已清理或不可访问。");
+    let missing = || {
+        ZqlError::not_found(
+            ErrorCode::ArtifactFileMissing,
+            ApiMsg::ExportFileMissingOrInaccessible.text(),
+        )
+    };
     let root = state
         .services
         .ops

@@ -241,7 +241,7 @@ pub(super) async fn snapshot_drift(
     };
     Ok(Json(
         json!({"baseline":snapshot_summary(&baseline),"target":target.as_ref().map(snapshot_summary),
-        "targetLabel":target.as_ref().map_or("当前结构",|t|t.captured_at.as_str()),
+        "targetLabel":target.as_ref().map_or(ApiMsg::CurrentSchemaLabel.text(),|t|t.captured_at.as_str()),
         "summary":{"onlyInSource":diff.added_tables,"onlyInTarget":diff.removed_tables,
             "different":diff.modified_tables,"identical":diff.identical_tables},
         "tables":diff.items,"auditEvents":audit,"warnings":drift.warnings}),

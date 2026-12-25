@@ -1,3 +1,13 @@
+use crate::i18n::migration::{
+    MigrationMsg, format_artifact_menu_item, format_artifact_ref, format_artifact_row_meta,
+    format_artifact_selected_label, format_artifacts_section_title, format_assess_completed,
+    format_assessment_result_header, format_conflict_and_verify_summary, format_job_progress,
+    format_jobs_section_title, format_migration_job_summary, format_report_saved,
+    format_retry_completed, format_sub_tab_artifacts, format_sub_tab_jobs,
+    format_supported_dialects, format_table_item_progress, format_table_items_header,
+    format_topological_order, format_verified_at, format_verified_diff_tables,
+    format_verified_matched_tables, format_verify_completed,
+};
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
 use crate::style::{
     MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content, control_well_bg,
@@ -23,6 +33,7 @@ use gpui_kit::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_core::i18n::Locale;
 use zql_core::{ConnectionProfile, Environment};
 use zql_ops::{
     AppServices, DirectMigrationRequest, ExportArtifactRequest, IdentifierCasePolicy,
@@ -32,9 +43,9 @@ use zql_ops::{
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS, ROW_MENU, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar,
-    connection_env_badge, connection_menu_item, db_type_badge, inline_feedback_banner,
-    readonly_badge, segmented_text_item, segmented_trough,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, WorkbenchEvent,
+    connection_avatar, connection_env_badge, connection_menu_item_for, db_type_badge,
+    inline_feedback_banner, readonly_badge_for, segmented_text_item, segmented_trough,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +60,49 @@ enum MigrationSubTab {
     Wizard,
     Jobs,
     Artifacts,
+}
+
+fn wizard_mode_label(mode: MigrationWizardMode, locale: Locale) -> &'static str {
+    match mode {
+        MigrationWizardMode::DirectOnline => MigrationMsg::ModeDirectOnline.get(locale),
+        MigrationWizardMode::ExportArtifact => MigrationMsg::ModeExportArtifact.get(locale),
+        MigrationWizardMode::ImportArtifact => MigrationMsg::ModeImportArtifact.get(locale),
+    }
+}
+
+fn start_button_label(mode: MigrationWizardMode, locale: Locale) -> &'static str {
+    match mode {
+        MigrationWizardMode::DirectOnline => MigrationMsg::BtnStartDirect.get(locale),
+        MigrationWizardMode::ExportArtifact => MigrationMsg::BtnStartExport.get(locale),
+        MigrationWizardMode::ImportArtifact => MigrationMsg::BtnStartImport.get(locale),
+    }
+}
+
+fn conflict_mode_label(mode: MigrationConflictMode, locale: Locale) -> &'static str {
+    match mode {
+        MigrationConflictMode::Fail => MigrationMsg::ConflictFail.get(locale),
+        MigrationConflictMode::Skip => MigrationMsg::ConflictSkip.get(locale),
+        MigrationConflictMode::Truncate => MigrationMsg::ConflictTruncate.get(locale),
+        MigrationConflictMode::Recreate => MigrationMsg::ConflictRecreate.get(locale),
+    }
+}
+
+fn case_policy_label(policy: IdentifierCasePolicy, locale: Locale) -> &'static str {
+    match policy {
+        IdentifierCasePolicy::Preserve => MigrationMsg::CasePreserve.get(locale),
+        IdentifierCasePolicy::Lower => MigrationMsg::CaseLower.get(locale),
+        IdentifierCasePolicy::Upper => MigrationMsg::CaseUpper.get(locale),
+    }
+}
+
+fn verify_level_label(level: VerificationLevel, locale: Locale) -> &'static str {
+    match level {
+        VerificationLevel::None | VerificationLevel::L1Count => {
+            MigrationMsg::VerifyL1Count.get(locale)
+        }
+        VerificationLevel::L2Sampled => MigrationMsg::VerifyL2Sampled.get(locale),
+        VerificationLevel::L3FullHash => MigrationMsg::VerifyL3FullHash.get(locale),
+    }
 }
 
 /// Parse lines of `table.column=TARGET_TYPE` into a `BTreeMap`.
@@ -109,6 +163,7 @@ fn mig_conn_dropdown(
     id: &'static str,
     selected_id: Option<i64>,
     connections: &[ConnectionProfile],
+    locale: Locale,
     tokens: &ThemeTokens,
     entity: Entity<MigrationPanelView>,
     is_source: bool,
@@ -141,12 +196,12 @@ fn mig_conn_dropdown(
                 .child(
                     selected
                         .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "请选择数据库连接".to_string()),
+                        .unwrap_or_else(|| MigrationMsg::SelectDbConnection.get(locale).to_string()),
                 ),
         )
         .when_some(selected, |d, c| {
             d.child(connection_env_badge(c.environment, &c.tags, tokens))
-                .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
+                .when(c.readonly, |d2| d2.child(readonly_badge_for(locale, tokens)))
         });
 
     let list = connections.to_vec();
@@ -157,18 +212,21 @@ fn mig_conn_dropdown(
         .child(trigger)
         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
             menu = menu
-                .min_w(px(296.0))
+                .min_w(px(304.0))
                 .max_h(px(320.0))
                 .scrollable(true)
                 .check_side(Side::Right);
             if list.is_empty() {
-                menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
+                menu = menu.item(
+                    PopupMenuItem::new(MigrationMsg::NoAvailableConnections.get(locale))
+                        .disabled(true),
+                );
             } else {
                 for c in &list {
                     let cid = c.id;
                     let checked = selected_id == Some(cid);
                     let ent = entity.clone();
-                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
+                    menu = menu.item(connection_menu_item_for(c, false, checked, locale).on_click(
                         move |_, _, cx| {
                             ent.update(cx, |this, cx| {
                                 if is_source {
@@ -224,21 +282,32 @@ pub struct MigrationPanelView {
 
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 async fn confirm_migration(
     state: Entity<AppState>,
     source: Option<zql_core::ConnectionProfile>,
     target: Option<zql_core::ConnectionProfile>,
+    locale: Locale,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> zql_core::ZqlResult<(Option<String>, Option<String>)> {
     let src = ensure_production_confirmation(
-        state.clone(), source, "读取迁移源库", Some("迁移任务将读取所选源表的数据。".into()), cx,
-    ).await?;
+        state.clone(),
+        source,
+        MigrationMsg::ConfirmReadSourceAction.get(locale),
+        Some(MigrationMsg::ConfirmReadSourceDetail.get(locale).to_string()),
+        cx,
+    )
+    .await?;
     let dst = ensure_production_confirmation(
-        state, target, "写入迁移目标库", Some("迁移任务将在目标库建表并批量写入数据。".into()), cx,
-    ).await?;
+        state,
+        target,
+        MigrationMsg::ConfirmWriteTargetAction.get(locale),
+        Some(MigrationMsg::ConfirmWriteTargetDetail.get(locale).to_string()),
+        cx,
+    )
+    .await?;
     Ok((src, dst))
 }
 
@@ -249,8 +318,56 @@ impl MigrationPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active = app_state.read(cx).active_connection_id;
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (active, initial_locale) = {
+            let st = app_state.read(cx);
+            (st.active_connection_id, st.locale())
+        };
+        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.src_schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            MigrationMsg::PlaceholderDefaultSchema.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.dst_schema_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            MigrationMsg::PlaceholderDefaultSchema.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.tables_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            MigrationMsg::PlaceholderTablesCsv.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.artifact_name_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            MigrationMsg::PlaceholderArtifactName.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.concurrency_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            MigrationMsg::PlaceholderConcurrency.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
@@ -260,18 +377,27 @@ impl MigrationPanelView {
             source_conn_id: active,
             target_conn_id: None,
             selected_artifact_id: None,
-            src_schema_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
-            dst_schema_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
+            src_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(MigrationMsg::PlaceholderDefaultSchema.get(initial_locale))
+            }),
+            dst_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(MigrationMsg::PlaceholderDefaultSchema.get(initial_locale))
+            }),
             tables_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("逗号分隔表名，留空迁移全部基础表")
+                InputState::new(window, cx)
+                    .placeholder(MigrationMsg::PlaceholderTablesCsv.get(initial_locale))
             }),
             artifact_name_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("例如 orders_v1.zqlpkg（留空自动生成）")
+                InputState::new(window, cx)
+                    .placeholder(MigrationMsg::PlaceholderArtifactName.get(initial_locale))
             }),
-            concurrency_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("1–8").default_value("4")),
+            concurrency_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(MigrationMsg::PlaceholderConcurrency.get(initial_locale))
+                    .default_value("4")
+            }),
             overrides_editor: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(false)
@@ -292,7 +418,7 @@ impl MigrationPanelView {
             report_editor: None,
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subscriptions: vec![app_obs, lang_sub],
         };
         view.reload_records(cx);
         view
@@ -345,7 +471,7 @@ impl MigrationPanelView {
         self.tables_input
             .read(cx)
             .value()
-            .split([',', '，'])
+            .split([',', '\u{FF0C}'])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
@@ -391,16 +517,17 @@ impl MigrationPanelView {
                 run_on_tokio(async move { services.ops.migration.assess(&req).await }).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(a) => {
                         this.status_msg = Some((
                             a.ready,
-                            format!(
-                                "迁移评估完成：{} → {}（{} 张表，循环依赖表 {}）",
-                                a.source_db_type.label(),
-                                a.target_db_type.label(),
+                            format_assess_completed(
+                                a.source_db_type.label_for(locale),
+                                a.target_db_type.label_for(locale),
                                 a.tables.len(),
-                                a.cyclic_tables.len()
+                                a.cyclic_tables.len(),
+                                locale,
                             ),
                         ));
                         this.assessment = Some(a);
@@ -424,6 +551,7 @@ impl MigrationPanelView {
         let art_name = Self::opt_input(&self.artifact_name_input, cx);
         let conflict_mode = self.conflict_mode;
         let mut options = self.build_options(cx, false);
+        let locale = self.app_state.read(cx).locale();
 
         let source_profile = match mode {
             MigrationWizardMode::ImportArtifact => None,
@@ -443,7 +571,9 @@ impl MigrationPanelView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let Ok((src, dst)) = confirm_migration(app_state, source_profile, target_profile, cx).await else {
+            let Ok((src, dst)) =
+                confirm_migration(app_state, source_profile, target_profile, locale, cx).await
+            else {
                 update_weak(&weak, cx, |this, _, cx| {
                     this.busy = false;
                     cx.notify();
@@ -458,10 +588,14 @@ impl MigrationPanelView {
                 match mode {
                     MigrationWizardMode::DirectOnline => {
                         let s = src_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request("请选择源连接")
+                            zql_core::ZqlError::bad_request(
+                                MigrationMsg::ErrSelectSourceConn.get(locale),
+                            )
                         })?;
                         let t = dst_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request("请选择目标连接")
+                            zql_core::ZqlError::bad_request(
+                                MigrationMsg::ErrSelectTargetConn.get(locale),
+                            )
                         })?;
                         services
                             .ops
@@ -480,7 +614,9 @@ impl MigrationPanelView {
                     }
                     MigrationWizardMode::ExportArtifact => {
                         let s = src_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request("请选择源连接")
+                            zql_core::ZqlError::bad_request(
+                                MigrationMsg::ErrSelectSourceConn.get(locale),
+                            )
                         })?;
                         services
                             .ops
@@ -499,10 +635,14 @@ impl MigrationPanelView {
                     }
                     MigrationWizardMode::ImportArtifact => {
                         let a = art_id.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request("请选择迁移包 (.zqlpkg)")
+                            zql_core::ZqlError::bad_request(
+                                MigrationMsg::ErrSelectArtifact.get(locale),
+                            )
                         })?;
                         let t = dst_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request("请选择目标连接")
+                            zql_core::ZqlError::bad_request(
+                                MigrationMsg::ErrSelectTargetConn.get(locale),
+                            )
                         })?;
                         services
                             .ops
@@ -524,6 +664,7 @@ impl MigrationPanelView {
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(summary) => {
                         let jid = summary.job.id;
@@ -531,14 +672,14 @@ impl MigrationPanelView {
                         this.last_verification = summary.verification;
                         this.status_msg = Some((
                             summary.job.failed_items == 0,
-                            format!(
-                                "迁移任务 #{} 状态：{}（成功 {}/{}，失败 {}，迁移 {} 行）",
+                            format_migration_job_summary(
                                 jid,
-                                summary.job.status,
+                                &summary.job.status,
                                 summary.job.completed_items,
                                 summary.job.total_items,
                                 summary.job.failed_items,
-                                summary.job.migrated_rows
+                                summary.job.migrated_rows,
+                                locale,
                             ),
                         ));
                         this.sub_tab = MigrationSubTab::Jobs;
@@ -557,14 +698,19 @@ impl MigrationPanelView {
             return;
         };
         let state = self.app_state.clone();
-        let source = job.source_connection_id.and_then(|id| state.read(cx).connection_by_id(id).cloned());
-        let target = job.target_connection_id.and_then(|id| state.read(cx).connection_by_id(id).cloned());
+        let locale = state.read(cx).locale();
+        let source = job
+            .source_connection_id
+            .and_then(|id| state.read(cx).connection_by_id(id).cloned());
+        let target = job
+            .target_connection_id
+            .and_then(|id| state.read(cx).connection_by_id(id).cloned());
         self.busy = true;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok((src, dst)) = confirm_migration(state, source, target, cx).await else {
+            let Ok((src, dst)) = confirm_migration(state, source, target, locale, cx).await else {
                 update_weak(&weak, cx, |this, _, cx| {
                     this.busy = false;
                     cx.notify();
@@ -572,16 +718,21 @@ impl MigrationPanelView {
                 return;
             };
             let res = run_on_tokio(async move {
-                services.ops.migration.retry_with_confirmations(job_id, "desktop", src, dst).await
+                services
+                    .ops
+                    .migration
+                    .retry_with_confirmations(job_id, "desktop", src, dst)
+                    .await
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(s) => {
                         this.status_msg = Some((
                             s.job.failed_items == 0,
-                            format!("断点续传重试完成 #{}：{}", s.job.id, s.job.status),
+                            format_retry_completed(s.job.id, &s.job.status, locale),
                         ));
                         this.reload_records(cx);
                     }
@@ -617,15 +768,12 @@ impl MigrationPanelView {
             .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok((rep, md)) => {
                         this.status_msg = Some((
                             rep.passed,
-                            format!(
-                                "校验完成 ({})：{}",
-                                rep.level.as_str(),
-                                if rep.passed { "全部通过" } else { "存在差异" }
-                            ),
+                            format_verify_completed(rep.level.as_str(), rep.passed, locale),
                         ));
                         this.last_verification = Some(rep);
                         this.report_markdown = Some(md.clone());
@@ -647,13 +795,14 @@ impl MigrationPanelView {
     fn render_step_bar(
         &self,
         dialect_count: usize,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let steps = [
-            "模式与连接",
-            "范围与策略",
-            "评估与启动",
+            MigrationMsg::StepModeAndConnections.get(locale),
+            MigrationMsg::StepScopeAndPolicy.get(locale),
+            MigrationMsg::StepAssessAndStart.get(locale),
         ];
         panel_toolbar()
             .pb(px(SPACE_MD))
@@ -746,6 +895,7 @@ impl MigrationPanelView {
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(FONT_MD))
                                             .font_weight(if is_cur {
                                                 gpui_kit::FontWeight::SEMIBOLD
@@ -767,7 +917,7 @@ impl MigrationPanelView {
                     })),
             )
             .child(neutral_pill(
-                format!("支持 {dialect_count} 种数据库方言"),
+                format_supported_dialects(dialect_count, locale),
                 tokens,
             ))
     }
@@ -775,6 +925,7 @@ impl MigrationPanelView {
     fn render_wizard_step_0(
         &self,
         connections: &[ConnectionProfile],
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
@@ -783,15 +934,17 @@ impl MigrationPanelView {
             .selected_artifact_id
             .and_then(|aid| self.artifacts.iter().find(|a| a.id == aid));
         let art_label = selected_art
-            .map(|a| format!("#{} {} ({} 表 · {} 行)", a.id, a.name, a.table_count, a.total_rows))
-            .unwrap_or_else(|| "请选择 .zqlpkg 离线迁移包".to_string());
+            .map(|a| {
+                format_artifact_selected_label(a.id, &a.name, a.table_count, a.total_rows, locale)
+            })
+            .unwrap_or_else(|| MigrationMsg::SelectOfflinePackage.get(locale).to_string());
         let arts_list = self.artifacts.clone();
         let sel_art_id = self.selected_artifact_id;
         let ent_art = entity.clone();
 
         let source_cell = if self.mode == MigrationWizardMode::ImportArtifact {
             form_cell().child(labeled_field(
-                "源 .zqlpkg 迁移包 *",
+                MigrationMsg::FieldSourceArtifact.get(locale),
                 Button::new("mig-art-select")
                     .outline()
                     .w_full()
@@ -810,19 +963,24 @@ impl MigrationPanelView {
                             .child(art_label),
                     )
                     .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                        menu = menu.min_w(px(280.0)).max_h(px(300.0)).scrollable(true);
+                        menu = menu.min_w(px(320.0)).max_h(px(300.0)).scrollable(true);
                         if arts_list.is_empty() {
                             menu = menu.item(
-                                PopupMenuItem::new("暂无迁移包资产，请先执行导出").disabled(true),
+                                PopupMenuItem::new(
+                                    MigrationMsg::NoPackagesExportFirst.get(locale),
+                                )
+                                .disabled(true),
                             );
                         } else {
                             for a in &arts_list {
                                 let aid = a.id;
                                 let ent = ent_art.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(format!(
-                                        "#{} {} ({} 表)",
-                                        a.id, a.name, a.table_count
+                                    PopupMenuItem::new(format_artifact_menu_item(
+                                        a.id,
+                                        &a.name,
+                                        a.table_count,
+                                        locale,
                                     ))
                                     .checked(sel_art_id == Some(aid))
                                     .on_click(move |_, _, cx| {
@@ -837,18 +995,19 @@ impl MigrationPanelView {
                         menu
                     })
                     .into_any_element(),
-                Some("可在顶部「迁移包资产 .zqlpkg」标签页查看全部已生成归档".into()),
+                Some(MigrationMsg::HintSourceArtifactTab.get(locale).into()),
                 tokens,
             ))
         } else {
             form_cell()
                 .gap(px(SPACE_LG))
                 .child(labeled_field(
-                    "源数据库连接 *",
+                    MigrationMsg::FieldSourceConn.get(locale),
                     mig_conn_dropdown(
                         "mig-src-conn",
                         self.source_conn_id,
                         connections,
+                        locale,
                         tokens,
                         entity.clone(),
                         true,
@@ -857,7 +1016,7 @@ impl MigrationPanelView {
                     tokens,
                 ))
                 .child(labeled_field(
-                    "源 Schema（可选）",
+                    MigrationMsg::FieldSourceSchema.get(locale),
                     Input::new(&self.src_schema_input).into_any_element(),
                     None,
                     tokens,
@@ -866,20 +1025,21 @@ impl MigrationPanelView {
 
         let target_cell = if self.mode == MigrationWizardMode::ExportArtifact {
             form_cell().child(labeled_field(
-                "导出迁移包文件名（可选）",
+                MigrationMsg::FieldExportArtifactName.get(locale),
                 Input::new(&self.artifact_name_input).into_any_element(),
-                Some("留空将按源库名称与时间戳自动生成 .zqlpkg 文件".into()),
+                Some(MigrationMsg::HintExportArtifactName.get(locale).into()),
                 tokens,
             ))
         } else {
             form_cell()
                 .gap(px(SPACE_LG))
                 .child(labeled_field(
-                    "目标数据库连接 *",
+                    MigrationMsg::FieldTargetConn.get(locale),
                     mig_conn_dropdown(
                         "mig-dst-conn",
                         self.target_conn_id,
                         connections,
+                        locale,
                         tokens,
                         entity,
                         false,
@@ -888,7 +1048,7 @@ impl MigrationPanelView {
                     tokens,
                 ))
                 .child(labeled_field(
-                    "目标 Schema（可选）",
+                    MigrationMsg::FieldTargetSchema.get(locale),
                     Input::new(&self.dst_schema_input).into_any_element(),
                     None,
                     tokens,
@@ -931,8 +1091,8 @@ impl MigrationPanelView {
             );
 
         let mut endpoints_section = form_section(
-            "源端与目标端",
-            Some("左右两列分别配置数据来源与写入目标，目标为生产环境时将触发连接名确认".into()),
+            MigrationMsg::SectionEndpoints.get(locale),
+            Some(MigrationMsg::SectionEndpointsDesc.get(locale).into()),
             tokens,
         );
         if target_is_prod {
@@ -946,27 +1106,33 @@ impl MigrationPanelView {
             .gap(px(SPACE_LG))
             .child(
                 form_section(
-                    "迁移执行模式",
-                    Some("选择在线跨库流式直迁，或通过含完整性清单的 .zqlpkg 迁移包离线传输".into()),
+                    MigrationMsg::SectionExecutionMode.get(locale),
+                    Some(MigrationMsg::SectionExecutionModeDesc.get(locale).into()),
                     tokens,
                 )
                 .child(
                     segmented_trough(tokens).self_start().children(
                         [
-                            (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
-                            (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
-                            (MigrationWizardMode::ImportArtifact, "导入迁移包 (.zqlpkg)"),
+                            MigrationWizardMode::DirectOnline,
+                            MigrationWizardMode::ExportArtifact,
+                            MigrationWizardMode::ImportArtifact,
                         ]
                         .into_iter()
                         .enumerate()
-                        .map(|(i, (m, lbl))| {
+                        .map(|(i, m)| {
                             let active = self.mode == m;
-                            segmented_text_item(("mig-mode", i), lbl, active, false, tokens)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mode = m;
-                                    this.assessment = None;
-                                    cx.notify();
-                                }))
+                            segmented_text_item(
+                                ("mig-mode", i),
+                                wizard_mode_label(m, locale),
+                                active,
+                                false,
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mode = m;
+                                this.assessment = None;
+                                cx.notify();
+                            }))
                         }),
                     ),
                 ),
@@ -983,14 +1149,14 @@ impl MigrationPanelView {
                         d.child(callout_row(
                             IconName::TriangleAlert,
                             tokens.danger,
-                            "目标数据库为 PROD 生产环境：启动迁移将在目标库建表并写入数据，执行前须输入完整连接名二次确认。",
+                            MigrationMsg::WarnTargetProd.get(locale),
                         ))
                     })
                     .when(target_is_ro, |d| {
                         d.child(callout_row(
                             IconName::Lock,
                             tokens.readonly_accent,
-                            "目标数据库连接已开启「只读保护」：ExecutionGuard 将硬拦截写入与建表，请更换目标或解除只读。",
+                            MigrationMsg::WarnTargetReadonly.get(locale),
                         ))
                     }),
             )
@@ -998,6 +1164,7 @@ impl MigrationPanelView {
 
     fn render_wizard_step_1(
         &self,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
@@ -1007,20 +1174,20 @@ impl MigrationPanelView {
             .gap(px(SPACE_LG))
             .child(
                 form_section(
-                    "迁移对象范围与并发度",
-                    Some("不指定表名时将按外键拓扑依赖顺序迁移 Schema 下的全部基础表".into()),
+                    MigrationMsg::SectionScopeAndConcurrency.get(locale),
+                    Some(MigrationMsg::SectionScopeAndConcurrencyDesc.get(locale).into()),
                     tokens,
                 )
                 .child(
                     form_row()
                         .child(labeled_field(
-                            "指定表名（逗号分隔，可选）",
+                            MigrationMsg::FieldTables.get(locale),
                             Input::new(&self.tables_input).into_any_element(),
                             None,
                             tokens,
                         ))
                         .child(labeled_field(
-                            "并行迁移工作线程 (1–8)",
+                            MigrationMsg::FieldConcurrency.get(locale),
                             Input::new(&self.concurrency_input).into_any_element(),
                             None,
                             tokens,
@@ -1029,32 +1196,39 @@ impl MigrationPanelView {
             )
             .child(
                 form_section(
-                    "冲突处理、标识符与校验策略",
-                    Some("控制目标同名表行为、跨方言大小写映射与迁移后数据一致性核验".into()),
+                    MigrationMsg::SectionPolicies.get(locale),
+                    Some(MigrationMsg::SectionPoliciesDesc.get(locale).into()),
                     tokens,
                 )
                 .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
                     d.child(labeled_field(
-                        "目标同名表冲突策略",
+                        MigrationMsg::FieldConflictMode.get(locale),
                         segmented_trough(tokens)
                             .w_full()
                             .children(
                                 [
-                                    (MigrationConflictMode::Fail, "冲突失败", false),
-                                    (MigrationConflictMode::Skip, "跳过已存在", false),
-                                    (MigrationConflictMode::Truncate, "清空重写", true),
-                                    (MigrationConflictMode::Recreate, "删表重建", true),
+                                    (MigrationConflictMode::Fail, false),
+                                    (MigrationConflictMode::Skip, false),
+                                    (MigrationConflictMode::Truncate, true),
+                                    (MigrationConflictMode::Recreate, true),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, (cm, lbl, danger))| {
+                                .map(|(i, (cm, danger))| {
                                     let active = self.conflict_mode == cm;
-                                    segmented_text_item(("mig-cm", i), lbl, active, danger, tokens)
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.conflict_mode = cm;
-                                            cx.notify();
-                                        }))
+                                    segmented_text_item(
+                                        ("mig-cm", i),
+                                        conflict_mode_label(cm, locale),
+                                        active,
+                                        danger,
+                                        tokens,
+                                    )
+                                    .flex_1()
+                                    .px(px(SPACE_MD))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.conflict_mode = cm;
+                                        cx.notify();
+                                    }))
                                 }),
                             )
                             .into_any_element(),
@@ -1065,25 +1239,32 @@ impl MigrationPanelView {
                 .child(
                     form_row()
                         .child(labeled_field(
-                            "标识符大小写策略",
+                            MigrationMsg::FieldCasePolicy.get(locale),
                             segmented_trough(tokens)
                                 .w_full()
                                 .children(
                                     [
-                                        (IdentifierCasePolicy::Preserve, "保留大小写"),
-                                        (IdentifierCasePolicy::Lower, "全小写"),
-                                        (IdentifierCasePolicy::Upper, "全大写"),
+                                        IdentifierCasePolicy::Preserve,
+                                        IdentifierCasePolicy::Lower,
+                                        IdentifierCasePolicy::Upper,
                                     ]
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(i, (cp, lbl))| {
+                                    .map(|(i, cp)| {
                                         let active = self.case_policy == cp;
-                                        segmented_text_item(("mig-cp", i), lbl, active, false, tokens)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.case_policy = cp;
-                                                cx.notify();
-                                            }))
+                                        segmented_text_item(
+                                            ("mig-cp", i),
+                                            case_policy_label(cp, locale),
+                                            active,
+                                            false,
+                                            tokens,
+                                        )
+                                        .flex_1()
+                                        .px(px(SPACE_MD))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.case_policy = cp;
+                                            cx.notify();
+                                        }))
                                     }),
                                 )
                                 .into_any_element(),
@@ -1091,25 +1272,32 @@ impl MigrationPanelView {
                             tokens,
                         ))
                         .child(labeled_field(
-                            "迁移后数据校验级别",
+                            MigrationMsg::FieldVerifyLevel.get(locale),
                             segmented_trough(tokens)
                                 .w_full()
                                 .children(
                                     [
-                                        (VerificationLevel::L1Count, "L1 行数"),
-                                        (VerificationLevel::L2Sampled, "L2 采样"),
-                                        (VerificationLevel::L3FullHash, "L3 全量哈希"),
+                                        VerificationLevel::L1Count,
+                                        VerificationLevel::L2Sampled,
+                                        VerificationLevel::L3FullHash,
                                     ]
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(i, (vl, lbl))| {
+                                    .map(|(i, vl)| {
                                         let active = self.verify_level == vl;
-                                        segmented_text_item(("mig-vl", i), lbl, active, false, tokens)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.verify_level = vl;
-                                                cx.notify();
-                                            }))
+                                        segmented_text_item(
+                                            ("mig-vl", i),
+                                            verify_level_label(vl, locale),
+                                            active,
+                                            false,
+                                            tokens,
+                                        )
+                                        .flex_1()
+                                        .px(px(SPACE_MD))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.verify_level = vl;
+                                            cx.notify();
+                                        }))
                                     }),
                                 )
                                 .into_any_element(),
@@ -1120,7 +1308,7 @@ impl MigrationPanelView {
                 .child(
                     Checkbox::new("mig-create-indexes")
                         .checked(self.create_indexes)
-                        .label("数据写入完成后自动创建目标表二级索引")
+                        .label(MigrationMsg::CheckboxCreateIndexes.get(locale))
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             this.create_indexes = *checked;
                             cx.notify();
@@ -1129,8 +1317,8 @@ impl MigrationPanelView {
             )
             .child(
                 form_section(
-                    "列类型映射覆盖（可选）",
-                    Some("每行一条：table.column=TARGET_TYPE（以 # 开头表示注释）".into()),
+                    MigrationMsg::SectionTypeOverrides.get(locale),
+                    Some(MigrationMsg::SectionTypeOverridesDesc.get(locale).into()),
                     tokens,
                 )
                 .child(
@@ -1146,6 +1334,7 @@ impl MigrationPanelView {
     fn render_wizard_step_2(
         &self,
         connections: &[ConnectionProfile],
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &Context<Self>,
     ) -> gpui_kit::Div {
@@ -1154,36 +1343,27 @@ impl MigrationPanelView {
             MigrationWizardMode::ImportArtifact => self
                 .selected_artifact_id
                 .and_then(|aid| self.artifacts.iter().find(|a| a.id == aid))
-                .map(|a| format!("迁移包 #{} {}", a.id, a.name))
-                .unwrap_or_else(|| "未选择迁移包".into()),
+                .map(|a| format_artifact_ref(a.id, &a.name, locale))
+                .unwrap_or_else(|| MigrationMsg::UnselectedArtifact.get(locale).into()),
             _ => self
                 .source_conn_id
                 .and_then(|cid| connections.iter().find(|c| c.id == cid))
-                .map(|c| format!("{} ({})", c.name, c.db_type.label()))
-                .unwrap_or_else(|| "未选择源连接".into()),
+                .map(|c| format!("{} ({})", c.name, c.db_type.label_for(locale)))
+                .unwrap_or_else(|| MigrationMsg::UnselectedSourceConn.get(locale).into()),
         };
         let dst_summary = match self.mode {
             MigrationWizardMode::ExportArtifact => {
                 Self::opt_input(&self.artifact_name_input, cx)
-                    .unwrap_or_else(|| "自动命名 .zqlpkg 归档".into())
+                    .unwrap_or_else(|| MigrationMsg::AutoNamedArchive.get(locale).into())
             }
             _ => self
                 .target_conn_id
                 .and_then(|cid| connections.iter().find(|c| c.id == cid))
-                .map(|c| format!("{} ({})", c.name, c.db_type.label()))
-                .unwrap_or_else(|| "未选择目标连接".into()),
+                .map(|c| format!("{} ({})", c.name, c.db_type.label_for(locale)))
+                .unwrap_or_else(|| MigrationMsg::UnselectedTargetConn.get(locale).into()),
         };
-        let mode_label = match self.mode {
-            MigrationWizardMode::DirectOnline => "在线直迁 (Direct)",
-            MigrationWizardMode::ExportArtifact => "导出迁移包 (.zqlpkg)",
-            MigrationWizardMode::ImportArtifact => "导入迁移包 (.zqlpkg)",
-        };
-        let conflict_label = match self.conflict_mode {
-            MigrationConflictMode::Fail => "冲突失败",
-            MigrationConflictMode::Skip => "跳过已存在",
-            MigrationConflictMode::Truncate => "清空重写",
-            MigrationConflictMode::Recreate => "删表重建",
-        };
+        let mode_label = wizard_mode_label(self.mode, locale);
+        let conflict_label = conflict_mode_label(self.conflict_mode, locale);
 
         let src_conn_opt = (self.mode != MigrationWizardMode::ImportArtifact)
             .then_some(self.source_conn_id)
@@ -1252,8 +1432,8 @@ impl MigrationPanelView {
             .gap(px(SPACE_LG))
             .child(
                 form_section(
-                    "迁移配置摘要与兼容性评估",
-                    Some("确认源端与目标端摘要；可先运行拓扑序与列类型映射评估，再启动后台迁移".into()),
+                    MigrationMsg::SectionSummaryAndAssess.get(locale),
+                    Some(MigrationMsg::SectionSummaryAndAssessDesc.get(locale).into()),
                     tokens,
                 )
                 .child(flow_summary_row)
@@ -1265,7 +1445,7 @@ impl MigrationPanelView {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("执行模式"),
+                                        .child(MigrationMsg::LabelExecutionMode.get(locale)),
                                 )
                                 .child(
                                     div()
@@ -1281,17 +1461,17 @@ impl MigrationPanelView {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child("策略与校验级别"),
+                                        .child(MigrationMsg::LabelPolicyAndVerify.get(locale)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format!(
-                                            "{} · 校验 {}",
+                                        .child(format_conflict_and_verify_summary(
                                             conflict_label,
-                                            self.verify_level.as_str()
+                                            self.verify_level.as_str(),
+                                            locale,
                                         )),
                                 )
                                 .child(
@@ -1299,9 +1479,9 @@ impl MigrationPanelView {
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
                                         .child(if self.create_indexes {
-                                            "自动创建二级索引"
+                                            MigrationMsg::AutoCreateSecondaryIndexes.get(locale)
                                         } else {
-                                            "跳过二级索引"
+                                            MigrationMsg::SkipSecondaryIndexes.get(locale)
                                         }),
                                 ),
                         ),
@@ -1315,9 +1495,13 @@ impl MigrationPanelView {
                     .collect();
                 section_card(tokens)
                     .child(group_header(
-                        format!("评估结果：共 {} 张表按拓扑序迁移", a.tables.len()),
-                        (!a.execution_order.is_empty())
-                            .then(|| SharedString::from(format!("拓扑序：{}", a.execution_order.join(" → ")))),
+                        format_assessment_result_header(a.tables.len(), locale),
+                        (!a.execution_order.is_empty()).then(|| {
+                            SharedString::from(format_topological_order(
+                                &a.execution_order.join(" → "),
+                                locale,
+                            ))
+                        }),
                         None,
                         tokens,
                     ))
@@ -1376,8 +1560,8 @@ impl MigrationPanelView {
             } else {
                 mig_empty_block(
                     IconName::Eye,
-                    "尚未生成迁移兼容性评估",
-                    "点击左下角「迁移评估与 DDL 预览」检查方言类型映射与表拓扑依赖，或直接点击右下角启动迁移",
+                    MigrationMsg::EmptyAssessmentTitle.get(locale),
+                    MigrationMsg::EmptyAssessmentSubtitle.get(locale),
                     tokens,
                 )
                 .into_any_element()
@@ -1386,6 +1570,7 @@ impl MigrationPanelView {
 
     fn render_wizard_tab(
         &self,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1393,16 +1578,12 @@ impl MigrationPanelView {
         let dialect_count = self.services.ops.migration.supported_dialects().len();
 
         let step_body = match self.wizard_step {
-            0 => self.render_wizard_step_0(&connections, tokens, cx),
-            1 => self.render_wizard_step_1(tokens, cx),
-            _ => self.render_wizard_step_2(&connections, tokens, cx),
+            0 => self.render_wizard_step_0(&connections, locale, tokens, cx),
+            1 => self.render_wizard_step_1(locale, tokens, cx),
+            _ => self.render_wizard_step_2(&connections, locale, tokens, cx),
         };
 
-        let start_label = match self.mode {
-            MigrationWizardMode::DirectOnline => "开始在线迁移",
-            MigrationWizardMode::ExportArtifact => "开始导出迁移包",
-            MigrationWizardMode::ImportArtifact => "开始导入迁移包",
-        };
+        let start_label = start_button_label(self.mode, locale);
 
         div()
             .size_full()
@@ -1418,7 +1599,7 @@ impl MigrationPanelView {
                     .mx_auto()
                     .flex_shrink_0()
                     .mb(px(SPACE_LG))
-                    .child(self.render_step_bar(dialect_count, tokens, cx)),
+                    .child(self.render_step_bar(dialect_count, locale, tokens, cx)),
             )
             .child(
                 div()
@@ -1442,7 +1623,7 @@ impl MigrationPanelView {
                                 Button::new("mig-assess-btn")
                                     .outline()
                                     .icon(IconName::Eye)
-                                    .label("迁移评估与 DDL 预览")
+                                    .label(MigrationMsg::BtnAssessAndPreview.get(locale))
                                     .loading(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_assess(window, cx);
@@ -1457,7 +1638,7 @@ impl MigrationPanelView {
                                         d.child(
                                             Button::new("mig-prev-step")
                                                 .ghost()
-                                                .label("上一步")
+                                                .label(MigrationMsg::BtnPrevStep.get(locale))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.wizard_step =
                                                         this.wizard_step.saturating_sub(1);
@@ -1468,7 +1649,7 @@ impl MigrationPanelView {
                                     .child(if self.wizard_step < 2 {
                                         Button::new("mig-next-step")
                                             .primary()
-                                            .label("下一步")
+                                            .label(MigrationMsg::BtnNextStep.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.wizard_step = (this.wizard_step + 1).min(2);
                                                 cx.notify();
@@ -1490,6 +1671,7 @@ impl MigrationPanelView {
 
     fn render_jobs_tab(
         &self,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1517,14 +1699,14 @@ impl MigrationPanelView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!("迁移任务执行记录 ({})", jobs.len())),
+                                            .child(format_jobs_section_title(jobs.len(), locale)),
                                     )
                                     .child(
                                         Button::new("mig-refresh-jobs")
                                             .outline()
                                             .small()
                                             .icon(IconName::RefreshCw)
-                                            .label("刷新")
+                                            .label(MigrationMsg::BtnRefresh.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reload_records(cx)
                                             })),
@@ -1533,8 +1715,8 @@ impl MigrationPanelView {
                             .child(if jobs.is_empty() {
                                 mig_empty_block(
                                     IconName::Layers,
-                                    "暂无异构迁移任务",
-                                    "通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告",
+                                    MigrationMsg::EmptyJobsTitle.get(locale),
+                                    MigrationMsg::EmptyJobsSubtitle.get(locale),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -1556,16 +1738,23 @@ impl MigrationPanelView {
                                     .map(|s| s.trim().to_ascii_uppercase())
                                     .as_deref()
                                 {
-                                    Some("PASSED" | "SUCCESS" | "VALID") => {
-                                        soft_pill("校验通过", tokens.success, tokens)
-                                    }
-                                    Some("FAILED" | "MISMATCH" | "INVALID") => {
-                                        soft_pill("校验差异", tokens.danger, tokens)
-                                    }
+                                    Some("PASSED" | "SUCCESS" | "VALID") => soft_pill(
+                                        MigrationMsg::VerifyPillPassed.get(locale),
+                                        tokens.success,
+                                        tokens,
+                                    ),
+                                    Some("FAILED" | "MISMATCH" | "INVALID") => soft_pill(
+                                        MigrationMsg::VerifyPillMismatch.get(locale),
+                                        tokens.danger,
+                                        tokens,
+                                    ),
                                     Some(other) if !other.is_empty() => {
                                         soft_pill(other.to_string(), tokens.warning, tokens)
                                     }
-                                    _ => neutral_pill("未校验", tokens),
+                                    _ => neutral_pill(
+                                        MigrationMsg::VerifyPillUnverified.get(locale),
+                                        tokens,
+                                    ),
                                 };
                                 list_row(("mig-job-row", jid as usize), is_sel, tokens)
                                     .child(
@@ -1643,12 +1832,12 @@ impl MigrationPanelView {
                                                                 tokens.text_secondary,
                                                             ))
                                                             .truncate()
-                                                            .child(format!(
-                                                                "完成 {}/{} 表 · 失败 {} · 迁移 {} 行",
+                                                            .child(format_job_progress(
                                                                 j.completed_items,
                                                                 j.total_items,
                                                                 j.failed_items,
                                                                 j.migrated_rows,
+                                                                locale,
                                                             )),
                                                     ),
                                             ),
@@ -1663,7 +1852,7 @@ impl MigrationPanelView {
                                                 Button::new(("mig-items", jid as usize))
                                                     .ghost()
                                                     .small()
-                                                    .label("表详情")
+                                                    .label(MigrationMsg::BtnTableDetails.get(locale))
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.selected_job_id = Some(jid);
@@ -1677,7 +1866,9 @@ impl MigrationPanelView {
                                                         .warning()
                                                         .small()
                                                         .icon(IconName::RefreshCw)
-                                                        .label("重试失败项")
+                                                        .label(
+                                                            MigrationMsg::BtnRetryFailed.get(locale),
+                                                        )
                                                         .loading(self.busy)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -1691,7 +1882,10 @@ impl MigrationPanelView {
                                                     .secondary()
                                                     .small()
                                                     .icon(IconName::CircleCheck)
-                                                    .label("L3 校验 & 报告")
+                                                    .label(
+                                                        MigrationMsg::BtnVerifyL3AndReport
+                                                            .get(locale),
+                                                    )
                                                     .loading(self.busy)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1713,7 +1907,7 @@ impl MigrationPanelView {
                         d.child(
                             section_card(tokens)
                                 .child(group_header(
-                                    format!("表迁移明细 ({})", items.len()),
+                                    format_table_items_header(items.len(), locale),
                                     None,
                                     None,
                                     tokens,
@@ -1747,12 +1941,12 @@ impl MigrationPanelView {
                                                         .text_size(px(FONT_SM))
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(format!(
-                                                            "{} → {} · {}/{} 行",
-                                                            it.source_name,
-                                                            it.target_name,
+                                                        .child(format_table_item_progress(
+                                                            &it.source_name,
+                                                            &it.target_name,
                                                             it.migrated_rows,
-                                                            it.source_rows
+                                                            it.source_rows,
+                                                            locale,
                                                         )),
                                                 )
                                                 .when_some(
@@ -1815,9 +2009,9 @@ impl MigrationPanelView {
                                             .gap(px(SPACE_SM))
                                             .child(soft_pill(
                                                 if rep.passed {
-                                                    "一致性校验通过"
+                                                    MigrationMsg::VerifyBannerPassed.get(locale)
                                                 } else {
-                                                    "检测到数据差异"
+                                                    MigrationMsg::VerifyBannerMismatch.get(locale)
                                                 },
                                                 banner_hex,
                                                 tokens,
@@ -1827,13 +2021,13 @@ impl MigrationPanelView {
                                                 tokens,
                                             ))
                                             .child(soft_pill(
-                                                format!("一致 {passed_cnt} 表"),
+                                                format_verified_matched_tables(passed_cnt, locale),
                                                 tokens.success,
                                                 tokens,
                                             ))
                                             .when(diff_cnt > 0, |d2| {
                                                 d2.child(soft_pill(
-                                                    format!("差异 {diff_cnt} 表"),
+                                                    format_verified_diff_tables(diff_cnt, locale),
                                                     tokens.danger,
                                                     tokens,
                                                 ))
@@ -1843,7 +2037,7 @@ impl MigrationPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!("校验时间：{}", rep.verified_at)),
+                                            .child(format_verified_at(&rep.verified_at, locale)),
                                     ),
                             ),
                         )
@@ -1854,7 +2048,7 @@ impl MigrationPanelView {
                         d.child(
                             section_card(tokens)
                                 .child(group_header(
-                                    "迁移校验报告 (Markdown)",
+                                    MigrationMsg::ReportMarkdownTitle.get(locale),
                                     None,
                                     Some(
                                         div()
@@ -1865,7 +2059,7 @@ impl MigrationPanelView {
                                                     .ghost()
                                                     .small()
                                                     .icon(IconName::Copy)
-                                                    .label("复制报告")
+                                                    .label(MigrationMsg::BtnCopyReport.get(locale))
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -1879,7 +2073,7 @@ impl MigrationPanelView {
                                                     .secondary()
                                                     .small()
                                                     .icon(IconName::Download)
-                                                    .label("下载 .md")
+                                                    .label(MigrationMsg::BtnDownloadMd.get(locale))
                                                     .on_click(cx.listener(
                                                         move |_this, _, window, cx| {
                                                             let data = md_save.clone();
@@ -1913,11 +2107,16 @@ impl MigrationPanelView {
                                                                     cx,
                                                                     |this, _, cx| {
                                                                         if let Ok(p) = res {
+                                                                            let locale = this
+                                                                                .app_state
+                                                                                .read(cx)
+                                                                                .locale();
                                                                             this.status_msg = Some((
                                                                                 true,
-                                                                                format!(
-                                                                                    "报告已保存至 {}",
-                                                                                    p.display()
+                                                                                format_report_saved(
+                                                                                    &p.display()
+                                                                                        .to_string(),
+                                                                                    locale,
                                                                                 ),
                                                                             ));
                                                                             cx.notify();
@@ -1945,6 +2144,7 @@ impl MigrationPanelView {
 
     fn render_artifacts_tab(
         &self,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1969,9 +2169,9 @@ impl MigrationPanelView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "本地 .zqlpkg 迁移包资产 ({})",
-                                                arts.len()
+                                            .child(format_artifacts_section_title(
+                                                arts.len(),
+                                                locale,
                                             )),
                                     )
                                     .child(
@@ -1979,7 +2179,7 @@ impl MigrationPanelView {
                                             .outline()
                                             .small()
                                             .icon(IconName::RefreshCw)
-                                            .label("刷新")
+                                            .label(MigrationMsg::BtnRefresh.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reload_records(cx)
                                             })),
@@ -1988,8 +2188,8 @@ impl MigrationPanelView {
                             .child(if arts.is_empty() {
                                 mig_empty_block(
                                     IconName::Folder,
-                                    "暂无 .zqlpkg 迁移包资产",
-                                    "在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入",
+                                    MigrationMsg::EmptyArtifactsTitle.get(locale),
+                                    MigrationMsg::EmptyArtifactsSubtitle.get(locale),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -2033,14 +2233,14 @@ impl MigrationPanelView {
                                                             .text_color(ThemeTokens::color(
                                                                 tokens.text_secondary,
                                                             ))
-                                                            .child(format!(
-                                                                "{} 表 · {} 行 · {} · {}",
+                                                            .child(format_artifact_row_meta(
                                                                 a.table_count,
                                                                 a.total_rows,
-                                                                format_byte_size(
-                                                                    a.file_size.max(0) as u64
+                                                                &format_byte_size(
+                                                                    a.file_size.max(0) as u64,
                                                                 ),
-                                                                a.file_path
+                                                                &a.file_path,
+                                                                locale,
                                                             )),
                                                     ),
                                             ),
@@ -2049,7 +2249,7 @@ impl MigrationPanelView {
                                         Button::new(("mig-use-art", aid as usize))
                                             .secondary()
                                             .small()
-                                            .label("用于导入")
+                                            .label(MigrationMsg::BtnUseForImport.get(locale))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.selected_artifact_id = Some(aid);
                                                 this.mode = MigrationWizardMode::ImportArtifact;
@@ -2068,17 +2268,23 @@ impl MigrationPanelView {
 
 impl Render for MigrationPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         let sub_bar = segmented_trough(&tokens).children(
             [
-                (MigrationSubTab::Wizard, "迁移向导与评估".to_string()),
+                (
+                    MigrationSubTab::Wizard,
+                    SharedString::from(MigrationMsg::SubTabWizard.get(locale)),
+                ),
                 (
                     MigrationSubTab::Jobs,
-                    format!("任务监控与校验 ({})", self.jobs.len()),
+                    SharedString::from(format_sub_tab_jobs(self.jobs.len(), locale)),
                 ),
                 (
                     MigrationSubTab::Artifacts,
-                    format!("迁移包资产 .zqlpkg ({})", self.artifacts.len()),
+                    SharedString::from(format_sub_tab_artifacts(self.artifacts.len(), locale)),
                 ),
             ]
             .into_iter()
@@ -2093,6 +2299,7 @@ impl Render for MigrationPanelView {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .text_size(px(FONT_MD))
                     .font_weight(if is_active {
                         gpui_kit::FontWeight::MEDIUM
@@ -2128,9 +2335,13 @@ impl Render for MigrationPanelView {
         );
 
         let content = match self.sub_tab {
-            MigrationSubTab::Wizard => self.render_wizard_tab(&tokens, cx).into_any_element(),
-            MigrationSubTab::Jobs => self.render_jobs_tab(&tokens, cx).into_any_element(),
-            MigrationSubTab::Artifacts => self.render_artifacts_tab(&tokens, cx).into_any_element(),
+            MigrationSubTab::Wizard => self
+                .render_wizard_tab(locale, &tokens, cx)
+                .into_any_element(),
+            MigrationSubTab::Jobs => self.render_jobs_tab(locale, &tokens, cx).into_any_element(),
+            MigrationSubTab::Artifacts => self
+                .render_artifacts_tab(locale, &tokens, cx)
+                .into_any_element(),
         };
 
         div()
@@ -2180,6 +2391,7 @@ impl MigWhenExt for gpui_kit::Div {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zql_core::i18n::contains_cjk;
 
     #[test]
     fn parses_column_type_overrides_ignoring_comments() {
@@ -2191,5 +2403,65 @@ mod tests {
             Some("NUMERIC(18,2)")
         );
         assert_eq!(map.get("users.bio").map(String::as_str), Some("CLOB"));
+    }
+
+    #[test]
+    fn trilingual_wizard_and_policy_labels_are_complete_and_clean() {
+        let modes = [
+            MigrationWizardMode::DirectOnline,
+            MigrationWizardMode::ExportArtifact,
+            MigrationWizardMode::ImportArtifact,
+        ];
+        let conflicts = [
+            MigrationConflictMode::Fail,
+            MigrationConflictMode::Skip,
+            MigrationConflictMode::Truncate,
+            MigrationConflictMode::Recreate,
+        ];
+        let cases = [
+            IdentifierCasePolicy::Preserve,
+            IdentifierCasePolicy::Lower,
+            IdentifierCasePolicy::Upper,
+        ];
+        let verify_levels = [
+            VerificationLevel::None,
+            VerificationLevel::L1Count,
+            VerificationLevel::L2Sampled,
+            VerificationLevel::L3FullHash,
+        ];
+
+        for &loc in Locale::ALL {
+            for mode in modes {
+                let lbl = wizard_mode_label(mode, loc);
+                let start = start_button_label(mode, loc);
+                assert!(!lbl.trim().is_empty());
+                assert!(!start.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "CJK in mode label: {lbl:?}");
+                    assert!(!contains_cjk(start), "CJK in start label: {start:?}");
+                }
+            }
+            for cm in conflicts {
+                let lbl = conflict_mode_label(cm, loc);
+                assert!(!lbl.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "CJK in conflict label: {lbl:?}");
+                }
+            }
+            for cp in cases {
+                let lbl = case_policy_label(cp, loc);
+                assert!(!lbl.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "CJK in case policy label: {lbl:?}");
+                }
+            }
+            for vl in verify_levels {
+                let lbl = verify_level_label(vl, loc);
+                assert!(!lbl.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "CJK in verify level label: {lbl:?}");
+                }
+            }
+        }
     }
 }

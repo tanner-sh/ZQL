@@ -2,6 +2,11 @@
 //! 使用 PBKDF2-HMAC-SHA256 (210,000 次迭代) + AES-256-GCM 加密导出或导入
 //! 数据库连接配置与可选 MCP Server / Agent 授权归档。
 
+use crate::i18n::settings::{
+    SettingsMsg, format_archive_exported, format_archive_import_summary_text,
+    format_archive_invalid_format, format_archive_read_failed, format_archive_selected_count,
+    format_archive_write_failed,
+};
 use crate::runtime::{run_on_tokio, update_weak};
 use crate::style::{
     action_bar, centered_content, control_well_bg, form_row, form_section, labeled_field,
@@ -25,6 +30,7 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{StatusKind, WorkspaceStatus};
 use zql_ops::{
     AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
@@ -33,37 +39,20 @@ use zql_ops::{
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
     AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, ThemeTokens,
-    inline_feedback_banner, segmented_text_item, segmented_trough,
+    WorkbenchEvent, inline_feedback_banner, segmented_text_item, segmented_trough,
 };
 
-/// 格式化配置归档导入结果摘要（包含重命名与可选 MCP 统计）。
+/// 格式化配置归档导入结果摘要（显式语种，包含重命名与可选 MCP 统计）。
+pub fn format_archive_import_summary_for(
+    summary: &ConfigArchiveImportSummary,
+    locale: Locale,
+) -> String {
+    format_archive_import_summary_text(summary, locale)
+}
+
+/// 格式化配置归档导入结果摘要（使用当前语种，保持既有公开签名兼容）。
 pub fn format_archive_import_summary(summary: &ConfigArchiveImportSummary) -> String {
-    let mut parts = vec![format!(
-        "导入完成：连接新增 {}，更新 {}，重命名 {}，跳过 {}",
-        summary.imported, summary.updated, summary.renamed, summary.skipped
-    )];
-    let has_mcp = summary.mcp_settings_imported
-        || summary.mcp_origins_imported > 0
-        || summary.mcp_agents_imported > 0
-        || summary.mcp_agents_updated > 0
-        || summary.mcp_agents_skipped > 0
-        || summary.mcp_agent_grants_remapped > 0;
-    if has_mcp {
-        parts.push(format!(
-            "MCP：设置{}，允许来源 {}，Agent 新增 {}/更新 {}/跳过 {}，连接授权重映射 {}",
-            if summary.mcp_settings_imported {
-                "已导入"
-            } else {
-                "未变更"
-            },
-            summary.mcp_origins_imported,
-            summary.mcp_agents_imported,
-            summary.mcp_agents_updated,
-            summary.mcp_agents_skipped,
-            summary.mcp_agent_grants_remapped
-        ));
-    }
-    parts.join("；")
+    format_archive_import_summary_for(summary, current_locale())
 }
 
 /// 系统设置「配置与归档」视图（`SettingsSection::ConfigArchive`）。
@@ -77,7 +66,7 @@ pub struct ConfigArchivePanelView {
     conflict_strategy: ConfigArchiveConflictStrategy,
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl ConfigArchivePanelView {
@@ -87,30 +76,57 @@ impl ConfigArchivePanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_archive_path = app_state
-            .read(cx)
-            .default_export_dir()
-            .join("zql-connections.zql.json");
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (initial_locale, default_archive_path) = {
+            let st = app_state.read(cx);
+            (
+                st.locale(),
+                st.default_export_dir().join("zql-connections.zql.json"),
+            )
+        };
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.passphrase_input.update(cx, |i, cx| {
+                        i.set_placeholder(
+                            SettingsMsg::ArchivePassphrasePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.path_input.update(cx, |i, cx| {
+                        i.set_placeholder(
+                            SettingsMsg::ArchivePathPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         Self {
             services,
             app_state,
             selected_ids: HashSet::new(),
             passphrase_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("归档加密/解密口令（至少 12 位）")
+                    .placeholder(SettingsMsg::ArchivePassphrasePlaceholder.get(initial_locale))
                     .masked(true)
             }),
             path_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("归档文件路径 (.json)")
+                    .placeholder(SettingsMsg::ArchivePathPlaceholder.get(initial_locale))
                     .default_value(default_archive_path.display().to_string())
             }),
             include_mcp: false,
             conflict_strategy: ConfigArchiveConflictStrategy::Skip,
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subs: vec![app_state_sub, lang_sub],
         }
     }
 
@@ -121,11 +137,12 @@ impl ConfigArchivePanelView {
     }
 
     fn browse_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择加密配置归档文件 (.json)".into()),
+            prompt: Some(SettingsMsg::ArchiveBrowsePrompt.get(locale).into()),
         });
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -144,9 +161,13 @@ impl ConfigArchivePanelView {
     }
 
     fn export_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let pass = self.passphrase_input.read(cx).value().to_string();
         if pass.len() < 12 {
-            self.status_msg = Some((false, "归档加密口令长度至少需要 12 位字符。".into()));
+            self.status_msg = Some((
+                false,
+                SettingsMsg::ArchivePassphraseTooShort.get(locale).into(),
+            ));
             cx.notify();
             return;
         }
@@ -207,29 +228,27 @@ impl ConfigArchivePanelView {
                 if let Some(parent) = chosen_path.parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                tokio::fs::write(&chosen_path, json)
-                    .await
-                    .map_err(|e| zql_core::ZqlError::internal(format!("写入归档失败：{e}")))?;
+                tokio::fs::write(&chosen_path, json).await.map_err(|e| {
+                    zql_core::ZqlError::internal(format_archive_write_failed(
+                        &e.to_string(),
+                        locale,
+                    ))
+                })?;
                 Ok::<_, zql_core::ZqlError>((path, include_mcp))
             })
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok((p, with_mcp)) => {
-                        let suffix = if with_mcp {
-                            "（含 MCP 设置与 Agent 配置）"
-                        } else {
-                            ""
-                        };
-                        let msg =
-                            format!("已导出加密配置归档（PBKDF2+AES-256-GCM）{suffix}至 {p}");
+                        let msg = format_archive_exported(&p, with_mcp, cur_locale);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.push_notification(
                                 NotificationKind::Success,
-                                "导出配置归档",
+                                SettingsMsg::ArchiveExportNotifTitle.get(cur_locale),
                                 msg,
                                 Some(p),
                                 cx,
@@ -247,10 +266,14 @@ impl ConfigArchivePanelView {
     }
 
     fn import_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let pass = self.passphrase_input.read(cx).value().to_string();
         let path = self.path_input.read(cx).value().trim().to_string();
         if pass.len() < 12 || path.is_empty() {
-            self.status_msg = Some((false, "请填写有效归档路径及至少 12 位解密口令。".into()));
+            self.status_msg = Some((
+                false,
+                SettingsMsg::ArchiveImportInvalidInput.get(locale).into(),
+            ));
             cx.notify();
             return;
         }
@@ -264,11 +287,19 @@ impl ConfigArchivePanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio(async move {
-                let bytes = tokio::fs::read(&path)
-                    .await
-                    .map_err(|e| zql_core::ZqlError::bad_request(format!("读取归档失败：{e}")))?;
-                let archive: EncryptedConfigArchive = serde_json::from_slice(&bytes)
-                    .map_err(|e| zql_core::ZqlError::bad_request(format!("归档格式无效：{e}")))?;
+                let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                    zql_core::ZqlError::bad_request(format_archive_read_failed(
+                        &e.to_string(),
+                        locale,
+                    ))
+                })?;
+                let archive: EncryptedConfigArchive =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        zql_core::ZqlError::bad_request(format_archive_invalid_format(
+                            &e.to_string(),
+                            locale,
+                        ))
+                    })?;
                 let opts = ConfigArchiveImportOptions {
                     conflict_strategy,
                     include_mcp,
@@ -281,11 +312,12 @@ impl ConfigArchivePanelView {
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok(summary) => {
                         this.refresh_connections_in_state(cx);
-                        let msg = format_archive_import_summary(&summary);
+                        let msg = format_archive_import_summary_for(&summary, cur_locale);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
@@ -311,17 +343,29 @@ impl ConfigArchivePanelView {
 
 impl Render for ConfigArchivePanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let s = self.app_state.read(cx);
-            (s.tokens(), s.connections.clone())
+            (s.tokens(), s.locale(), s.connections.clone())
         };
         let selected_count = self.selected_ids.len();
 
         let conflict_trough = segmented_trough(&tokens).w_full().children(
             [
-                (ConfigArchiveConflictStrategy::Skip, "跳过同名", false),
-                (ConfigArchiveConflictStrategy::Rename, "自动重命名", false),
-                (ConfigArchiveConflictStrategy::Overwrite, "覆盖原连接", true),
+                (
+                    ConfigArchiveConflictStrategy::Skip,
+                    SettingsMsg::ArchiveConflictSkip.get(locale),
+                    false,
+                ),
+                (
+                    ConfigArchiveConflictStrategy::Rename,
+                    SettingsMsg::ArchiveConflictRename.get(locale),
+                    false,
+                ),
+                (
+                    ConfigArchiveConflictStrategy::Overwrite,
+                    SettingsMsg::ArchiveConflictOverwrite.get(locale),
+                    true,
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -353,7 +397,7 @@ impl Render for ConfigArchivePanelView {
             .child(
                 Switch::new("settings-arch-include-mcp")
                     .checked(self.include_mcp)
-                    .label("包含 MCP 服务与 Agent 授权")
+                    .label(SettingsMsg::ArchiveIncludeMcp.get(locale))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_mcp = *checked;
                         cx.notify();
@@ -371,7 +415,7 @@ impl Render for ConfigArchivePanelView {
                 Button::new("settings-arch-browse")
                     .outline()
                     .icon(IconName::FolderOpen)
-                    .label("浏览…")
+                    .label(SettingsMsg::ArchiveBrowseBtn.get(locale))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.browse_import_file(window, cx);
@@ -399,23 +443,20 @@ impl Render for ConfigArchivePanelView {
                         centered_content()
                             .child(
                                 form_section(
-                                    "归档文件与加密口令",
-                                    Some(
-                                        "使用 PBKDF2-HMAC-SHA256 (210,000 次迭代) + AES-256-GCM 加密连接配置、凭据与可选 MCP 授权，口令至少 12 位字符。"
-                                            .into(),
-                                    ),
+                                    SettingsMsg::ArchiveSectionFileTitle.get(locale),
+                                    Some(SettingsMsg::ArchiveSectionFileDesc.get(locale).into()),
                                     &tokens,
                                 )
                                 .child(
                                     form_row()
                                         .child(labeled_field(
-                                            "归档文件路径 (.json) *",
+                                            SettingsMsg::ArchivePathLabel.get(locale),
                                             path_control,
                                             None,
                                             &tokens,
                                         ))
                                         .child(labeled_field(
-                                            "加密 / 解密口令（至少 12 位） *",
+                                            SettingsMsg::ArchivePassphraseLabel.get(locale),
                                             Input::new(&self.passphrase_input).into_any_element(),
                                             None,
                                             &tokens,
@@ -424,22 +465,21 @@ impl Render for ConfigArchivePanelView {
                             )
                             .child(
                                 form_section(
-                                    "导出范围与导入策略",
+                                    SettingsMsg::ArchiveSectionScopeTitle.get(locale),
                                     Some(if selected_count == 0 {
-                                        "未勾选特定连接时默认导出全部连接。".into()
+                                        SettingsMsg::ArchiveScopeAllDesc.get(locale).into()
                                     } else {
-                                        format!("当前已勾选 {selected_count} 个连接用于导出。")
-                                            .into()
+                                        format_archive_selected_count(selected_count, locale).into()
                                     }),
                                     &tokens,
                                 )
                                 .when(!connections.is_empty(), |d| {
                                     d.child(labeled_field_with_action(
-                                        "选择要导出的连接（留空则导出全部）",
+                                        SettingsMsg::ArchiveSelectConnsLabel.get(locale),
                                         Button::new("settings-arch-clear-sel")
                                             .ghost()
                                             .small()
-                                            .label("清空选择")
+                                            .label(SettingsMsg::ArchiveClearSelection.get(locale))
                                             .disabled(selected_count == 0)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.selected_ids.clear();
@@ -475,13 +515,13 @@ impl Render for ConfigArchivePanelView {
                                 .child(
                                     form_row()
                                         .child(labeled_field(
-                                            "导入同名连接冲突策略",
+                                            SettingsMsg::ArchiveConflictLabel.get(locale),
                                             conflict_trough.into_any_element(),
                                             None,
                                             &tokens,
                                         ))
                                         .child(labeled_field(
-                                            "附加系统配置",
+                                            SettingsMsg::ArchiveExtraConfigLabel.get(locale),
                                             mcp_switch_box.into_any_element(),
                                             None,
                                             &tokens,
@@ -510,7 +550,7 @@ impl Render for ConfigArchivePanelView {
                         Button::new("settings-arch-import-btn")
                             .outline()
                             .icon(IconName::Upload)
-                            .label("从文件导入归档")
+                            .label(SettingsMsg::ArchiveImportBtn.get(locale))
                             .loading(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.import_archive(window, cx);
@@ -520,7 +560,7 @@ impl Render for ConfigArchivePanelView {
                         Button::new("settings-arch-export-btn")
                             .primary()
                             .icon(IconName::Download)
-                            .label("导出加密归档")
+                            .label(SettingsMsg::ArchiveExportBtn.get(locale))
                             .loading(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.export_archive(window, cx);
@@ -534,9 +574,10 @@ impl Render for ConfigArchivePanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zql_core::i18n::contains_cjk;
 
     #[test]
-    fn archive_import_summary_includes_rename_and_mcp_stats() {
+    fn archive_import_summary_includes_rename_and_mcp_stats_trilingually() {
         let plain = ConfigArchiveImportSummary {
             imported: 2,
             updated: 1,
@@ -544,9 +585,18 @@ mod tests {
             renamed: 4,
             ..Default::default()
         };
-        let plain_msg = format_archive_import_summary(&plain);
-        assert!(plain_msg.contains("重命名 4"));
-        assert!(!plain_msg.contains("MCP："));
+        let plain_cn = format_archive_import_summary_for(&plain, Locale::ZhCn);
+        assert!(plain_cn.contains("重命名 4"));
+        assert!(!plain_cn.contains("MCP："));
+
+        let plain_tw = format_archive_import_summary_for(&plain, Locale::ZhTw);
+        assert!(plain_tw.contains("重新命名 4"));
+        assert!(!plain_tw.contains("MCP："));
+
+        let plain_en = format_archive_import_summary_for(&plain, Locale::En);
+        assert!(plain_en.contains("4 renamed"));
+        assert!(!plain_en.contains("MCP:"));
+        assert!(!contains_cjk(&plain_en));
 
         let with_mcp = ConfigArchiveImportSummary {
             imported: 1,
@@ -560,11 +610,25 @@ mod tests {
             mcp_agents_skipped: 0,
             mcp_agent_grants_remapped: 5,
         };
-        let mcp_msg = format_archive_import_summary(&with_mcp);
-        assert!(mcp_msg.contains("重命名 1"));
-        assert!(mcp_msg.contains("设置已导入"));
-        assert!(mcp_msg.contains("允许来源 2"));
-        assert!(mcp_msg.contains("Agent 新增 3/更新 1/跳过 0"));
-        assert!(mcp_msg.contains("连接授权重映射 5"));
+        let mcp_cn = format_archive_import_summary_for(&with_mcp, Locale::ZhCn);
+        assert!(mcp_cn.contains("重命名 1"));
+        assert!(mcp_cn.contains("设置已导入"));
+        assert!(mcp_cn.contains("允许来源 2"));
+        assert!(mcp_cn.contains("Agent 新增 3/更新 1/跳过 0"));
+        assert!(mcp_cn.contains("连接授权重映射 5"));
+
+        let mcp_tw = format_archive_import_summary_for(&with_mcp, Locale::ZhTw);
+        assert!(mcp_tw.contains("重新命名 1"));
+        assert!(mcp_tw.contains("設定已匯入"));
+        assert!(mcp_tw.contains("允許來源 2"));
+        assert!(mcp_tw.contains("連線授權重映射 5"));
+
+        let mcp_en = format_archive_import_summary_for(&with_mcp, Locale::En);
+        assert!(mcp_en.contains("1 renamed"));
+        assert!(mcp_en.contains("settings imported"));
+        assert!(mcp_en.contains("2 allowed origins"));
+        assert!(mcp_en.contains("agents +3/~1/=0"));
+        assert!(mcp_en.contains("5 grants remapped"));
+        assert!(!contains_cjk(&mcp_en));
     }
 }

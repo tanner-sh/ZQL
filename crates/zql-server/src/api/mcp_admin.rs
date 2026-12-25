@@ -94,7 +94,7 @@ fn validate_limits(s: &McpSettings) -> ApiResult<()> {
     if limits.iter().any(|&(v, max)| v < 1 || v > max)
         || !(64..=10240).contains(&s.export_max_kilobytes)
     {
-        return Err(ZqlError::bad_request("MCP 配置数值超出范围或默认值高于上限。").into());
+        return Err(ZqlError::bad_request(ApiMsg::McpConfigOutOfRange.text()).into());
     }
     Ok(())
 }
@@ -115,22 +115,22 @@ pub(super) async fn update_mcp_config(
             continue;
         }
         if !settings[&k].is_number() || !v.is_i64() {
-            return Err(ZqlError::bad_request("MCP 限额字段无效。").into());
+            return Err(ZqlError::bad_request(ApiMsg::McpLimitFieldInvalid.text()).into());
         }
         settings[&k] = v;
     }
     let settings: McpSettings = serde_json::from_value(settings)
-        .map_err(|_| ZqlError::bad_request("MCP 限额超出范围。"))?;
+        .map_err(|_| ZqlError::bad_request(ApiMsg::McpLimitOutOfRange.text()))?;
     validate_limits(&settings)?;
     if req.allowed_origins.len() > 100 {
-        return Err(ZqlError::bad_request("最多允许 100 个来源。").into());
+        return Err(ZqlError::bad_request(ApiMsg::McpMaxOriginsExceeded.text()).into());
     }
     let mut origins = Vec::new();
     for raw in req.allowed_origins {
         let uri: axum::http::Uri = raw
             .trim()
             .parse()
-            .map_err(|_| ZqlError::bad_request("无效的来源地址。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::McpInvalidOrigin.text()))?;
         if !matches!(uri.scheme_str(), Some("http" | "https"))
             || uri.host().is_none()
             || uri.path() != "/"
@@ -138,7 +138,7 @@ pub(super) async fn update_mcp_config(
             || raw.contains(['@', '#', '*'])
             || raw.len() > 500
         {
-            return Err(ZqlError::bad_request("来源地址只能包含 HTTP 协议、主机和端口。").into());
+            return Err(ZqlError::bad_request(ApiMsg::McpOriginHttpOnly.text()).into());
         }
         origins.push(raw.trim().trim_end_matches('/').to_ascii_lowercase());
     }
@@ -186,10 +186,7 @@ impl AgentRequest {
     fn grants(&self, state: &ServerState) -> ApiResult<Vec<(i64, McpAccessLevel)>> {
         if self.grants.len() > 200 || (self.grants.is_empty() && !self.allow_connection_management)
         {
-            return Err(ZqlError::bad_request(
-                "请授权连接或开启连接管理权限，最多授权 200 个连接。",
-            )
-            .into());
+            return Err(ZqlError::bad_request(ApiMsg::McpGrantsRequiredOrTooMany.text()).into());
         }
         let mut seen = std::collections::HashSet::new();
         self.grants
@@ -201,7 +198,7 @@ impl AgentRequest {
                     || (conn.environment == Environment::Prod && !self.allow_production)
                 {
                     return Err(
-                        ZqlError::bad_request("连接授权重复或与只读、生产环境限制冲突。").into(),
+                        ZqlError::bad_request(ApiMsg::McpGrantDuplicateOrConflict.text()).into(),
                     );
                 }
                 Ok((conn.id, g.access_level))
@@ -216,7 +213,7 @@ fn agent_id(state: &ServerState, id: i64) -> ApiResult<String> {
         .list_mcp_agents()?
         .into_iter()
         .find(|a| a.id == id)
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, "代理不存在。"))?
+        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, ApiMsg::McpAgentNotFound.text()))?
         .agent_id)
 }
 pub(super) async fn create_agent(
@@ -232,9 +229,7 @@ pub(super) async fn create_agent(
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
     {
-        return Err(
-            ZqlError::bad_request("代理 ID 只允许 1 到 64 个字母、数字、下划线或短横线。").into(),
-        );
+        return Err(ZqlError::bad_request(ApiMsg::McpAgentIdInvalid.text()).into());
     }
     let saved = state.services.store.create_mcp_agent(
         id,
@@ -257,7 +252,7 @@ pub(super) async fn update_agent(
     let id = agent_id(&state, id)?;
     let enabled = req
         .enabled
-        .ok_or_else(|| ZqlError::bad_request("缺少 enabled。"))?;
+        .ok_or_else(|| ZqlError::bad_request(ApiMsg::McpMissingEnabled.text()))?;
     let record = state.services.store.save_mcp_agent(
         &id,
         &req.grants(&state)?,

@@ -1,3 +1,4 @@
+use crate::i18n::{DrawerMsg, drawers as i18n_drawers};
 use crate::style::{small_segmented_item, tool_button};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -13,6 +14,7 @@ use gpui_kit::{
     },
     div, px, relative,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, ZqlResult};
 use zql_dialects::{SqlParameters, SqlSplitter};
 use zql_engine::{EngineHub, SqlExecuteRequest, SqlScriptRequest};
@@ -23,10 +25,10 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
     FONT_XS, ICON_MD, ICON_XS, OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_drawer_panel,
-    connection_avatar, connection_env_badge, db_type_badge, inline_feedback_banner, readonly_badge,
-    segmented_text_item, segmented_trough, shortcuts::CloseModal, status_beacon, status_dot,
-    tinted_badge, window_overlay,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font,
+    animate_drawer_panel, connection_avatar, connection_env_badge, db_type_badge,
+    inline_feedback_banner, readonly_badge_for, segmented_text_item, segmented_trough,
+    shortcuts::CloseModal, status_beacon, status_dot, tinted_badge, window_overlay,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -120,9 +122,10 @@ impl SqlHistoryDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("按关键词搜索 SQL 历史…")
+                .placeholder(DrawerMsg::HistorySearchPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
@@ -130,6 +133,22 @@ impl SqlHistoryDrawer {
                 this.reload(cx);
             }
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DrawerMsg::HistorySearchPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -144,7 +163,7 @@ impl SqlHistoryDrawer {
             records: Vec::new(),
             stats: None,
             on_load_sql: None,
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
 
@@ -189,14 +208,22 @@ impl Render for SqlHistoryDrawer {
             self.was_open = true;
             window.focus(&self.focus_handle, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
         let mono_font = cx.theme().mono_font_family.clone();
 
         let body = match self.tab {
             HistoryDrawerTab::Records => {
                 if self.records.is_empty() {
-                    PanelEmpty::render(IconName::Clock, "暂无 SQL 执行历史", None, &tokens)
-                        .into_any_element()
+                    PanelEmpty::render(
+                        IconName::Clock,
+                        DrawerMsg::HistoryEmpty.get(locale),
+                        None,
+                        &tokens,
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .id("sql-hist-list")
@@ -303,7 +330,7 @@ impl Render for SqlHistoryDrawer {
                                                     )))
                                                     .ghost()
                                                     .small()
-                                                    .label("载入编辑器")
+                                                    .label(DrawerMsg::HistoryLoadIntoEditor.get(locale))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             if let Some(ref cb) = on_load {
@@ -362,9 +389,24 @@ impl Render for SqlHistoryDrawer {
                                 div()
                                     .flex()
                                     .gap(px(SPACE_MD))
-                                    .child(stat_card("总执行次数", st.total_count, tokens.primary, &tokens))
-                                    .child(stat_card("成功", st.success_count, tokens.success, &tokens))
-                                    .child(stat_card("失败", st.failed_count, tokens.danger, &tokens)),
+                                    .child(stat_card(
+                                        DrawerMsg::HistoryStatTotal.get(locale),
+                                        st.total_count,
+                                        tokens.primary,
+                                        &tokens,
+                                    ))
+                                    .child(stat_card(
+                                        DrawerMsg::HistoryStatSuccess.get(locale),
+                                        st.success_count,
+                                        tokens.success,
+                                        &tokens,
+                                    ))
+                                    .child(stat_card(
+                                        DrawerMsg::HistoryStatFailed.get(locale),
+                                        st.failed_count,
+                                        tokens.danger,
+                                        &tokens,
+                                    )),
                             )
                             .child(
                                 div()
@@ -376,7 +418,7 @@ impl Render for SqlHistoryDrawer {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("最慢查询 TOP 10"),
+                                            .child(DrawerMsg::HistorySlowestTop10.get(locale)),
                                     )
                                     .children(st.slowest.iter().map(|r| {
                                         let ratio = ((r.elapsed_ms as f32) / max_slow_ms).clamp(0.06, 1.0);
@@ -447,7 +489,7 @@ impl Render for SqlHistoryDrawer {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("高频失败 SQL"),
+                                            .child(DrawerMsg::HistoryMostFailed.get(locale)),
                                     )
                                     .children(st.most_failed.iter().map(|f| {
                                         div()
@@ -475,7 +517,10 @@ impl Render for SqlHistoryDrawer {
                                                     .flex_shrink_0()
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(format!("{} 次", f.fail_count)),
+                                                    .child(i18n_drawers::format_count_times(
+                                                        f.fail_count,
+                                                        locale,
+                                                    )),
                                             )
                                     })),
                             )
@@ -489,7 +534,7 @@ impl Render for SqlHistoryDrawer {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("活跃执行者"),
+                                            .child(DrawerMsg::HistoryTopActors.get(locale)),
                                     )
                                     .children(st.top_actors.iter().map(|a| {
                                         div()
@@ -507,7 +552,10 @@ impl Render for SqlHistoryDrawer {
                                                 div()
                                                     .text_size(px(FONT_SM))
                                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(format!("{} 次", a.count)),
+                                                    .child(i18n_drawers::format_count_times(
+                                                        a.count,
+                                                        locale,
+                                                    )),
                                             )
                                     })),
                             ),
@@ -520,7 +568,7 @@ impl Render for SqlHistoryDrawer {
         drawer_shell(
             window,
             "sql-history-drawer",
-            "SQL 执行历史与统计",
+            DrawerMsg::HistoryDrawerTitle.get(locale),
             IconName::Clock,
             DRAWER_BROWSE_WIDTH,
             &self.focus_handle,
@@ -544,7 +592,7 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     small_segmented_item(
                                         "hist-tab-records",
-                                        "历史记录",
+                                        DrawerMsg::HistoryTabRecords.get(locale),
                                         self.tab == HistoryDrawerTab::Records,
                                         &tokens,
                                     )
@@ -559,7 +607,7 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     small_segmented_item(
                                         "hist-tab-stats",
-                                        "SQL 统计",
+                                        DrawerMsg::HistoryTabStats.get(locale),
                                         self.tab == HistoryDrawerTab::Stats,
                                         &tokens,
                                     )
@@ -583,9 +631,21 @@ impl Render for SqlHistoryDrawer {
                                 .child(
                                     segmented_trough(&tokens).children(
                                         [
-                                            ("hist-filter-all", "全部", None),
-                                            ("hist-filter-ok", "成功", Some("SUCCESS")),
-                                            ("hist-filter-err", "失败", Some("FAILED")),
+                                            (
+                                                "hist-filter-all",
+                                                DrawerMsg::HistoryFilterAll.get(locale),
+                                                None,
+                                            ),
+                                            (
+                                                "hist-filter-ok",
+                                                DrawerMsg::HistoryFilterSuccess.get(locale),
+                                                Some("SUCCESS"),
+                                            ),
+                                            (
+                                                "hist-filter-err",
+                                                DrawerMsg::HistoryFilterFailed.get(locale),
+                                                Some("FAILED"),
+                                            ),
                                         ]
                                         .into_iter()
                                         .map(|(id, lbl, val)| {
@@ -646,16 +706,23 @@ impl SqlSnippetDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索 SQL 片段名称/标签/内容...")
+                .placeholder(DrawerMsg::SnippetSearchPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("片段名称"));
-        let tags_input = cx.new(|cx| InputState::new(window, cx).placeholder("标签 (逗号分隔)"));
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(DrawerMsg::SnippetNamePlaceholder.get(initial_locale))
+        });
+        let tags_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(DrawerMsg::SnippetTagsPlaceholder.get(initial_locale))
+        });
         let sql_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("输入 SQL 模板，支持 :param 命名参数...")
+                .placeholder(DrawerMsg::SnippetSqlPlaceholder.get(initial_locale))
                 .rows(4)
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
@@ -668,6 +735,28 @@ impl SqlSnippetDrawer {
                 this.save_snippet(window, cx);
             }
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.search_input.update(cx, |i, cx| {
+                        i.set_placeholder(DrawerMsg::SnippetSearchPlaceholder.get(loc), window, cx);
+                    });
+                    this.name_input.update(cx, |i, cx| {
+                        i.set_placeholder(DrawerMsg::SnippetNamePlaceholder.get(loc), window, cx);
+                    });
+                    this.tags_input.update(cx, |i, cx| {
+                        i.set_placeholder(DrawerMsg::SnippetTagsPlaceholder.get(loc), window, cx);
+                    });
+                    this.sql_input.update(cx, |i, cx| {
+                        i.set_placeholder(DrawerMsg::SnippetSqlPlaceholder.get(loc), window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -683,7 +772,7 @@ impl SqlSnippetDrawer {
             editing_id: None,
             error_msg: None,
             on_insert_sql: None,
-            _subscriptions: vec![input_sub, name_sub, app_obs],
+            _subscriptions: vec![input_sub, name_sub, lang_sub, app_obs],
         }
     }
 
@@ -696,7 +785,8 @@ impl SqlSnippetDrawer {
     /// Open the snippet drawer pre-populated with SQL selected from the editor,
     /// suggesting an editable name from the first SQL line and focusing the name field.
     pub fn open_with_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        let suggested = suggest_snippet_name(&sql);
+        let locale = self.app_state.read(cx).locale();
+        let suggested = suggest_snippet_name_for(&sql, locale);
         self.open = true;
         self.was_open = true;
         self.editing_id = None;
@@ -782,7 +872,10 @@ impl Render for SqlSnippetDrawer {
             self.was_open = true;
             window.focus(&self.focus_handle, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
         let mono_font = cx.theme().mono_font_family.clone();
 
         let form = div()
@@ -807,13 +900,13 @@ impl Render for SqlSnippetDrawer {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("片段名称"),
+                                    .child(DrawerMsg::SnippetFieldName.get(locale)),
                             )
                             .child(Input::new(&self.name_input)),
                     )
                     .child(
                         div()
-                            .w(px(180.0))
+                            .w(px(210.0))
                             .flex_shrink_0()
                             .flex()
                             .flex_col()
@@ -822,7 +915,7 @@ impl Render for SqlSnippetDrawer {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("标签"),
+                                    .child(DrawerMsg::SnippetFieldTags.get(locale)),
                             )
                             .child(Input::new(&self.tags_input)),
                     ),
@@ -836,7 +929,7 @@ impl Render for SqlSnippetDrawer {
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("SQL 模板"),
+                            .child(DrawerMsg::SnippetFieldSql.get(locale)),
                     )
                     .child(Textarea::new(&self.sql_input).h(px(86.0))),
             )
@@ -853,7 +946,7 @@ impl Render for SqlSnippetDrawer {
                     .children(self.editing_id.is_some().then(|| {
                         Button::new("snip-cancel-edit")
                             .ghost()
-                            .label("取消编辑")
+                            .label(DrawerMsg::SnippetCancelEdit.get(locale))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editing_id = None;
                                 this.error_msg = None;
@@ -868,9 +961,9 @@ impl Render for SqlSnippetDrawer {
                             .primary()
                             .icon(IconName::Save)
                             .label(if self.editing_id.is_some() {
-                                "更新片段"
+                                DrawerMsg::SnippetUpdate.get(locale)
                             } else {
-                                "保存新片段"
+                                DrawerMsg::SnippetSaveNew.get(locale)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_snippet(window, cx);
@@ -879,8 +972,13 @@ impl Render for SqlSnippetDrawer {
             );
 
         let list = if self.snippets.is_empty() {
-            PanelEmpty::render(IconName::BookOpen, "暂无保存的 SQL 片段", None, &tokens)
-                .into_any_element()
+            PanelEmpty::render(
+                IconName::BookOpen,
+                DrawerMsg::SnippetEmpty.get(locale),
+                None,
+                &tokens,
+            )
+            .into_any_element()
         } else {
             div()
                 .id("sql-snip-list")
@@ -976,7 +1074,11 @@ impl Render for SqlSnippetDrawer {
                                             )
                                             .children(dialect_badge)
                                             .children(is_editing.then(|| {
-                                                tinted_badge("编辑中", tokens.primary, &tokens)
+                                                tinted_badge(
+                                                    DrawerMsg::SnippetEditingBadge.get(locale),
+                                                    tokens.primary,
+                                                    &tokens,
+                                                )
                                             }))
                                             .child(
                                                 div()
@@ -985,7 +1087,10 @@ impl Render for SqlSnippetDrawer {
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_muted,
                                                     ))
-                                                    .child(format!("· 使用 {} 次", s.use_count)),
+                                                    .child(i18n_drawers::format_snippet_used_count(
+                                                        s.use_count,
+                                                        locale,
+                                                    )),
                                             ),
                                     )
                                         .child({
@@ -1004,7 +1109,7 @@ impl Render for SqlSnippetDrawer {
                                                     )))
                                                     .secondary()
                                                     .small()
-                                                    .label("插入")
+                                                    .label(DrawerMsg::SnippetInsert.get(locale))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             let _ = this
@@ -1024,7 +1129,11 @@ impl Render for SqlSnippetDrawer {
                                                             "snip-edit-{sid}"
                                                         )),
                                                         IconName::Pencil,
-                                                        Some("编辑".into()),
+                                                        Some(
+                                                            DrawerMsg::SnippetEdit
+                                                                .get(locale)
+                                                                .into(),
+                                                        ),
                                                     )
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -1063,16 +1172,21 @@ impl Render for SqlSnippetDrawer {
                                                         IconName::Ellipsis,
                                                         None,
                                                     )
-                                                    .tooltip("更多操作")
+                                                    .tooltip(
+                                                        DrawerMsg::SnippetMoreTooltip.get(locale),
+                                                    )
                                                     .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                         let ent_edit = this_for_menu.clone();
                                                         let ent_del = this_for_menu.clone();
                                                         let nm = s_name_m.clone();
                                                         let tg = s_tags_m.clone();
                                                         let sq = s_sql_m.clone();
-                                                        menu.min_w(px(140.0))
+                                                        menu.min_w(px(200.0))
                                                             .item(
-                                                                PopupMenuItem::new("载入编辑表单")
+                                                                PopupMenuItem::new(
+                                                                    DrawerMsg::SnippetMenuLoadForm
+                                                                        .get(locale),
+                                                                )
                                                                     .icon(IconName::Pencil)
                                                                     .on_click(
                                                                         move |_, window, cx| {
@@ -1124,7 +1238,10 @@ impl Render for SqlSnippetDrawer {
                                                             )
                                                             .separator()
                                                             .item(
-                                                                PopupMenuItem::new("删除片段")
+                                                                PopupMenuItem::new(
+                                                                    DrawerMsg::SnippetMenuDelete
+                                                                        .get(locale),
+                                                                )
                                                                     .icon(IconName::Trash)
                                                                     .on_click(move |_, _, cx| {
                                                                         ent_del.update(
@@ -1200,7 +1317,7 @@ impl Render for SqlSnippetDrawer {
         drawer_shell(
             window,
             "sql-snippet-drawer",
-            "SQL 片段与参数模板",
+            DrawerMsg::SnippetDrawerTitle.get(locale),
             IconName::BookOpen,
             DRAWER_BROWSE_WIDTH,
             &self.focus_handle,
@@ -1218,6 +1335,30 @@ impl Render for SqlSnippetDrawer {
                 .child(list),
         )
         .into_any_element()
+    }
+}
+
+/// Structured status notice for [`SqlFileExecutionDrawer`] so error/running presentation never
+/// relies on inspecting localized Chinese substrings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStatusNotice {
+    is_error: bool,
+    text: String,
+}
+
+impl FileStatusNotice {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            text: text.into(),
+        }
+    }
+
+    fn err(text: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            text: text.into(),
+        }
     }
 }
 
@@ -1239,7 +1380,7 @@ pub struct SqlFileExecutionDrawer {
     active_exec_id: Option<String>,
     active_stmt_exec_id: Arc<Mutex<Option<String>>>,
     recent_jobs: Vec<SqlFileExecutionRecord>,
-    status_msg: Option<String>,
+    status_notice: Option<FileStatusNotice>,
     /// Optional async hook provided by `zql-app` to delegate directly to `OpsHub::sql_files`
     /// (streaming large SQL files without the 500-statement interactive script cap).
     pub on_submit_file: Option<SqlFileSubmitHook>,
@@ -1253,9 +1394,27 @@ impl SqlFileExecutionDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let file_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入本地 .sql 脚本文件绝对路径...")
+            InputState::new(window, cx)
+                .placeholder(DrawerMsg::FilePathPlaceholder.get(initial_locale))
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.file_path_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            DrawerMsg::FilePathPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -1272,9 +1431,9 @@ impl SqlFileExecutionDrawer {
             active_exec_id: None,
             active_stmt_exec_id: Arc::new(Mutex::new(None)),
             recent_jobs: Vec::new(),
-            status_msg: None,
+            status_notice: None,
             on_submit_file: None,
-            _subscriptions: vec![app_obs],
+            _subscriptions: vec![lang_sub, app_obs],
         }
     }
 
@@ -1309,9 +1468,10 @@ impl SqlFileExecutionDrawer {
         unscoped_confirm: bool,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let path_str = self.file_path_input.read(cx).value().trim().to_string();
         if path_str.is_empty() {
-            self.status_msg = Some("请先输入 .sql 文件路径".to_string());
+            self.status_notice = Some(FileStatusNotice::err(DrawerMsg::FilePathRequired.get(locale)));
             cx.notify();
             return;
         }
@@ -1331,7 +1491,7 @@ impl SqlFileExecutionDrawer {
         // Preferred path: delegate to OpsHub::sql_files via injected hook (fully streaming, no 500-stmt cap)
         if let Some(hook) = self.on_submit_file.clone() {
             self.running = true;
-            self.status_msg = Some("正在后台提交大 SQL 文件任务...".to_string());
+            self.status_notice = Some(FileStatusNotice::ok(DrawerMsg::FileSubmittingBg.get(locale)));
             cx.notify();
 
             let prod_for_req = prod_confirm.clone();
@@ -1352,11 +1512,22 @@ impl SqlFileExecutionDrawer {
                 match outcome {
                     Ok(Ok(rec)) => {
                         let _ = this.update(cx, |this, cx| {
+                            let cur_locale = app_state.read(cx).locale();
                             this.running = false;
-                            this.status_msg = rec
-                                .message
-                                .clone()
-                                .or_else(|| Some(format!("已提交后台任务 #{} ({})", rec.id, rec.status)));
+                            let status_up = rec.status.trim().to_ascii_uppercase();
+                            let failed = matches!(status_up.as_str(), "FAILED" | "ERROR");
+                            let text = rec.message.clone().unwrap_or_else(|| {
+                                i18n_drawers::format_bg_job_submitted(
+                                    rec.id,
+                                    &rec.status,
+                                    cur_locale,
+                                )
+                            });
+                            this.status_notice = Some(if failed {
+                                FileStatusNotice::err(text)
+                            } else {
+                                FileStatusNotice::ok(text)
+                            });
                             this.reload(cx);
                         });
                     }
@@ -1364,25 +1535,30 @@ impl SqlFileExecutionDrawer {
                         if err.code == ErrorCode::ProductionConfirmationRequired
                             || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
                     {
-                        let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
-                            ConfirmationPrompt::Production {
-                                connection_name: err
-                                    .confirmation_text
-                                    .clone()
-                                    .unwrap_or_else(|| conn_name.clone()),
-                                action_label: "执行 SQL 文件".to_string(),
-                                detail: Some(err.message.clone()),
-                            }
-                        } else {
-                            ConfirmationPrompt::UnscopedMutation {
-                                connection_name: conn_name.clone(),
-                                statements: err.statements.clone(),
-                            }
-                        };
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         let _ = this.update(cx, |this, cx| {
+                            let cur_locale = app_state.read(cx).locale();
+                            let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                                ConfirmationPrompt::Production {
+                                    connection_name: err
+                                        .confirmation_text
+                                        .clone()
+                                        .unwrap_or_else(|| conn_name.clone()),
+                                    action_label: DrawerMsg::FileConfirmAction
+                                        .get(cur_locale)
+                                        .to_string(),
+                                    detail: Some(err.message.clone()),
+                                }
+                            } else {
+                                ConfirmationPrompt::UnscopedMutation {
+                                    connection_name: conn_name.clone(),
+                                    statements: err.statements.clone(),
+                                }
+                            };
                             this.running = false;
-                            this.status_msg = Some("等待安全确认...".to_string());
+                            this.status_notice = Some(FileStatusNotice::ok(
+                                DrawerMsg::FileAwaitingConfirm.get(cur_locale),
+                            ));
                             app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
                             cx.notify();
                         });
@@ -1401,14 +1577,18 @@ impl SqlFileExecutionDrawer {
                     Ok(Err(e)) => {
                         let _ = this.update(cx, |this, cx| {
                             this.running = false;
-                            this.status_msg = Some(format!("[{}] {}", e.code, e.message));
+                            this.status_notice =
+                                Some(FileStatusNotice::err(format!("[{}] {}", e.code, e.message)));
                             this.reload(cx);
                         });
                     }
                     Err(e) => {
                         let _ = this.update(cx, |this, cx| {
+                            let cur_locale = app_state.read(cx).locale();
                             this.running = false;
-                            this.status_msg = Some(format!("执行异常: {e}"));
+                            this.status_notice = Some(FileStatusNotice::err(
+                                i18n_drawers::format_exec_exception(&e.to_string(), cur_locale),
+                            ));
                             this.reload(cx);
                         });
                     }
@@ -1425,7 +1605,9 @@ impl SqlFileExecutionDrawer {
         if let Ok(mut g) = self.active_stmt_exec_id.lock() {
             *g = Some(exec_id.clone());
         }
-        self.status_msg = Some("正在后台读取并执行 SQL 文件...".to_string());
+        self.status_notice = Some(FileStatusNotice::ok(
+            DrawerMsg::FileReadingAndRunning.get(locale),
+        ));
         cx.notify();
 
         let engine = self.engine.clone();
@@ -1433,7 +1615,7 @@ impl SqlFileExecutionDrawer {
 
         cx.spawn(async move |this, cx| {
             enum FileOutcome {
-                Done(String),
+                Done { is_error: bool, message: String },
                 NeedsConfirm(zql_core::ZqlError),
                 ReadErr(String),
             }
@@ -1453,8 +1635,17 @@ impl SqlFileExecutionDrawer {
 
                     let (file_size, checksum, script) = match read_res {
                         Ok(Ok(tuple)) => tuple,
-                        Ok(Err(e)) => return FileOutcome::ReadErr(format!("读取文件失败: {e}")),
-                        Err(e) => return FileOutcome::ReadErr(format!("读取任务异常: {e}")),
+                        Ok(Err(e)) => {
+                            return FileOutcome::ReadErr(i18n_drawers::format_read_file_failed(
+                                &e.to_string(),
+                                locale,
+                            ));
+                        }
+                        Err(e) => {
+                            return FileOutcome::ReadErr(
+                                i18n_drawers::format_read_task_exception(&e.to_string(), locale),
+                            );
+                        }
                     };
 
                     let file_name = std::path::Path::new(&path_str)
@@ -1534,7 +1725,7 @@ impl SqlFileExecutionDrawer {
                         };
                         match engine.sql.execute_script(&req).await {
                             Ok(resp) => {
-                                let msg = if let Some(failed) =
+                                let (is_error, msg) = if let Some(failed) =
                                     resp.results.iter().find(|r| r.error.is_some())
                                 {
                                     if let Some(ref mut rec) = record {
@@ -1542,14 +1733,20 @@ impl SqlFileExecutionDrawer {
                                         rec.failed_end_line = Some(failed.end_line as i64);
                                         rec.failed_sql = Some(failed.sql.clone());
                                     }
-                                    failed
-                                        .error
-                                        .clone()
-                                        .unwrap_or_else(|| "脚本执行失败".to_string())
+                                    (
+                                        true,
+                                        failed.error.clone().unwrap_or_else(|| {
+                                            DrawerMsg::FileScriptFailed.get(locale).to_string()
+                                        }),
+                                    )
                                 } else {
-                                    format!(
-                                        "执行完成：{} 条语句 ({} ms)",
-                                        resp.executed_count, resp.elapsed_ms
+                                    (
+                                        !resp.status.eq_ignore_ascii_case("SUCCESS"),
+                                        i18n_drawers::format_script_exec_done(
+                                            resp.executed_count,
+                                            resp.elapsed_ms,
+                                            locale,
+                                        ),
                                     )
                                 };
                                 if let Some(ref mut rec) = record {
@@ -1562,7 +1759,10 @@ impl SqlFileExecutionDrawer {
                                     rec.message = Some(msg.clone());
                                     let _ = engine.store.update_sql_file_execution(rec);
                                 }
-                                FileOutcome::Done(msg)
+                                FileOutcome::Done {
+                                    is_error,
+                                    message: msg,
+                                }
                             }
                             Err(e)
                                 if e.code == ErrorCode::ProductionConfirmationRequired
@@ -1572,7 +1772,11 @@ impl SqlFileExecutionDrawer {
                                 if let Some(ref mut rec) = record {
                                     rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
                                     rec.status = "CANCELLED".to_string();
-                                    rec.message = Some("等待安全确认".to_string());
+                                    rec.message = Some(
+                                        DrawerMsg::FileAwaitingConfirmShort
+                                            .get(locale)
+                                            .to_string(),
+                                    );
                                     let _ = engine.store.update_sql_file_execution(rec);
                                 }
                                 FileOutcome::NeedsConfirm(e)
@@ -1585,7 +1789,10 @@ impl SqlFileExecutionDrawer {
                                     rec.message = Some(msg.clone());
                                     let _ = engine.store.update_sql_file_execution(rec);
                                 }
-                                FileOutcome::Done(msg)
+                                FileOutcome::Done {
+                                    is_error: true,
+                                    message: msg,
+                                }
                             }
                         }
                     } else {
@@ -1622,7 +1829,11 @@ impl SqlFileExecutionDrawer {
                                         rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
                                         rec.status = "CANCELLED".to_string();
                                         rec.statement_done = done_count;
-                                        rec.message = Some("等待安全确认".to_string());
+                                        rec.message = Some(
+                                            DrawerMsg::FileAwaitingConfirmShort
+                                                .get(locale)
+                                                .to_string(),
+                                        );
                                         let _ = engine.store.update_sql_file_execution(rec);
                                     }
                                     return FileOutcome::NeedsConfirm(e);
@@ -1639,14 +1850,15 @@ impl SqlFileExecutionDrawer {
                                 }
                             }
                         }
-                        let msg = err_msg
-                            .clone()
-                            .unwrap_or_else(|| format!("流式执行完成：{done_count} 条语句"));
+                        let is_error = err_msg.is_some();
+                        let msg = err_msg.clone().unwrap_or_else(|| {
+                            i18n_drawers::format_stream_exec_done(done_count, locale)
+                        });
                         if let Some(ref mut rec) = record {
                             rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
                             rec.processed_bytes = rec.file_size;
                             rec.statement_done = done_count;
-                            rec.status = if err_msg.is_none() {
+                            rec.status = if !is_error {
                                 "SUCCESS".to_string()
                             } else {
                                 "FAILED".to_string()
@@ -1654,7 +1866,10 @@ impl SqlFileExecutionDrawer {
                             rec.message = Some(msg.clone());
                             let _ = engine.store.update_sql_file_execution(rec);
                         }
-                        FileOutcome::Done(msg)
+                        FileOutcome::Done {
+                            is_error,
+                            message: msg,
+                        }
                     }
                 })
                 .await;
@@ -1663,11 +1878,15 @@ impl SqlFileExecutionDrawer {
                 *g = None;
             }
             match outcome {
-                Ok(FileOutcome::Done(msg)) => {
+                Ok(FileOutcome::Done { is_error, message }) => {
                     let _ = this.update(cx, |this, cx| {
                         this.running = false;
                         this.active_exec_id = None;
-                        this.status_msg = Some(msg);
+                        this.status_notice = Some(if is_error {
+                            FileStatusNotice::err(message)
+                        } else {
+                            FileStatusNotice::ok(message)
+                        });
                         this.reload(cx);
                     });
                 }
@@ -1675,31 +1894,36 @@ impl SqlFileExecutionDrawer {
                     let _ = this.update(cx, |this, cx| {
                         this.running = false;
                         this.active_exec_id = None;
-                        this.status_msg = Some(msg);
+                        this.status_notice = Some(FileStatusNotice::err(msg));
                         cx.notify();
                     });
                 }
                 Ok(FileOutcome::NeedsConfirm(err)) => {
-                    let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
-                        ConfirmationPrompt::Production {
-                            connection_name: err
-                                .confirmation_text
-                                .clone()
-                                .unwrap_or_else(|| conn_name.clone()),
-                            action_label: "执行 SQL 文件".to_string(),
-                            detail: Some(err.message.clone()),
-                        }
-                    } else {
-                        ConfirmationPrompt::UnscopedMutation {
-                            connection_name: conn_name.clone(),
-                            statements: err.statements.clone(),
-                        }
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
+                        let cur_locale = app_state.read(cx).locale();
+                        let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                            ConfirmationPrompt::Production {
+                                connection_name: err
+                                    .confirmation_text
+                                    .clone()
+                                    .unwrap_or_else(|| conn_name.clone()),
+                                action_label: DrawerMsg::FileConfirmAction
+                                    .get(cur_locale)
+                                    .to_string(),
+                                detail: Some(err.message.clone()),
+                            }
+                        } else {
+                            ConfirmationPrompt::UnscopedMutation {
+                                connection_name: conn_name.clone(),
+                                statements: err.statements.clone(),
+                            }
+                        };
                         this.running = false;
                         this.active_exec_id = None;
-                        this.status_msg = Some("等待安全确认...".to_string());
+                        this.status_notice = Some(FileStatusNotice::ok(
+                            DrawerMsg::FileAwaitingConfirm.get(cur_locale),
+                        ));
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
                         this.reload(cx);
                     });
@@ -1717,9 +1941,12 @@ impl SqlFileExecutionDrawer {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
+                        let cur_locale = app_state.read(cx).locale();
                         this.running = false;
                         this.active_exec_id = None;
-                        this.status_msg = Some(format!("执行异常: {e}"));
+                        this.status_notice = Some(FileStatusNotice::err(
+                            i18n_drawers::format_exec_exception(&e.to_string(), cur_locale),
+                        ));
                         this.reload(cx);
                     });
                 }
@@ -1729,6 +1956,7 @@ impl SqlFileExecutionDrawer {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let eid = self
             .active_stmt_exec_id
             .lock()
@@ -1743,7 +1971,9 @@ impl SqlFileExecutionDrawer {
             });
         }
         self.running = false;
-        self.status_msg = Some("已请求取消执行".to_string());
+        self.status_notice = Some(FileStatusNotice::ok(
+            DrawerMsg::FileCancelRequested.get(locale),
+        ));
         cx.notify();
     }
 }
@@ -1760,6 +1990,7 @@ impl Render for SqlFileExecutionDrawer {
         }
         let state = self.app_state.read(cx);
         let tokens = state.tokens();
+        let locale = state.locale();
         let profile_cloned = state.connection_by_id(self.connection_id).cloned();
         let schema = self
             .schema_name
@@ -1770,7 +2001,7 @@ impl Render for SqlFileExecutionDrawer {
                     .as_ref()
                     .and_then(|p| p.default_schema.as_deref())
             })
-            .unwrap_or("连接默认")
+            .unwrap_or_else(|| DrawerMsg::FileConnDefaultSchema.get(locale))
             .to_string();
         let target_bar = div()
             .px(px(SPACE_MD))
@@ -1798,7 +2029,7 @@ impl Render for SqlFileExecutionDrawer {
                         profile_cloned
                             .as_ref()
                             .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "连接不可用".to_string()),
+                            .unwrap_or_else(|| DrawerMsg::FileConnUnavailable.get(locale).to_string()),
                     ),
             )
             .children(
@@ -1810,7 +2041,7 @@ impl Render for SqlFileExecutionDrawer {
                 profile_cloned
                     .as_ref()
                     .filter(|p| p.readonly)
-                    .map(|_| readonly_badge(&tokens)),
+                    .map(|_| readonly_badge_for(locale, &tokens)),
             )
             .children(
                 profile_cloned
@@ -1832,6 +2063,7 @@ impl Render for SqlFileExecutionDrawer {
                     .child(schema),
             );
 
+        let browse_prompt = DrawerMsg::FileBrowsePrompt.get(locale);
         let controls = div()
             .pb(px(SPACE_LG))
             .child(target_bar)
@@ -1849,7 +2081,7 @@ impl Render for SqlFileExecutionDrawer {
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("SQL 脚本文件路径"),
+                            .child(DrawerMsg::FileFieldPath.get(locale)),
                     )
                     .child(
                         div()
@@ -1861,14 +2093,14 @@ impl Render for SqlFileExecutionDrawer {
                                 Button::new("sqlfile-browse")
                                     .secondary()
                                     .icon(IconName::FolderOpen)
-                                    .label("选择文件…")
+                                    .label(DrawerMsg::FileBrowseButton.get(locale))
                                     .disabled(self.running)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                             files: true,
                                             directories: false,
                                             multiple: false,
-                                            prompt: Some("选择要执行的 SQL 文件".into()),
+                                            prompt: Some(browse_prompt.into()),
                                         });
                                         let inp = this.file_path_input.clone();
                                         cx.spawn_in(window, async move |_, cx| {
@@ -1901,7 +2133,7 @@ impl Render for SqlFileExecutionDrawer {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("事务模式"),
+                                    .child(DrawerMsg::FileFieldTxMode.get(locale)),
                             )
                             .child(
                                 segmented_trough(&tokens)
@@ -1909,7 +2141,7 @@ impl Render for SqlFileExecutionDrawer {
                                     .child(
                                         segmented_text_item(
                                             "sqlfile-tx-auto",
-                                            "自动提交",
+                                            DrawerMsg::FileTxAutocommit.get(locale),
                                             self.tx_mode == ScriptTransactionMode::Autocommit,
                                             false,
                                             &tokens,
@@ -1926,7 +2158,7 @@ impl Render for SqlFileExecutionDrawer {
                                     .child(
                                         segmented_text_item(
                                             "sqlfile-tx-script",
-                                            "单事务脚本",
+                                            DrawerMsg::FileTxSingleScript.get(locale),
                                             self.tx_mode == ScriptTransactionMode::Script,
                                             false,
                                             &tokens,
@@ -1953,7 +2185,7 @@ impl Render for SqlFileExecutionDrawer {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("文件结束动作"),
+                                    .child(DrawerMsg::FileFieldEofAction.get(locale)),
                             )
                             .child(
                                 segmented_trough(&tokens)
@@ -1961,7 +2193,7 @@ impl Render for SqlFileExecutionDrawer {
                                     .child(
                                         segmented_text_item(
                                             "sqlfile-eof-rollback",
-                                            "回滚 (ROLLBACK)",
+                                            DrawerMsg::FileEofRollback.get(locale),
                                             self.eof_action == ScriptEofAction::Rollback,
                                             false,
                                             &tokens,
@@ -1978,7 +2210,7 @@ impl Render for SqlFileExecutionDrawer {
                                     .child(
                                         segmented_text_item(
                                             "sqlfile-eof-commit",
-                                            "提交 (COMMIT)",
+                                            DrawerMsg::FileEofCommit.get(locale),
                                             self.eof_action == ScriptEofAction::Commit,
                                             false,
                                             &tokens,
@@ -1995,11 +2227,7 @@ impl Render for SqlFileExecutionDrawer {
                             ),
                     ),
             )
-            .children(self.status_msg.clone().map(|m| {
-                let is_err = m.starts_with('[')
-                    || m.contains("失败")
-                    || m.contains("异常")
-                    || m.contains("请先");
+            .children(self.status_notice.clone().map(|notice| {
                 if self.running {
                     let (fg, bg, border) = tokens.badge_tint(tokens.primary);
                     div()
@@ -2013,10 +2241,11 @@ impl Render for SqlFileExecutionDrawer {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(status_beacon(tokens.primary, 12.0, &tokens))
-                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(m))
+                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(notice.text))
                         .into_any_element()
                 } else {
-                    inline_feedback_banner(!is_err, m, &tokens).into_any_element()
+                    inline_feedback_banner(!notice.is_error, notice.text, &tokens)
+                        .into_any_element()
                 }
             }))
             .child(
@@ -2028,22 +2257,27 @@ impl Render for SqlFileExecutionDrawer {
                     .children(self.running.then(|| {
                         Button::new("sqlfile-cancel")
                             .danger()
-                            .label("取消")
+                            .label(DrawerMsg::FileCancelButton.get(locale))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
                     }))
                     .child(
                         Button::new("sqlfile-run")
                             .primary()
                             .icon(IconName::Play)
-                            .label("执行 SQL 文件")
+                            .label(DrawerMsg::FileRunButton.get(locale))
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.execute_file(cx))),
                     ),
             );
 
         let jobs_list = if self.recent_jobs.is_empty() {
-            PanelEmpty::render(IconName::FileCode, "暂无大文件执行记录", None, &tokens)
-                .into_any_element()
+            PanelEmpty::render(
+                IconName::FileCode,
+                DrawerMsg::FileEmptyJobs.get(locale),
+                None,
+                &tokens,
+            )
+            .into_any_element()
         } else {
             div()
                 .id("sqlfile-jobs-scroll")
@@ -2141,10 +2375,13 @@ impl Render for SqlFileExecutionDrawer {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
                                                         ))
-                                                        .child(format!(
-                                                            "{}/{} 语句",
-                                                            j.statement_done, j.statement_total
-                                                        )),
+                                                        .child(
+                                                            i18n_drawers::format_job_statements_progress(
+                                                                j.statement_done,
+                                                                j.statement_total,
+                                                                locale,
+                                                            ),
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -2178,11 +2415,11 @@ impl Render for SqlFileExecutionDrawer {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.danger))
-                                        .child(format!(
-                                            "失败行 {}-{}: {}",
+                                        .child(i18n_drawers::format_failed_lines(
                                             ln,
                                             j.failed_end_line.unwrap_or(ln),
-                                            j.failed_sql.as_deref().unwrap_or("")
+                                            j.failed_sql.as_deref().unwrap_or(""),
+                                            locale,
                                         ))
                                 }))
                         })),
@@ -2194,7 +2431,7 @@ impl Render for SqlFileExecutionDrawer {
         drawer_shell(
             window,
             "sql-file-drawer",
-            "大 SQL 文件执行",
+            DrawerMsg::FileDrawerTitle.get(locale),
             IconName::FileCode,
             DRAWER_BROWSE_WIDTH,
             &self.focus_handle,
@@ -2341,8 +2578,8 @@ fn drawer_shell(
     window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop)
 }
 
-/// Suggest a short, readable snippet name from the first meaningful line of SQL.
-pub fn suggest_snippet_name(sql: &str) -> String {
+/// Suggest a short, readable snippet name from the first meaningful line of SQL for `locale`.
+pub fn suggest_snippet_name_for(sql: &str, locale: Locale) -> String {
     let meaningful = sql
         .lines()
         .map(str::trim)
@@ -2352,7 +2589,7 @@ pub fn suggest_snippet_name(sql: &str) -> String {
     let collapsed: String = meaningful.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_end_matches(';').trim();
     if trimmed.is_empty() {
-        return "新建 SQL 片段".to_string();
+        return DrawerMsg::SnippetDefaultName.get(locale).to_string();
     }
     let char_count = trimmed.chars().count();
     if char_count <= 36 {
@@ -2363,9 +2600,16 @@ pub fn suggest_snippet_name(sql: &str) -> String {
     }
 }
 
+/// Suggest a short, readable snippet name from the first meaningful line of SQL using [`current_locale`].
+pub fn suggest_snippet_name(sql: &str) -> String {
+    suggest_snippet_name_for(sql, current_locale())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::suggest_snippet_name;
+    use super::{FileStatusNotice, suggest_snippet_name, suggest_snippet_name_for};
+    use crate::i18n::DrawerMsg;
+    use zql_core::i18n::{Locale, contains_cjk};
 
     #[test]
     fn suggest_snippet_name_skips_leading_comments_and_truncates() {
@@ -2377,6 +2621,20 @@ mod tests {
         let suggested = suggest_snippet_name(&long);
         assert!(suggested.ends_with('…'));
         assert!(suggested.chars().count() <= 36);
-        assert_eq!(suggest_snippet_name("   \n  "), "新建 SQL 片段");
+        for &locale in Locale::ALL {
+            let empty_name = suggest_snippet_name_for("   \n  ", locale);
+            assert_eq!(empty_name, DrawerMsg::SnippetDefaultName.get(locale));
+            if locale == Locale::En {
+                assert!(!contains_cjk(&empty_name));
+            }
+        }
+    }
+
+    #[test]
+    fn file_status_notice_uses_structured_error_flag_instead_of_substrings() {
+        let ok = FileStatusNotice::ok("Execution failed to match anything? No, structured ok");
+        assert!(!ok.is_error);
+        let err = FileStatusNotice::err("Permission denied");
+        assert!(err.is_error);
     }
 }

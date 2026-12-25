@@ -2,6 +2,7 @@ use crate::{
     drawers::{SqlFileExecutionDrawer, SqlFileSubmitHook, SqlHistoryDrawer, SqlSnippetDrawer},
     editor::SqlEditorView,
     export_modal::SqlExportModal,
+    i18n::{ConsoleMsg, WorkspaceMsg, workspace as i18n_ws},
     params_modal::SqlParameterModal,
     result_grid::ResultGridView,
     style::{emit_dock_action, keycap, tool_button},
@@ -17,6 +18,7 @@ use gpui_kit::{
     },
     div, px,
 };
+use zql_core::i18n::Locale;
 use zql_core::{
     CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
     WorkspaceStatus,
@@ -26,9 +28,9 @@ use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use zql_ui_shell::{
-    ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_MD, FONT_SM,
-    FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer, SHELL_INSET,
-    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
+    ActiveTxStatus, AppState, ConfirmationPrompt, DockBadgeTone, DocumentTab, DocumentTabId,
+    FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer,
+    SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
     TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
     status_beacon, status_dot, tinted_badge,
@@ -54,29 +56,33 @@ fn delimiter_code(delim: Option<&str>) -> &'static str {
     }
 }
 
+const MANUAL_TX_PENDING_OUTCOME: &str = "MANUAL_TX_OPEN";
+
 fn script_status(
     status: &str,
     statements: &[zql_engine::SqlStatementResult],
     elapsed_ms: u64,
     transaction_outcome: Option<&str>,
+    locale: Locale,
 ) -> WorkspaceStatus {
     let successful = statements.iter().filter(|s| s.status == "SUCCESS").count();
     let failure = statements.iter().find(|s| s.status != "SUCCESS");
     let tx = match transaction_outcome {
-        Some("ROLLED_BACK") => "已回滚",
-        Some("COMMITTED") => "已提交",
+        Some("ROLLED_BACK") => WorkspaceMsg::TxOutcomeRolledBack.get(locale),
+        Some("COMMITTED") => WorkspaceMsg::TxOutcomeCommitted.get(locale),
+        Some(MANUAL_TX_PENDING_OUTCOME) => WorkspaceMsg::TxOutcomeManualPending.get(locale),
         Some(other) => other,
-        None => "自动提交",
+        None => WorkspaceMsg::TxOutcomeAutocommit.get(locale),
     };
     let ok = status == "SUCCESS" && failure.is_none();
     let summary = match failure {
-        Some(stmt) => format!("第 {} 条失败（第 {} 行）", stmt.index + 1, stmt.start_line),
-        None if ok => "脚本执行完成".into(),
-        None => format!("脚本未完成（{status}）"),
+        Some(stmt) => i18n_ws::format_script_stmt_failed(stmt.index + 1, stmt.start_line, locale),
+        None if ok => WorkspaceMsg::ScriptCompleted.get(locale).into(),
+        None => i18n_ws::format_script_incomplete(status, locale),
     };
     WorkspaceStatus {
         kind: if ok { StatusKind::Success } else { StatusKind::Error },
-        text: format!("{summary} · 成功 {successful} 条 · {tx} · {elapsed_ms} ms"),
+        text: i18n_ws::format_script_status_text(&summary, successful, tx, elapsed_ms, locale),
         detail: failure.and_then(|stmt| stmt.error.clone()),
     }
 }
@@ -232,13 +238,15 @@ impl SqlWorkspaceView {
                         let locked = this.execution_schema.clone();
                         let tid = this.tab_id.clone();
                         this.app_state.update(cx, |s, cx| {
+                            let locale = s.locale();
                             if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
                                 tab.execution_schema = locked;
                             }
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Error,
-                                    text: "执行或手动事务进行中，暂时无法切换 Schema"
+                                    text: WorkspaceMsg::CannotSwitchSchemaBusy
+                                        .get(locale)
                                         .to_string(),
                                     detail: None,
                                 },
@@ -263,6 +271,7 @@ impl SqlWorkspaceView {
                         let locked_sc = this.execution_schema.clone();
                         let tid = this.tab_id.clone();
                         this.app_state.update(cx, |s, cx| {
+                            let locale = s.locale();
                             if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
                                 tab.connection_id = locked_cid;
                                 tab.execution_schema = locked_sc;
@@ -270,7 +279,8 @@ impl SqlWorkspaceView {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Error,
-                                    text: "执行或手动事务进行中，暂时无法切换数据库连接"
+                                    text: WorkspaceMsg::CannotSwitchConnBusy
+                                        .get(locale)
                                         .to_string(),
                                     detail: None,
                                 },
@@ -298,6 +308,10 @@ impl SqlWorkspaceView {
                     });
                     cx.notify();
                 }
+                WorkbenchEvent::LanguageChanged(_) => {
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
                     if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
                 {
@@ -314,12 +328,13 @@ impl SqlWorkspaceView {
                             let cid = this.connection_id;
                             let sc = this.execution_schema.clone();
                             let sql = this.editor.read(cx).selected_or_all_sql(cx);
+                            let locale = this.app_state.read(cx).locale();
                             let tab = DocumentTab {
                                 id: DocumentTabId::CommandWindow(format!(
                                     "cmd-{}",
                                     uuid::Uuid::new_v4().simple()
                                 )),
-                                title: "命令窗口".to_string(),
+                                title: ConsoleMsg::TabTitle.get(locale).to_string(),
                                 connection_id: cid,
                                 execution_schema: sc,
                                 dirty: false,
@@ -437,10 +452,11 @@ impl SqlWorkspaceView {
             self.load_page(0, push_query, cx);
         } else {
             self.app_state.update(cx, |s, cx| {
+                let locale = s.locale();
                 s.set_status(
                     WorkspaceStatus {
                         kind: StatusKind::Info,
-                        text: format!("已将每页查询行数设为 {clamped} 行"),
+                        text: i18n_ws::format_page_size_updated(clamped, locale),
                         detail: None,
                     },
                     cx,
@@ -489,16 +505,20 @@ impl SqlWorkspaceView {
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
         self.sync_editor_runtime_state(cx);
-        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+        let (is_active, locale) = {
+            let s = self.app_state.read(cx);
+            (s.active_tab_id.as_ref() == Some(&self.tab_id), s.locale())
+        };
+        if !is_active {
             return;
         }
         let delim_code = delimiter_code(self.editor.read(cx).delimiter.as_deref());
         // Exact ZQL docked SQL action order:
-        // `格式化 ⌘⇧F` | `历史` | `片段` | `执行计划` | `手动事务` (or `回滚` / `提交`) | `[取消]` | `[▶ 执行 ⌘↵ | ▾]`
+        // `Format ⌘⇧F` | `History` | `Snippets` | `EXPLAIN` | `Manual Tx` (or `Commit` / `Rollback`) | `[Cancel]` | `[▶ Run ⌘↵ | ▾]`
         let mut actions = vec![
             HeaderDockAction {
                 id: "sql.format".into(),
-                label: "格式化".into(),
+                label: WorkspaceMsg::DockFormat.get(locale).into(),
                 shortcut: Some("⌘⇧F".into()),
                 primary: false,
                 danger: false,
@@ -506,7 +526,7 @@ impl SqlWorkspaceView {
             },
             HeaderDockAction {
                 id: "sql.history".into(),
-                label: "历史".into(),
+                label: WorkspaceMsg::DockHistory.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -514,7 +534,7 @@ impl SqlWorkspaceView {
             },
             HeaderDockAction {
                 id: "sql.snippets".into(),
-                label: "片段".into(),
+                label: WorkspaceMsg::DockSnippets.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -522,7 +542,7 @@ impl SqlWorkspaceView {
             },
             HeaderDockAction {
                 id: "sql.explain".into(),
-                label: "执行计划".into(),
+                label: WorkspaceMsg::DockExplain.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -533,7 +553,7 @@ impl SqlWorkspaceView {
         if self.active_tx.is_some() {
             actions.push(HeaderDockAction {
                 id: "sql.tx.commit".into(),
-                label: "提交".into(),
+                label: WorkspaceMsg::DockCommit.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -541,7 +561,7 @@ impl SqlWorkspaceView {
             });
             actions.push(HeaderDockAction {
                 id: "sql.tx.rollback".into(),
-                label: "回滚".into(),
+                label: WorkspaceMsg::DockRollback.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: true,
@@ -550,7 +570,7 @@ impl SqlWorkspaceView {
         } else {
             actions.push(HeaderDockAction {
                 id: "sql.tx.begin".into(),
-                label: "手动事务".into(),
+                label: WorkspaceMsg::DockManualTx.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -561,7 +581,12 @@ impl SqlWorkspaceView {
         if self.execution.id.is_some() {
             actions.push(HeaderDockAction {
                 id: "sql.cancel".into(),
-                label: if self.execution.cancelling { "取消中" } else { "取消" }.into(),
+                label: if self.execution.cancelling {
+                    WorkspaceMsg::DockCancelling.get(locale)
+                } else {
+                    WorkspaceMsg::DockCancel.get(locale)
+                }
+                .into(),
                 shortcut: None,
                 primary: false,
                 danger: true,
@@ -571,32 +596,43 @@ impl SqlWorkspaceView {
 
         actions.push(HeaderDockAction {
             id: "sql.run".into(),
-            label: "执行".into(),
+            label: WorkspaceMsg::DockRun.get(locale).into(),
             shortcut: Some("⌘↵".into()),
             primary: true,
             danger: false,
             disabled: self.running,
         });
 
-        let running_label = self
+        let running_secs = self
             .running
             .then_some(self.started_at)
             .flatten()
-            .map(|t| format!("运行中 {:.1}s", t.elapsed().as_secs_f32()));
-        let badge_text = match (self.active_tx.as_ref(), running_label) {
-            (Some(tx), Some(run)) => Some(format!("事务中 ({} 条) · {run}", tx.statement_count)),
-            (Some(tx), None) => Some(format!("事务中 ({} 条)", tx.statement_count)),
-            (None, Some(run)) => Some(run),
+            .map(|t| t.elapsed().as_secs_f32());
+        let badge_text = match (self.active_tx.as_ref(), running_secs) {
+            (Some(tx), secs) => Some(i18n_ws::format_dock_tx_badge(
+                tx.statement_count,
+                secs,
+                locale,
+            )),
+            (None, Some(secs)) => Some(i18n_ws::format_dock_running(secs, locale)),
             (None, None) => None,
+        };
+        let badge_tone = if running_secs.is_some() {
+            DockBadgeTone::Running
+        } else if self.active_tx.is_some() {
+            DockBadgeTone::Warning
+        } else {
+            DockBadgeTone::Default
         };
 
         self.app_state.update(cx, |s, cx| {
             s.set_active_sql_delimiter(delim_code, cx);
-            s.set_header_dock(
+            s.set_header_dock_with_tone(
                 HeaderDockState {
                     actions,
                     badge_text,
                 },
+                badge_tone,
                 cx,
             );
         });
@@ -914,6 +950,7 @@ impl SqlWorkspaceView {
             match outcome {
                 Ok(ExecOutcome::Single(multi)) => {
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
                         this.last_executed_sql = sql.clone();
                         this.last_params = params.unwrap_or_default();
                         let rows = multi.primary.rows.len();
@@ -929,14 +966,9 @@ impl SqlWorkspaceView {
                             );
                         });
                         let status_text = if extra_cnt > 0 {
-                            format!(
-                                "查询完成 · {} 个结果集（主结果 {} 行）· {} ms",
-                                1 + extra_cnt,
-                                rows,
-                                ms
-                            )
+                            i18n_ws::format_query_completed_multi(1 + extra_cnt, rows, ms, locale)
                         } else {
-                            format!("查询完成 · {rows} 行 · {ms} ms")
+                            i18n_ws::format_query_completed_single(rows, ms, locale)
                         };
                         app_state.update(cx, |s, cx| {
                             s.set_status(
@@ -954,10 +986,15 @@ impl SqlWorkspaceView {
                 }
                 Ok(ExecOutcome::Script(resp)) => {
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
                         this.last_executed_sql = sql;
                         this.last_params.clear();
                         let status = script_status(
-                            &resp.status, &resp.results, resp.elapsed_ms, resp.transaction_outcome.as_deref(),
+                            &resp.status,
+                            &resp.results,
+                            resp.elapsed_ms,
+                            resp.transaction_outcome.as_deref(),
+                            locale,
                         );
                         this.results.update(cx, |r, cx| {
                             r.set_script_results(conn_id, schema.clone(), resp.results, cx);
@@ -977,10 +1014,15 @@ impl SqlWorkspaceView {
                 }
                 Ok(ExecOutcome::Tx(resp)) => {
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
                         this.last_executed_sql = sql;
                         this.last_params.clear();
                         let status = script_status(
-                            &resp.status, &resp.results, resp.elapsed_ms, Some("手动事务尚未结束"),
+                            &resp.status,
+                            &resp.results,
+                            resp.elapsed_ms,
+                            Some(MANUAL_TX_PENDING_OUTCOME),
+                            locale,
                         );
                         app_state.update(cx, |s, cx| s.set_status(status, cx));
                         this.active_tx = Some(resp.transaction);
@@ -996,28 +1038,30 @@ impl SqlWorkspaceView {
                     if err.code == ErrorCode::ProductionConfirmationRequired
                         || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
                 {
-                    let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
-                        ConfirmationPrompt::Production {
-                            connection_name: err
-                                .confirmation_text
-                                .clone()
-                                .unwrap_or_else(|| conn_name.clone()),
-                            action_label: "执行 SQL".to_string(),
-                            detail: Some(err.message.clone()),
-                        }
-                    } else {
-                        ConfirmationPrompt::UnscopedMutation {
-                            connection_name: conn_name.clone(),
-                            statements: if err.statements.is_empty() {
-                                vec![sql.clone()]
-                            } else {
-                                err.statements.clone()
-                            },
-                        }
-                    };
-
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
+                            ConfirmationPrompt::Production {
+                                connection_name: err
+                                    .confirmation_text
+                                    .clone()
+                                    .unwrap_or_else(|| conn_name.clone()),
+                                action_label: WorkspaceMsg::ConfirmExecuteSqlAction
+                                    .get(locale)
+                                    .to_string(),
+                                detail: Some(err.message.clone()),
+                            }
+                        } else {
+                            ConfirmationPrompt::UnscopedMutation {
+                                connection_name: conn_name.clone(),
+                                statements: if err.statements.is_empty() {
+                                    vec![sql.clone()]
+                                } else {
+                                    err.statements.clone()
+                                },
+                            }
+                        };
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             r.explain_loading = false;
@@ -1056,17 +1100,24 @@ impl SqlWorkspaceView {
                 Ok(ExecOutcome::Err(err)) => {
                     let msg = format!("[{}] {}", err.code, err.message);
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
                         this.results.update(cx, |r, cx| r.set_error(msg.clone(), cx));
                         app_state.update(cx, |s, cx| {
-                            s.push_error("SQL 工作区", Some(err.code.to_string()), err.message, cx);
+                            s.push_error(
+                                WorkspaceMsg::ErrorSourceSqlWorkspace.get(locale),
+                                Some(err.code.to_string()),
+                                err.message,
+                                cx,
+                            );
                         });
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
                 }
                 Err(e) => {
-                    let msg = format!("执行任务异常: {e}");
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let msg = i18n_ws::format_exec_task_error(&e.to_string(), locale);
                         this.results.update(cx, |r, cx| r.set_error(msg, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
@@ -1129,16 +1180,19 @@ impl SqlWorkspaceView {
                     });
                 }
                 Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let prompt = ConfirmationPrompt::Production {
-                        connection_name: e
-                            .confirmation_text
-                            .clone()
-                            .unwrap_or_else(|| conn_name.clone()),
-                        action_label: "分析执行计划 (EXPLAIN)".to_string(),
-                        detail: Some(e.message.clone()),
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let prompt = ConfirmationPrompt::Production {
+                            connection_name: e
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: WorkspaceMsg::ConfirmExplainAction
+                                .get(locale)
+                                .to_string(),
+                            detail: Some(e.message.clone()),
+                        };
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             r.explain_loading = false;
@@ -1170,8 +1224,10 @@ impl SqlWorkspaceView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.results
-                            .update(cx, |r, cx| r.set_error(format!("EXPLAIN 失败: {e}"), cx));
+                        let locale = app_state.read(cx).locale();
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(i18n_ws::format_explain_failed(&e.to_string(), locale), cx)
+                        });
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
@@ -1246,16 +1302,19 @@ impl SqlWorkspaceView {
                     });
                 }
                 Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let prompt = ConfirmationPrompt::Production {
-                        connection_name: e
-                            .confirmation_text
-                            .clone()
-                            .unwrap_or_else(|| conn_name.clone()),
-                        action_label: "分页/筛选查询结果".to_string(),
-                        detail: Some(e.message.clone()),
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let prompt = ConfirmationPrompt::Production {
+                            connection_name: e
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: WorkspaceMsg::ConfirmPageFilterAction
+                                .get(locale)
+                                .to_string(),
+                            detail: Some(e.message.clone()),
+                        };
                         this.results.update(cx, |r, cx| {
                             r.loading = false;
                             r.explain_loading = false;
@@ -1293,8 +1352,10 @@ impl SqlWorkspaceView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.results
-                            .update(cx, |r, cx| r.set_error(format!("分页失败: {e}"), cx));
+                        let locale = app_state.read(cx).locale();
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(i18n_ws::format_paging_failed(&e.to_string(), locale), cx)
+                        });
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
@@ -1446,16 +1507,19 @@ impl SqlWorkspaceView {
                     });
                 }
                 Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let prompt = ConfirmationPrompt::Production {
-                        connection_name: e
-                            .confirmation_text
-                            .clone()
-                            .unwrap_or_else(|| conn_name.clone()),
-                        action_label: "开启手动事务".to_string(),
-                        detail: Some(e.message.clone()),
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |_, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let prompt = ConfirmationPrompt::Production {
+                            connection_name: e
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: WorkspaceMsg::ConfirmBeginTxAction
+                                .get(locale)
+                                .to_string(),
+                            detail: Some(e.message.clone()),
+                        };
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
                     });
                     if let Ok(Some(confirmed)) = rx.await {
@@ -1474,8 +1538,10 @@ impl SqlWorkspaceView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.results
-                            .update(cx, |r, cx| r.set_error(format!("开启事务失败: {e}"), cx));
+                        let locale = app_state.read(cx).locale();
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(i18n_ws::format_begin_tx_failed(&e.to_string(), locale), cx)
+                        });
                         cx.notify();
                     });
                 }
@@ -1510,13 +1576,14 @@ impl SqlWorkspaceView {
                         this.sync_header_dock(cx);
                         this.sync_status_bar_tx(cx);
                         app_state.update(cx, |s, cx| {
+                            let locale = s.locale();
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
                                     text: if commit {
-                                        "手动事务已提交 (COMMIT)".to_string()
+                                        WorkspaceMsg::TxCommittedStatus.get(locale).to_string()
                                     } else {
-                                        "手动事务已回滚 (ROLLBACK)".to_string()
+                                        WorkspaceMsg::TxRolledBackStatus.get(locale).to_string()
                                     },
                                     detail: None,
                                 },
@@ -1535,9 +1602,15 @@ impl SqlWorkspaceView {
                         }
                         this.results.update(cx, |r, cx| r.set_error(format!("[{}] {}", e.code, e.message), cx));
                     }
-                    Err(e) => this
-                        .results
-                        .update(cx, |r, cx| r.set_error(format!("结束事务失败: {e}"), cx)),
+                    Err(e) => {
+                        let locale = app_state.read(cx).locale();
+                        this.results.update(cx, |r, cx| {
+                            r.set_error(
+                                i18n_ws::format_finish_tx_failed(&e.to_string(), locale),
+                                cx,
+                            )
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -1586,7 +1659,10 @@ impl Render for SqlWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const EMPTY_RESULTS_HEIGHT: f32 = 96.0;
 
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
         let viewport_h: f32 = viewport.height.into();
@@ -1606,9 +1682,11 @@ impl Render for SqlWorkspaceView {
         let cur_delim = self.editor.read(cx).delimiter.clone();
 
         // On wide screens (>= 1200px), ALL SQL actions dock into the tab-strip right dock -> ZERO inline toolbar!
-        // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact action groups:
-        // `[格式化  历史  片段  执行计划] | [事务模式]` on the left, `[取消] [▶ 执行 ⌘↵ | ▾]` on the right.
+        // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact action groups;
+        // collapse secondary tools to crisp icon-only buttons with tooltips in tight space to prevent clipping.
         let default_delim_label = zql_ui_shell::default_sql_delimiter_label(Some(self.db_type(cx)));
+        let compact_secondary =
+            viewport_w < 1040.0 || self.active_tx.is_some() || locale == Locale::En;
         let inline_toolbar = (!is_wide).then(|| {
             let mut left = div()
                 .flex()
@@ -1617,56 +1695,87 @@ impl Render for SqlWorkspaceView {
                 .min_w_0()
                 .overflow_hidden()
                 .child(
-                    tool_button("sql-tb-format", IconName::Sparkles, Some("格式化".into()))
-                        .tooltip("格式化 SQL（选中时仅格式化选中片段）(⌘⇧F)")
-                        .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
+                    tool_button(
+                        "sql-tb-format",
+                        IconName::Sparkles,
+                        (!compact_secondary).then(|| WorkspaceMsg::DockFormat.get(locale).into()),
+                    )
+                    .tooltip(WorkspaceMsg::TooltipFormatSql.get(locale))
+                    .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 )
                 .child(
-                    tool_button("sql-tb-history", IconName::Clock, Some("历史".into()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_history(window, cx);
-                        })),
+                    tool_button(
+                        "sql-tb-history",
+                        IconName::Clock,
+                        (!compact_secondary).then(|| WorkspaceMsg::DockHistory.get(locale).into()),
+                    )
+                    .tooltip(WorkspaceMsg::TooltipHistory.get(locale))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_history(window, cx);
+                    })),
                 )
                 .child(
-                    tool_button("sql-tb-snippets", IconName::BookOpen, Some("片段".into()))
-                        .tooltip("SQL 片段库")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_snippets(window, cx);
-                        })),
+                    tool_button(
+                        "sql-tb-snippets",
+                        IconName::BookOpen,
+                        (!compact_secondary).then(|| WorkspaceMsg::DockSnippets.get(locale).into()),
+                    )
+                    .tooltip(WorkspaceMsg::TooltipSnippets.get(locale))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_snippets(window, cx);
+                    })),
                 )
                 .child(
-                    tool_button("sql-tb-explain", IconName::Zap, Some("执行计划".into()))
-                        .tooltip("查看执行计划 (EXPLAIN)")
-                        .disabled(self.running)
-                        .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
+                    tool_button(
+                        "sql-tb-explain",
+                        IconName::Zap,
+                        (!compact_secondary).then(|| WorkspaceMsg::DockExplain.get(locale).into()),
+                    )
+                    .tooltip(WorkspaceMsg::TooltipExplain.get(locale))
+                    .disabled(self.running)
+                    .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
                 )
                 .child(hairline_v(14.0, &tokens));
 
             if let Some(ref tx) = self.active_tx {
                 left = left
                     .child(tinted_badge(
-                        format!("事务中 ({} 条)", tx.statement_count),
+                        i18n_ws::format_dock_tx_badge(tx.statement_count, None, locale),
                         tokens.warning,
                         &tokens,
                     ))
                     .child(
-                        tool_button("sql-tx-commit", IconName::Save, Some("提交".into()))
-                            .text_color(ThemeTokens::color(tokens.success))
-                            .disabled(self.running)
-                            .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
+                        tool_button(
+                            "sql-tx-commit",
+                            IconName::Save,
+                            Some(WorkspaceMsg::DockCommit.get(locale).into()),
+                        )
+                        .tooltip(WorkspaceMsg::TooltipCommitTx.get(locale))
+                        .text_color(ThemeTokens::color(tokens.success))
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                     )
                     .child(
                         Button::new("sql-tx-rollback")
                             .danger()
                             .small()
                             .icon(IconName::Undo2)
-                            .label("回滚")
+                            .label(WorkspaceMsg::DockRollback.get(locale))
+                            .tooltip(WorkspaceMsg::TooltipRollbackTx.get(locale))
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                     );
             } else {
+                let tx_label = if viewport_w < 960.0 {
+                    None
+                } else if locale == Locale::En {
+                    Some(WorkspaceMsg::DockManualTxShort.get(locale).into())
+                } else {
+                    Some(WorkspaceMsg::DockManualTx.get(locale).into())
+                };
                 left = left.child(
-                    tool_button("sql-tx-begin", IconName::Lock, Some("手动事务".into()))
+                    tool_button("sql-tx-begin", IconName::Lock, tx_label)
+                        .tooltip(WorkspaceMsg::TooltipManualTx.get(locale))
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
@@ -1680,7 +1789,7 @@ impl Render for SqlWorkspaceView {
                 .rounded_r_none()
                 .icon(IconName::Play)
                 .disabled(self.running)
-                .tooltip("执行选中或光标所在当前语句 (⌘↵)")
+                .tooltip(WorkspaceMsg::TooltipRunSql.get(locale))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.trigger_execute(false, window, cx);
                 }))
@@ -1693,11 +1802,11 @@ impl Render for SqlWorkspaceView {
                             div()
                                 .text_size(px(FONT_MD))
                                 .text_color(ThemeTokens::color(tokens.primary_foreground()))
-                                .child("执行"),
+                                .child(WorkspaceMsg::DockRun.get(locale)),
                         )
                         .child(keycap("⌘↵", true, &tokens)),
                 );
-            let auto_label = format!("自动识别（默认 {default_delim_label}）");
+            let auto_label = i18n_ws::format_auto_delimiter_label(default_delim_label, locale);
             let run_split_menu = Button::new("sql-tb-run-menu")
                 .primary()
                 .small()
@@ -1705,32 +1814,32 @@ impl Render for SqlWorkspaceView {
                 .rounded_l_none()
                 .icon(IconName::ChevronDown)
                 .disabled(self.running)
-                .tooltip("更多执行方式与语句分隔符")
+                .tooltip(WorkspaceMsg::TooltipRunMenu.get(locale))
                 .dropdown_menu(move |menu: PopupMenu, _, _| {
                     let is_auto = delim_for_menu.is_none();
                     let is_semi = delim_for_menu.as_deref() == Some(";");
                     let is_go = delim_for_menu.as_deref() == Some("GO");
                     let is_slash = delim_for_menu.as_deref() == Some("/");
-                    menu.min_w(px(210.0))
+                    menu.min_w(px(240.0))
                         .item(
-                            PopupMenuItem::new("在命令窗口执行")
+                            PopupMenuItem::new(WorkspaceMsg::MenuRunInConsole.get(locale))
                                 .icon(IconName::Terminal)
                                 .on_click(emit_dock_action(&st_exec_menu, "sql.cmd_window")),
                         )
                         .item(
-                            PopupMenuItem::new("执行本地 SQL 文件…")
+                            PopupMenuItem::new(WorkspaceMsg::MenuRunLocalSqlFile.get(locale))
                                 .icon(IconName::FolderOpen)
                                 .on_click(emit_dock_action(&st_exec_menu, "sql.files")),
                         )
                         .separator()
-                        .label("语句分隔符")
+                        .label(WorkspaceMsg::MenuDelimiterLabel.get(locale))
                         .item(
                             PopupMenuItem::new(auto_label.clone())
                                 .checked(is_auto)
                                 .on_click(emit_dock_action(&st_exec_menu, "sql.delim.auto")),
                         )
                         .item(
-                            PopupMenuItem::new("分号 (;)")
+                            PopupMenuItem::new(WorkspaceMsg::MenuDelimiterSemicolon.get(locale))
                                 .checked(is_semi)
                                 .on_click(emit_dock_action(&st_exec_menu, "sql.delim.semicolon")),
                         )
@@ -1771,7 +1880,11 @@ impl Render for SqlWorkspaceView {
                         .danger()
                         .small()
                         .icon(IconName::Square)
-                        .label(if self.execution.cancelling { "取消中" } else { "取消" })
+                        .label(if self.execution.cancelling {
+                            WorkspaceMsg::DockCancelling.get(locale)
+                        } else {
+                            WorkspaceMsg::DockCancel.get(locale)
+                        })
                         .disabled(self.execution.cancelling)
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
                 );
@@ -1817,7 +1930,11 @@ impl Render for SqlWorkspaceView {
                 let (dot_hex, res_summary, elapsed_badge) = {
                     let rg = self.results.read(cx);
                     if rg.stale_error.is_some() {
-                        (tokens.danger, "上次执行失败（点击展开查看）".to_string(), None)
+                        (
+                            tokens.danger,
+                            WorkspaceMsg::CollapsedLastFailed.get(locale).to_string(),
+                            None,
+                        )
                     } else if let Some(r) = rg.active_result() {
                         let speed_accent = if r.elapsed_ms >= 1000 {
                             tokens.warning
@@ -1826,11 +1943,15 @@ impl Render for SqlWorkspaceView {
                         };
                         (
                             tokens.success,
-                            format!("{} 行", r.rows.len()),
+                            i18n_ws::format_collapsed_rows(r.rows.len(), locale),
                             Some((format!("{} ms", r.elapsed_ms), speed_accent)),
                         )
                     } else {
-                        (tokens.text_disabled, "结果区已折叠".to_string(), None)
+                        (
+                            tokens.text_disabled,
+                            WorkspaceMsg::CollapsedEmpty.get(locale).to_string(),
+                            None,
+                        )
                     }
                 };
                 div()
@@ -1871,7 +1992,7 @@ impl Render for SqlWorkspaceView {
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("执行结果"),
+                                            .child(WorkspaceMsg::ResultsTitle.get(locale)),
                                     )
                                     .child(
                                         div()
@@ -1892,7 +2013,7 @@ impl Render for SqlWorkspaceView {
                                         tool_button(
                                             "sql-res-expand",
                                             IconName::ChevronUp,
-                                            Some("展开".into()),
+                                            Some(WorkspaceMsg::ExpandResults.get(locale).into()),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_results_mode(ResultsPaneMode::Normal, cx);
@@ -1904,7 +2025,7 @@ impl Render for SqlWorkspaceView {
                                             IconName::Maximize2,
                                             None,
                                         )
-                                        .tooltip("最大化结果区")
+                                        .tooltip(WorkspaceMsg::MaximizeResultsTooltip.get(locale))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_results_mode(ResultsPaneMode::Maximized, cx);
                                         })),
@@ -1996,11 +2117,6 @@ impl Render for SqlWorkspaceView {
 
         // Quiet amber transaction protection banner when a manual transaction is active
         let tx_banner = self.active_tx.as_ref().map(|tx| {
-            let schema_note = tx
-                .schema_name
-                .as_deref()
-                .map(|s| format!(" · 锁定 Schema: {s}"))
-                .unwrap_or_default();
             let (warn_fg, warn_bg, warn_border) = tokens.badge_tint(tokens.warning);
             div()
                 .relative()
@@ -2044,9 +2160,10 @@ impl Render for SqlWorkspaceView {
                                 .text_size(px(FONT_SM))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(warn_fg)
-                                .child(format!(
-                                    "手动事务进行中（已执行 {} 条语句{schema_note}）— 关闭前请提交或回滚",
-                                    tx.statement_count
+                                .child(i18n_ws::format_tx_banner_text(
+                                    tx.statement_count,
+                                    tx.schema_name.as_deref(),
+                                    locale,
                                 )),
                         ),
                 )
@@ -2061,7 +2178,7 @@ impl Render for SqlWorkspaceView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Save)
-                                .label("提交 COMMIT")
+                                .label(WorkspaceMsg::TxBannerCommit.get(locale))
                                 .text_color(ThemeTokens::color(tokens.success))
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
@@ -2071,7 +2188,7 @@ impl Render for SqlWorkspaceView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Undo2)
-                                .label("回滚 ROLLBACK")
+                                .label(WorkspaceMsg::TxBannerRollback.get(locale))
                                 .text_color(ThemeTokens::color(tokens.danger))
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
@@ -2148,16 +2265,43 @@ mod tests {
 
     #[test]
     fn failed_script_reports_location_success_count_and_rollback() {
+        use zql_core::i18n::contains_cjk;
+
         let statement = |index, status: &str| zql_engine::SqlStatementResult {
-            index, sql: String::new(), start_line: index + 1, end_line: index + 1,
-            status: status.into(), result: None, error: None,
+            index,
+            sql: String::new(),
+            start_line: index + 1,
+            end_line: index + 1,
+            status: status.into(),
+            result: None,
+            error: None,
         };
         let log = [statement(0, "SUCCESS"), statement(1, "FAILED")];
-        let status = script_status("FAILED", &log, 1, Some("ROLLED_BACK"));
-        assert_eq!(status.kind, StatusKind::Error);
+
+        let cn = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::ZhCn);
+        assert_eq!(cn.kind, StatusKind::Error);
         for message in ["第 2 条失败", "第 2 行", "成功 1 条", "已回滚"] {
-            assert!(status.text.contains(message));
+            assert!(cn.text.contains(message), "missing {message:?} in {:?}", cn.text);
         }
-        assert_eq!(script_status("SUCCESS", &log[..1], 1, None).kind, StatusKind::Success);
+
+        let tw = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::ZhTw);
+        assert_eq!(tw.kind, StatusKind::Error);
+        for message in ["第 2 筆失敗", "第 2 行", "成功 1 筆", "已回滾"] {
+            assert!(tw.text.contains(message), "missing {message:?} in {:?}", tw.text);
+        }
+
+        let en = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::En);
+        assert_eq!(en.kind, StatusKind::Error);
+        for message in ["Statement #2 failed", "line 2", "1 succeeded", "Rolled back"] {
+            assert!(en.text.contains(message), "missing {message:?} in {:?}", en.text);
+        }
+        assert!(!contains_cjk(&en.text));
+
+        for &locale in Locale::ALL {
+            assert_eq!(
+                script_status("SUCCESS", &log[..1], 1, None, locale).kind,
+                StatusKind::Success
+            );
+        }
     }
 }

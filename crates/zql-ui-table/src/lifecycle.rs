@@ -1,4 +1,13 @@
 use crate::{
+    i18n::{
+        CommonMsg, LifecycleMsg,
+        lifecycle::{
+            format_columns_heading, format_completed_status, format_danger_drop_heading,
+            format_ddl_preview_heading, format_drop_confirm_desc, format_drop_confirm_title,
+            format_drop_title, format_indexes_heading, format_prod_create_action,
+            format_prod_drop_action, format_prod_rename_action, format_rename_title,
+        },
+    },
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
     style::{
         DiffLineKind, action_bar, callout_box, constraint_toggle_pill, diff_line_row, form_row,
@@ -20,7 +29,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use zql_core::{DbType, StatusKind, WorkspaceStatus};
+use zql_core::{DbType, StatusKind, WorkspaceStatus, i18n::Locale};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_MD, FONT_SM, ICON_MD,
@@ -87,7 +96,7 @@ pub struct TableLifecyclePanel {
     preview_statements: Vec<String>,
     busy: bool,
     error_message: Option<String>,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 pub type TableLifecycleView = TableLifecyclePanel;
@@ -121,18 +130,29 @@ impl TableLifecyclePanel {
             format!("{table_name}_new")
         };
 
+        let locale = app_state.read(cx).locale();
         let create_table_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入新表名称...")
+                .placeholder(LifecycleMsg::CreateTablePlaceholder.get(locale))
                 .default_value(initial_new_name.clone())
         });
         let rename_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入重命名后的表名...")
+                .placeholder(LifecycleMsg::RenameTablePlaceholder.get(locale))
                 .default_value(initial_new_name.clone())
         });
         let draft = TableDesignDraft::new_empty(db_type, schema_name.clone(), initial_new_name);
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.refresh_input_placeholders(*locale, window, cx);
+                    cx.notify();
+                }
+            },
+        );
 
         let mut panel = Self {
             engine,
@@ -153,10 +173,46 @@ impl TableLifecyclePanel {
             preview_statements: Vec::new(),
             busy: false,
             error_message: None,
-            _app_state_sub,
+            _subs: vec![app_state_sub, lang_sub],
         };
         panel.rebuild_create_inputs(window, cx);
         panel
+    }
+
+    fn refresh_input_placeholders(
+        &self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_table_input.update(cx, |inp, cx| {
+            inp.set_placeholder(LifecycleMsg::CreateTablePlaceholder.get(locale), window, cx);
+        });
+        self.rename_input.update(cx, |inp, cx| {
+            inp.set_placeholder(LifecycleMsg::RenameTablePlaceholder.get(locale), window, cx);
+        });
+        for col in &self.col_inputs {
+            col.name.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::ColNamePlaceholder.get(locale), window, cx);
+            });
+            col.type_name.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::ColTypePlaceholder.get(locale), window, cx);
+            });
+            col.default_value.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::ColDefaultPlaceholder.get(locale), window, cx);
+            });
+            col.comment.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::ColCommentPlaceholder.get(locale), window, cx);
+            });
+        }
+        for idx in &self.idx_inputs {
+            idx.name.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::IdxNamePlaceholder.get(locale), window, cx);
+            });
+            idx.columns_csv.update(cx, |inp, cx| {
+                inp.set_placeholder(LifecycleMsg::IdxColumnsPlaceholder.get(locale), window, cx);
+            });
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -204,27 +260,28 @@ impl TableLifecyclePanel {
     }
 
     fn rebuild_create_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.col_inputs.clear();
         for col in &self.draft.columns {
             let id = col.id;
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名")
+                    .placeholder(LifecycleMsg::ColNamePlaceholder.get(locale))
                     .default_value(col.name.clone())
             });
             let type_name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("数据类型")
+                    .placeholder(LifecycleMsg::ColTypePlaceholder.get(locale))
                     .default_value(col.type_name.clone())
             });
             let default_value = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("默认值")
+                    .placeholder(LifecycleMsg::ColDefaultPlaceholder.get(locale))
                     .default_value(col.default_value.clone().unwrap_or_default())
             });
             let comment = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("注释")
+                    .placeholder(LifecycleMsg::ColCommentPlaceholder.get(locale))
                     .default_value(col.comment_value.clone())
             });
             self.col_inputs.push(CreateColInputs {
@@ -240,12 +297,12 @@ impl TableLifecyclePanel {
             let id = idx.id;
             let name = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("索引名")
+                    .placeholder(LifecycleMsg::IdxNamePlaceholder.get(locale))
                     .default_value(idx.name.clone())
             });
             let columns_csv = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("列名（逗号分隔）")
+                    .placeholder(LifecycleMsg::IdxColumnsPlaceholder.get(locale))
                     .default_value(idx.columns.join(", "))
             });
             self.idx_inputs.push(CreateIdxInputs {
@@ -278,7 +335,7 @@ impl TableLifecyclePanel {
                     .columns_csv
                     .read(cx)
                     .value()
-                    .split([',', '，'])
+                    .split([',', '\u{FF0C}'])
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
@@ -287,15 +344,16 @@ impl TableLifecyclePanel {
     }
 
     fn build_action(&mut self, cx: &gpui_kit::App) -> Result<(TableLifecycleAction, String), String> {
+        let locale = self.app_state.read(cx).locale();
         match self.mode {
             TableLifecycleMode::Create => {
                 self.sync_create_inputs(cx);
                 let req = self.draft.to_request(None);
                 if req.table_name.is_empty() {
-                    return Err("表名不能为空。".into());
+                    return Err(LifecycleMsg::ErrTableNameEmpty.get(locale).into());
                 }
                 if req.columns.is_empty() {
-                    return Err("至少需要定义一个列。".into());
+                    return Err(LifecycleMsg::ErrMinOneColumn.get(locale).into());
                 }
                 let name = req.table_name.clone();
                 Ok((TableLifecycleAction::Create { design: req }, name))
@@ -303,7 +361,7 @@ impl TableLifecyclePanel {
             TableLifecycleMode::Rename => {
                 let new_name = self.rename_input.read(cx).value().trim().to_string();
                 if new_name.is_empty() {
-                    return Err("新表名不能为空。".into());
+                    return Err(LifecycleMsg::ErrNewTableNameEmpty.get(locale).into());
                 }
                 Ok((
                     TableLifecycleAction::Rename {
@@ -390,6 +448,7 @@ impl TableLifecyclePanel {
         self.error_message = None;
         cx.notify();
 
+        let locale = self.app_state.read(cx).locale();
         let profile = self
             .app_state
             .read(cx)
@@ -407,10 +466,8 @@ impl TableLifecyclePanel {
                 let confirmed = request_confirmation(
                     app_state.clone(),
                     ConfirmationPrompt::DangerAction {
-                        title: format!("确认删除表 {target_name}"),
-                        description: format!(
-                            "删除表 {target_name} 将永久清除表结构及全部数据，无法恢复。"
-                        ),
+                        title: format_drop_confirm_title(&target_name, locale),
+                        description: format_drop_confirm_desc(&target_name, locale),
                         confirm_text: target_name.clone(),
                     },
                     cx,
@@ -426,9 +483,9 @@ impl TableLifecyclePanel {
             }
 
             let action_label = match mode {
-                TableLifecycleMode::Create => format!("新建表 ({target_name})"),
-                TableLifecycleMode::Rename => format!("重命名表 → {target_name}"),
-                TableLifecycleMode::Drop => format!("删除表 ({target_name})"),
+                TableLifecycleMode::Create => format_prod_create_action(&target_name, locale),
+                TableLifecycleMode::Rename => format_prod_rename_action(&target_name, locale),
+                TableLifecycleMode::Drop => format_prod_drop_action(&target_name, locale),
             };
             let prod_confirm = match ensure_production_confirmation(
                 app_state.clone(),
@@ -462,11 +519,12 @@ impl TableLifecyclePanel {
                 match res {
                     Ok(_) => {
                         this.open = false;
+                        let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!("表生命周期操作已完成：{target_name}"),
+                                    text: format_completed_status(&target_name, status_locale),
                                     detail: None,
                                 },
                                 cx,
@@ -502,13 +560,16 @@ impl Render for TableLifecyclePanel {
             self.was_open = true;
             window.focus(&self.focus_handle, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let show_comments = supports_column_comments(self.draft.db_type);
 
         let title = match self.mode {
-            TableLifecycleMode::Create => "新建表（可视化建表）".to_string(),
-            TableLifecycleMode::Rename => format!("重命名表 — {}", self.table_name),
-            TableLifecycleMode::Drop => format!("删除表 — {}", self.table_name),
+            TableLifecycleMode::Create => LifecycleMsg::TitleCreate.get(locale).to_string(),
+            TableLifecycleMode::Rename => format_rename_title(&self.table_name, locale),
+            TableLifecycleMode::Drop => format_drop_title(&self.table_name, locale),
         };
 
         let is_create = self.mode == TableLifecycleMode::Create;
@@ -518,54 +579,108 @@ impl Render for TableLifecyclePanel {
         let mode_tabs = (!self.table_name.is_empty()).then(|| {
             segmented_trough(&tokens)
                 .child(
-                    segmented_text_item("lc-tab-create", "新建表", is_create, false, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Create, name, window, cx);
-                            }),
-                        ),
+                    segmented_text_item(
+                        "lc-tab-create",
+                        LifecycleMsg::TabCreate.get(locale),
+                        is_create,
+                        false,
+                        &tokens,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.table_name.clone();
+                            this.open_mode(TableLifecycleMode::Create, name, window, cx);
+                        }),
+                    ),
                 )
                 .child(
-                    segmented_text_item("lc-tab-rename", "重命名", is_rename, false, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Rename, name, window, cx);
-                            }),
-                        ),
+                    segmented_text_item(
+                        "lc-tab-rename",
+                        LifecycleMsg::TabRename.get(locale),
+                        is_rename,
+                        false,
+                        &tokens,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.table_name.clone();
+                            this.open_mode(TableLifecycleMode::Rename, name, window, cx);
+                        }),
+                    ),
                 )
                 .child(
-                    segmented_text_item("lc-tab-drop", "删除表", is_drop, true, &tokens)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                let name = this.table_name.clone();
-                                this.open_mode(TableLifecycleMode::Drop, name, window, cx);
-                            }),
-                        ),
+                    segmented_text_item(
+                        "lc-tab-drop",
+                        LifecycleMsg::TabDrop.get(locale),
+                        is_drop,
+                        true,
+                        &tokens,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.table_name.clone();
+                            this.open_mode(TableLifecycleMode::Drop, name, window, cx);
+                        }),
+                    ),
                 )
         });
 
         let schema_display = self
             .schema_name
             .clone()
-            .unwrap_or_else(|| "默认 Schema".into());
+            .unwrap_or_else(|| CommonMsg::DefaultSchema.get(locale).into());
 
         let body_content = match self.mode {
             TableLifecycleMode::Create => {
                 let col_head = table_head_strip(&tokens)
                     .px(px(SPACE_SM))
                     .gap(px(SPACE_SM))
-                    .child(div().w(px(136.0)).flex_shrink_0().child("列名"))
-                    .child(div().w(px(124.0)).flex_shrink_0().child("数据类型"))
-                    .child(div().w(px(54.0)).flex_shrink_0().child("主键"))
-                    .child(div().w(px(64.0)).flex_shrink_0().child("非空"))
-                    .child(div().w(px(96.0)).flex_shrink_0().child("默认值"))
+                    .child(
+                        div()
+                            .w(px(128.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(LifecycleMsg::ColHeaderName.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(LifecycleMsg::ColHeaderType.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(LifecycleMsg::ColHeaderPk.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(LifecycleMsg::ColHeaderNotNull.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(112.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(LifecycleMsg::ColHeaderDefault.get(locale)),
+                    )
                     .when(show_comments, |d| {
-                        d.child(div().flex_1().min_w_0().child("注释"))
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(LifecycleMsg::ColHeaderComment.get(locale)),
+                        )
                     })
                     .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
                     .child(div().w(px(28.0)).flex_shrink_0());
@@ -591,18 +706,18 @@ impl Render for TableLifecyclePanel {
                             .gap(px(SPACE_SM))
                             .child(
                                 div()
-                                    .w(px(136.0))
+                                    .w(px(128.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&inp.name).small()),
                             )
                             .child(
                                 div()
-                                    .w(px(124.0))
+                                    .w(px(116.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&inp.type_name).small()),
                             )
                             .child(
-                                div().w(px(54.0)).flex_shrink_0().child(
+                                div().w(px(64.0)).flex_shrink_0().child(
                                     constraint_toggle_pill(
                                         ("lc-pk", id),
                                         Some(IconName::Key),
@@ -630,11 +745,15 @@ impl Render for TableLifecyclePanel {
                                 ),
                             )
                             .child(
-                                div().w(px(64.0)).flex_shrink_0().child(
+                                div().w(px(76.0)).flex_shrink_0().child(
                                     constraint_toggle_pill(
                                         ("lc-null", id),
                                         None,
-                                        if is_null && !is_pk { "可空" } else { "NN 非空" },
+                                        if is_null && !is_pk {
+                                            LifecycleMsg::ToggleNullable.get(locale)
+                                        } else {
+                                            LifecycleMsg::ToggleNotNull.get(locale)
+                                        },
                                         !is_null || is_pk,
                                         is_pk,
                                         tokens.danger,
@@ -659,7 +778,7 @@ impl Render for TableLifecyclePanel {
                             )
                             .child(
                                 div()
-                                    .w(px(96.0))
+                                    .w(px(112.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&inp.default_value).small()),
                             );
@@ -718,7 +837,7 @@ impl Render for TableLifecyclePanel {
                                     .child(
                                         segmented_sm_tinted_item(
                                             ("lc-idx-norm", id),
-                                            "普通",
+                                            LifecycleMsg::IdxNormal.get(locale),
                                             !is_u,
                                             None,
                                             &tokens,
@@ -742,7 +861,7 @@ impl Render for TableLifecyclePanel {
                                     .child(
                                         segmented_sm_tinted_item(
                                             ("lc-idx-uniq", id),
-                                            "UQ 唯一",
+                                            LifecycleMsg::IdxUnique.get(locale),
                                             is_u,
                                             Some(tokens.object_routine),
                                             &tokens,
@@ -789,7 +908,7 @@ impl Render for TableLifecyclePanel {
                         .py(px(SPACE_SM))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("尚未添加二级索引，可点击右上角「添加索引」按需创建。")
+                        .child(LifecycleMsg::IdxEmptyHint.get(locale))
                 });
 
                 div()
@@ -799,13 +918,13 @@ impl Render for TableLifecyclePanel {
                     .child(
                         form_row()
                             .child(labeled_field(
-                                "新表名称 *",
+                                LifecycleMsg::LabelNewTableName.get(locale),
                                 Input::new(&self.create_table_input).into_any_element(),
                                 None,
                                 &tokens,
                             ))
                             .child(labeled_field(
-                                "目标 Schema",
+                                LifecycleMsg::LabelTargetSchema.get(locale),
                                 readonly_field_box(schema_display, &tokens).into_any_element(),
                                 None,
                                 &tokens,
@@ -816,14 +935,14 @@ impl Render for TableLifecyclePanel {
                             .flex()
                             .flex_col()
                             .child(group_header(
-                                format!("列定义 ({})", self.draft.columns.len()),
+                                format_columns_heading(self.draft.columns.len(), locale),
                                 None,
                                 Some(
                                     Button::new("lc-add-col")
                                         .ghost()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("添加列")
+                                        .label(LifecycleMsg::BtnAddColumn.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.sync_create_inputs(cx);
                                             this.draft.add_column();
@@ -842,14 +961,14 @@ impl Render for TableLifecyclePanel {
                             .flex()
                             .flex_col()
                             .child(group_header(
-                                format!("索引定义 ({})", self.draft.indexes.len()),
+                                format_indexes_heading(self.draft.indexes.len(), locale),
                                 None,
                                 Some(
                                     Button::new("lc-add-idx")
                                         .ghost()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("添加索引")
+                                        .label(LifecycleMsg::BtnAddIndex.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.sync_create_inputs(cx);
                                             this.draft.add_index();
@@ -872,13 +991,13 @@ impl Render for TableLifecyclePanel {
                 .child(
                     form_row()
                         .child(labeled_field(
-                            "当前表名",
+                            LifecycleMsg::LabelCurrentTableName.get(locale),
                             readonly_field_box(self.table_name.clone(), &tokens).into_any_element(),
                             None,
                             &tokens,
                         ))
                         .child(labeled_field(
-                            "重命名后的新表名 *",
+                            LifecycleMsg::LabelRenamedTableName.get(locale),
                             Input::new(&self.rename_input).into_any_element(),
                             None,
                             &tokens,
@@ -892,13 +1011,13 @@ impl Render for TableLifecyclePanel {
                 .child(
                     form_row()
                         .child(labeled_field(
-                            "目标 Schema",
+                            LifecycleMsg::LabelTargetSchema.get(locale),
                             readonly_field_box(schema_display, &tokens).into_any_element(),
                             None,
                             &tokens,
                         ))
                         .child(labeled_field(
-                            "待删除表名",
+                            LifecycleMsg::LabelDropTableName.get(locale),
                             readonly_field_box(self.table_name.clone(), &tokens).into_any_element(),
                             None,
                             &tokens,
@@ -922,9 +1041,9 @@ impl Render for TableLifecyclePanel {
                                         .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.danger))
-                                        .child(format!(
-                                            "危险操作：永久删除表 {}",
-                                            self.table_name
+                                        .child(format_danger_drop_heading(
+                                            &self.table_name,
+                                            locale,
                                         )),
                                 ),
                         )
@@ -932,7 +1051,7 @@ impl Render for TableLifecyclePanel {
                             div()
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("删除后将永久清除该表结构与全部数据且不可撤销。建议先点击下方「预览 DDL」核对 DROP TABLE 语句，执行前须完整输入表名二次确认。"),
+                                .child(LifecycleMsg::DangerDropDescription.get(locale)),
                         ),
                 )
                 .into_any_element(),
@@ -1034,9 +1153,9 @@ impl Render for TableLifecyclePanel {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
                                                         ))
-                                                        .child(format!(
-                                                            "DDL 预览（{} 条语句）",
-                                                            self.preview_statements.len()
+                                                        .child(format_ddl_preview_heading(
+                                                            self.preview_statements.len(),
+                                                            locale,
                                                         )),
                                                 )
                                                 .when(!self.preview_statements.is_empty(), |d2| {
@@ -1091,7 +1210,7 @@ impl Render for TableLifecyclePanel {
                                 Button::new("lc-preview-btn")
                                     .outline()
                                     .icon(IconName::Eye)
-                                    .label("预览 DDL")
+                                    .label(LifecycleMsg::BtnPreviewDdl.get(locale))
                                     .loading(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.preview_ddl(window, cx);
@@ -1105,7 +1224,7 @@ impl Render for TableLifecyclePanel {
                                     .child(
                                         Button::new("lc-cancel-btn")
                                             .ghost()
-                                            .label("取消")
+                                            .label(CommonMsg::Cancel.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     )
                                     .child(
@@ -1122,9 +1241,15 @@ impl Render for TableLifecyclePanel {
                                                 IconName::Check
                                             })
                                             .label(match self.mode {
-                                                TableLifecycleMode::Create => "执行建表",
-                                                TableLifecycleMode::Rename => "执行重命名",
-                                                TableLifecycleMode::Drop => "确认删除表",
+                                                TableLifecycleMode::Create => {
+                                                    LifecycleMsg::BtnExecCreate.get(locale)
+                                                }
+                                                TableLifecycleMode::Rename => {
+                                                    LifecycleMsg::BtnExecRename.get(locale)
+                                                }
+                                                TableLifecycleMode::Drop => {
+                                                    LifecycleMsg::BtnExecDrop.get(locale)
+                                                }
                                             })
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {

@@ -1,5 +1,5 @@
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -13,6 +13,11 @@ use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
 use zql_store::{NewAuditEvent, Store};
 
 use crate::auth::{AuthMode, ServerMode, ServerState};
+use crate::i18n::ZQL_LANG_HEADER;
+use crate::i18n::auth::{
+    AuthMsg, format_cors_invalid_header_value, format_cors_invalid_origin,
+    format_cors_origin_components_only,
+};
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 pub const TRUSTED_PROXIES_ENV: &str = "ZQL_TRUSTED_PROXIES";
@@ -337,29 +342,26 @@ pub fn build_cors_layer(
         if trimmed == "*" || trimmed.contains('*') {
             if strict_credentials {
                 return Err(ZqlError::bad_request(
-                    "Web/Local 认证模式下禁止在 ZQL_CORS_ALLOWED_ORIGINS 中配置通配符 `*`。",
+                    AuthMsg::CorsWildcardForbiddenStrict.text(),
                 ));
             }
-            return Err(ZqlError::bad_request(
-                "ZQL_CORS_ALLOWED_ORIGINS 不允许通配符 `*`，请指定明确的 Origin 白名单。",
-            ));
+            return Err(ZqlError::bad_request(AuthMsg::CorsWildcardForbidden.text()));
         }
-        let uri: axum::http::Uri = trimmed.parse().map_err(|_| {
-            ZqlError::bad_request(format!("无效的 CORS Origin「{trimmed}」。"))
-        })?;
+        let uri: axum::http::Uri = trimmed
+            .parse()
+            .map_err(|_| ZqlError::bad_request(format_cors_invalid_origin(trimmed)))?;
         if !matches!(uri.scheme_str(), Some("http" | "https"))
             || uri.host().is_none()
             || uri.path() != "/"
             || uri.query().is_some()
         {
-            return Err(ZqlError::bad_request(format!(
-                "CORS Origin「{trimmed}」仅允许包含 scheme、host 和可选端口。"
+            return Err(ZqlError::bad_request(format_cors_origin_components_only(
+                trimmed,
             )));
         }
         let normalized = trimmed.trim_end_matches('/').to_string();
-        let hv = HeaderValue::from_str(&normalized).map_err(|_| {
-            ZqlError::bad_request(format!("无效的 CORS Origin Header 值「{normalized}」。"))
-        })?;
+        let hv = HeaderValue::from_str(&normalized)
+            .map_err(|_| ZqlError::bad_request(format_cors_invalid_header_value(&normalized)))?;
         parsed_origins.push(hv);
     }
 
@@ -375,6 +377,8 @@ pub fn build_cors_layer(
         AUTHORIZATION,
         CONTENT_TYPE,
         ACCEPT,
+        ACCEPT_LANGUAGE,
+        HeaderName::from_static(ZQL_LANG_HEADER),
         HeaderName::from_static("x-csrf-token"),
         HeaderName::from_static(REQUEST_ID_HEADER),
         HeaderName::from_static("x-production-confirmation"),

@@ -1,4 +1,14 @@
 use crate::{
+    i18n::{
+        CommonMsg, SchemaObjectMsg,
+        schema_objects::{
+            format_create_replace_title, format_diag_heading, format_diag_line_col,
+            format_drop_confirm_desc, format_drop_confirm_title, format_drop_kind_menu,
+            format_drop_kind_title, format_empty_kind_list, format_exec_success_status,
+            format_exec_with_errors_status, format_preview_modal_title, format_sub_tab_deps,
+            format_sub_tab_params,
+        },
+    },
     routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
     style::{
@@ -23,18 +33,19 @@ use gpui_kit::{
 use zql_core::{
     CompilationError, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
     SchemaObjectOperation, StatusKind, WorkspaceStatus,
+    i18n::{Locale, current_locale},
 };
 use zql_engine::{
     CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, OVERLAY_WORKSPACE_PRIORITY,
-    PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font,
-    animate_modal_card, db_type_badge, hairline_v, inline_feedback_banner, key_badge, matched_text,
-    object_type_badge, segmented_trough, shortcuts::CloseModal, status_dot, tinted_badge,
-    type_chip, window_overlay,
+    AppState, ConfirmationPrompt, DockBadgeTone, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, MODAL_FORM_WIDTH,
+    OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, PanelLoading, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    active_mono_font, animate_modal_card, db_type_badge, hairline_v, inline_feedback_banner,
+    key_badge, matched_text, object_type_badge, segmented_trough, shortcuts::CloseModal,
+    status_dot, tinted_badge, type_chip, window_overlay,
 };
 use std::sync::Arc;
 
@@ -63,19 +74,23 @@ impl ObjectStatusFilter {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::All => "全部状态",
+            Self::All => SchemaObjectMsg::StatusAll.get(locale),
             Self::Valid => "VALID",
             Self::Invalid => "INVALID",
         }
     }
 
-    fn short_label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
+    }
+
+    fn short_label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Valid => "有效",
-            Self::Invalid => "失效",
+            Self::All => SchemaObjectMsg::StatusAllShort.get(locale),
+            Self::Valid => SchemaObjectMsg::StatusValidShort.get(locale),
+            Self::Invalid => SchemaObjectMsg::StatusInvalidShort.get(locale),
         }
     }
 }
@@ -193,14 +208,15 @@ impl SchemaObjectManagerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let keyword_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("过滤对象名...")
+                .placeholder(SchemaObjectMsg::FilterPlaceholder.get(locale))
                 .clean_on_escape()
         });
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("对象名称...")
+                .placeholder(SchemaObjectMsg::ObjectNamePlaceholder.get(locale))
                 .default_value(initial_name.clone())
         });
         let db_type = app_state
@@ -241,39 +257,58 @@ impl SchemaObjectManagerView {
                 WorkbenchEvent::ActivateTab(id) if *id == this.tab_id => {
                     this.sync_header_dock(cx);
                 }
+                WorkbenchEvent::LanguageChanged(locale) => {
+                    this.keyword_input.update(cx, |inp, cx| {
+                        inp.set_placeholder(
+                            SchemaObjectMsg::FilterPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.name_input.update(cx, |inp, cx| {
+                        inp.set_placeholder(
+                            SchemaObjectMsg::ObjectNamePlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
                     if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
                 {
+                    let locale = this.app_state.read(cx).locale();
                     match action_id.as_str() {
                         "so.template" => this.load_starter_template(window, cx),
                         "so.run" => this.open_invoke_modal(window, cx),
                         "so.refresh_mv" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Refresh,
-                            "刷新物化视图",
+                            SchemaObjectMsg::ActionRefreshMv.get(locale),
                             window,
                             cx,
                         ),
                         "so.enable" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Enable,
-                            "启用触发器",
+                            SchemaObjectMsg::ActionEnableTrigger.get(locale),
                             window,
                             cx,
                         ),
                         "so.disable" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Disable,
-                            "禁用触发器",
+                            SchemaObjectMsg::ActionDisableTrigger.get(locale),
                             window,
                             cx,
                         ),
                         "so.save" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Replace,
-                            format!("创建 / 替换{}", this.active_kind.label()),
+                            format_create_replace_title(this.active_kind.label_for(locale), locale),
                             window,
                             cx,
                         ),
                         "so.drop" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Drop,
-                            format!("删除{}", this.active_kind.label()),
+                            format_drop_kind_title(this.active_kind.label_for(locale), locale),
                             window,
                             cx,
                         ),
@@ -329,9 +364,13 @@ impl SchemaObjectManagerView {
     }
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
-        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
-            return;
-        }
+        let locale = {
+            let state = self.app_state.read(cx);
+            if state.active_tab_id.as_ref() != Some(&self.tab_id) {
+                return;
+            }
+            state.locale()
+        };
         let active_kind = self.active_kind;
         let cap = self.capabilities.as_ref();
         let can_create = supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Create)
@@ -351,7 +390,7 @@ impl SchemaObjectManagerView {
         if can_create {
             actions.push(HeaderDockAction {
                 id: "so.template".into(),
-                label: "载入模板".into(),
+                label: SchemaObjectMsg::ActionLoadTemplate.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -361,7 +400,7 @@ impl SchemaObjectManagerView {
         if can_invoke {
             actions.push(HeaderDockAction {
                 id: "so.run".into(),
-                label: "调用".into(),
+                label: SchemaObjectMsg::ActionInvoke.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -371,7 +410,7 @@ impl SchemaObjectManagerView {
         if can_refresh {
             actions.push(HeaderDockAction {
                 id: "so.refresh_mv".into(),
-                label: "刷新物化视图".into(),
+                label: SchemaObjectMsg::ActionRefreshMv.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -381,7 +420,7 @@ impl SchemaObjectManagerView {
         if can_toggle {
             actions.push(HeaderDockAction {
                 id: "so.enable".into(),
-                label: "启用".into(),
+                label: SchemaObjectMsg::ActionEnable.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -389,7 +428,7 @@ impl SchemaObjectManagerView {
             });
             actions.push(HeaderDockAction {
                 id: "so.disable".into(),
-                label: "禁用".into(),
+                label: SchemaObjectMsg::ActionDisable.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -399,7 +438,7 @@ impl SchemaObjectManagerView {
         if can_create {
             actions.push(HeaderDockAction {
                 id: "so.save".into(),
-                label: "创建 / 替换".into(),
+                label: SchemaObjectMsg::DockActionSave.get(locale).into(),
                 shortcut: None,
                 primary: true,
                 danger: false,
@@ -409,7 +448,7 @@ impl SchemaObjectManagerView {
         let _ = can_drop;
         actions.push(HeaderDockAction {
             id: "so.refresh_list".into(),
-            label: "刷新".into(),
+            label: CommonMsg::Refresh.get(locale).into(),
             shortcut: None,
             primary: false,
             danger: false,
@@ -417,11 +456,12 @@ impl SchemaObjectManagerView {
         });
 
         self.app_state.update(cx, |s, cx| {
-            s.set_header_dock(
+            s.set_header_dock_with_tone(
                 HeaderDockState {
                     actions,
                     badge_text: None,
                 },
+                DockBadgeTone::Default,
                 cx,
             );
         });
@@ -654,6 +694,7 @@ impl SchemaObjectManagerView {
         modal.error = None;
         cx.notify();
 
+        let locale = self.app_state.read(cx).locale();
         let mut req = self.build_lifecycle_request(operation, cx);
         let obj_name = req.name.clone();
         let profile = self
@@ -672,8 +713,8 @@ impl SchemaObjectManagerView {
                 let confirmed = request_confirmation(
                     app_state.clone(),
                     ConfirmationPrompt::DangerAction {
-                        title: format!("确认删除对象 {obj_name}"),
-                        description: format!("此操作将永久删除 {obj_name}，请输入对象名称确认。"),
+                        title: format_drop_confirm_title(&obj_name, locale),
+                        description: format_drop_confirm_desc(&obj_name, locale),
                         confirm_text: obj_name.clone(),
                     },
                     cx,
@@ -726,12 +767,14 @@ impl SchemaObjectManagerView {
                         // Preserve editor open and display ALL_ERRORS compilation diagnostics inline!
                         this.preview_modal = None;
                         this.compilation_errors = resp.compilation_errors;
+                        let status_locale = this.app_state.read(cx).locale();
                         let status_text = if this.compilation_errors.is_empty() {
-                            format!("已执行对象操作：{obj_name}")
+                            format_exec_success_status(&obj_name, status_locale)
                         } else {
-                            format!(
-                                "已执行 {obj_name}，但存在 {} 条编译诊断错误（见下方 ALL_ERRORS 面板）",
-                                this.compilation_errors.len()
+                            format_exec_with_errors_status(
+                                &obj_name,
+                                this.compilation_errors.len(),
+                                status_locale,
                             )
                         };
                         this.app_state.update(cx, |s, cx| {
@@ -786,6 +829,7 @@ impl SchemaObjectManagerView {
         &self,
         window: &Window,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let modal = self.preview_modal.as_ref()?;
@@ -846,7 +890,7 @@ impl SchemaObjectManagerView {
                     .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::FileCode,
-                            format!("SQL 预览 — {title}（{stmt_cnt} 条）"),
+                            format_preview_modal_title(&title, stmt_cnt, locale),
                             Button::new("so-prev-close")
                                 .ghost()
                                 .small()
@@ -893,7 +937,7 @@ impl SchemaObjectManagerView {
                                         .child(
                                             Button::new("so-prev-cancel")
                                                 .ghost()
-                                                .label("取消")
+                                                .label(CommonMsg::Cancel.get(locale))
                                                 .disabled(executing)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.preview_modal = None;
@@ -909,7 +953,7 @@ impl SchemaObjectManagerView {
                                                 } else {
                                                     IconName::Check
                                                 })
-                                                .label("确认执行")
+                                                .label(SchemaObjectMsg::BtnConfirmExec.get(locale))
                                                 .loading(executing)
                                                 .disabled(executing)
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -925,7 +969,10 @@ impl SchemaObjectManagerView {
 
 impl Render for SchemaObjectManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
         let kinds = supported_schema_object_kinds(self.capabilities.as_ref());
         let active_kind = self.active_kind;
@@ -960,7 +1007,7 @@ impl Render for SchemaObjectManagerView {
                 accent_sub_tab_pill(
                     ("so-kind-tab", ix),
                     Some(k_icon),
-                    k.label(),
+                    k.label_for(locale),
                     active.then_some(self.objects.len()),
                     false,
                     active,
@@ -1042,7 +1089,7 @@ impl Render for SchemaObjectManagerView {
                                         };
                                         segmented_sm_tinted_item(
                                             ("so-sf", i),
-                                            sf.short_label(),
+                                            sf.short_label_for(locale),
                                             active,
                                             sf_accent,
                                             &tokens,
@@ -1062,7 +1109,7 @@ impl Render for SchemaObjectManagerView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .tooltip("刷新列表")
+                                    .tooltip(SchemaObjectMsg::TooltipRefreshList.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_list(window, cx);
                                     })),
@@ -1070,11 +1117,12 @@ impl Render for SchemaObjectManagerView {
                     ),
             )
             .child(if self.loading_list {
-                PanelLoading::render("加载对象列表...", &tokens).into_any_element()
+                PanelLoading::render(SchemaObjectMsg::LoadingList.get(locale), &tokens)
+                    .into_any_element()
             } else if filtered_objects.is_empty() {
                 PanelEmpty::render(
                     IconName::Code,
-                    format!("暂无{}", active_kind.label()),
+                    format_empty_kind_list(active_kind.label_for(locale), locale),
                     None,
                     &tokens,
                 )
@@ -1197,11 +1245,17 @@ impl Render for SchemaObjectManagerView {
         };
 
         let sub_tabs = [
-            (InspectorSubTab::Source, "SQL 源码".to_string()),
-            (InspectorSubTab::Parameters, format!("参数列表 ({param_count})")),
+            (
+                InspectorSubTab::Source,
+                SchemaObjectMsg::SubTabSource.get(locale).to_string(),
+            ),
+            (
+                InspectorSubTab::Parameters,
+                format_sub_tab_params(param_count, locale),
+            ),
             (
                 InspectorSubTab::Dependencies,
-                format!("依赖关系 ({})", self.dependencies.len()),
+                format_sub_tab_deps(self.dependencies.len(), locale),
             ),
         ];
         let sub_tab_bar = segmented_trough(&tokens).children(sub_tabs.into_iter().enumerate().map(
@@ -1253,7 +1307,7 @@ impl Render for SchemaObjectManagerView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .child(tinted_badge(
-                                            "服务端元数据自省",
+                                            SchemaObjectMsg::ParamsSourceIntrospected.get(locale),
                                             tokens.success,
                                             &tokens,
                                         )),
@@ -1309,8 +1363,13 @@ impl Render for SchemaObjectManagerView {
                         )
                         .into_any_element()
                 } else if parsed_params.is_empty() {
-                    PanelEmpty::render(IconName::Braces, "未解析到参数签名", None, &tokens)
-                        .into_any_element()
+                    PanelEmpty::render(
+                        IconName::Braces,
+                        SchemaObjectMsg::EmptyParams.get(locale),
+                        None,
+                        &tokens,
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .id("so-params-scroll")
@@ -1331,7 +1390,7 @@ impl Render for SchemaObjectManagerView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .child(tinted_badge(
-                                            "DDL 源码解析回退",
+                                            SchemaObjectMsg::ParamsSourceDdlFallback.get(locale),
                                             tokens.text_secondary,
                                             &tokens,
                                         )),
@@ -1357,8 +1416,13 @@ impl Render for SchemaObjectManagerView {
             }
             InspectorSubTab::Dependencies => {
                 if self.dependencies.is_empty() {
-                    PanelEmpty::render(IconName::Link, "暂无依赖对象信息", None, &tokens)
-                        .into_any_element()
+                    PanelEmpty::render(
+                        IconName::Link,
+                        SchemaObjectMsg::EmptyDependencies.get(locale),
+                        None,
+                        &tokens,
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .id("so-deps-scroll")
@@ -1430,10 +1494,7 @@ impl Render for SchemaObjectManagerView {
                                     .text_size(px(FONT_SM))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(ThemeTokens::color(tokens.danger))
-                                    .child(format!(
-                                        "编译诊断 (ALL_ERRORS · {} 条错误)",
-                                        errs.len()
-                                    )),
+                                    .child(format_diag_heading(errs.len(), locale)),
                             ),
                     )
                     .child(
@@ -1455,7 +1516,7 @@ impl Render for SchemaObjectManagerView {
                                         .gap(px(SPACE_MD))
                                         .text_size(px(FONT_SM))
                                         .child(tinted_badge(
-                                            format!("第 {} 行, 列 {}", e.line, e.position),
+                                            format_diag_line_col(e.line, e.position, locale),
                                             tokens.danger,
                                             &tokens,
                                         ))
@@ -1473,7 +1534,7 @@ impl Render for SchemaObjectManagerView {
         };
 
         let entity_for_menu = cx.entity().clone();
-        let drop_kind_label = active_kind.label();
+        let drop_kind_label = active_kind.label_for(locale);
 
         let (hdr_fg, hdr_bg, hdr_border) = tokens.badge_tint(item_icon_color);
         let status_pill_opt = selected_obj_status.as_deref().map(|st| {
@@ -1527,7 +1588,7 @@ impl Render for SchemaObjectManagerView {
                             )
                             .child(object_type_badge(
                                 Some(active_kind),
-                                active_kind.label(),
+                                active_kind.label_for(locale),
                                 &tokens,
                             ))
                             .child(
@@ -1539,9 +1600,9 @@ impl Render for SchemaObjectManagerView {
                             .when(self.single_object_mode, |d| {
                                 d.when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
                                     .child(tinted_badge(
-                                        self.schema_name
-                                            .clone()
-                                            .unwrap_or_else(|| "默认 Schema".into()),
+                                        self.schema_name.clone().unwrap_or_else(|| {
+                                            CommonMsg::DefaultSchema.get(locale).into()
+                                        }),
                                         tokens.text_secondary,
                                         &tokens,
                                     ))
@@ -1553,7 +1614,7 @@ impl Render for SchemaObjectManagerView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::FileCode)
-                                        .label("载入模板")
+                                        .label(SchemaObjectMsg::ActionLoadTemplate.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.load_starter_template(window, cx);
                                         })),
@@ -1573,7 +1634,7 @@ impl Render for SchemaObjectManagerView {
                                             .secondary()
                                             .small()
                                             .icon(IconName::Play)
-                                            .label("调用")
+                                            .label(SchemaObjectMsg::ActionInvoke.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_invoke_modal(window, cx);
                                             })),
@@ -1585,11 +1646,12 @@ impl Render for SchemaObjectManagerView {
                                             .ghost()
                                             .small()
                                             .icon(IconName::RefreshCw)
-                                            .label("刷新物化视图")
+                                            .label(SchemaObjectMsg::ActionRefreshMv.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                let loc = this.app_state.read(cx).locale();
                                                 this.open_lifecycle_preview(
                                                     SchemaObjectOperation::Refresh,
-                                                    "刷新物化视图",
+                                                    SchemaObjectMsg::ActionRefreshMv.get(loc),
                                                     window,
                                                     cx,
                                                 );
@@ -1601,11 +1663,12 @@ impl Render for SchemaObjectManagerView {
                                         Button::new("so-enable-trg")
                                             .ghost()
                                             .small()
-                                            .label("启用")
+                                            .label(SchemaObjectMsg::ActionEnable.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                let loc = this.app_state.read(cx).locale();
                                                 this.open_lifecycle_preview(
                                                     SchemaObjectOperation::Enable,
-                                                    "启用触发器",
+                                                    SchemaObjectMsg::ActionEnableTrigger.get(loc),
                                                     window,
                                                     cx,
                                                 );
@@ -1615,11 +1678,12 @@ impl Render for SchemaObjectManagerView {
                                         Button::new("so-disable-trg")
                                             .ghost()
                                             .small()
-                                            .label("禁用")
+                                            .label(SchemaObjectMsg::ActionDisable.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                let loc = this.app_state.read(cx).locale();
                                                 this.open_lifecycle_preview(
                                                     SchemaObjectOperation::Disable,
-                                                    "禁用触发器",
+                                                    SchemaObjectMsg::ActionDisableTrigger.get(loc),
                                                     window,
                                                     cx,
                                                 );
@@ -1636,13 +1700,17 @@ impl Render for SchemaObjectManagerView {
                                             .primary()
                                             .small()
                                             .icon(IconName::Save)
-                                            .label("创建 / 替换")
+                                            .label(
+                                                SchemaObjectMsg::InlineActionCreateReplace
+                                                    .get(locale),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                let loc = this.app_state.read(cx).locale();
                                                 this.open_lifecycle_preview(
                                                     SchemaObjectOperation::Replace,
-                                                    format!(
-                                                        "创建 / 替换{}",
-                                                        this.active_kind.label()
+                                                    format_create_replace_title(
+                                                        this.active_kind.label_for(loc),
+                                                        loc,
                                                     ),
                                                     window,
                                                     cx,
@@ -1658,21 +1726,22 @@ impl Render for SchemaObjectManagerView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Ellipsis)
-                                        .tooltip("更多对象操作")
+                                        .tooltip(SchemaObjectMsg::TooltipMoreActions.get(locale))
                                         .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                            menu = menu.min_w(px(176.0));
+                                            menu = menu.min_w(px(212.0));
                                             if can_create {
                                                 let e_tpl = ent.clone();
                                                 menu = menu.item(
-                                                    PopupMenuItem::new("载入初始 DDL 模板")
-                                                        .icon(IconName::FileCode)
-                                                        .on_click(move |_, window, cx| {
-                                                            e_tpl.update(cx, |this, cx| {
-                                                                this.load_starter_template(
-                                                                    window, cx,
-                                                                );
-                                                            });
-                                                        }),
+                                                    PopupMenuItem::new(
+                                                        SchemaObjectMsg::MenuLoadStarterDdl
+                                                            .get(locale),
+                                                    )
+                                                    .icon(IconName::FileCode)
+                                                    .on_click(move |_, window, cx| {
+                                                        e_tpl.update(cx, |this, cx| {
+                                                            this.load_starter_template(window, cx);
+                                                        });
+                                                    }),
                                                 );
                                             }
                                             if can_create && can_drop {
@@ -1681,18 +1750,21 @@ impl Render for SchemaObjectManagerView {
                                             if can_drop {
                                                 let e_drop = ent.clone();
                                                 menu = menu.item(
-                                                    PopupMenuItem::new(format!(
-                                                        "删除{drop_kind_label}…"
+                                                    PopupMenuItem::new(format_drop_kind_menu(
+                                                        drop_kind_label,
+                                                        locale,
                                                     ))
                                                     .icon(IconName::Trash)
                                                     .danger()
                                                     .on_click(move |_, window, cx| {
                                                         e_drop.update(cx, |this, cx| {
+                                                            let loc =
+                                                                this.app_state.read(cx).locale();
                                                             this.open_lifecycle_preview(
                                                                 SchemaObjectOperation::Drop,
-                                                                format!(
-                                                                    "删除{}",
-                                                                    this.active_kind.label()
+                                                                format_drop_kind_title(
+                                                                    this.active_kind.label_for(loc),
+                                                                    loc,
                                                                 ),
                                                                 window,
                                                                 cx,
@@ -1710,22 +1782,24 @@ impl Render for SchemaObjectManagerView {
             .child(sub_toolbar(&tokens).child(sub_tab_bar))
             .when_some(self.error.clone(), |d, err| {
                 d.child(
-                    div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render(
+                    div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render_for(
                         "so-retry",
                         err,
                         Some(cx.listener(|this, _, window, cx| this.load_list(window, cx))),
+                        locale,
                         &tokens,
                     )),
                 )
             })
             .child(if self.loading_detail {
-                PanelLoading::render("正在加载对象源码...", &tokens).into_any_element()
+                PanelLoading::render(SchemaObjectMsg::LoadingDetail.get(locale), &tokens)
+                    .into_any_element()
             } else {
                 inspector_body
             })
             .when_some(diagnostics_panel, |d, panel| d.child(panel));
 
-        let preview_modal = self.render_preview_modal(window, &tokens, cx);
+        let preview_modal = self.render_preview_modal(window, &tokens, locale, cx);
 
         div()
             .relative()
@@ -1747,9 +1821,9 @@ impl Render for SchemaObjectManagerView {
                                 .gap(px(SPACE_XS))
                                 .when_some(db_type, |d, dt| d.child(db_type_badge(dt, &tokens)))
                                 .child(tinted_badge(
-                                    self.schema_name
-                                        .clone()
-                                        .unwrap_or_else(|| "默认 Schema".into()),
+                                    self.schema_name.clone().unwrap_or_else(|| {
+                                        CommonMsg::DefaultSchema.get(locale).into()
+                                    }),
                                     tokens.text_secondary,
                                     &tokens,
                                 )),

@@ -1,8 +1,15 @@
+use crate::i18n::mcp::{
+    McpMsg, format_active_endpoint_hint, format_agent_created, format_agent_key_rotated,
+    format_agents_list_title, format_auto_config_hint, format_client_config_installed,
+    format_client_config_uninstalled, format_client_stale_subtitle, format_configured_count,
+    format_installed_count, format_onetime_key_banner, format_origin_added, format_origins_title,
+    format_rotate_and_install_desc, format_rotate_and_install_title, format_sub_tab_agents,
+};
 pub use crate::mcp_clients::{
     DetectedMcpClient, McpClientConfigStatus, McpClientGuideKind, build_mcp_client_guide_json,
 };
 use crate::mcp_clients::{
-    detect_installed_clients, install_mcp_client_config, uninstall_mcp_client_config,
+    detect_installed_clients_for, install_mcp_client_config_for, uninstall_mcp_client_config_for,
 };
 use crate::runtime::{request_confirmation, update_weak};
 use crate::style::{
@@ -28,12 +35,13 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zql_core::McpAccessLevel;
+use zql_core::i18n::Locale;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
     AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_MONO, FONT_SM,
     ICON_LG, ICON_SM, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens, inline_feedback_banner, segmented_trough, status_beacon,
+    ThemeTokens, WorkbenchEvent, inline_feedback_banner, segmented_trough, status_beacon,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +126,7 @@ pub struct McpPanelView {
     detected_clients: Vec<DetectedMcpClient>,
 
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl McpPanelView {
@@ -155,13 +163,14 @@ impl McpPanelView {
             cx.new(|cx| InputState::new(window, cx).default_value(val.to_string()))
         };
 
+        let initial_locale = app_state.read(cx).locale();
         let initial_endpoint = app_state
             .read(cx)
             .trailing_status
             .as_deref()
             .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
             .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string());
-        let detected_clients = detect_installed_clients(&initial_endpoint);
+        let detected_clients = detect_installed_clients_for(&initial_endpoint, initial_locale);
         let initial_guide_kind = detected_clients
             .iter()
             .find(|c| c.installed)
@@ -176,7 +185,33 @@ impl McpPanelView {
                 .default_value(guide_text)
         });
 
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.new_origin_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            McpMsg::OriginInputPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.new_agent_id_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            McpMsg::AgentIdInputPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.refresh_detected_clients_for(locale, cx);
+                    this.update_guide_text(window, cx);
+                    cx.notify();
+                }
+            },
+        );
 
         Self {
             services,
@@ -200,11 +235,13 @@ impl McpPanelView {
             settings,
             origins,
             new_origin_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("例如 http://localhost:3000")
+                InputState::new(window, cx)
+                    .placeholder(McpMsg::OriginInputPlaceholder.get(initial_locale))
             }),
             agents,
             new_agent_id_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("例如 codex、antigravity 或 cursor")
+                InputState::new(window, cx)
+                    .placeholder(McpMsg::AgentIdInputPlaceholder.get(initial_locale))
             }),
             new_agent_allow_prod: false,
             new_agent_allow_conn_mgmt: false,
@@ -213,7 +250,7 @@ impl McpPanelView {
             guide_editor,
             detected_clients,
             status_msg: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, lang_sub],
         }
     }
 
@@ -249,10 +286,11 @@ impl McpPanelView {
         s.max_table_page_size = parse_i32(&self.f_max_table_page, s.max_table_page_size).max(1);
         s.session_ttl_minutes = parse_i32(&self.f_session_ttl, s.session_ttl_minutes).max(5);
 
+        let locale = self.app_state.read(cx).locale();
         match self.services.store.update_mcp_settings(&s) {
             Ok(updated) => {
                 self.settings = updated;
-                self.status_msg = Some((true, "已保存 MCP Server 全局设置与资源限额".into()));
+                self.status_msg = Some((true, McpMsg::StatusSettingsSaved.get(locale).to_string()));
             }
             Err(err) => self.status_msg = Some((false, err.message)),
         }
@@ -264,11 +302,12 @@ impl McpPanelView {
         if origin.is_empty() {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         match self.services.store.add_mcp_allowed_origin(&origin) {
             Ok(_) => {
                 self.new_origin_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
-                self.status_msg = Some((true, format!("已添加允许 Origin：{origin}")));
+                self.status_msg = Some((true, format_origin_added(&origin, locale)));
                 self.reload_all(cx);
             }
             Err(err) => {
@@ -279,9 +318,10 @@ impl McpPanelView {
     }
 
     fn create_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let agent_id = self.new_agent_id_input.read(cx).value().trim().to_string();
         if agent_id.is_empty() {
-            self.status_msg = Some((false, "Agent 标识不能为空。".into()));
+            self.status_msg = Some((false, McpMsg::ErrAgentIdRequired.get(locale).to_string()));
             cx.notify();
             return;
         }
@@ -295,10 +335,7 @@ impl McpPanelView {
                 self.revealed_api_key = Some((created.agent.agent_id.clone(), created.api_key));
                 self.new_agent_id_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
-                self.status_msg = Some((
-                    true,
-                    format!("已创建 MCP Agent「{agent_id}」，请立即复制保存一次性密钥"),
-                ));
+                self.status_msg = Some((true, format_agent_created(&agent_id, locale)));
                 self.update_guide_text(window, cx);
                 self.reload_all(cx);
             }
@@ -358,8 +395,13 @@ impl McpPanelView {
     }
 
     fn refresh_detected_clients(&mut self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
+        self.refresh_detected_clients_for(locale, cx);
+    }
+
+    fn refresh_detected_clients_for(&mut self, locale: Locale, cx: &mut Context<Self>) {
         let endpoint = self.live_mcp_endpoint_url(cx);
-        self.detected_clients = detect_installed_clients(&endpoint);
+        self.detected_clients = detect_installed_clients_for(&endpoint, locale);
         cx.notify();
     }
 
@@ -388,30 +430,27 @@ impl McpPanelView {
         cx: &mut Context<Self>,
     ) {
         let (agent_id, api_key) = creds;
+        let locale = self.app_state.read(cx).locale();
         let endpoint = self.live_mcp_endpoint_url(cx);
-        match install_mcp_client_config(kind, config_path, &endpoint, api_key) {
+        match install_mcp_client_config_for(kind, config_path, &endpoint, api_key, locale) {
             Ok(report) => {
-                let bak_hint = report
+                let bak_str = report
                     .backup_path
                     .as_ref()
-                    .map(|p| format!("（原文件已备份至 {}）", p.display()))
-                    .unwrap_or_default();
-                let agent_hint = if auto_created {
-                    format!("，已自动创建最小权限 Agent「{agent_id}」（请前往「Agents 与授权」按需开放只读连接）")
-                } else {
-                    format!("（使用 Agent「{agent_id}」密钥）")
-                };
+                    .map(|p| p.display().to_string());
+                let cfg_str = report.config_path.display().to_string();
                 self.guide_kind = kind;
                 self.update_guide_text(window, cx);
-                self.refresh_detected_clients(cx);
+                self.refresh_detected_clients_for(locale, cx);
                 self.status_msg = Some((
                     true,
-                    format!(
-                        "已为 {} 写入配置 {}{}{}",
-                        kind.label(),
-                        report.config_path.display(),
-                        agent_hint,
-                        bak_hint
+                    format_client_config_installed(
+                        kind.label_for(locale),
+                        &cfg_str,
+                        agent_id,
+                        auto_created,
+                        bak_str.as_deref(),
+                        locale,
                     ),
                 ));
             }
@@ -477,15 +516,18 @@ impl McpPanelView {
 
         // 同名 Agent 已存在且内存中无明文密钥（仅存哈希），请求用户确认轮换密钥后再写入
         let app_state = self.app_state.clone();
+        let locale = self.app_state.read(cx).locale();
         let weak = cx.entity().downgrade();
         let aid_confirm = target_agent_id.clone();
         cx.spawn_in(window, async move |_, cx| {
             let prompt = ConfirmationPrompt::NoticeConfirm {
-                title: format!("轮换「{aid_confirm}」密钥并写入 {}？", kind.label()),
-                description: format!(
-                    "Agent「{aid_confirm}」已存在。因本地仅保存不可逆密钥哈希，一键写入配置需要轮换该 Agent 的密钥（旧密钥将立即失效）。"
+                title: format_rotate_and_install_title(
+                    &aid_confirm,
+                    kind.label_for(locale),
+                    locale,
                 ),
-                confirm_label: "轮换并一键配置".into(),
+                description: format_rotate_and_install_desc(&aid_confirm, locale),
+                confirm_label: McpMsg::ConfirmRotateAndConfigure.get(locale).into(),
                 danger: false,
             };
             let confirmed = request_confirmation(app_state, prompt, cx).await;
@@ -521,19 +563,15 @@ impl McpPanelView {
         config_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        match uninstall_mcp_client_config(kind, &config_path) {
+        let locale = self.app_state.read(cx).locale();
+        match uninstall_mcp_client_config_for(kind, &config_path, locale) {
             Ok(bak) => {
-                let bak_hint = bak
-                    .as_ref()
-                    .map(|p| format!("（原文件已备份至 {}）", p.display()))
-                    .unwrap_or_default();
-                self.refresh_detected_clients(cx);
+                let bak_str = bak.as_ref().map(|p| p.display().to_string());
+                let cfg_str = config_path.display().to_string();
+                self.refresh_detected_clients_for(locale, cx);
                 self.status_msg = Some((
                     true,
-                    format!(
-                        "已从 {} 移除 ZQL MCP 配置{bak_hint}",
-                        config_path.display()
-                    ),
+                    format_client_config_uninstalled(&cfg_str, bak_str.as_deref(), locale),
                 ));
             }
             Err(err) => {
@@ -546,6 +584,7 @@ impl McpPanelView {
     fn render_settings_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let num_cell = |label: &'static str, input: &Entity<InputState>| {
@@ -584,7 +623,7 @@ impl McpPanelView {
                     .small()
                     .compact()
                     .icon(IconName::Copy)
-                    .tooltip("复制 MCP Streamable HTTP 端点地址")
+                    .tooltip(McpMsg::CopyEndpointTooltip.get(locale))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(endpoint_copy.clone()));
                     }),
@@ -622,7 +661,10 @@ impl McpPanelView {
                                             .child(
                                                 Switch::new("mcp-enabled-toggle")
                                                     .checked(enabled)
-                                                    .label("启用嵌入式 MCP Server")
+                                                    .label(
+                                                        McpMsg::EnableEmbeddedServerLabel
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.settings.enabled = *checked;
@@ -631,9 +673,16 @@ impl McpPanelView {
                                                     )),
                                             )
                                             .child(if enabled {
-                                                soft_pill("Loopback 运行中", tokens.success, tokens)
+                                                soft_pill(
+                                                    McpMsg::StatusLoopbackRunning.get(locale),
+                                                    tokens.success,
+                                                    tokens,
+                                                )
                                             } else {
-                                                neutral_pill("已停用", tokens)
+                                                neutral_pill(
+                                                    McpMsg::StatusDisabled.get(locale),
+                                                    tokens,
+                                                )
                                             })
                                             .child(endpoint_slot),
                                     )
@@ -642,7 +691,7 @@ impl McpPanelView {
                                             .primary()
                                             .small()
                                             .icon(IconName::Save)
-                                            .label("保存配置")
+                                            .label(McpMsg::SaveConfigButton.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_settings(cx);
                                             })),
@@ -661,12 +710,20 @@ impl McpPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("20 个标准工具权限分级："),
+                                            .child(McpMsg::ToolTierLabel.get(locale)),
                                     )
-                                    .child(soft_pill("只读查询与元数据", tokens.success, tokens))
-                                    .child(soft_pill("数据写入 (DML)", tokens.warning, tokens))
                                     .child(soft_pill(
-                                        "DDL 与连接管理（受限）",
+                                        McpMsg::ToolTierReadOnly.get(locale),
+                                        tokens.success,
+                                        tokens,
+                                    ))
+                                    .child(soft_pill(
+                                        McpMsg::ToolTierDml.get(locale),
+                                        tokens.warning,
+                                        tokens,
+                                    ))
+                                    .child(soft_pill(
+                                        McpMsg::ToolTierDdl.get(locale),
                                         tokens.danger,
                                         tokens,
                                     )),
@@ -674,71 +731,107 @@ impl McpPanelView {
                     )
                     .child(
                         form_section(
-                            "查询与结果集限额",
-                            Some("约束单次 MCP 工具调用返回的行数、单元格数与文本总长度".into()),
+                            McpMsg::SectionQueryLimitsTitle.get(locale),
+                            Some(McpMsg::SectionQueryLimitsSubtitle.get(locale).into()),
                             tokens,
                         )
                         .child(
                             form_row()
-                                .child(num_cell("默认查询行数 (defaultQueryRows)", &self.f_default_rows))
-                                .child(num_cell("最大查询行数 (maxQueryRows)", &self.f_max_rows)),
+                                .child(num_cell(
+                                    McpMsg::FieldDefaultQueryRows.get(locale),
+                                    &self.f_default_rows,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldMaxQueryRows.get(locale),
+                                    &self.f_max_rows,
+                                )),
                         )
                         .child(
                             form_row()
-                                .child(num_cell("最大单元格数 (maxResultCells)", &self.f_max_cells))
                                 .child(num_cell(
-                                    "最大结果总字符数 (maxResultTextChars)",
+                                    McpMsg::FieldMaxResultCells.get(locale),
+                                    &self.f_max_cells,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldMaxResultTextChars.get(locale),
                                     &self.f_max_text_chars,
                                 )),
                         )
                         .child(
                             form_row()
                                 .child(num_cell(
-                                    "单格最大字符数 (maxCellTextChars)",
+                                    McpMsg::FieldMaxCellTextChars.get(locale),
                                     &self.f_max_cell_chars,
                                 ))
-                                .child(num_cell("最大 SQL 长度 (maxSqlChars)", &self.f_max_sql_chars)),
+                                .child(num_cell(
+                                    McpMsg::FieldMaxSqlChars.get(locale),
+                                    &self.f_max_sql_chars,
+                                )),
                         ),
                     )
                     .child(
                         form_section(
-                            "超时、并发与分页配额",
-                            Some("防止外部 Agent 慢查询或大批量拉取占满连接池与会话资源".into()),
+                            McpMsg::SectionQuotasTitle.get(locale),
+                            Some(McpMsg::SectionQuotasSubtitle.get(locale).into()),
                             tokens,
                         )
                         .child(
                             form_row()
-                                .child(num_cell("只读查询超时（秒）", &self.f_query_timeout))
-                                .child(num_cell("变更执行超时（秒）", &self.f_exec_timeout)),
+                                .child(num_cell(
+                                    McpMsg::FieldQueryTimeout.get(locale),
+                                    &self.f_query_timeout,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldExecTimeout.get(locale),
+                                    &self.f_exec_timeout,
+                                )),
                         )
                         .child(
                             form_row()
-                                .child(num_cell("单次导出上限 (KB)", &self.f_export_kb))
-                                .child(num_cell("单连接脚本并发上限 (1–16)", &self.f_script_conc)),
+                                .child(num_cell(
+                                    McpMsg::FieldExportMaxKb.get(locale),
+                                    &self.f_export_kb,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldScriptMaxConc.get(locale),
+                                    &self.f_script_conc,
+                                )),
                         )
                         .child(
                             form_row()
-                                .child(num_cell("元数据默认分页", &self.f_meta_page))
-                                .child(num_cell("元数据最大分页", &self.f_max_meta_page)),
+                                .child(num_cell(
+                                    McpMsg::FieldMetaPageSize.get(locale),
+                                    &self.f_meta_page,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldMaxMetaPageSize.get(locale),
+                                    &self.f_max_meta_page,
+                                )),
                         )
                         .child(
                             form_row()
-                                .child(num_cell("表浏览默认分页", &self.f_table_page))
-                                .child(num_cell("表浏览最大分页", &self.f_max_table_page)),
+                                .child(num_cell(
+                                    McpMsg::FieldTablePageSize.get(locale),
+                                    &self.f_table_page,
+                                ))
+                                .child(num_cell(
+                                    McpMsg::FieldMaxTablePageSize.get(locale),
+                                    &self.f_max_table_page,
+                                )),
                         )
                         .child(
                             form_row()
-                                .child(num_cell("会话存活时间 TTL（分钟）", &self.f_session_ttl))
+                                .child(num_cell(
+                                    McpMsg::FieldSessionTtl.get(locale),
+                                    &self.f_session_ttl,
+                                ))
                                 .child(form_cell()),
                         ),
                     )
                     .child(
                         form_section(
-                            format!("允许的 Origin 白名单 ({})", self.origins.len()),
-                            Some(
-                                "限制允许跨域访问 Streamable HTTP 端点的浏览器来源；留空默认仅允许本地无 Origin 客户端"
-                                    .into(),
-                            ),
+                            format_origins_title(self.origins.len(), locale),
+                            Some(McpMsg::SectionOriginsSubtitle.get(locale).into()),
                             tokens,
                         )
                         .child(
@@ -758,7 +851,7 @@ impl McpPanelView {
                                     Button::new("mcp-add-origin")
                                         .secondary()
                                         .icon(IconName::Plus)
-                                        .label("添加 Origin")
+                                        .label(McpMsg::AddOriginButton.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_origin(window, cx);
                                         })),
@@ -784,7 +877,7 @@ impl McpPanelView {
                                                     .ghost()
                                                     .small()
                                                     .icon(IconName::Trash)
-                                                    .label("移除")
+                                                    .label(McpMsg::RemoveButton.get(locale))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = this
                                                             .services
@@ -804,6 +897,7 @@ impl McpPanelView {
     fn render_agents_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let connections = self.app_state.read(cx).connections.clone();
@@ -834,14 +928,14 @@ impl McpPanelView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("签发新 Agent 访问密钥"),
+                                            .child(McpMsg::IssueNewAgentTitle.get(locale)),
                                     )
                                     .child(
                                         Button::new("mcp-create-agent")
                                             .primary()
                                             .small()
                                             .icon(IconName::Plus)
-                                            .label("创建 Agent 并签发密钥")
+                                            .label(McpMsg::CreateAgentButton.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.create_agent(window, cx);
                                             })),
@@ -850,22 +944,25 @@ impl McpPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "新 Agent 标识 *",
+                                        McpMsg::FieldNewAgentId.get(locale),
                                         Input::new(&self.new_agent_id_input).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "全局特权开关",
+                                        McpMsg::FieldGlobalPrivileges.get(locale),
                                         div()
-                                            .h(px(CONTROL_MD))
+                                            .min_h(px(CONTROL_MD))
                                             .flex()
                                             .items_center()
+                                            .flex_wrap()
                                             .gap(px(SPACE_LG))
                                             .child(
                                                 Checkbox::new("mcp-new-prod")
                                                     .checked(self.new_agent_allow_prod)
-                                                    .label("允许访问生产连接")
+                                                    .label(
+                                                        McpMsg::CheckboxAllowProduction.get(locale),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.new_agent_allow_prod = *checked;
@@ -876,7 +973,9 @@ impl McpPanelView {
                                             .child(
                                                 Checkbox::new("mcp-new-cmgmt")
                                                     .checked(self.new_agent_allow_conn_mgmt)
-                                                    .label("允许连接管理")
+                                                    .label(
+                                                        McpMsg::CheckboxAllowConnMgmt.get(locale),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.new_agent_allow_conn_mgmt =
@@ -914,9 +1013,7 @@ impl McpPanelView {
                                                     .text_size(px(FONT_SM))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.warning))
-                                                    .child(format!(
-                                                        "Agent「{aid}」一次性访问密钥（关闭后不可再次查看）："
-                                                    )),
+                                                    .child(format_onetime_key_banner(&aid, locale)),
                                             )
                                             .child(
                                                 div()
@@ -939,7 +1036,7 @@ impl McpPanelView {
                                                     .secondary()
                                                     .small()
                                                     .icon(IconName::Copy)
-                                                    .label("复制密钥")
+                                                    .label(McpMsg::CopyKeyButton.get(locale))
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -952,7 +1049,7 @@ impl McpPanelView {
                                                 Button::new("mcp-dismiss-key")
                                                     .ghost()
                                                     .small()
-                                                    .label("收起")
+                                                    .label(McpMsg::DismissButton.get(locale))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.revealed_api_key = None;
                                                         cx.notify();
@@ -966,16 +1063,16 @@ impl McpPanelView {
                     .child(
                         section_card(tokens)
                             .child(group_header(
-                                format!("Agent 与连接授权列表 ({})", agents.len()),
-                                Some("按连接切换：未授权 → 只读 → 读写 → 完全访问".into()),
+                                format_agents_list_title(agents.len(), locale),
+                                Some(McpMsg::AgentsListSubtitle.get(locale).into()),
                                 None,
                                 tokens,
                             ))
                             .child(if agents.is_empty() {
                                 render_empty_block(
                                     IconName::Key,
-                                    "尚未签发任何 MCP Agent 密钥",
-                                    "在上方输入 Agent 标识并点击「创建 Agent 并签发密钥」后，即可在此配置连接级权限",
+                                    McpMsg::EmptyAgentsTitle.get(locale),
+                                    McpMsg::EmptyAgentsSubtitle.get(locale),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -1044,20 +1141,31 @@ impl McpPanelView {
                                                             )
                                                             .child(mono_code_pill(key_mask, tokens))
                                                             .child(if en {
-                                                                soft_pill("已启用", tokens.success, tokens)
+                                                                soft_pill(
+                                                                    McpMsg::StatusEnabled
+                                                                        .get(locale),
+                                                                    tokens.success,
+                                                                    tokens,
+                                                                )
                                                             } else {
-                                                                neutral_pill("已停用", tokens)
+                                                                neutral_pill(
+                                                                    McpMsg::StatusDisabled
+                                                                        .get(locale),
+                                                                    tokens,
+                                                                )
                                                             })
                                                             .when(allow_p, |d| {
                                                                 d.child(soft_pill(
-                                                                    "允许生产连接",
+                                                                    McpMsg::BadgeAllowProduction
+                                                                        .get(locale),
                                                                     tokens.danger,
                                                                     tokens,
                                                                 ))
                                                             })
                                                             .when(allow_c, |d| {
                                                                 d.child(soft_pill(
-                                                                    "允许连接管理",
+                                                                    McpMsg::BadgeAllowConnMgmt
+                                                                        .get(locale),
                                                                     tokens.warning,
                                                                     tokens,
                                                                 ))
@@ -1075,7 +1183,10 @@ impl McpPanelView {
                                                                     .text_color(ThemeTokens::color(
                                                                         tokens.text_secondary,
                                                                     ))
-                                                                    .child("连接授权（点击切换）："),
+                                                                    .child(
+                                                                        McpMsg::ConnectionGrantsLabel
+                                                                            .get(locale),
+                                                                    ),
                                                             )
                                                             .children(connections.iter().map(|c| {
                                                                 let cid = c.id;
@@ -1084,18 +1195,22 @@ impl McpPanelView {
                                                                     .iter()
                                                                     .find(|g| g.connection_id == cid)
                                                                     .map(|g| g.access_level);
-                                                                let (lvl_str, accent_opt) = match lvl {
-                                                                    None => ("未授权", None),
-                                                                    Some(McpAccessLevel::ReadOnly) => {
-                                                                        ("只读", Some(tokens.primary))
-                                                                    }
-                                                                    Some(McpAccessLevel::DataWrite) => {
-                                                                        ("读写", Some(tokens.warning))
-                                                                    }
-                                                                    Some(McpAccessLevel::Full) => {
-                                                                        ("完全", Some(tokens.danger))
-                                                                    }
+                                                                let (lvl_msg, accent_opt) = match lvl {
+                                                                    None => (McpMsg::GrantNone, None),
+                                                                    Some(McpAccessLevel::ReadOnly) => (
+                                                                        McpMsg::GrantReadOnly,
+                                                                        Some(tokens.primary),
+                                                                    ),
+                                                                    Some(McpAccessLevel::DataWrite) => (
+                                                                        McpMsg::GrantDataWrite,
+                                                                        Some(tokens.warning),
+                                                                    ),
+                                                                    Some(McpAccessLevel::Full) => (
+                                                                        McpMsg::GrantFull,
+                                                                        Some(tokens.danger),
+                                                                    ),
                                                                 };
+                                                                let lvl_str = lvl_msg.get(locale);
                                                                 let (fg_c, bg_c, bdr_c, dot_c) =
                                                                     match accent_opt {
                                                                         Some(hex) => {
@@ -1178,9 +1293,15 @@ impl McpPanelView {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::RefreshCw)
-                                                            .label("轮换密钥")
+                                                            .label(
+                                                                McpMsg::RotateKeyButton.get(locale),
+                                                            )
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
+                                                                    let click_locale =
+                                                                        this.app_state
+                                                                            .read(cx)
+                                                                            .locale();
                                                                     match this
                                                                         .services
                                                                         .store
@@ -1193,8 +1314,9 @@ impl McpPanelView {
                                                                             ));
                                                                             this.status_msg = Some((
                                                                                 true,
-                                                                                format!(
-                                                                                    "已轮换「{aid_rot}」访问密钥"
+                                                                                format_agent_key_rotated(
+                                                                                    &aid_rot,
+                                                                                    click_locale,
                                                                                 ),
                                                                             ));
                                                                             this.update_guide_text(
@@ -1216,7 +1338,10 @@ impl McpPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Ellipsis)
-                                                            .tooltip("更多权限与管理操作")
+                                                            .tooltip(
+                                                                McpMsg::MoreActionsTooltip
+                                                                    .get(locale),
+                                                            )
                                                             .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
@@ -1227,12 +1352,14 @@ impl McpPanelView {
                                                                     let a2 = aid_menu.clone();
                                                                     let a3 = aid_menu.clone();
                                                                     let a4 = aid_menu.clone();
-                                                                    menu.min_w(px(196.0))
+                                                                    menu.min_w(px(256.0))
                                                                         .item(
                                                                             PopupMenuItem::new(if en {
-                                                                                "停用此 Agent"
+                                                                                McpMsg::MenuDisableAgent
+                                                                                    .get(locale)
                                                                             } else {
-                                                                                "启用此 Agent"
+                                                                                McpMsg::MenuEnableAgent
+                                                                                    .get(locale)
                                                                             })
                                                                             .on_click(move |_, _, cx| {
                                                                                 e1.update(cx, |this, cx| {
@@ -1250,9 +1377,11 @@ impl McpPanelView {
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if allow_p {
-                                                                                    "关闭生产环境访问"
+                                                                                    McpMsg::MenuDisableProduction
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "允许生产环境访问"
+                                                                                    McpMsg::MenuEnableProduction
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .on_click(move |_, _, cx| {
@@ -1271,9 +1400,11 @@ impl McpPanelView {
                                                                         .item(
                                                                             PopupMenuItem::new(
                                                                                 if allow_c {
-                                                                                    "关闭连接管理权限"
+                                                                                    McpMsg::MenuDisableConnMgmt
+                                                                                        .get(locale)
                                                                                 } else {
-                                                                                    "允许连接管理权限"
+                                                                                    McpMsg::MenuEnableConnMgmt
+                                                                                        .get(locale)
                                                                                 },
                                                                             )
                                                                             .on_click(move |_, _, cx| {
@@ -1292,7 +1423,8 @@ impl McpPanelView {
                                                                         .separator()
                                                                         .item(
                                                                             PopupMenuItem::new(
-                                                                                "删除 Agent",
+                                                                                McpMsg::MenuDeleteAgent
+                                                                                    .get(locale),
                                                                             )
                                                                             .icon(IconName::Trash)
                                                                             .danger()
@@ -1320,6 +1452,7 @@ impl McpPanelView {
     fn render_guides_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let copy_txt = self.guide_editor.read(cx).value().to_string();
@@ -1336,11 +1469,10 @@ impl McpPanelView {
                 )
             })
             .count();
-        let active_key_hint = match &self.revealed_api_key {
-            Some((aid, _)) => format!("当前将使用 Agent「{aid}」的刚签发密钥写入配置"),
-            None => "一键配置时将自动为未建档工具创建同名最小权限（默认只读、禁生产）Agent 密钥"
-                .to_string(),
-        };
+        let auto_config_hint = format_auto_config_hint(
+            self.revealed_api_key.as_ref().map(|(aid, _)| aid.as_str()),
+            locale,
+        );
         let entity = cx.entity().clone();
         let current_kind = self.guide_kind;
         let mono_font = cx.theme().mono_font_family.clone();
@@ -1348,27 +1480,31 @@ impl McpPanelView {
         let client_picker = Button::new("mcp-guide-client-select")
             .outline()
             .small()
-            .min_w(px(230.0))
+            .min_w(px(250.0))
             .label(format!(
                 "{} ({})",
-                current_kind.label(),
+                current_kind.label_for(locale),
                 current_kind.format_badge()
             ))
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(260.0)).max_h(px(360.0)).scrollable(true);
+                menu = menu.min_w(px(280.0)).max_h(px(360.0)).scrollable(true);
                 for &gk in McpClientGuideKind::ALL {
                     let e = entity.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(format!("{} · {}", gk.label(), gk.format_badge()))
-                            .checked(gk == current_kind)
-                            .on_click(move |_, window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.guide_kind = gk;
-                                    this.update_guide_text(window, cx);
-                                    cx.notify();
-                                });
-                            }),
+                        PopupMenuItem::new(format!(
+                            "{} · {}",
+                            gk.label_for(locale),
+                            gk.format_badge()
+                        ))
+                        .checked(gk == current_kind)
+                        .on_click(move |_, window, cx| {
+                            e.update(cx, |this, cx| {
+                                this.guide_kind = gk;
+                                this.update_guide_text(window, cx);
+                                cx.notify();
+                            });
+                        }),
                     );
                 }
                 menu
@@ -1389,25 +1525,29 @@ impl McpPanelView {
                 );
                 let status_pill = match &client.status {
                     McpClientConfigStatus::ConfiguredCurrent => {
-                        soft_pill("已接入", tokens.success, tokens)
+                        soft_pill(McpMsg::ClientStatusConfigured.get(locale), tokens.success, tokens)
                     }
                     McpClientConfigStatus::ConfiguredStale(_) => {
-                        soft_pill("端点需更新", tokens.warning, tokens)
+                        soft_pill(McpMsg::ClientStatusStale.get(locale), tokens.warning, tokens)
                     }
                     McpClientConfigStatus::InvalidConfig(_) => {
-                        soft_pill("配置格式异常", tokens.danger, tokens)
+                        soft_pill(McpMsg::ClientStatusInvalid.get(locale), tokens.danger, tokens)
                     }
-                    McpClientConfigStatus::NotConfigured if client.installed => {
-                        soft_pill("已安装 · 未配置", tokens.primary, tokens)
+                    McpClientConfigStatus::NotConfigured if client.installed => soft_pill(
+                        McpMsg::ClientStatusInstalledUnconfigured.get(locale),
+                        tokens.primary,
+                        tokens,
+                    ),
+                    McpClientConfigStatus::NotConfigured => {
+                        neutral_pill(McpMsg::ClientStatusNotDetected.get(locale), tokens)
                     }
-                    McpClientConfigStatus::NotConfigured => neutral_pill("未检测到", tokens),
                 };
                 let subtitle = match &client.status {
                     McpClientConfigStatus::InvalidConfig(err) => {
                         format!("{path_display} · {err}")
                     }
                     McpClientConfigStatus::ConfiguredStale(old_url) if !old_url.is_empty() => {
-                        format!("{path_display}（当前指向 {old_url}）")
+                        format_client_stale_subtitle(&path_display, old_url, locale)
                     }
                     _ => match &client.detected_via {
                         Some(via) => format!("{path_display} · {via}"),
@@ -1415,9 +1555,9 @@ impl McpPanelView {
                     },
                 };
                 let primary_btn_label = if is_configured {
-                    "更新配置"
+                    McpMsg::UpdateConfigButton.get(locale)
                 } else {
-                    "一键配置"
+                    McpMsg::OneClickConfigButton.get(locale)
                 };
                 let path_install = path.clone();
                 let path_uninstall = path;
@@ -1446,7 +1586,7 @@ impl McpPanelView {
                                             } else {
                                                 tokens.text_secondary
                                             }))
-                                            .child(kind.label()),
+                                            .child(kind.label_for(locale)),
                                     )
                                     .child(mono_code_pill(kind.format_badge(), tokens))
                                     .child(status_pill),
@@ -1473,7 +1613,7 @@ impl McpPanelView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Code)
-                                    .tooltip("在下方预览此客户端配置片段")
+                                    .tooltip(McpMsg::PreviewSnippetTooltip.get(locale))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.guide_kind = kind;
                                         this.update_guide_text(window, cx);
@@ -1486,7 +1626,7 @@ impl McpPanelView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Trash)
-                                        .label("移除")
+                                        .label(McpMsg::RemoveButton.get(locale))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.one_click_uninstall_client(
                                                 kind,
@@ -1538,15 +1678,17 @@ impl McpPanelView {
                                                     .text_size(px(FONT_MD))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.text))
-                                                    .child("本机 Agent 工具自动检测与一键配置"),
+                                                    .child(
+                                                        McpMsg::DetectedClientsTitle.get(locale),
+                                                    ),
                                             )
                                             .child(soft_pill(
-                                                format!("已安装 {installed_count}"),
+                                                format_installed_count(installed_count, locale),
                                                 tokens.primary,
                                                 tokens,
                                             ))
                                             .child(soft_pill(
-                                                format!("已接入 {configured_count}"),
+                                                format_configured_count(configured_count, locale),
                                                 tokens.success,
                                                 tokens,
                                             )),
@@ -1556,7 +1698,7 @@ impl McpPanelView {
                                             .outline()
                                             .small()
                                             .icon(IconName::RefreshCw)
-                                            .label("重新检测")
+                                            .label(McpMsg::RedetectButton.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.refresh_detected_clients(cx);
                                             })),
@@ -1566,9 +1708,7 @@ impl McpPanelView {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "{active_key_hint}；写入前自动备份原文件为 .zql.bak，保留其他 MCP 配置不变。"
-                                    )),
+                                    .child(auto_config_hint),
                             )
                             .child(div().flex().flex_col().children(detected_rows)),
                     )
@@ -1588,7 +1728,7 @@ impl McpPanelView {
                                                     .text_size(px(FONT_MD))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(ThemeTokens::color(tokens.text))
-                                                    .child("配置片段预览与手动复制"),
+                                                    .child(McpMsg::SnippetPreviewTitle.get(locale)),
                                             )
                                             .child(client_picker),
                                     )
@@ -1597,7 +1737,7 @@ impl McpPanelView {
                                             .primary()
                                             .small()
                                             .icon(IconName::Copy)
-                                            .label("复制配置片段")
+                                            .label(McpMsg::CopySnippetButton.get(locale))
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_txt.clone(),
@@ -1609,9 +1749,7 @@ impl McpPanelView {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "当前活动端点 {endpoint}（支持 10 种主流 Agent 与通用 Streamable HTTP；所有 20 个标准工具显式保留 null 字段）。"
-                                    )),
+                                    .child(format_active_endpoint_hint(&endpoint, locale)),
                             )
                             .child(
                                 div().w_full().h(px(230.0)).child(
@@ -1628,15 +1766,24 @@ impl McpPanelView {
 
 impl Render for McpPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let app_state = self.app_state.read(cx);
+            (app_state.tokens(), app_state.locale())
+        };
         let sub_bar = segmented_trough(&tokens).children(
             [
-                (McpSubTab::Settings, "服务与资源限额".to_string()),
+                (
+                    McpSubTab::Settings,
+                    McpMsg::SubTabSettings.get(locale).to_string(),
+                ),
                 (
                     McpSubTab::Agents,
-                    format!("Agents 与授权 ({})", self.agents.len()),
+                    format_sub_tab_agents(self.agents.len(), locale),
                 ),
-                (McpSubTab::Guides, "客户端接入与一键配置".to_string()),
+                (
+                    McpSubTab::Guides,
+                    McpMsg::SubTabGuides.get(locale).to_string(),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -1649,6 +1796,7 @@ impl Render for McpPanelView {
                     .rounded(ThemeTokens::radius_sm())
                     .flex()
                     .items_center()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .text_size(px(FONT_MD))
                     .font_weight(if is_active {
@@ -1689,9 +1837,15 @@ impl Render for McpPanelView {
         );
 
         let content = match self.sub_tab {
-            McpSubTab::Settings => self.render_settings_tab(&tokens, cx).into_any_element(),
-            McpSubTab::Agents => self.render_agents_tab(&tokens, cx).into_any_element(),
-            McpSubTab::Guides => self.render_guides_tab(&tokens, cx).into_any_element(),
+            McpSubTab::Settings => self
+                .render_settings_tab(&tokens, locale, cx)
+                .into_any_element(),
+            McpSubTab::Agents => self
+                .render_agents_tab(&tokens, locale, cx)
+                .into_any_element(),
+            McpSubTab::Guides => self
+                .render_guides_tab(&tokens, locale, cx)
+                .into_any_element(),
         };
 
         div()

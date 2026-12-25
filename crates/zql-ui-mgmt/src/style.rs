@@ -1,5 +1,6 @@
 //! Shared Winc minimalist layout & surface primitives for `zql-ui-mgmt` panels.
 
+use crate::i18n::settings::SettingsMsg;
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _,
@@ -7,6 +8,7 @@ use gpui_kit::{
     component::Icon,
     div, px,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_ui_shell::{
     CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM, PAGE_HEADER_HEIGHT, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font,
@@ -400,21 +402,26 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// Semantic category badge for `BackgroundCoordinator` operation kinds.
-pub fn task_kind_badge(kind: &str, tokens: &ThemeTokens) -> Div {
+/// Semantic category badge for `BackgroundCoordinator` operation kinds (explicit locale).
+pub fn task_kind_badge_for(kind: &str, locale: Locale, tokens: &ThemeTokens) -> Div {
     let up = kind.trim().to_ascii_uppercase();
-    let (lbl, hex) = if up.contains("BACKUP") || up.contains("SNAPSHOT") {
-        ("备份快照", tokens.success)
+    let (msg, hex) = if up.contains("BACKUP") || up.contains("SNAPSHOT") {
+        (SettingsMsg::TaskKindBackupSnapshot, tokens.success)
     } else if up.contains("RESTORE") || up.contains("MIGRAT") {
-        ("恢复迁移", tokens.warning)
+        (SettingsMsg::TaskKindRestoreMigrate, tokens.warning)
     } else if up.contains("DRIVER") {
-        ("驱动组件", tokens.object_routine)
+        (SettingsMsg::TaskKindDriver, tokens.object_routine)
     } else if up.contains("TRANSFER") || up.contains("SQL") || up.contains("EXPORT") {
-        ("数据传输", tokens.primary)
+        (SettingsMsg::TaskKindDataTransfer, tokens.primary)
     } else {
-        ("后台任务", tokens.env_test)
+        (SettingsMsg::TaskKindBackground, tokens.env_test)
     };
-    soft_pill(lbl, hex, tokens)
+    soft_pill(msg.get(locale), hex, tokens)
+}
+
+/// Semantic category badge for `BackgroundCoordinator` operation kinds (uses current locale).
+pub fn task_kind_badge(kind: &str, tokens: &ThemeTokens) -> Div {
+    task_kind_badge_for(kind, current_locale(), tokens)
 }
 
 /// Soft-tinted semantic callout box (for warnings, security notices, one-time key reveals).

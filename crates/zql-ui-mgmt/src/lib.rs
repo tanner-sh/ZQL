@@ -9,6 +9,7 @@ pub mod connections_panel;
 pub mod data_panels;
 pub mod drawer;
 pub mod governance_panels;
+pub mod i18n;
 pub mod mcp_clients;
 pub mod mcp_panel;
 pub mod migration_panel;
@@ -18,7 +19,9 @@ pub mod settings_panels;
 mod style;
 
 pub use backup_panel::{BackupPanelView, BackupSubTab};
-pub use config_archive_panel::{ConfigArchivePanelView, format_archive_import_summary};
+pub use config_archive_panel::{
+    ConfigArchivePanelView, format_archive_import_summary, format_archive_import_summary_for,
+};
 pub use connections_panel::{
     ConnectionsPanelView, build_structured_jdbc_url, filter_connections,
 };
@@ -28,7 +31,8 @@ pub use data_panels::{
 };
 pub use drawer::{
     MANAGEMENT_NAV_GROUPS, ManagementDrawerView, NavEntrySpec, NavGroupSpec, WorkspaceToolView,
-    nav_entry_for_section, section_label, section_requires_active_connection,
+    nav_entry_for_section, section_label, section_label_for, section_requires_active_connection,
+    section_subtitle_for,
 };
 pub use governance_panels::{
     ALL_CONNECTION_PERMISSIONS, AccessManagementPanelView, AccessTokenModal, AuditLogPanelView,
@@ -45,7 +49,8 @@ pub use migration_panel::{
 pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
-    ShortcutsSettingsPanelView,
+    LanguageSelectItem, ShortcutsSettingsPanelView, build_language_select_items,
+    language_select_index,
 };
 
 pub use gpui_kit;

@@ -1,3 +1,4 @@
+use crate::i18n::{ExplainMsg, explain as i18n_explain};
 use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window,
@@ -5,6 +6,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, Icon, scroll::ScrollableElement as _},
     div, px, relative,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{CellValue, ResultColumn};
 use zql_engine::ExplainResponse;
 use zql_ui_shell::{
@@ -19,10 +21,11 @@ pub enum ExplainOpRisk {
     Efficient,
 }
 
-/// Classify a plan row into a concise scan/operator badge and semantic risk tier.
-pub fn classify_explain_operator(
+/// Classify a plan row into a concise scan/operator badge and semantic risk tier for `locale`.
+pub fn classify_explain_operator_for(
     columns: &[ResultColumn],
     row: &[CellValue],
+    locale: Locale,
 ) -> Option<(&'static str, ExplainOpRisk)> {
     // Check dedicated MySQL `type` column first when present
     for (ci, col) in columns.iter().enumerate() {
@@ -33,12 +36,18 @@ pub fn classify_explain_operator(
             let t = val.as_display_string();
             let up = t.trim().to_ascii_uppercase();
             match up.as_str() {
-                "ALL" => return Some(("ALL 全表", ExplainOpRisk::High)),
-                "INDEX" => return Some(("INDEX 全扫", ExplainOpRisk::Medium)),
+                "ALL" => return Some((ExplainMsg::OpAllFullTable.get(locale), ExplainOpRisk::High)),
+                "INDEX" => {
+                    return Some((ExplainMsg::OpIndexFullScan.get(locale), ExplainOpRisk::Medium));
+                }
                 "CONST" | "SYSTEM" => return Some(("CONST", ExplainOpRisk::Efficient)),
                 "EQ_REF" => return Some(("EQ_REF", ExplainOpRisk::Efficient)),
-                "REF" | "REF_OR_NULL" => return Some(("REF 索引", ExplainOpRisk::Efficient)),
-                "RANGE" => return Some(("RANGE 索引", ExplainOpRisk::Efficient)),
+                "REF" | "REF_OR_NULL" => {
+                    return Some((ExplainMsg::OpRefIndex.get(locale), ExplainOpRisk::Efficient));
+                }
+                "RANGE" => {
+                    return Some((ExplainMsg::OpRangeIndex.get(locale), ExplainOpRisk::Efficient));
+                }
                 _ => {}
             }
         }
@@ -84,6 +93,14 @@ pub fn classify_explain_operator(
     } else {
         None
     }
+}
+
+/// Classify a plan row into a concise scan/operator badge and semantic risk tier using [`current_locale`].
+pub fn classify_explain_operator(
+    columns: &[ResultColumn],
+    row: &[CellValue],
+) -> Option<(&'static str, ExplainOpRisk)> {
+    classify_explain_operator_for(columns, row, current_locale())
 }
 
 fn parse_trailing_range_number(haystack: &str, key: &str) -> Option<f64> {
@@ -181,12 +198,15 @@ impl ExplainInsightsView {
 
 impl Render for ExplainInsightsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
         let Some(ref resp) = self.response else {
             return PanelEmpty::render(
                 IconName::Zap,
-                "暂无执行计划",
-                Some("通过右上角「更多 ▾ → 查看执行计划 (EXPLAIN)」分析当前 SQL".into()),
+                ExplainMsg::EmptyTitle.get(locale),
+                Some(ExplainMsg::EmptySubtitle.get(locale).into()),
                 &tokens,
             )
             .into_any_element();
@@ -212,7 +232,7 @@ impl Render for ExplainInsightsView {
             .iter()
             .filter(|r| {
                 matches!(
-                    classify_explain_operator(&resp.result.columns, r),
+                    classify_explain_operator_for(&resp.result.columns, r, locale),
                     Some((_, ExplainOpRisk::High))
                 )
             })
@@ -235,22 +255,33 @@ impl Render for ExplainInsightsView {
                     .flex()
                     .items_center()
                     .gap(px(SPACE_SM))
-                    .child(tinted_badge("EXPLAIN 执行计划", tokens.primary, &tokens))
+                    .child(tinted_badge(
+                        ExplainMsg::SummaryBadge.get(locale),
+                        tokens.primary,
+                        &tokens,
+                    ))
                     .child(
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("共 {} 步算子", resp.result.rows.len())),
+                            .child(i18n_explain::format_operator_steps(
+                                resp.result.rows.len(),
+                                locale,
+                            )),
                     )
                     .children((high_risk_count > 0).then(|| {
                         tinted_badge(
-                            format!("全表扫描 {high_risk_count} 处"),
+                            i18n_explain::format_full_table_scans(high_risk_count, locale),
                             tokens.danger,
                             &tokens,
                         )
                     }))
                     .children((high_risk_count == 0 && !resp.result.rows.is_empty()).then(|| {
-                        tinted_badge("索引路径友好", tokens.success, &tokens)
+                        tinted_badge(
+                            ExplainMsg::IndexPathFriendly.get(locale),
+                            tokens.success,
+                            &tokens,
+                        )
                     })),
             )
             .child(
@@ -260,7 +291,7 @@ impl Render for ExplainInsightsView {
                     .gap(px(SPACE_SM))
                     .children(show_heat_col.then(|| {
                         tinted_badge(
-                            format!("峰值开销 {max_metric:.1}"),
+                            i18n_explain::format_peak_cost(max_metric, locale),
                             if high_risk_count > 0 {
                                 tokens.warning
                             } else {
@@ -270,7 +301,7 @@ impl Render for ExplainInsightsView {
                         )
                     }))
                     .child(tinted_badge(
-                        format!("分析耗时 {} ms", resp.result.elapsed_ms),
+                        i18n_explain::format_analysis_elapsed(resp.result.elapsed_ms, locale),
                         tokens.code_type,
                         &tokens,
                     )),
@@ -373,13 +404,13 @@ impl Render for ExplainInsightsView {
                     .text_size(px(FONT_SM))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("开销热度"),
+                    .child(ExplainMsg::CostHeatHeader.get(locale)),
             );
         }
 
         let single_col_plan = resp.result.columns.len() == 1;
         let data_rows = resp.result.rows.iter().enumerate().map(|(rix, row)| {
-            let op_badge = classify_explain_operator(&resp.result.columns, row);
+            let op_badge = classify_explain_operator_for(&resp.result.columns, row, locale);
             let ratio = metrics
                 .get(rix)
                 .and_then(|m| *m)
@@ -658,8 +689,16 @@ mod tests {
             CellValue::String("Using where; Using filesort".into()),
         ];
         assert_eq!(
-            classify_explain_operator(&mysql_cols, &mysql_all),
-            Some(("ALL 全表", ExplainOpRisk::High))
+            classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::ZhCn),
+            Some((ExplainMsg::OpAllFullTable.get(Locale::ZhCn), ExplainOpRisk::High))
+        );
+        assert_eq!(
+            classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::ZhTw),
+            Some((ExplainMsg::OpAllFullTable.get(Locale::ZhTw), ExplainOpRisk::High))
+        );
+        assert_eq!(
+            classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::En),
+            Some(("ALL FULL", ExplainOpRisk::High))
         );
         assert_eq!(
             extract_explain_row_metric(&mysql_cols, &mysql_all),

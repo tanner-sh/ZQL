@@ -1,3 +1,4 @@
+use crate::i18n::backup::{self, BackupMsg};
 use crate::runtime::{
     delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
     run_on_tokio, update_weak,
@@ -26,6 +27,7 @@ use gpui_kit::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
 use zql_ops::{
     AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
@@ -39,14 +41,15 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
     PanelLoading, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, active_mono_font, inline_feedback_banner, segmented_text_item, segmented_trough,
-    status_beacon,
+    ThemeTokens, WorkbenchEvent, active_mono_font, inline_feedback_banner, segmented_text_item,
+    segmented_trough, status_beacon,
 };
 
-/// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color.
-pub fn storage_protocol_badge_spec(
+/// Map a remote storage protocol (+ FTP TLS mode) to a localized semantic label and accent color.
+pub fn storage_protocol_badge_spec_for(
     storage_type: &str,
     ftp_tls_mode: Option<&str>,
+    locale: Locale,
     tokens: &ThemeTokens,
 ) -> (String, u32) {
     let up = storage_type.trim().to_ascii_uppercase();
@@ -58,7 +61,7 @@ pub fn storage_protocol_badge_spec(
             if matches!(tls.as_str(), "EXPLICIT" | "IMPLICIT") {
                 ("FTPS · TLS".into(), tokens.object_matview)
             } else {
-                ("FTP · 明文".into(), tokens.warning)
+                (BackupMsg::BadgeFtpPlain.get(locale).into(), tokens.warning)
             }
         }
         "SMB" => ("SMB".into(), tokens.object_routine),
@@ -66,6 +69,15 @@ pub fn storage_protocol_badge_spec(
         "S3" | "OSS" => (up, tokens.env_test),
         _ => (up, tokens.primary),
     }
+}
+
+/// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color using `current_locale()`.
+pub fn storage_protocol_badge_spec(
+    storage_type: &str,
+    ftp_tls_mode: Option<&str>,
+    tokens: &ThemeTokens,
+) -> (String, u32) {
+    storage_protocol_badge_spec_for(storage_type, ftp_tls_mode, current_locale(), tokens)
 }
 
 /// Detect whether an SMB/NFS storage profile is operating in mount-point mode (unconfigured direct share/export -> `501`).
@@ -79,9 +91,10 @@ pub fn is_mount_only_storage_501(
         || (up == "NFS" && nfs_export_path.unwrap_or("").trim().is_empty())
 }
 
-/// Evaluate readiness or HTTP `501` mount-point boundary status for a `StorageProfileRecord`.
-pub fn storage_readiness_badge_spec(
+/// Evaluate localized readiness or HTTP `501` mount-point boundary status for a `StorageProfileRecord`.
+pub fn storage_readiness_badge_spec_for(
     sp: &StorageProfileRecord,
+    locale: Locale,
     tokens: &ThemeTokens,
 ) -> (&'static str, Option<u32>) {
     if is_mount_only_storage_501(
@@ -89,7 +102,10 @@ pub fn storage_readiness_badge_spec(
         sp.smb_share.as_deref(),
         sp.nfs_export_path.as_deref(),
     ) {
-        return ("挂载点模式 (未配直连 -> 501)", Some(tokens.warning));
+        return (
+            BackupMsg::BadgeMountMode501.get(locale),
+            Some(tokens.warning),
+        );
     }
     match sp
         .last_test_status
@@ -97,10 +113,20 @@ pub fn storage_readiness_badge_spec(
         .map(|s| s.trim().to_ascii_uppercase())
         .as_deref()
     {
-        Some("SUCCESS" | "OK" | "PASSED") => ("已就绪", Some(tokens.success)),
-        Some("FAILED" | "ERROR") => ("连接异常", Some(tokens.danger)),
-        _ => ("直连待测", None),
+        Some("SUCCESS" | "OK" | "PASSED") => {
+            (BackupMsg::BadgeReady.get(locale), Some(tokens.success))
+        }
+        Some("FAILED" | "ERROR") => (BackupMsg::BadgeConnError.get(locale), Some(tokens.danger)),
+        _ => (BackupMsg::BadgeUntested.get(locale), None),
     }
+}
+
+/// Evaluate readiness or HTTP `501` mount-point boundary status for a `StorageProfileRecord` using `current_locale()`.
+pub fn storage_readiness_badge_spec(
+    sp: &StorageProfileRecord,
+    tokens: &ThemeTokens,
+) -> (&'static str, Option<u32>) {
+    storage_readiness_badge_spec_for(sp, current_locale(), tokens)
 }
 
 /// Map a database dialect to the exact native CLI backup method accepted by `BackupService`.
@@ -113,8 +139,8 @@ pub fn native_backup_method_for_db(db_type: DbType) -> Option<&'static str> {
     }
 }
 
-/// Parse optional positive integer `retention_days` from form text.
-pub fn parse_retention_days(raw: &str) -> Result<Option<u32>, String> {
+/// Parse optional positive integer `retention_days` from form text with a localized error message.
+pub fn parse_retention_days_for(raw: &str, locale: Locale) -> Result<Option<u32>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -124,7 +150,12 @@ pub fn parse_retention_days(raw: &str) -> Result<Option<u32>, String> {
         .ok()
         .filter(|&d| d > 0)
         .map(Some)
-        .ok_or_else(|| "保留天数需为正整数。".into())
+        .ok_or_else(|| BackupMsg::ErrRetentionDaysPositive.get(locale).into())
+}
+
+/// Parse optional positive integer `retention_days` from form text using `current_locale()`.
+pub fn parse_retention_days(raw: &str) -> Result<Option<u32>, String> {
+    parse_retention_days_for(raw, current_locale())
 }
 
 /// Detect effective restore file format (`.sql` -> `SQL`, `.dump` -> `PG_DUMP`, `.dmp` -> `ORACLE_DMP`).
@@ -153,14 +184,18 @@ impl BackupSubTab {
         Self::NativeTools,
     ];
 
-    fn label(self) -> &'static str {
+    pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Tasks => "备份任务",
-            Self::History => "备份历史",
-            Self::Restore => "恢复中心",
-            Self::Storage => "文件服务",
-            Self::NativeTools => "原生工具",
+            Self::Tasks => BackupMsg::TabTasks.get(locale),
+            Self::History => BackupMsg::TabHistory.get(locale),
+            Self::Restore => BackupMsg::TabRestore.get(locale),
+            Self::Storage => BackupMsg::TabStorage.get(locale),
+            Self::NativeTools => BackupMsg::TabNativeTools.get(locale),
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -243,10 +278,21 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(next_locale) = ev {
+                    this.update_placeholders(*next_locale, window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let restore_file_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("待恢复 .sql / .dump / .dmp 备份文件绝对路径…")
+                .placeholder(BackupMsg::PlaceholderRestoreFile.get(locale))
         });
         let restore_input_sub =
             cx.subscribe_in(&restore_file_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -269,31 +315,37 @@ impl BackupPanelView {
             native_tools: None,
             editing_task_id: None,
             task_enabled: true,
-            task_name_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 每日全库备份")),
+            task_name_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderTaskName.get(locale))
+            }),
             task_scope: "FULL".into(),
             task_method: "SQL".into(),
-            task_schema_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 public（可选）")),
-            task_tables_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("逗号分隔，如 orders, customers")),
+            task_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderTaskSchema.get(locale))
+            }),
+            task_tables_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderTaskTables.get(locale))
+            }),
             task_cron_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("例如 0 2 * * *（留空仅手动触发）")
+                    .placeholder(BackupMsg::PlaceholderTaskCron.get(locale))
                     .default_value("0 2 * * *")
             }),
             task_tz_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("例如 Asia/Shanghai")
+                    .placeholder(BackupMsg::PlaceholderTaskTz.get(locale))
                     .default_value("Asia/Shanghai")
             }),
             task_retention_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("保留份数")
+                    .placeholder(BackupMsg::PlaceholderTaskRetentionCount.get(locale))
                     .default_value("10")
             }),
             task_retention_days_input: cx.new(|cx| {
-                let mut st = InputState::new(window, cx).placeholder("可选，如 30");
+                let mut st = InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderTaskRetentionDays.get(locale));
                 if let Some(days) = env_retention_days {
                     st = st.default_value(days.to_string());
                 }
@@ -301,8 +353,10 @@ impl BackupPanelView {
             }),
             task_retention_days_map: HashMap::new(),
             task_storage_id: None,
-            task_remote_path_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 daily/orders（可选）")),
+            task_remote_path_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderTaskRemotePath.get(locale))
+            }),
             cron_preview: Vec::new(),
             last_verify: None,
             restore_file_input,
@@ -311,52 +365,127 @@ impl BackupPanelView {
             restore_conflict_mode: RestoreConflictMode::Safe,
             restore_format_override: None,
             restore_use_native_tool: false,
-            restore_ns_map_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 src_schema:dst_schema（可选）")),
+            restore_ns_map_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderRestoreNsMap.get(locale))
+            }),
             restore_preflight: None,
             editing_sp_id: None,
             sp_type: "SFTP".into(),
-            sp_name_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 归档备份服务器")),
-            sp_host_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 10.0.0.20 或 nas.local")),
-            sp_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("默认端口")),
-            sp_base_path_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 /backups/zql")),
-            sp_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("登录用户名")),
+            sp_name_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpName.get(locale))
+            }),
+            sp_host_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpHost.get(locale))
+            }),
+            sp_port_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpPort.get(locale))
+            }),
+            sp_base_path_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderSpBasePath.get(locale))
+            }),
+            sp_user_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpUser.get(locale))
+            }),
             sp_pass_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("密码（编辑留空保留原值）")
+                    .placeholder(BackupMsg::PlaceholderSpPass.get(locale))
                     .masked(true)
             }),
             sp_sftp_auth_mode: "PASSWORD".into(),
             sp_private_key_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("SSH 私钥 PEM 内容（编辑留空保留原值）")
+                    .placeholder(BackupMsg::PlaceholderSpPrivateKey.get(locale))
                     .rows(3)
             }),
             sp_passphrase_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("私钥密语（可选）")
+                    .placeholder(BackupMsg::PlaceholderSpPassphrase.get(locale))
                     .masked(true)
             }),
-            sp_fingerprint_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("SHA256:...（可选）")),
+            sp_fingerprint_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderSpFingerprint.get(locale))
+            }),
             sp_skip_verify: false,
             sp_ftp_tls_mode: "NONE".into(),
-            sp_share: cx.new(|cx| InputState::new(window, cx).placeholder("例如 db_backups")),
-            sp_domain: cx.new(|cx| InputState::new(window, cx).placeholder("例如 CORP（可选）")),
-            sp_export: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 /exports/backups")),
-            sp_uid: cx.new(|cx| InputState::new(window, cx).placeholder("默认 65534")),
-            sp_gid: cx.new(|cx| InputState::new(window, cx).placeholder("默认 65534")),
-            sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("例如 20,30（可选）")),
+            sp_share: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpShare.get(locale))
+            }),
+            sp_domain: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpDomain.get(locale))
+            }),
+            sp_export: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpExport.get(locale))
+            }),
+            sp_uid: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpUid.get(locale))
+            }),
+            sp_gid: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpGid.get(locale))
+            }),
+            sp_groups: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpGroups.get(locale))
+            }),
             busy: false,
             status_msg: None,
-            _subs: vec![app_state_sub, restore_input_sub],
+            _subs: vec![app_state_sub, lang_sub, restore_input_sub],
         };
         view.reload_all(window, cx);
         view
+    }
+
+    fn update_placeholders(&self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs: [(&Entity<InputState>, BackupMsg); 24] = [
+            (&self.task_name_input, BackupMsg::PlaceholderTaskName),
+            (&self.task_schema_input, BackupMsg::PlaceholderTaskSchema),
+            (&self.task_tables_input, BackupMsg::PlaceholderTaskTables),
+            (&self.task_cron_input, BackupMsg::PlaceholderTaskCron),
+            (&self.task_tz_input, BackupMsg::PlaceholderTaskTz),
+            (
+                &self.task_retention_input,
+                BackupMsg::PlaceholderTaskRetentionCount,
+            ),
+            (
+                &self.task_retention_days_input,
+                BackupMsg::PlaceholderTaskRetentionDays,
+            ),
+            (
+                &self.task_remote_path_input,
+                BackupMsg::PlaceholderTaskRemotePath,
+            ),
+            (&self.restore_file_input, BackupMsg::PlaceholderRestoreFile),
+            (
+                &self.restore_ns_map_input,
+                BackupMsg::PlaceholderRestoreNsMap,
+            ),
+            (&self.sp_name_input, BackupMsg::PlaceholderSpName),
+            (&self.sp_host_input, BackupMsg::PlaceholderSpHost),
+            (&self.sp_port_input, BackupMsg::PlaceholderSpPort),
+            (&self.sp_base_path_input, BackupMsg::PlaceholderSpBasePath),
+            (&self.sp_user_input, BackupMsg::PlaceholderSpUser),
+            (&self.sp_pass_input, BackupMsg::PlaceholderSpPass),
+            (&self.sp_passphrase_input, BackupMsg::PlaceholderSpPassphrase),
+            (
+                &self.sp_fingerprint_input,
+                BackupMsg::PlaceholderSpFingerprint,
+            ),
+            (&self.sp_share, BackupMsg::PlaceholderSpShare),
+            (&self.sp_domain, BackupMsg::PlaceholderSpDomain),
+            (&self.sp_export, BackupMsg::PlaceholderSpExport),
+            (&self.sp_uid, BackupMsg::PlaceholderSpUid),
+            (&self.sp_gid, BackupMsg::PlaceholderSpGid),
+            (&self.sp_groups, BackupMsg::PlaceholderSpGroups),
+        ];
+        for (input, msg) in inputs {
+            input.update(cx, |st, cx| {
+                st.set_placeholder(msg.get(locale), window, cx);
+            });
+        }
+        self.sp_private_key_input.update(cx, |st, cx| {
+            st.set_placeholder(BackupMsg::PlaceholderSpPrivateKey.get(locale), window, cx);
+        });
     }
 
     pub fn reload_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -385,6 +514,7 @@ impl BackupPanelView {
     }
 
     fn preview_cron(&mut self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let expr = self.task_cron_input.read(cx).value().trim().to_string();
         let tz = self.task_tz_input.read(cx).value().trim().to_string();
         match preview_cron_schedule(&expr, if tz.is_empty() { None } else { Some(&tz) }, 5) {
@@ -392,7 +522,7 @@ impl BackupPanelView {
                 self.cron_preview = runs;
                 self.status_msg = Some((
                     true,
-                    "Cron 计划表达式有效，已计算最近 5 次触发时间".into(),
+                    BackupMsg::StatusCronValidPreview.get(locale).into(),
                 ));
             }
             Err(err) => {
@@ -446,7 +576,11 @@ impl BackupPanelView {
         self.task_remote_path_input.update(cx, |i, cx| {
             i.set_value(task.remote_path.clone().unwrap_or_default(), window, cx);
         });
-        self.status_msg = Some((true, format!("正在编辑备份任务「{}」", task.name)));
+        let locale = self.app_state.read(cx).locale();
+        self.status_msg = Some((
+            true,
+            backup::format_editing_backup_task(&task.name, locale),
+        ));
         cx.notify();
     }
 
@@ -498,13 +632,10 @@ impl BackupPanelView {
             .save_task(Some(task.id), &req, "desktop")
         {
             Ok(updated) => {
+                let locale = self.app_state.read(cx).locale();
                 self.status_msg = Some((
                     true,
-                    format!(
-                        "已{}备份任务「{}」",
-                        if updated.enabled { "启用" } else { "停用" },
-                        updated.name
-                    ),
+                    backup::format_task_toggled(updated.enabled, &updated.name, locale),
                 ));
                 self.reload_all(window, cx);
             }
@@ -527,12 +658,13 @@ impl BackupPanelView {
             let cancelled =
                 run_on_tokio(async move { services.ops.backup.cancel_run(&rec).await }).await;
             update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.status_msg = Some((
                     cancelled,
                     if cancelled {
-                        "已请求取消运行中的备份任务".into()
+                        BackupMsg::StatusCancelRequested.get(locale).into()
                     } else {
-                        "该备份任务已结束或无法取消".into()
+                        BackupMsg::StatusCancelUnavailable.get(locale).into()
                     },
                 ));
                 this.reload_all(window, cx);
@@ -542,14 +674,15 @@ impl BackupPanelView {
     }
 
     fn save_backup_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
-            self.status_msg = Some((false, "请先选择活动连接。".into()));
+            self.status_msg = Some((false, BackupMsg::ErrSelectActiveConn.get(locale).into()));
             cx.notify();
             return;
         };
         let name = self.task_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.status_msg = Some((false, "任务名称不能为空。".into()));
+            self.status_msg = Some((false, BackupMsg::ErrTaskNameEmpty.get(locale).into()));
             cx.notify();
             return;
         }
@@ -561,7 +694,7 @@ impl BackupPanelView {
             .task_tables_input
             .read(cx)
             .value()
-            .split([',', '，'])
+            .split([',', '\u{FF0C}'])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
@@ -573,7 +706,7 @@ impl BackupPanelView {
             .parse::<i32>()
             .ok();
         let retention_days_raw = self.task_retention_days_input.read(cx).value().to_string();
-        let retention_days = match parse_retention_days(&retention_days_raw) {
+        let retention_days = match parse_retention_days_for(&retention_days_raw, locale) {
             Ok(d) => d,
             Err(msg) => {
                 self.status_msg = Some((false, msg));
@@ -594,10 +727,7 @@ impl BackupPanelView {
                 None => {
                     self.status_msg = Some((
                         false,
-                        format!(
-                            "{} 暂不支持原生 CLI 备份，请选择逻辑 SQL 备份。",
-                            db_type.label()
-                        ),
+                        backup::format_native_backup_unsupported(db_type.label_for(locale), locale),
                     ));
                     cx.notify();
                     return;
@@ -632,12 +762,10 @@ impl BackupPanelView {
                 } else {
                     self.task_retention_days_map.remove(&task.id);
                 }
-                let verb = if editing.is_some() {
-                    "已更新"
-                } else {
-                    "已创建"
-                };
-                self.status_msg = Some((true, format!("{verb}备份任务「{}」", task.name)));
+                self.status_msg = Some((
+                    true,
+                    backup::format_task_saved(editing.is_some(), &task.name, locale),
+                ));
                 self.reset_task_form(window, cx);
                 self.reload_all(window, cx);
             }
@@ -668,10 +796,14 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
         let retention_days = self.effective_retention_days_for_task(task.id, cx);
         if keep_count.is_none() && retention_days.is_none() {
-            self.status_msg = Some((false, "请先设置保留份数或保留天数后再执行清理。".into()));
+            self.status_msg = Some((
+                false,
+                BackupMsg::ErrRetentionPolicyRequired.get(locale).into(),
+            ));
             cx.notify();
             return;
         }
@@ -692,15 +824,11 @@ impl BackupPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
-                let days_hint = retention_days
-                    .map(|d| format!("，保留天数 {d} 天"))
-                    .unwrap_or_default();
                 this.status_msg = Some((
                     true,
-                    format!(
-                        "任务「{tname}」保留策略清理完成：共删除 {pruned} 份过期备份{days_hint}"
-                    ),
+                    backup::format_retention_pruned(&tname, pruned, retention_days, locale),
                 ));
                 this.reload_all(window, cx);
             });
@@ -738,20 +866,17 @@ impl BackupPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok((rec, pruned)) => {
-                        let prune_suffix = if pruned > 0 {
-                            format!("（按保留策略清理 {pruned} 份旧备份）")
-                        } else {
-                            String::new()
-                        };
                         this.status_msg = Some((
                             rec.status == "SUCCESS",
-                            format!(
-                                "备份执行完成（{}）：{}{prune_suffix}",
-                                rec.status,
-                                rec.file_path.as_deref().unwrap_or("-")
+                            backup::format_backup_run_done(
+                                &rec.status,
+                                rec.file_path.as_deref().unwrap_or("-"),
+                                pruned,
+                                locale,
                             ),
                         ));
                         this.reload_all(window, cx);
@@ -797,14 +922,18 @@ impl BackupPanelView {
     }
 
     fn run_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
-            self.status_msg = Some((false, "请先选择恢复目标连接。".into()));
+            self.status_msg = Some((
+                false,
+                BackupMsg::ErrSelectRestoreTargetConn.get(locale).into(),
+            ));
             cx.notify();
             return;
         };
         let path = self.restore_file_input.read(cx).value().trim().to_string();
         if path.is_empty() {
-            self.status_msg = Some((false, "请填写待恢复文件路径或从备份历史中选择。".into()));
+            self.status_msg = Some((false, BackupMsg::ErrSelectRestoreFile.get(locale).into()));
             cx.notify();
             return;
         }
@@ -839,22 +968,23 @@ impl BackupPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok(pf) => {
                         let summary = if pf.requires_native_tool {
-                            format!(
-                                "预检完成：格式 {}，需要原生工具 {}",
-                                pf.file_format,
-                                pf.native_tool.as_deref().unwrap_or("原生 CLI")
+                            backup::format_preflight_native_summary(
+                                &pf.file_format,
+                                pf.native_tool.as_deref(),
+                                locale,
                             )
                         } else {
-                            format!(
-                                "预检完成：格式 {} · 约 {} 条语句 · 目标表 {} 张 · 冲突表 {} 张",
-                                pf.file_format,
+                            backup::format_preflight_sql_summary(
+                                &pf.file_format,
                                 pf.statement_count,
                                 pf.target_tables.len(),
-                                pf.conflicting_tables.len()
+                                pf.conflicting_tables.len(),
+                                locale,
                             )
                         };
                         this.status_msg = Some((pf.valid, summary));
@@ -877,12 +1007,13 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             return;
         };
         let path = self.restore_file_input.read(cx).value().trim().to_string();
         if path.is_empty() {
-            self.status_msg = Some((false, "待恢复文件路径不能为空。".into()));
+            self.status_msg = Some((false, BackupMsg::ErrRestoreFileEmpty.get(locale).into()));
             cx.notify();
             return;
         }
@@ -924,10 +1055,11 @@ impl BackupPanelView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state.clone(),
                 profile,
-                format!("执行数据库恢复 ({source_name})"),
-                Some(format!(
-                    "恢复格式 {detected_format}，冲突策略 {}，请谨慎核对预检结果。",
-                    conflict_mode.code()
+                backup::format_prod_restore_action(&source_name, locale),
+                Some(backup::format_prod_restore_detail(
+                    &detected_format,
+                    conflict_mode.label_for(locale),
+                    locale,
                 )),
                 cx,
             )
@@ -1009,15 +1141,17 @@ impl BackupPanelView {
             };
 
             update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok(job) => {
                         let ok = matches!(job.status.as_str(), "SUCCESS" | "RUNNING" | "QUEUED");
-                        let label = if submit_background {
-                            format!("已后台提交恢复任务 #{}（状态：{}）", job.id, job.status)
-                        } else {
-                            format!("恢复任务 #{} 状态：{}", job.id, job.status)
-                        };
+                        let label = backup::format_restore_job_status(
+                            submit_background,
+                            job.id,
+                            &job.status,
+                            locale,
+                        );
                         this.status_msg = Some((ok, label));
                         this.reload_all(window, cx);
                     }
@@ -1029,23 +1163,27 @@ impl BackupPanelView {
         .detach();
     }
 
-    fn build_storage_request(&self, cx: &Context<Self>) -> Result<StorageProfileRequest, String> {
+    fn build_storage_request(
+        &self,
+        locale: Locale,
+        cx: &Context<Self>,
+    ) -> Result<StorageProfileRequest, String> {
         let name = self.sp_name_input.read(cx).value().trim().to_string();
         let host = self.sp_host_input.read(cx).value().trim().to_string();
         if name.is_empty() || host.is_empty() {
-            return Err("文件服务名称和主机地址不能为空。".into());
+            return Err(BackupMsg::ErrStorageNameHostEmpty.get(locale).into());
         }
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
             if v.is_empty() { None } else { Some(v) }
         };
-        let number = |field, label| {
+        let number = |field, label: &str| {
             opt(field)
                 .map(|v| {
                     v.parse::<i32>()
                         .ok()
                         .filter(|&n| n >= 0)
-                        .ok_or_else(|| format!("{label} 应为非负整数。"))
+                        .ok_or_else(|| backup::format_non_negative_int_error(label, locale))
                 })
                 .transpose()
         };
@@ -1058,9 +1196,9 @@ impl BackupPanelView {
             enabled: true,
             ..Default::default()
         };
-        req.port = number(&self.sp_port_input, "端口")?;
+        req.port = number(&self.sp_port_input, BackupMsg::FieldPort.get(locale))?;
         if req.port.is_some_and(|v| !(1..=65535).contains(&v)) {
-            return Err("端口应在 1 到 65535 之间。".into());
+            return Err(BackupMsg::ErrPortRange.get(locale).into());
         }
         if self.sp_type == "NFS" {
             req.nfs_export_path = opt(&self.sp_export);
@@ -1161,7 +1299,11 @@ impl BackupPanelView {
         self.sp_groups.update(cx, |i, cx| {
             i.set_value(sp.nfs_groups.clone().unwrap_or_default(), window, cx);
         });
-        self.status_msg = Some((true, format!("正在编辑文件服务「{}」", sp.name)));
+        let locale = self.app_state.read(cx).locale();
+        self.status_msg = Some((
+            true,
+            backup::format_editing_storage_profile(&sp.name, locale),
+        ));
         cx.notify();
     }
 
@@ -1194,7 +1336,8 @@ impl BackupPanelView {
     }
 
     fn save_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let req = match self.build_storage_request(cx) {
+        let locale = self.app_state.read(cx).locale();
+        let req = match self.build_storage_request(locale, cx) {
             Ok(r) => r,
             Err(msg) => {
                 self.status_msg = Some((false, msg));
@@ -1208,12 +1351,14 @@ impl BackupPanelView {
         };
         match res {
             Ok(sp) => {
-                let verb = if self.editing_sp_id.is_some() {
-                    "已更新"
-                } else {
-                    "已保存"
-                };
-                self.status_msg = Some((true, format!("{verb}文件服务「{}」", sp.name)));
+                self.status_msg = Some((
+                    true,
+                    backup::format_storage_profile_saved(
+                        self.editing_sp_id.is_some(),
+                        &sp.name,
+                        locale,
+                    ),
+                ));
                 self.reset_storage_form(window, cx);
                 self.reload_all(window, cx);
             }
@@ -1225,7 +1370,8 @@ impl BackupPanelView {
     }
 
     fn test_draft_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let req = match self.build_storage_request(cx) {
+        let locale = self.app_state.read(cx).locale();
+        let req = match self.build_storage_request(locale, cx) {
             Ok(r) => r,
             Err(msg) => {
                 self.status_msg = Some((false, msg));
@@ -1285,9 +1431,12 @@ impl BackupPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok(msg) => this.status_msg = Some((true, format!("草稿连接测试通过：{msg}"))),
+                    Ok(msg) => {
+                        this.status_msg = Some((true, backup::format_draft_test_passed(&msg, locale)));
+                    }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
                 cx.notify();
@@ -1325,6 +1474,7 @@ impl BackupPanelView {
     fn render_tasks_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tasks = self.tasks.clone();
@@ -1336,7 +1486,8 @@ impl BackupPanelView {
             .read(cx)
             .active_connection()
             .and_then(|c| native_backup_method_for_db(c.db_type));
-        let mut methods: Vec<(&'static str, &'static str)> = vec![("SQL", "逻辑 SQL")];
+        let logical_sql_label = BackupMsg::MethodLogicalSql.get(locale);
+        let mut methods: Vec<(&'static str, &'static str)> = vec![("SQL", logical_sql_label)];
         if let Some(m) = active_native {
             methods.push((m, m));
         } else if self.task_method != "SQL" {
@@ -1349,9 +1500,9 @@ impl BackupPanelView {
 
         let scope_trough = segmented_trough(tokens).w_full().children(
             [
-                ("FULL", "全库 FULL"),
-                ("SCHEMA", "指定 Schema"),
-                ("TABLES", "指定表"),
+                ("FULL", BackupMsg::ScopeFull.get(locale)),
+                ("SCHEMA", BackupMsg::ScopeSchema.get(locale)),
+                ("TABLES", BackupMsg::ScopeTables.get(locale)),
             ]
             .into_iter()
             .enumerate()
@@ -1372,7 +1523,7 @@ impl BackupPanelView {
         );
 
         let method_control: gpui_kit::AnyElement = if methods.len() <= 1 {
-            let lbl = methods.first().map(|(_, l)| *l).unwrap_or("逻辑 SQL");
+            let lbl = methods.first().map(|(_, l)| *l).unwrap_or(logical_sql_label);
             div()
                 .w_full()
                 .h(px(CONTROL_MD))
@@ -1392,7 +1543,10 @@ impl BackupPanelView {
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(lbl),
                 )
-                .child(neutral_pill("当前方言内置", tokens))
+                .child(neutral_pill(
+                    BackupMsg::MethodBuiltinDialectBadge.get(locale),
+                    tokens,
+                ))
                 .into_any_element()
         } else {
             segmented_trough(tokens)
@@ -1414,13 +1568,14 @@ impl BackupPanelView {
                 .into_any_element()
         };
 
+        let local_only_label = BackupMsg::StorageLocalOnly.get(locale);
         let selected_storage_label = match self.task_storage_id {
-            None => "仅本地存储".to_string(),
+            None => local_only_label.to_string(),
             Some(spid) => storage_profiles
                 .iter()
                 .find(|s| s.id == spid)
                 .map(|s| format!("{} ({})", s.name, s.storage_type))
-                .unwrap_or_else(|| "仅本地存储".into()),
+                .unwrap_or_else(|| local_only_label.into()),
         };
 
         let sp_list_for_menu = storage_profiles.clone();
@@ -1433,7 +1588,7 @@ impl BackupPanelView {
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                 let e_local = e_for_sp.clone();
                 menu = menu.min_w(px(220.0)).item(
-                    PopupMenuItem::new("仅本地存储").on_click(move |_, _, cx| {
+                    PopupMenuItem::new(local_only_label).on_click(move |_, _, cx| {
                         e_local.update(cx, |this, cx| {
                             this.task_storage_id = None;
                             cx.notify();
@@ -1456,9 +1611,9 @@ impl BackupPanelView {
 
         let cron_hint = (!self.cron_preview.is_empty()).then(|| {
             (
-                gpui_kit::SharedString::from(format!(
-                    "最近触发：{}",
-                    self.cron_preview.join(" · ")
+                gpui_kit::SharedString::from(backup::format_cron_recent_triggers(
+                    &self.cron_preview,
+                    locale,
                 )),
                 tokens.text_secondary,
             )
@@ -1479,9 +1634,9 @@ impl BackupPanelView {
                     .child(
                         form_section(
                             if self.editing_task_id.is_some() {
-                                "编辑备份任务"
+                                BackupMsg::FormEditTaskTitle.get(locale)
                             } else {
-                                "新建备份任务"
+                                BackupMsg::FormNewTaskTitle.get(locale)
                             },
                             None,
                             tokens,
@@ -1489,13 +1644,13 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "任务名称 *",
+                                    BackupMsg::FieldTaskName.get(locale),
                                     Input::new(&self.task_name_input).into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "备份方式",
+                                    BackupMsg::FieldBackupMethod.get(locale),
                                     method_control,
                                     None,
                                     tokens,
@@ -1504,13 +1659,13 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "备份范围",
+                                    BackupMsg::FieldBackupScope.get(locale),
                                     scope_trough.into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "目标存储位置",
+                                    BackupMsg::FieldTargetStorage.get(locale),
                                     storage_selector.into_any_element(),
                                     None,
                                     tokens,
@@ -1520,13 +1675,13 @@ impl BackupPanelView {
                             d.child(
                                 form_row()
                                     .child(labeled_field(
-                                        "目标 Schema",
+                                        BackupMsg::FieldTargetSchema.get(locale),
                                         Input::new(&self.task_schema_input).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "表名清单（TABLES 模式，逗号分隔）",
+                                        BackupMsg::FieldTableList.get(locale),
                                         Input::new(&self.task_tables_input)
                                             .disabled(self.task_scope != "TABLES")
                                             .into_any_element(),
@@ -1538,12 +1693,12 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field_with_action(
-                                    "定时计划 (Cron)",
+                                    BackupMsg::FieldCronSchedule.get(locale),
                                     Button::new("bk-cron-preview")
                                         .ghost()
                                         .small()
                                         .icon(IconName::Clock)
-                                        .label("预览触发时间")
+                                        .label(BackupMsg::BtnPreviewCron.get(locale))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.preview_cron(cx);
                                         }))
@@ -1553,7 +1708,7 @@ impl BackupPanelView {
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "计划时区",
+                                    BackupMsg::FieldScheduleZone.get(locale),
                                     Input::new(&self.task_tz_input).into_any_element(),
                                     None,
                                     tokens,
@@ -1563,7 +1718,7 @@ impl BackupPanelView {
                             d.child(callout_row(
                                 IconName::Clock,
                                 tokens.primary,
-                                format!("后续 5 次触发：{}", self.cron_preview.join("  ·  ")),
+                                backup::format_cron_next_triggers(&self.cron_preview, locale),
                             ))
                         })
                         .child(
@@ -1576,14 +1731,14 @@ impl BackupPanelView {
                                         .items_start()
                                         .gap(px(SPACE_MD))
                                         .child(labeled_field(
-                                            "保留份数",
+                                            BackupMsg::FieldRetentionCount.get(locale),
                                             Input::new(&self.task_retention_input)
                                                 .into_any_element(),
                                             None,
                                             tokens,
                                         ))
                                         .child(labeled_field(
-                                            "保留天数（可选）",
+                                            BackupMsg::FieldRetentionDays.get(locale),
                                             Input::new(&self.task_retention_days_input)
                                                 .into_any_element(),
                                             None,
@@ -1591,7 +1746,7 @@ impl BackupPanelView {
                                         )),
                                 )
                                 .child(labeled_field(
-                                    "远端存储子目录（可选）",
+                                    BackupMsg::FieldRemoteSubdir.get(locale),
                                     Input::new(&self.task_remote_path_input).into_any_element(),
                                     None,
                                     tokens,
@@ -1609,7 +1764,7 @@ impl BackupPanelView {
                                     d.child(
                                         Button::new("bk-cancel-edit")
                                             .ghost()
-                                            .label("取消编辑")
+                                            .label(BackupMsg::BtnCancelEdit.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.reset_task_form(window, cx);
                                             })),
@@ -1624,9 +1779,9 @@ impl BackupPanelView {
                                             IconName::Plus
                                         })
                                         .label(if self.editing_task_id.is_some() {
-                                            "更新备份任务"
+                                            BackupMsg::BtnUpdateTask.get(locale)
                                         } else {
-                                            "保存备份任务"
+                                            BackupMsg::BtnSaveTask.get(locale)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.save_backup_task(window, cx);
@@ -1637,7 +1792,7 @@ impl BackupPanelView {
                     .child(
                         section_card(tokens)
                             .child(group_header(
-                                format!("备份任务列表 ({})", tasks.len()),
+                                backup::format_tasks_list_header(tasks.len(), locale),
                                 None,
                                 None,
                                 tokens,
@@ -1647,7 +1802,7 @@ impl BackupPanelView {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("当前连接尚未配置定时或手动备份任务。")
+                                    .child(BackupMsg::TasksEmptyHint.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -1660,30 +1815,29 @@ impl BackupPanelView {
                                         let t_prune = t.clone();
                                         let enabled = t.enabled;
                                         let e_menu = entity.clone();
-                                        let days_text = self
-                                            .task_retention_days_map
-                                            .get(&tid)
-                                            .map(|d| format!(" · 保留 {d} 天"))
-                                            .unwrap_or_default();
+                                        let retention_days =
+                                            self.task_retention_days_map.get(&tid).copied();
 
                                         let more_btn = Button::new(("bk-more", tid as usize))
                                             .ghost()
                                             .small()
                                             .compact()
                                             .icon(IconName::Ellipsis)
-                                            .tooltip("更多操作")
+                                            .tooltip(BackupMsg::TooltipMoreActions.get(locale))
                                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                 let e1 = e_menu.clone();
                                                 let e2 = e_menu.clone();
                                                 let e3 = e_menu.clone();
                                                 let tg = t_toggle.clone();
                                                 let pr = t_prune.clone();
-                                                menu.min_w(px(160.0))
+                                                menu.min_w(px(220.0))
                                                     .item(
                                                         PopupMenuItem::new(if enabled {
-                                                            "停用定时计划"
+                                                            BackupMsg::MenuDisableSchedule
+                                                                .get(locale)
                                                         } else {
-                                                            "启用定时计划"
+                                                            BackupMsg::MenuEnableSchedule
+                                                                .get(locale)
                                                         })
                                                         .on_click(move |_, window, cx| {
                                                             let t_ref = tg.clone();
@@ -1695,34 +1849,38 @@ impl BackupPanelView {
                                                         }),
                                                     )
                                                     .item(
-                                                        PopupMenuItem::new("按保留策略清理过期备份")
-                                                            .disabled(busy)
-                                                            .on_click(move |_, window, cx| {
-                                                                let t_ref = pr.clone();
-                                                                e2.update(cx, |this, cx| {
-                                                                    this.prune_task_retention(
-                                                                        &t_ref, window, cx,
-                                                                    );
-                                                                });
-                                                            }),
+                                                        PopupMenuItem::new(
+                                                            BackupMsg::MenuPruneExpired.get(locale),
+                                                        )
+                                                        .disabled(busy)
+                                                        .on_click(move |_, window, cx| {
+                                                            let t_ref = pr.clone();
+                                                            e2.update(cx, |this, cx| {
+                                                                this.prune_task_retention(
+                                                                    &t_ref, window, cx,
+                                                                );
+                                                            });
+                                                        }),
                                                     )
                                                     .separator()
                                                     .item(
-                                                        PopupMenuItem::new("删除备份任务")
-                                                            .icon(IconName::Trash)
-                                                            .danger()
-                                                            .on_click(move |_, window, cx| {
-                                                                e3.update(cx, |this, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .ops
-                                                                        .backup
-                                                                        .delete_task(
-                                                                            tid, "desktop",
-                                                                        );
-                                                                    this.reload_all(window, cx);
-                                                                });
-                                                            }),
+                                                        PopupMenuItem::new(
+                                                            BackupMsg::MenuDeleteTask.get(locale),
+                                                        )
+                                                        .icon(IconName::Trash)
+                                                        .danger()
+                                                        .on_click(move |_, window, cx| {
+                                                            e3.update(cx, |this, cx| {
+                                                                let _ = this
+                                                                    .services
+                                                                    .ops
+                                                                    .backup
+                                                                    .delete_task(
+                                                                        tid, "desktop",
+                                                                    );
+                                                                this.reload_all(window, cx);
+                                                            });
+                                                        }),
                                                     )
                                             });
 
@@ -1732,19 +1890,28 @@ impl BackupPanelView {
                                             .map(|s| s.trim().to_ascii_uppercase())
                                             .as_deref()
                                         {
-                                            Some("SUCCESS") => {
-                                                soft_pill("上次成功", tokens.success, tokens)
-                                            }
-                                            Some("RUNNING" | "PENDING") => {
-                                                soft_pill("运行中", tokens.primary, tokens)
-                                            }
-                                            Some("FAILED" | "ERROR") => {
-                                                soft_pill("上次失败", tokens.danger, tokens)
-                                            }
+                                            Some("SUCCESS") => soft_pill(
+                                                BackupMsg::PillLastSuccess.get(locale),
+                                                tokens.success,
+                                                tokens,
+                                            ),
+                                            Some("RUNNING" | "PENDING") => soft_pill(
+                                                BackupMsg::PillRunning.get(locale),
+                                                tokens.primary,
+                                                tokens,
+                                            ),
+                                            Some("FAILED" | "ERROR") => soft_pill(
+                                                BackupMsg::PillLastFailed.get(locale),
+                                                tokens.danger,
+                                                tokens,
+                                            ),
                                             Some(other) if !other.is_empty() => {
                                                 soft_pill(other.to_string(), tokens.warning, tokens)
                                             }
-                                            _ => neutral_pill("未运行", tokens),
+                                            _ => neutral_pill(
+                                                BackupMsg::PillNeverRun.get(locale),
+                                                tokens,
+                                            ),
                                         };
 
                                         flat_row(tokens)
@@ -1775,12 +1942,17 @@ impl BackupPanelView {
                                                             )
                                                             .child(if enabled {
                                                                 soft_pill(
-                                                                    "已启用",
+                                                                    BackupMsg::PillEnabled
+                                                                        .get(locale),
                                                                     tokens.success,
                                                                     tokens,
                                                                 )
                                                             } else {
-                                                                neutral_pill("已停用", tokens)
+                                                                neutral_pill(
+                                                                    BackupMsg::PillDisabled
+                                                                        .get(locale),
+                                                                    tokens,
+                                                                )
                                                             })
                                                             .child(soft_pill(
                                                                 t.scope,
@@ -1801,9 +1973,12 @@ impl BackupPanelView {
                                                             .min_w_0()
                                                             .overflow_hidden()
                                                             .child(mono_code_pill(
-                                                                t.cron
-                                                                    .as_deref()
-                                                                    .unwrap_or("仅手动触发"),
+                                                                t.cron.as_deref().unwrap_or_else(
+                                                                    || {
+                                                                        BackupMsg::ManualTriggerOnly
+                                                                            .get(locale)
+                                                                    },
+                                                                ),
                                                                 tokens,
                                                             ))
                                                             .child(
@@ -1815,11 +1990,14 @@ impl BackupPanelView {
                                                                     .text_color(ThemeTokens::color(
                                                                         tokens.text_secondary,
                                                                     ))
-                                                                    .child(format!(
-                                                                        "保留 {} 份{days_text}",
-                                                                        t.retention_count
-                                                                            .unwrap_or(10),
-                                                                    )),
+                                                                    .child(
+                                                                        backup::format_task_retention_summary(
+                                                                            t.retention_count
+                                                                                .unwrap_or(10),
+                                                                            retention_days,
+                                                                            locale,
+                                                                        ),
+                                                                    ),
                                                             ),
                                                     ),
                                             )
@@ -1834,7 +2012,10 @@ impl BackupPanelView {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::Play)
-                                                            .label("立即备份")
+                                                            .label(
+                                                                BackupMsg::BtnRunBackupNow
+                                                                    .get(locale),
+                                                            )
                                                             .loading(self.busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -1849,7 +2030,7 @@ impl BackupPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Pencil)
-                                                            .label("编辑")
+                                                            .label(BackupMsg::BtnEdit.get(locale))
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     this.begin_edit_task(
@@ -1870,6 +2051,7 @@ impl BackupPanelView {
     fn render_history_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let history = self.history.clone();
@@ -1899,20 +2081,21 @@ impl BackupPanelView {
                                         .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(c))
-                                        .child(format!(
-                                            "校验结果 #{} ({})：{}",
+                                        .child(backup::format_verify_result_heading(
                                             v.history_id,
-                                            if v.valid { "通过" } else { "失败" },
-                                            v.message
+                                            v.valid,
+                                            &v.message,
+                                            locale,
                                         )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "SHA-256: {} · 大小: {} B（文件级完整性校验，不等同于可恢复性证明）",
-                                            v.actual_checksum, v.actual_size
+                                        .child(backup::format_verify_result_meta(
+                                            &v.actual_checksum,
+                                            v.actual_size,
+                                            locale,
                                         )),
                                 ),
                         )
@@ -1922,15 +2105,15 @@ impl BackupPanelView {
                             .py(px(SPACE_XL))
                             .child(PanelEmpty::render(
                                 IconName::FileText,
-                                "暂无备份历史记录",
-                                Some("在「备份任务」中创建并执行备份后，产物将在此列出并支持 SHA-256 完整性校验。".into()),
+                                BackupMsg::HistoryEmptyTitle.get(locale),
+                                Some(BackupMsg::HistoryEmptySubtitle.get(locale).into()),
                                 tokens,
                             ))
                             .into_any_element()
                     } else {
                         section_card(tokens)
                             .child(group_header(
-                                format!("备份历史记录 ({})", history.len()),
+                                backup::format_history_list_header(history.len(), locale),
                                 None,
                                 None,
                                 tokens,
@@ -1951,34 +2134,38 @@ impl BackupPanelView {
                                     .small()
                                     .compact()
                                     .icon(IconName::Ellipsis)
-                                    .tooltip("更多操作")
+                                    .tooltip(BackupMsg::TooltipMoreActions.get(locale))
                                     .dropdown_menu(move |menu: PopupMenu, _, _| {
                                         let fp_c = fp_copy.clone();
                                         let e_del = e_menu.clone();
-                                        menu.min_w(px(160.0))
+                                        menu.min_w(px(200.0))
                                             .item(
-                                                PopupMenuItem::new("复制产物路径")
-                                                    .icon(IconName::Copy)
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(fp_c.clone()),
-                                                        );
-                                                    }),
+                                                PopupMenuItem::new(
+                                                    BackupMsg::MenuCopyArtifactPath.get(locale),
+                                                )
+                                                .icon(IconName::Copy)
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(fp_c.clone()),
+                                                    );
+                                                }),
                                             )
                                             .separator()
                                             .item(
-                                                PopupMenuItem::new("删除历史记录")
-                                                    .icon(IconName::Trash)
-                                                    .danger()
-                                                    .on_click(move |_, window, cx| {
-                                                        e_del.update(cx, |this, cx| {
-                                                            let _ = delete_backup_history(
-                                                                &this.services.store,
-                                                                hid,
-                                                            );
-                                                            this.reload_all(window, cx);
-                                                        });
-                                                    }),
+                                                PopupMenuItem::new(
+                                                    BackupMsg::MenuDeleteHistory.get(locale),
+                                                )
+                                                .icon(IconName::Trash)
+                                                .danger()
+                                                .on_click(move |_, window, cx| {
+                                                    e_del.update(cx, |this, cx| {
+                                                        let _ = delete_backup_history(
+                                                            &this.services.store,
+                                                            hid,
+                                                        );
+                                                        this.reload_all(window, cx);
+                                                    });
+                                                }),
                                             )
                                     });
 
@@ -2073,7 +2260,7 @@ impl BackupPanelView {
                                                         .danger()
                                                         .small()
                                                         .icon(IconName::Square)
-                                                        .label("取消任务")
+                                                        .label(BackupMsg::BtnCancelTask.get(locale))
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.cancel_backup_run(
@@ -2090,7 +2277,7 @@ impl BackupPanelView {
                                                     .secondary()
                                                     .small()
                                                     .icon(IconName::CircleCheck)
-                                                    .label("校验 SHA-256")
+                                                    .label(BackupMsg::BtnVerifySha256.get(locale))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.verify_history(
@@ -2105,7 +2292,7 @@ impl BackupPanelView {
                                                 Button::new(("bkh-restore", hid as usize))
                                                     .ghost()
                                                     .small()
-                                                    .label("用于恢复")
+                                                    .label(BackupMsg::BtnUseForRestore.get(locale))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.restore_source_kind =
@@ -2139,6 +2326,7 @@ impl BackupPanelView {
     fn render_restore_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let jobs = self.restore_jobs.clone();
@@ -2159,13 +2347,16 @@ impl BackupPanelView {
                 Button::new("rst-browse-file")
                     .secondary()
                     .icon(IconName::FolderOpen)
-                    .label("选择文件…")
+                    .label(BackupMsg::BtnChooseFile.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        let click_locale = this.app_state.read(cx).locale();
                         let rx = cx.prompt_for_paths(PathPromptOptions {
                             files: true,
                             directories: false,
                             multiple: false,
-                            prompt: Some("选择待恢复的备份文件 (.sql/.dump/.dmp)".into()),
+                            prompt: Some(
+                                BackupMsg::PromptChooseRestoreFile.get(click_locale).into(),
+                            ),
                         });
                         let inp = this.restore_file_input.clone();
                         let weak = cx.entity().downgrade();
@@ -2192,7 +2383,7 @@ impl BackupPanelView {
 
         let format_trough = segmented_trough(tokens).w_full().children(
             [
-                (None, "自动检测"),
+                (None, BackupMsg::FormatAutoDetect.get(locale)),
                 (Some("SQL"), "SQL"),
                 (Some("PG_DUMP"), "PG_DUMP"),
                 (Some("ORACLE_DMP"), "ORACLE_DMP"),
@@ -2214,16 +2405,16 @@ impl BackupPanelView {
 
         let conflict_trough = segmented_trough(tokens).w_full().children(
             [
-                (RestoreConflictMode::Safe, "安全 SAFE", false),
-                (RestoreConflictMode::Append, "追加 APPEND", false),
-                (RestoreConflictMode::Overwrite, "覆盖 OVERWRITE", true),
+                (RestoreConflictMode::Safe, false),
+                (RestoreConflictMode::Append, false),
+                (RestoreConflictMode::Overwrite, true),
             ]
             .into_iter()
             .enumerate()
-            .map(|(i, (cm, lbl, is_danger))| {
+            .map(|(i, (cm, is_danger))| {
                 segmented_text_item(
                     ("rst-cm-seg", i),
-                    lbl,
+                    cm.label_for(locale),
                     self.restore_conflict_mode == cm,
                     is_danger,
                     tokens,
@@ -2250,12 +2441,12 @@ impl BackupPanelView {
                 div()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child("二进制归档格式将自动调用对应本地原生 CLI 工具")
+                    .child(BackupMsg::RestoreBinaryNativeNotice.get(locale))
                     .into_any_element()
             } else {
                 Switch::new("rst-use-native-switch")
                     .checked(self.restore_use_native_tool)
-                    .label("优先使用本地原生 CLI 工具")
+                    .label(BackupMsg::SwitchPreferNativeCli.get(locale))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.restore_use_native_tool = *checked;
                         cx.notify();
@@ -2275,14 +2466,14 @@ impl BackupPanelView {
                 centered_content()
                     .child(
                         form_section(
-                            "恢复配置",
-                            Some("建议在执行恢复前先运行「恢复预检」，核对语句数量、冲突表与隐式提交风险。".into()),
+                            BackupMsg::FormRestoreConfigTitle.get(locale),
+                            Some(BackupMsg::FormRestoreConfigDesc.get(locale).into()),
                             tokens,
                         )
                         .child(labeled_field_with_action(
-                            "待恢复备份文件路径 *",
+                            BackupMsg::FieldRestoreFilePath.get(locale),
                             soft_pill(
-                                format!("识别格式：{detected_fmt}"),
+                                backup::format_detected_format_pill(&detected_fmt, locale),
                                 if is_binary_native {
                                     tokens.warning
                                 } else {
@@ -2298,13 +2489,13 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "文件格式覆盖",
+                                    BackupMsg::FieldFormatOverride.get(locale),
                                     format_trough.into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "表冲突处理策略",
+                                    BackupMsg::FieldConflictMode.get(locale),
                                     conflict_trough.into_any_element(),
                                     None,
                                     tokens,
@@ -2313,13 +2504,13 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "命名空间映射（可选）",
+                                    BackupMsg::FieldNamespaceMap.get(locale),
                                     Input::new(&self.restore_ns_map_input).into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "执行引擎",
+                                    BackupMsg::FieldExecutionEngine.get(locale),
                                     native_engine_control.into_any_element(),
                                     None,
                                     tokens,
@@ -2337,7 +2528,7 @@ impl BackupPanelView {
                                     Button::new("rst-preflight-btn")
                                         .outline()
                                         .icon(IconName::Eye)
-                                        .label("恢复预检 (Preflight)")
+                                        .label(BackupMsg::BtnRestorePreflight.get(locale))
                                         .loading(self.busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.run_preflight(window, cx);
@@ -2352,7 +2543,7 @@ impl BackupPanelView {
                                             Button::new("rst-submit-bg-btn")
                                                 .secondary()
                                                 .icon(IconName::Clock)
-                                                .label("后台提交恢复")
+                                                .label(BackupMsg::BtnRestoreBackground.get(locale))
                                                 .loading(self.busy)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.start_restore(true, window, cx);
@@ -2362,7 +2553,7 @@ impl BackupPanelView {
                                             Button::new("rst-start-btn")
                                                 .danger()
                                                 .icon(IconName::Play)
-                                                .label("开始执行恢复")
+                                                .label(BackupMsg::BtnStartRestore.get(locale))
                                                 .loading(self.busy)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.start_restore(false, window, cx);
@@ -2380,24 +2571,10 @@ impl BackupPanelView {
                         } else {
                             tokens.primary
                         };
-                        let target_tables_preview = if p.target_tables.len() > 20 {
-                            format!(
-                                "{} 等共 {} 张表",
-                                p.target_tables[..20].join("、"),
-                                p.target_tables.len()
-                            )
-                        } else {
-                            p.target_tables.join("、")
-                        };
-                        let conflict_tables_preview = if p.conflicting_tables.len() > 20 {
-                            format!(
-                                "{} 等共 {} 张表",
-                                p.conflicting_tables[..20].join("、"),
-                                p.conflicting_tables.len()
-                            )
-                        } else {
-                            p.conflicting_tables.join("、")
-                        };
+                        let target_tables_preview =
+                            backup::format_table_list_preview(&p.target_tables, 20, locale);
+                        let conflict_tables_preview =
+                            backup::format_table_list_preview(&p.conflicting_tables, 20, locale);
                         let metric_slot = |lbl: &'static str, val: String, val_color: u32| {
                             div()
                                 .flex_1()
@@ -2447,10 +2624,12 @@ impl BackupPanelView {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text,
                                                         ))
-                                                        .child(format!(
-                                                            "恢复预检摘要 · 目标 {}",
-                                                            p.target_db_type
-                                                        )),
+                                                        .child(
+                                                            backup::format_preflight_summary_title(
+                                                                &p.target_db_type,
+                                                                locale,
+                                                            ),
+                                                        ),
                                                 )
                                                 .child(soft_pill(
                                                     p.file_format.clone(),
@@ -2467,9 +2646,9 @@ impl BackupPanelView {
                                         )
                                         .when(p.requires_native_tool, |d2| {
                                             d2.child(soft_pill(
-                                                format!(
-                                                    "需原生工具: {}",
-                                                    p.native_tool.as_deref().unwrap_or("CLI")
+                                                backup::format_preflight_requires_native_pill(
+                                                    p.native_tool.as_deref().unwrap_or("CLI"),
+                                                    locale,
                                                 ),
                                                 tokens.warning,
                                                 tokens,
@@ -2483,17 +2662,17 @@ impl BackupPanelView {
                                         .items_stretch()
                                         .gap(px(SPACE_SM))
                                         .child(metric_slot(
-                                            "解析语句数",
+                                            BackupMsg::MetricStatementCount.get(locale),
                                             p.statement_count.to_string(),
                                             tokens.primary,
                                         ))
                                         .child(metric_slot(
-                                            "涉及目标表",
+                                            BackupMsg::MetricTargetTables.get(locale),
                                             p.target_tables.len().to_string(),
                                             tokens.text,
                                         ))
                                         .child(metric_slot(
-                                            "冲突已存在表",
+                                            BackupMsg::MetricConflictTables.get(locale),
                                             p.conflicting_tables.len().to_string(),
                                             if has_conflicts {
                                                 tokens.danger
@@ -2507,10 +2686,10 @@ impl BackupPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "检测到的目标表 ({})：{}",
+                                            .child(backup::format_preflight_target_tables_line(
                                                 p.target_tables.len(),
-                                                target_tables_preview
+                                                &target_tables_preview,
+                                                locale,
                                             )),
                                     )
                                 })
@@ -2523,10 +2702,10 @@ impl BackupPanelView {
                                             .bg(ThemeTokens::color_alpha(tokens.danger, 0.12))
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.danger))
-                                            .child(format!(
-                                                "冲突表清单 ({})：{}",
+                                            .child(backup::format_preflight_conflict_tables_line(
                                                 p.conflicting_tables.len(),
-                                                conflict_tables_preview
+                                                &conflict_tables_preview,
+                                                locale,
                                             )),
                                     )
                                 })
@@ -2535,7 +2714,7 @@ impl BackupPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.warning))
-                                            .child("目标数据库方言中 DDL 会触发隐式事务提交，失败后可能无法完全回滚。"),
+                                            .child(BackupMsg::WarningImplicitDdlCommit.get(locale)),
                                     )
                                 })
                                 .children(p.warnings.into_iter().map(|w| {
@@ -2549,7 +2728,7 @@ impl BackupPanelView {
                     .child(
                         section_card(tokens)
                             .child(group_header(
-                                format!("恢复任务历史 ({})", jobs.len()),
+                                backup::format_restore_jobs_header(jobs.len(), locale),
                                 None,
                                 None,
                                 tokens,
@@ -2559,7 +2738,7 @@ impl BackupPanelView {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("暂无恢复任务执行记录。")
+                                    .child(BackupMsg::RestoreJobsEmptyHint.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -2633,6 +2812,7 @@ impl BackupPanelView {
     fn render_storage_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let profiles = self.storage_profiles.clone();
@@ -2666,30 +2846,33 @@ impl BackupPanelView {
         );
 
         let sftp_auth_trough = segmented_trough(tokens).w_full().children(
-            [("PASSWORD", "密码认证"), ("PRIVATE_KEY", "私钥 + 密语")]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (mode, lbl))| {
-                    segmented_text_item(
-                        ("sp-sftp-auth-seg", i),
-                        lbl,
-                        self.sp_sftp_auth_mode == mode,
-                        false,
-                        tokens,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sp_sftp_auth_mode = mode.into();
-                        cx.notify();
-                    }))
-                }),
+            [
+                ("PASSWORD", BackupMsg::SftpAuthPassword.get(locale)),
+                ("PRIVATE_KEY", BackupMsg::SftpAuthPrivateKey.get(locale)),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, lbl))| {
+                segmented_text_item(
+                    ("sp-sftp-auth-seg", i),
+                    lbl,
+                    self.sp_sftp_auth_mode == mode,
+                    false,
+                    tokens,
+                )
+                .flex_1()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sp_sftp_auth_mode = mode.into();
+                    cx.notify();
+                }))
+            }),
         );
 
         let ftp_tls_trough = segmented_trough(tokens).w_full().children(
             [
-                ("NONE", "明文 FTP"),
-                ("EXPLICIT", "显式 FTPS"),
-                ("IMPLICIT", "隐式 FTPS"),
+                ("NONE", BackupMsg::FtpTlsNone.get(locale)),
+                ("EXPLICIT", BackupMsg::FtpTlsExplicit.get(locale)),
+                ("IMPLICIT", BackupMsg::FtpTlsImplicit.get(locale)),
             ]
             .into_iter()
             .enumerate()
@@ -2732,13 +2915,8 @@ impl BackupPanelView {
         };
 
         let protocol_desc = match self.sp_type.as_str() {
-            "SMB" => Some(
-                "SMB 默认端口 445。填写共享名后直连对应共享；留空时仅访问本机已挂载目录。".into(),
-            ),
-            "NFS" => Some(
-                "NFSv3 默认端口 2049。填写导出路径后直连对应导出；留空时仅访问本机已挂载目录。"
-                    .into(),
-            ),
+            "SMB" => Some(BackupMsg::ProtocolDescSmb.get(locale).into()),
+            "NFS" => Some(BackupMsg::ProtocolDescNfs.get(locale).into()),
             _ => None,
         };
 
@@ -2755,9 +2933,9 @@ impl BackupPanelView {
                     .child(
                         form_section(
                             if self.editing_sp_id.is_some() {
-                                "编辑远程文件服务"
+                                BackupMsg::FormEditStorageTitle.get(locale)
                             } else {
-                                "添加远程文件服务"
+                                BackupMsg::FormAddStorageTitle.get(locale)
                             },
                             protocol_desc,
                             tokens,
@@ -2765,13 +2943,13 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "存储协议",
+                                    BackupMsg::FieldStorageProtocol.get(locale),
                                     protocol_trough.into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
-                                    "文件服务名称 *",
+                                    BackupMsg::FieldStorageName.get(locale),
                                     Input::new(&self.sp_name_input).into_any_element(),
                                     None,
                                     tokens,
@@ -2780,7 +2958,7 @@ impl BackupPanelView {
                         .child(
                             form_row()
                                 .child(labeled_field(
-                                    "主机地址 *",
+                                    BackupMsg::FieldHost.get(locale),
                                     Input::new(&self.sp_host_input).into_any_element(),
                                     None,
                                     tokens,
@@ -2805,12 +2983,12 @@ impl BackupPanelView {
                                                         .text_color(ThemeTokens::color(
                                                             tokens.text_secondary,
                                                         ))
-                                                        .child("端口"),
+                                                        .child(BackupMsg::FieldPort.get(locale)),
                                                 )
                                                 .child(Input::new(&self.sp_port_input)),
                                         )
                                         .child(labeled_field(
-                                            "基础路径",
+                                            BackupMsg::FieldBasePath.get(locale),
                                             Input::new(&self.sp_base_path_input)
                                                 .into_any_element(),
                                             None,
@@ -2822,13 +3000,13 @@ impl BackupPanelView {
                             form.child(
                                 form_row()
                                     .child(labeled_field(
-                                        "用户名",
+                                        BackupMsg::FieldUsername.get(locale),
                                         Input::new(&self.sp_user_input).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "SFTP 认证方式",
+                                        BackupMsg::FieldSftpAuthMode.get(locale),
                                         sftp_auth_trough.into_any_element(),
                                         None,
                                         tokens,
@@ -2838,13 +3016,13 @@ impl BackupPanelView {
                                 f2.child(
                                     form_row()
                                         .child(labeled_field(
-                                            "密码",
+                                            BackupMsg::FieldPassword.get(locale),
                                             Input::new(&self.sp_pass_input).into_any_element(),
                                             None,
                                             tokens,
                                         ))
                                         .child(labeled_field(
-                                            "主机指纹 (SHA256)",
+                                            BackupMsg::FieldHostFingerprint.get(locale),
                                             Input::new(&self.sp_fingerprint_input)
                                                 .into_any_element(),
                                             None,
@@ -2854,7 +3032,7 @@ impl BackupPanelView {
                             })
                             .when(self.sp_sftp_auth_mode == "PRIVATE_KEY", |f2| {
                                 f2.child(labeled_field(
-                                    "SSH 私钥 (PEM)",
+                                    BackupMsg::FieldSshPrivateKey.get(locale),
                                     Textarea::new(&self.sp_private_key_input)
                                         .h(px(76.0))
                                         .into_any_element(),
@@ -2864,14 +3042,14 @@ impl BackupPanelView {
                                 .child(
                                     form_row()
                                         .child(labeled_field(
-                                            "私钥密语（可选）",
+                                            BackupMsg::FieldKeyPassphrase.get(locale),
                                             Input::new(&self.sp_passphrase_input)
                                                 .into_any_element(),
                                             None,
                                             tokens,
                                         ))
                                         .child(labeled_field(
-                                            "主机指纹 (SHA256)",
+                                            BackupMsg::FieldHostFingerprint.get(locale),
                                             Input::new(&self.sp_fingerprint_input)
                                                 .into_any_element(),
                                             None,
@@ -2880,9 +3058,12 @@ impl BackupPanelView {
                                 )
                             })
                             .child(labeled_field(
-                                "主机安全校验",
-                                skip_verify_box("sp-skip-verify-sftp", "跳过 SSH 主机指纹校验")
-                                    .into_any_element(),
+                                BackupMsg::FieldHostSecurity.get(locale),
+                                skip_verify_box(
+                                    "sp-skip-verify-sftp",
+                                    BackupMsg::SwitchSkipSshVerify.get(locale),
+                                )
+                                .into_any_element(),
                                 None,
                                 tokens,
                             ))
@@ -2891,13 +3072,13 @@ impl BackupPanelView {
                             form.child(
                                 form_row()
                                     .child(labeled_field(
-                                        "用户名",
+                                        BackupMsg::FieldUsername.get(locale),
                                         Input::new(&self.sp_user_input).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "密码",
+                                        BackupMsg::FieldPassword.get(locale),
                                         Input::new(&self.sp_pass_input).into_any_element(),
                                         None,
                                         tokens,
@@ -2906,16 +3087,16 @@ impl BackupPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "FTPS TLS 模式",
+                                        BackupMsg::FieldFtpTlsMode.get(locale),
                                         ftp_tls_trough.into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "证书校验",
+                                        BackupMsg::FieldCertVerify.get(locale),
                                         skip_verify_box(
                                             "sp-skip-verify-ftp",
-                                            "跳过 TLS 服务器证书校验",
+                                            BackupMsg::SwitchSkipTlsVerify.get(locale),
                                         )
                                         .into_any_element(),
                                         None,
@@ -2927,13 +3108,13 @@ impl BackupPanelView {
                             form.child(
                                 form_row()
                                     .child(labeled_field(
-                                        "用户名",
+                                        BackupMsg::FieldUsername.get(locale),
                                         Input::new(&self.sp_user_input).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "密码",
+                                        BackupMsg::FieldPassword.get(locale),
                                         Input::new(&self.sp_pass_input).into_any_element(),
                                         None,
                                         tokens,
@@ -2942,13 +3123,13 @@ impl BackupPanelView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "SMB 共享名",
+                                        BackupMsg::FieldSmbShare.get(locale),
                                         Input::new(&self.sp_share).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "域 (Domain，可选)",
+                                        BackupMsg::FieldSmbDomain.get(locale),
                                         Input::new(&self.sp_domain).into_any_element(),
                                         None,
                                         tokens,
@@ -2959,13 +3140,13 @@ impl BackupPanelView {
                             form.child(
                                 form_row()
                                     .child(labeled_field(
-                                        "NFS 导出路径",
+                                        BackupMsg::FieldNfsExport.get(locale),
                                         Input::new(&self.sp_export).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "附加组（逗号分隔，可选）",
+                                        BackupMsg::FieldNfsGroups.get(locale),
                                         Input::new(&self.sp_groups).into_any_element(),
                                         None,
                                         tokens,
@@ -2999,7 +3180,7 @@ impl BackupPanelView {
                                     Button::new("sp-test-draft-btn")
                                         .outline()
                                         .icon(IconName::Plug)
-                                        .label("测试连接")
+                                        .label(BackupMsg::BtnTestConnection.get(locale))
                                         .loading(self.busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.test_draft_storage_profile(window, cx);
@@ -3014,7 +3195,7 @@ impl BackupPanelView {
                                             d.child(
                                                 Button::new("sp-cancel-edit")
                                                     .ghost()
-                                                    .label("取消编辑")
+                                                    .label(BackupMsg::BtnCancelEdit.get(locale))
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.reset_storage_form(window, cx);
@@ -3031,9 +3212,9 @@ impl BackupPanelView {
                                                     IconName::Plus
                                                 })
                                                 .label(if self.editing_sp_id.is_some() {
-                                                    "更新文件服务"
+                                                    BackupMsg::BtnUpdateStorage.get(locale)
                                                 } else {
-                                                    "保存文件服务"
+                                                    BackupMsg::BtnSaveStorage.get(locale)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.save_storage_profile(window, cx);
@@ -3045,7 +3226,7 @@ impl BackupPanelView {
                     .child(
                         section_card(tokens)
                             .child(group_header(
-                                format!("已配置文件服务 ({})", profiles.len()),
+                                backup::format_storage_list_header(profiles.len(), locale),
                                 None,
                                 None,
                                 tokens,
@@ -3055,7 +3236,7 @@ impl BackupPanelView {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("尚未配置远端文件存储服务，备份产物默认保存于本地数据目录。")
+                                    .child(BackupMsg::StorageEmptyHint.get(locale))
                                     .into_any_element()
                             } else {
                                 div()
@@ -3071,32 +3252,36 @@ impl BackupPanelView {
                                             .small()
                                             .compact()
                                             .icon(IconName::Ellipsis)
-                                            .tooltip("更多操作")
+                                            .tooltip(BackupMsg::TooltipMoreActions.get(locale))
                                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                 let e_d = e_del.clone();
-                                                menu.min_w(px(148.0)).item(
-                                                    PopupMenuItem::new("删除文件服务")
-                                                        .icon(IconName::Trash)
-                                                        .danger()
-                                                        .on_click(move |_, window, cx| {
-                                                            e_d.update(cx, |this, cx| {
-                                                                let _ = this
-                                                                    .services
-                                                                    .store
-                                                                    .delete_storage_profile(spid);
-                                                                this.reload_all(window, cx);
-                                                            });
-                                                        }),
+                                                menu.min_w(px(200.0)).item(
+                                                    PopupMenuItem::new(
+                                                        BackupMsg::MenuDeleteStorage.get(locale),
+                                                    )
+                                                    .icon(IconName::Trash)
+                                                    .danger()
+                                                    .on_click(move |_, window, cx| {
+                                                        e_d.update(cx, |this, cx| {
+                                                            let _ = this
+                                                                .services
+                                                                .store
+                                                                .delete_storage_profile(spid);
+                                                            this.reload_all(window, cx);
+                                                        });
+                                                    }),
                                                 )
                                             });
 
-                                        let (proto_lbl, proto_hex) = storage_protocol_badge_spec(
-                                            &sp.storage_type,
-                                            sp.ftp_tls_mode.as_deref(),
-                                            tokens,
-                                        );
+                                        let (proto_lbl, proto_hex) =
+                                            storage_protocol_badge_spec_for(
+                                                &sp.storage_type,
+                                                sp.ftp_tls_mode.as_deref(),
+                                                locale,
+                                                tokens,
+                                            );
                                         let (ready_lbl, ready_hex) =
-                                            storage_readiness_badge_spec(&sp, tokens);
+                                            storage_readiness_badge_spec_for(&sp, locale, tokens);
                                         let skip_v = sp.skip_server_verification;
 
                                         flat_row(tokens)
@@ -3119,7 +3304,7 @@ impl BackupPanelView {
                                                     })
                                                     .when(skip_v, |d| {
                                                         d.child(soft_pill(
-                                                            "跳过校验",
+                                                            BackupMsg::BadgeSkipVerify.get(locale),
                                                             tokens.warning,
                                                             tokens,
                                                         ))
@@ -3159,7 +3344,10 @@ impl BackupPanelView {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::Plug)
-                                                            .label("测试连接")
+                                                            .label(
+                                                                BackupMsg::BtnTestConnection
+                                                                    .get(locale),
+                                                            )
                                                             .loading(self.busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -3174,7 +3362,7 @@ impl BackupPanelView {
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Pencil)
-                                                            .label("编辑")
+                                                            .label(BackupMsg::BtnEdit.get(locale))
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     this.begin_edit_storage_profile(
@@ -3195,10 +3383,11 @@ impl BackupPanelView {
     fn render_native_tools_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let Some(ref resp) = self.native_tools else {
-            return PanelLoading::render("正在探测本地原生备份与恢复工具…", tokens)
+            return PanelLoading::render(BackupMsg::LoadingNativeTools.get(locale), tokens)
                 .into_any_element();
         };
         let tools = resp.tools.clone();
@@ -3213,17 +3402,17 @@ impl BackupPanelView {
             .child(
                 centered_content().child(
                     form_section(
-                        "本地原生 CLI 工具探测",
-                        Some("自动扫描本机 PATH 中的 mysqldump、pg_dump、pg_restore、expdp/impdp 等工具版本。".into()),
+                        BackupMsg::NativeToolsTitle.get(locale),
+                        Some(BackupMsg::NativeToolsDesc.get(locale).into()),
                         tokens,
                     )
                     .child(
                         panel_toolbar()
                             .child(neutral_pill(
-                                format!(
-                                    "已就绪 {} / {}",
+                                backup::format_native_tools_ready_count(
                                     tools.iter().filter(|t| t.available).count(),
-                                    tools.len()
+                                    tools.len(),
+                                    locale,
                                 ),
                                 tokens,
                             ))
@@ -3232,7 +3421,7 @@ impl BackupPanelView {
                                     .secondary()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .label("重新探测")
+                                    .label(BackupMsg::BtnRedetect.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.detect_native_tools(window, cx);
                                     })),
@@ -3268,19 +3457,24 @@ impl BackupPanelView {
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_secondary,
                                                     ))
-                                                    .child(format!(
-                                                        "路径: {} · 版本: {}",
-                                                        t.resolved_path
-                                                            .as_deref()
-                                                            .unwrap_or("未检测到"),
-                                                        t.version.as_deref().unwrap_or("-")
+                                                    .child(backup::format_native_tool_meta(
+                                                        t.resolved_path.as_deref(),
+                                                        t.version.as_deref(),
+                                                        locale,
                                                     )),
                                             ),
                                     )
                                     .child(if t.available {
-                                        soft_pill("可用", tokens.success, tokens)
+                                        soft_pill(
+                                            BackupMsg::ToolAvailable.get(locale),
+                                            tokens.success,
+                                            tokens,
+                                        )
                                     } else {
-                                        neutral_pill("未安装", tokens)
+                                        neutral_pill(
+                                            BackupMsg::ToolNotInstalled.get(locale),
+                                            tokens,
+                                        )
                                     })
                             })),
                     ),
@@ -3292,7 +3486,10 @@ impl BackupPanelView {
 
 impl Render for BackupPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
 
         // Full-width segmented sub-tab strip matching `drawer.rs` merged sub-tabs & `mcp_panel.rs`
         let sub_tabs_strip = div()
@@ -3351,7 +3548,7 @@ impl Render for BackupPanelView {
                                 .bg(ThemeTokens::color(tokens.surface_raised))
                                 .shadow(tokens.thumb_shadow());
                         }
-                        item.child(tab.label())
+                        item.child(tab.label_for(locale))
                     },
                 )),
             )
@@ -3360,20 +3557,26 @@ impl Render for BackupPanelView {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .label("刷新")
+                    .label(BackupMsg::BtnRefresh.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.reload_all(window, cx);
                     })),
             );
 
         let content = match self.sub_tab {
-            BackupSubTab::Tasks => self.render_tasks_tab(&tokens, cx).into_any_element(),
-            BackupSubTab::History => self.render_history_tab(&tokens, cx).into_any_element(),
-            BackupSubTab::Restore => self.render_restore_tab(&tokens, cx).into_any_element(),
-            BackupSubTab::Storage => self.render_storage_tab(&tokens, cx).into_any_element(),
-            BackupSubTab::NativeTools => {
-                self.render_native_tools_tab(&tokens, cx).into_any_element()
-            }
+            BackupSubTab::Tasks => self.render_tasks_tab(&tokens, locale, cx).into_any_element(),
+            BackupSubTab::History => self
+                .render_history_tab(&tokens, locale, cx)
+                .into_any_element(),
+            BackupSubTab::Restore => self
+                .render_restore_tab(&tokens, locale, cx)
+                .into_any_element(),
+            BackupSubTab::Storage => self
+                .render_storage_tab(&tokens, locale, cx)
+                .into_any_element(),
+            BackupSubTab::NativeTools => self
+                .render_native_tools_tab(&tokens, locale, cx)
+                .into_any_element(),
         };
 
         div()
@@ -3472,26 +3675,95 @@ mod tests {
         assert_eq!(parse_retention_days("30").unwrap(), Some(30));
         assert!(parse_retention_days("0").is_err());
         assert!(parse_retention_days("-5").is_err());
+        assert_eq!(
+            parse_retention_days_for("0", Locale::ZhCn).unwrap_err(),
+            "保留天数需为正整数。"
+        );
+        assert_eq!(
+            parse_retention_days_for("0", Locale::ZhTw).unwrap_err(),
+            "保留天數須為正整數。"
+        );
+        assert_eq!(
+            parse_retention_days_for("0", Locale::En).unwrap_err(),
+            "Retention days must be a positive integer."
+        );
     }
 
     #[test]
     fn storage_protocol_and_mount_501_boundary_specs_distinguish_security_modes() {
         let light = ThemeTokens::light();
         assert_eq!(
-            storage_protocol_badge_spec("FTP", Some("NONE"), &light),
+            storage_protocol_badge_spec_for("FTP", Some("NONE"), Locale::ZhCn, &light),
             ("FTP · 明文".to_string(), light.warning)
         );
         assert_eq!(
-            storage_protocol_badge_spec("FTP", Some("EXPLICIT"), &light),
-            ("FTPS · TLS".to_string(), light.object_matview)
+            storage_protocol_badge_spec_for("FTP", Some("NONE"), Locale::ZhTw, &light),
+            ("FTP · 明文".to_string(), light.warning)
         );
         assert_eq!(
-            storage_protocol_badge_spec("LOCAL", None, &light),
-            ("LOCAL".to_string(), light.success)
+            storage_protocol_badge_spec_for("FTP", Some("NONE"), Locale::En, &light),
+            ("FTP · Plain".to_string(), light.warning)
         );
+        zql_core::i18n::with_locale(Locale::En, || {
+            assert_eq!(
+                storage_protocol_badge_spec("FTP", Some("NONE"), &light),
+                ("FTP · Plain".to_string(), light.warning)
+            );
+        });
+        for &loc in Locale::ALL {
+            assert_eq!(
+                storage_protocol_badge_spec_for("FTP", Some("EXPLICIT"), loc, &light),
+                ("FTPS · TLS".to_string(), light.object_matview)
+            );
+            assert_eq!(
+                storage_protocol_badge_spec_for("LOCAL", None, loc, &light),
+                ("LOCAL".to_string(), light.success)
+            );
+        }
         assert!(is_mount_only_storage_501("SMB", None, None));
         assert!(is_mount_only_storage_501("NFS", None, Some("   ")));
         assert!(!is_mount_only_storage_501("SMB", Some("backups"), None));
         assert!(!is_mount_only_storage_501("SFTP", None, None));
+
+        let sample_sp = StorageProfileRecord {
+            id: 1,
+            name: "nas".into(),
+            storage_type: "SMB".into(),
+            host: "10.0.0.20".into(),
+            port: Some(445),
+            base_path: None,
+            username: None,
+            has_password: false,
+            smb_share: None,
+            smb_domain: None,
+            nfs_export_path: None,
+            nfs_uid: None,
+            nfs_gid: None,
+            nfs_groups: None,
+            ftp_tls_mode: None,
+            sftp_auth_mode: None,
+            has_private_key: false,
+            has_private_key_passphrase: false,
+            server_fingerprint: None,
+            skip_server_verification: false,
+            enabled: true,
+            last_test_status: None,
+            last_test_message: None,
+            last_tested_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            storage_readiness_badge_spec_for(&sample_sp, Locale::ZhCn, &light),
+            ("挂载点模式 (未配直连 -> 501)", Some(light.warning))
+        );
+        assert_eq!(
+            storage_readiness_badge_spec_for(&sample_sp, Locale::ZhTw, &light),
+            ("掛載點模式 (未設直連 -> 501)", Some(light.warning))
+        );
+        assert_eq!(
+            storage_readiness_badge_spec_for(&sample_sp, Locale::En, &light),
+            ("Mount-only (no direct config -> 501)", Some(light.warning))
+        );
     }
 }

@@ -1,4 +1,19 @@
-use crate::style::{action_bar, modal_header};
+use crate::{
+    i18n::{
+        CommonMsg, EditableTableMsg,
+        editable_table::{
+            format_batch_selected_count, format_cell_json_err, format_cell_modal_title,
+            format_col_bool_err, format_col_bool_parse_err, format_col_date_err,
+            format_col_datetime_err, format_col_int_err, format_col_int_parse_err,
+            format_col_json_err, format_col_not_null_err, format_col_num_err,
+            format_col_num_parse_err, format_csv_header_err, format_csv_row_err,
+            format_fk_jump_menu, format_insert_row_col_validation_err, format_json_parse_err,
+            format_row_col_validation_err, format_update_row_col_validation_err,
+            format_validation_banner,
+        },
+    },
+    style::{action_bar, modal_header},
+};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
@@ -16,15 +31,16 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::{
-    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, ZqlError,
-    ZqlResult, SortDirection, TableFilterRule, TablePage, TableQuery, TableSortRule,
+    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, SortDirection,
+    TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
+    i18n::{Locale, current_locale},
 };
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
     AppState, FONT_GRID, FONT_SM, FONT_XS, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
     OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font, animate_modal_card,
-    hairline_v, key_badge, null_pill, pill_badge,
+    SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, WorkbenchEvent, active_mono_font,
+    animate_modal_card, hairline_v, key_badge, null_pill, pill_badge,
     shortcuts::{CloseModal, TableRedo, TableUndo},
     tinted_badge, window_overlay,
 };
@@ -829,15 +845,18 @@ impl StagedEditStore {
         connection_id: i64,
         production_confirmation: Option<String>,
     ) -> ZqlResult<DataChangeBatch> {
+        let locale = current_locale();
         if let Some(((r, c), msg)) = self.validation_errors.iter().next() {
             let col_name = self
                 .columns
                 .get(*c)
                 .map(|col| col.name.as_str())
                 .unwrap_or("?");
-            return Err(ZqlError::bad_request(format!(
-                "第 {} 行列「{col_name}」校验失败：{msg}",
-                r + 1
+            return Err(ZqlError::bad_request(format_row_col_validation_err(
+                r + 1,
+                col_name,
+                msg,
+                locale,
             )));
         }
         // Also validate staged rows on the fly so invalid NULLs/types can never slip through
@@ -848,10 +867,11 @@ impl StagedEditStore {
                     continue;
                 }
                 if let Err(msg) = validate_cell_value(col, val, self.db_type, true) {
-                    return Err(ZqlError::bad_request(format!(
-                        "新增第 {} 行列「{}」校验失败：{msg}",
+                    return Err(ZqlError::bad_request(format_insert_row_col_validation_err(
                         i_idx + 1,
-                        col.name
+                        &col.name,
+                        &msg,
+                        locale,
                     )));
                 }
             }
@@ -864,10 +884,11 @@ impl StagedEditStore {
                 if let Some(val) = modified.get(&col.name)
                     && let Err(msg) = validate_cell_value(col, val, self.db_type, false)
                 {
-                    return Err(ZqlError::bad_request(format!(
-                        "更新第 {} 行列「{}」校验失败：{msg}",
+                    return Err(ZqlError::bad_request(format_update_row_col_validation_err(
                         self.inserts.len() + row_idx + 1,
-                        col.name
+                        &col.name,
+                        &msg,
+                        locale,
                     )));
                 }
             }
@@ -894,7 +915,9 @@ impl StagedEditStore {
                 continue;
             }
             let Some(row_locator) = self.row_locators.get(idx).and_then(|o| o.clone()) else {
-                return Err(ZqlError::bad_request("缺少行定位令牌，无法提交更新。"));
+                return Err(ZqlError::bad_request(
+                    EditableTableMsg::ErrMissingLocatorUpdate.get(locale),
+                ));
             };
             let modified = &self.updates[&idx];
             if modified.is_empty() {
@@ -923,7 +946,9 @@ impl StagedEditStore {
         sorted_del_indices.sort_unstable();
         for idx in sorted_del_indices {
             let Some(row_locator) = self.row_locators.get(idx).and_then(|o| o.clone()) else {
-                return Err(ZqlError::bad_request("缺少行定位令牌，无法提交删除。"));
+                return Err(ZqlError::bad_request(
+                    EditableTableMsg::ErrMissingLocatorDelete.get(locale),
+                ));
             };
             let mut original_values = HashMap::new();
             if let Some(orig_row) = self.rows.get(idx) {
@@ -1041,6 +1066,7 @@ pub fn validate_cell_value(
     db_type: DbType,
     is_insert: bool,
 ) -> Result<(), String> {
+    let locale = current_locale();
     let treated_as_null = match val {
         CellValue::Null => true,
         CellValue::String(s) if s.is_empty() && is_oracle_empty_string_dialect(db_type) => true,
@@ -1049,7 +1075,7 @@ pub fn validate_cell_value(
     if treated_as_null {
         let has_fallback = is_insert && (col.auto_increment || col.default_value.is_some());
         if !col.nullable && !has_fallback {
-            return Err(format!("列「{}」不允许为 NULL", col.name));
+            return Err(format_col_not_null_err(&col.name, locale));
         }
         return Ok(());
     }
@@ -1062,9 +1088,11 @@ pub fn validate_cell_value(
             CellValue::Int(_) => return Ok(()),
             CellValue::String(s) if s.trim().parse::<i64>().is_ok() => return Ok(()),
             other => {
-                return Err(format!(
-                    "列「{}」({}) 需要整数，当前值 \"{}\" 无效",
-                    col.name, col.type_name, other
+                return Err(format_col_int_err(
+                    &col.name,
+                    &col.type_name,
+                    &other.to_string(),
+                    locale,
                 ));
             }
         }
@@ -1077,9 +1105,11 @@ pub fn validate_cell_value(
                 return Ok(());
             }
             other => {
-                return Err(format!(
-                    "列「{}」({}) 需要数值，当前值 \"{}\" 无效",
-                    col.name, col.type_name, other
+                return Err(format_col_num_err(
+                    &col.name,
+                    &col.type_name,
+                    &other.to_string(),
+                    locale,
                 ));
             }
         }
@@ -1098,9 +1128,11 @@ pub fn validate_cell_value(
                 return Ok(());
             }
             other => {
-                return Err(format!(
-                    "列「{}」({}) 需要布尔值 (true/false/1/0)，当前值 \"{}\" 无效",
-                    col.name, col.type_name, other
+                return Err(format_col_bool_err(
+                    &col.name,
+                    &col.type_name,
+                    &other.to_string(),
+                    locale,
                 ));
             }
         }
@@ -1110,27 +1142,21 @@ pub fn validate_cell_value(
         && let CellValue::String(s) = val
         && serde_json::from_str::<serde_json::Value>(s.trim()).is_err()
     {
-        return Err(format!("列「{}」({}) 需要合法 JSON 格式", col.name, col.type_name));
+        return Err(format_col_json_err(&col.name, &col.type_name, locale));
     }
 
     if is_date_column_type(base_ty)
         && let CellValue::String(s) = val
         && !is_valid_sql_date(s.trim())
     {
-        return Err(format!(
-            "列「{}」({}) 日期格式无效（期望 YYYY-MM-DD）",
-            col.name, col.type_name
-        ));
+        return Err(format_col_date_err(&col.name, &col.type_name, locale));
     }
 
     if is_datetime_column_type(base_ty)
         && let CellValue::String(s) = val
         && !is_valid_sql_datetime(s.trim())
     {
-        return Err(format!(
-            "列「{}」({}) 时间戳格式无效（期望 YYYY-MM-DD HH:MM:SS）",
-            col.name, col.type_name
-        ));
+        return Err(format_col_datetime_err(&col.name, &col.type_name, locale));
     }
 
     Ok(())
@@ -1229,13 +1255,16 @@ pub fn parse_and_validate_inline_edit(
         return Ok(Some(CellValue::Null));
     }
 
+    let locale = current_locale();
     let val = if is_integer_column_type(base_ty) || matches!(original_val, CellValue::Int(_)) {
         match trimmed.parse::<i64>() {
             Ok(n) => CellValue::Int(n),
             Err(_) => {
-                return Err(format!(
-                    "列「{}」({}) 需要整数，无法解析 \"{}\"",
-                    col.name, col.type_name, raw
+                return Err(format_col_int_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
                 ));
             }
         }
@@ -1243,9 +1272,11 @@ pub fn parse_and_validate_inline_edit(
         match trimmed.parse::<f64>() {
             Ok(f) if f.is_finite() => CellValue::Float(f),
             _ => {
-                return Err(format!(
-                    "列「{}」({}) 需要数值，无法解析 \"{}\"",
-                    col.name, col.type_name, raw
+                return Err(format_col_num_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
                 ));
             }
         }
@@ -1254,9 +1285,11 @@ pub fn parse_and_validate_inline_edit(
             "true" | "1" | "yes" | "t" => CellValue::Bool(true),
             "false" | "0" | "no" | "f" => CellValue::Bool(false),
             _ => {
-                return Err(format!(
-                    "列「{}」({}) 需要布尔值 (true/false/1/0)，无法解析 \"{}\"",
-                    col.name, col.type_name, raw
+                return Err(format_col_bool_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
                 ));
             }
         }
@@ -1401,22 +1434,24 @@ pub fn build_fk_navigation_query(fk: &ForeignKeyInfo, value: &CellValue) -> Tabl
 
 /// Parse small CSV bytes (<= 10 MiB) into staged insert row maps for inline review before commit.
 pub fn parse_small_csv_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String, CellValue>>> {
+    let locale = current_locale();
     if bytes.len() > SMALL_IMPORT_STAGE_LIMIT_BYTES {
         return Err(ZqlError::bad_request(
-            "CSV 文件超过 10MB，请使用后台流式导入模式。",
+            EditableTableMsg::ErrCsvTooLarge.get(locale),
         ));
     }
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let mut rdr = csv::ReaderBuilder::new().from_reader(slice);
     let headers: Vec<String> = rdr
         .headers()
-        .map_err(|e| ZqlError::bad_request(format!("解析 CSV 表头失败：{e}")))?
+        .map_err(|e| ZqlError::bad_request(format_csv_header_err(&e.to_string(), locale)))?
         .iter()
         .map(|h| h.trim().to_string())
         .collect();
     let mut out = Vec::new();
     for rec in rdr.records() {
-        let record = rec.map_err(|e| ZqlError::bad_request(format!("解析 CSV 行失败：{e}")))?;
+        let record =
+            rec.map_err(|e| ZqlError::bad_request(format_csv_row_err(&e.to_string(), locale)))?;
         let mut map = HashMap::new();
         for (i, h) in headers.iter().enumerate() {
             let val = record
@@ -1438,16 +1473,17 @@ pub fn parse_small_csv_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String
 
 /// Parse small JSON bytes (<= 10 MiB, array of objects) into staged insert row maps.
 pub fn parse_small_json_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String, CellValue>>> {
+    let locale = current_locale();
     if bytes.len() > SMALL_IMPORT_STAGE_LIMIT_BYTES {
         return Err(ZqlError::bad_request(
-            "JSON 文件超过 10MB，请使用后台流式导入模式。",
+            EditableTableMsg::ErrJsonTooLarge.get(locale),
         ));
     }
     let parsed: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|e| ZqlError::bad_request(format!("解析 JSON 失败：{e}")))?;
+        .map_err(|e| ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale)))?;
     let arr = parsed
         .as_array()
-        .ok_or_else(|| ZqlError::bad_request("JSON 导入必须是对象数组。"))?;
+        .ok_or_else(|| ZqlError::bad_request(EditableTableMsg::ErrJsonNotArray.get(locale)))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
@@ -1521,6 +1557,7 @@ pub struct ConflictModalState {
 pub struct EditableTableDelegate {
     pub store: StagedEditStore,
     pub tokens: ThemeTokens,
+    pub locale: Locale,
     pub editing_cell: Option<(usize, usize)>,
     pub inline_input: Entity<InputState>,
     parent: gpui_kit::WeakEntity<EditableTableView>,
@@ -2396,10 +2433,15 @@ impl TableDelegate for EditableTableDelegate {
             );
         }
 
+        let menu_locale = self.locale;
         cell.context_menu(move |mut menu: PopupMenu, _window, cx| {
             let Some(target) = target.as_ref() else {
                 return menu;
             };
+            let locale = parent_menu
+                .upgrade()
+                .map(|v| v.read(cx).app_state.read(cx).locale())
+                .unwrap_or(menu_locale);
             let Some(MenuSnapshot {
                 cell: val_for_menu,
                 row_text,
@@ -2429,50 +2471,56 @@ impl TableDelegate for EditableTableDelegate {
 
             menu = menu
                 .item(
-                    PopupMenuItem::new("复制单元格")
+                    PopupMenuItem::new(EditableTableMsg::MenuCopyCell.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(val_copy.clone()));
                             let _ = p_copy.update(cx, |_, cx| {
-                                cx.emit(EditableTableEvent::StatusNotice("已复制单元格值".into()));
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("复制整行（文本）")
-                        .icon(IconName::FileText)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_text.clone()));
-                            let _ = p_row_txt.update(cx, |_, cx| {
-                                cx.emit(EditableTableEvent::StatusNotice("已复制整行文本".into()));
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("复制整行（管道分隔 |）")
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
-                            let _ = p_row_pipe.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice(
-                                    "已复制整行 (管道分隔 |)".into(),
+                                    EditableTableMsg::NoticeCopiedCell.get(locale).into(),
                                 ));
                             });
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("复制整行（INSERT SQL）")
+                    PopupMenuItem::new(EditableTableMsg::MenuCopyRowText.get(locale))
+                        .icon(IconName::FileText)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(row_text.clone()));
+                            let _ = p_row_txt.update(cx, |_, cx| {
+                                cx.emit(EditableTableEvent::StatusNotice(
+                                    EditableTableMsg::NoticeCopiedRowText.get(locale).into(),
+                                ));
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(EditableTableMsg::MenuCopyRowPipe.get(locale))
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
+                            let _ = p_row_pipe.update(cx, |_, cx| {
+                                cx.emit(EditableTableEvent::StatusNotice(
+                                    EditableTableMsg::NoticeCopiedRowPipe.get(locale).into(),
+                                ));
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(EditableTableMsg::MenuCopyRowInsert.get(locale))
                         .icon(IconName::Code)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(row_insert.clone()));
                             let _ = p_row_ins.update(cx, |_, cx| {
-                                cx.emit(EditableTableEvent::StatusNotice("已复制 INSERT 语句".into()));
+                                cx.emit(EditableTableEvent::StatusNotice(
+                                    EditableTableMsg::NoticeCopiedRowInsert.get(locale).into(),
+                                ));
                             });
                         }),
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("设为 NULL")
+                    PopupMenuItem::new(EditableTableMsg::MenuSetNull.get(locale))
                         .disabled(!editable || !col_nullable)
                         .on_click(move |_, _, cx| {
                             let _ = p_null.update(cx, |view, cx| {
@@ -2484,9 +2532,9 @@ impl TableDelegate for EditableTableDelegate {
                 )
                 .item(
                     PopupMenuItem::new(if oracle_hint {
-                        "设为空字符串 \"\"（Oracle 等同 NULL）"
+                        EditableTableMsg::MenuSetEmptyOracle.get(locale)
                     } else {
-                        "设为空字符串 \"\""
+                        EditableTableMsg::MenuSetEmpty.get(locale)
                     })
                     .disabled(!editable)
                     .on_click(move |_, _, cx| {
@@ -2504,7 +2552,7 @@ impl TableDelegate for EditableTableDelegate {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("按此值筛选")
+                    PopupMenuItem::new(EditableTableMsg::MenuFilterByValue.get(locale))
                         .icon(IconName::ListFilter)
                         .on_click(move |_, _, cx| {
                             let _ = p_filter.update(cx, |_, cx| {
@@ -2516,7 +2564,7 @@ impl TableDelegate for EditableTableDelegate {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("弹窗编辑长文本 / JSON")
+                    PopupMenuItem::new(EditableTableMsg::MenuEditCellModal.get(locale))
                         .icon(IconName::Braces)
                         .on_click(move |_, window, cx| {
                             let _ = p_modal.update(cx, |view, cx| {
@@ -2532,9 +2580,10 @@ impl TableDelegate for EditableTableDelegate {
                 let fk_c = fk.clone();
                 let val_fk = val_for_menu.clone();
                 let p_fk = parent_menu.clone();
-                let fk_label = format!(
-                    "跳转外键关联行 → {}.{}",
-                    fk.referenced_table, fk.referenced_column
+                let fk_label = format_fk_jump_menu(
+                    &fk.referenced_table,
+                    &fk.referenced_column,
+                    locale,
                 );
                 menu = menu.separator().item(
                     PopupMenuItem::new(fk_label)
@@ -2564,6 +2613,7 @@ impl TableDelegate for EditableTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
+        let locale = self.locale;
         let editable = self.store.editable;
         let Some(target) = self.store.menu_row(row_ix) else {
             return menu;
@@ -2572,9 +2622,9 @@ impl TableDelegate for EditableTableDelegate {
         let parent_del = self.parent.clone();
         menu.item(
             PopupMenuItem::new(if is_deleted {
-                "取消删除标记"
+                EditableTableMsg::MenuUnmarkDeleteRow.get(locale)
             } else {
-                "标记删除此行"
+                EditableTableMsg::MenuMarkDeleteRow.get(locale)
             })
             .icon(IconName::Trash)
             .danger()
@@ -2594,7 +2644,12 @@ impl TableDelegate for EditableTableDelegate {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        PanelEmpty::render(IconName::Table2, "当前页暂无数据行", None, &self.tokens)
+        PanelEmpty::render(
+            IconName::Table2,
+            EditableTableMsg::EmptyPageRows.get(self.locale),
+            None,
+            &self.tokens,
+        )
     }
 }
 
@@ -2620,14 +2675,20 @@ impl EditableTableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let tokens = app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let inline_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
-        let batch_value_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("批量设置的新值..."));
+        let batch_value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(EditableTableMsg::BatchValuePlaceholder.get(locale))
+        });
 
         let delegate = EditableTableDelegate {
             store: StagedEditStore::default(),
             tokens,
+            locale,
             editing_cell: None,
             inline_input: inline_input.clone(),
             parent: cx.entity().downgrade(),
@@ -2663,13 +2724,38 @@ impl EditableTableView {
             });
 
         let sub_app_state = cx.observe(&app_state, |this, _, cx| {
-            let tokens = this.app_state.read(cx).tokens();
+            let (tokens, locale) = {
+                let state = this.app_state.read(cx);
+                (state.tokens(), state.locale())
+            };
             this.table_state.update(cx, |state, cx| {
                 state.delegate_mut().tokens = tokens;
+                state.delegate_mut().locale = locale;
                 cx.notify();
             });
             cx.notify();
         });
+
+        let sub_lang = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.batch_value_input.update(cx, |inp, cx| {
+                        inp.set_placeholder(
+                            EditableTableMsg::BatchValuePlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.table_state.update(cx, |state, cx| {
+                        state.delegate_mut().locale = *locale;
+                        state.refresh(cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
 
         Self {
             app_state,
@@ -2680,7 +2766,7 @@ impl EditableTableView {
             batch_value_input,
             cell_modal: None,
             cell_modal_focus: cx.focus_handle(),
-            _subs: vec![sub_table, sub_input, sub_app_state],
+            _subs: vec![sub_table, sub_input, sub_app_state, sub_lang],
         }
     }
 
@@ -2965,6 +3051,7 @@ impl EditableTableView {
     fn render_batch_bar(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (selected_count, editable, columns, oracle_hint) = self.with_store(cx, |s| {
@@ -3022,7 +3109,7 @@ impl EditableTableView {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(tinted_badge(
-                            format!("已选中 {selected_count} 行"),
+                            format_batch_selected_count(selected_count, locale),
                             tokens.primary,
                             tokens,
                         ))
@@ -3032,7 +3119,7 @@ impl EditableTableView {
                                 .outline()
                                 .small()
                                 .label(if target_col.is_empty() {
-                                    "选择列".to_string()
+                                    EditableTableMsg::BatchSelectCol.get(locale).to_string()
                                 } else {
                                     target_col.clone()
                                 })
@@ -3066,7 +3153,7 @@ impl EditableTableView {
                             Button::new("batch-apply-val")
                                 .secondary()
                                 .small()
-                                .label("批量更新")
+                                .label(EditableTableMsg::BatchApply.get(locale))
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
@@ -3083,7 +3170,7 @@ impl EditableTableView {
                             Button::new("batch-set-null")
                                 .ghost()
                                 .small()
-                                .label("设为 NULL")
+                                .label(EditableTableMsg::BatchSetNull.get(locale))
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
@@ -3099,9 +3186,9 @@ impl EditableTableView {
                                 .ghost()
                                 .small()
                                 .label(if oracle_hint {
-                                    "设为 \"\" (Oracle=NULL)"
+                                    EditableTableMsg::BatchSetEmptyOracle.get(locale)
                                 } else {
-                                    "设为 \"\""
+                                    EditableTableMsg::BatchSetEmpty.get(locale)
                                 })
                                 .disabled(!editable || target_col.is_empty())
                                 .on_click(cx.listener({
@@ -3128,7 +3215,7 @@ impl EditableTableView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Copy)
-                                .label("批量复制")
+                                .label(EditableTableMsg::BatchDuplicate.get(locale))
                                 .disabled(!editable)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.update_store(cx, |s| {
@@ -3141,7 +3228,7 @@ impl EditableTableView {
                                 .danger()
                                 .small()
                                 .icon(IconName::Trash)
-                                .label("标记删除")
+                                .label(EditableTableMsg::BatchDelete.get(locale))
                                 .disabled(!editable)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.update_store(cx, |s| {
@@ -3154,7 +3241,7 @@ impl EditableTableView {
                             Button::new("batch-clear-sel")
                                 .ghost()
                                 .small()
-                                .label("取消选择")
+                                .label(EditableTableMsg::BatchClearSel.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.table_state.update(cx, |state, cx| {
                                         state.delegate_mut().store.clear_selection();
@@ -3171,6 +3258,7 @@ impl EditableTableView {
         &mut self,
         window: &Window,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.cell_modal.as_ref()?;
@@ -3225,7 +3313,7 @@ impl EditableTableView {
                     .on_click(|_, _, cx| cx.stop_propagation())
                         .child(modal_header(
                             IconName::Braces,
-                            format!("单元格编辑 — {col_name} (第 {} 行)", row_ix + 1),
+                            format_cell_modal_title(&col_name, row_ix + 1, locale),
                             div()
                                 .flex()
                                 .items_center()
@@ -3235,8 +3323,9 @@ impl EditableTableView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Sparkles)
-                                        .label("格式化 JSON")
+                                        .label(EditableTableMsg::BtnFormatJson.get(locale))
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            let loc = this.app_state.read(cx).locale();
                                             if let Some(ref mut m) = this.cell_modal {
                                                 let raw = m.editor.read(cx).value().to_string();
                                                 match serde_json::from_str::<serde_json::Value>(&raw)
@@ -3250,8 +3339,10 @@ impl EditableTableView {
                                                         });
                                                     }
                                                     Err(e) => {
-                                                        m.json_error =
-                                                            Some(format!("JSON 格式错误：{e}"));
+                                                        m.json_error = Some(format_cell_json_err(
+                                                            &e.to_string(),
+                                                            loc,
+                                                        ));
                                                     }
                                                 }
                                                 cx.notify();
@@ -3280,7 +3371,7 @@ impl EditableTableView {
                                     .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.warning))
-                                    .child("提示：Oracle / 达梦方言中空字符串 \"\" 与 NULL 等价。"),
+                                    .child(EditableTableMsg::OracleEmptyStringHint.get(locale)),
                             )
                         })
                         .when_some(json_error, |d, err| {
@@ -3319,7 +3410,7 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-set-null")
                                                 .ghost()
-                                                .label("设为 NULL")
+                                                .label(EditableTableMsg::MenuSetNull.get(locale))
                                                 .disabled(!editable || !nullable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.set_cell_value(
@@ -3335,7 +3426,7 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-set-empty")
                                                 .ghost()
-                                                .label("设为空字符串 \"\"")
+                                                .label(EditableTableMsg::MenuSetEmpty.get(locale))
                                                 .disabled(!editable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.set_cell_value(
@@ -3350,7 +3441,7 @@ impl EditableTableView {
                                         )
                                         .when(json_mode, |d| {
                                             d.child(pill_badge(
-                                                "JSON 模式",
+                                                EditableTableMsg::BadgeJsonMode.get(locale),
                                                 tokens.text_secondary,
                                                 tokens.surface_inset,
                                             ))
@@ -3364,7 +3455,7 @@ impl EditableTableView {
                                         .child(
                                             Button::new("cell-modal-cancel")
                                                 .ghost()
-                                                .label("取消")
+                                                .label(CommonMsg::Cancel.get(locale))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cell_modal = None;
                                                     cx.notify();
@@ -3374,7 +3465,9 @@ impl EditableTableView {
                                             Button::new("cell-modal-save")
                                                 .primary()
                                                 .icon(IconName::Check)
-                                                .label("应用修改")
+                                                .label(
+                                                    EditableTableMsg::BtnApplyCellEdit.get(locale),
+                                                )
                                                 .disabled(!editable)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(m) = this.cell_modal.take() {
@@ -3398,13 +3491,17 @@ impl EditableTableView {
 
 impl Render for EditableTableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         self.table_state.update(cx, |state, _| {
             state.delegate_mut().tokens = tokens.clone();
+            state.delegate_mut().locale = locale;
         });
 
-        let batch_bar = self.render_batch_bar(&tokens, cx);
-        let cell_modal = self.render_cell_modal(window, &tokens, cx);
+        let batch_bar = self.render_batch_bar(&tokens, locale, cx);
+        let cell_modal = self.render_cell_modal(window, &tokens, locale, cx);
         let first_validation_err = self.with_store(cx, |s| {
             let count = s.validation_errors.len();
             s.validation_errors
@@ -3448,16 +3545,14 @@ impl Render for EditableTableView {
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
-                                .child(format!(
-                                    "校验未通过（共 {count} 处，已阻断提交）· 第 {row_num} 行：{msg}"
-                                )),
+                                .child(format_validation_banner(count, row_num, &msg, locale)),
                         ),
                 )
                 .child(
                     Button::new("et-clear-val-errs")
                         .ghost()
                         .small()
-                        .label("清除提示")
+                        .label(EditableTableMsg::BtnClearValidationErrs.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.update_store(cx, |s| s.validation_errors.clear());
                         })),
@@ -3499,11 +3594,32 @@ impl Render for EditableTableView {
 /// Callback invoked when cancelling or dismissing a modal overlay.
 pub type ModalCancelCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Render the side-by-side optimistic concurrency Conflict Resolution Modal.
+/// Render the side-by-side optimistic concurrency Conflict Resolution Modal using [`current_locale`].
 pub fn render_conflict_resolution_modal(
     conflict: &ConflictModalState,
     focus_handle: &FocusHandle,
     tokens: &ThemeTokens,
+    on_keep_mine: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_take_latest: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: ModalCancelCallback,
+) -> impl IntoElement {
+    render_conflict_resolution_modal_for(
+        conflict,
+        focus_handle,
+        tokens,
+        current_locale(),
+        on_keep_mine,
+        on_take_latest,
+        on_cancel,
+    )
+}
+
+/// Render the side-by-side optimistic concurrency Conflict Resolution Modal in an explicit [`Locale`].
+pub fn render_conflict_resolution_modal_for(
+    conflict: &ConflictModalState,
+    focus_handle: &FocusHandle,
+    tokens: &ThemeTokens,
+    locale: Locale,
     on_keep_mine: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_take_latest: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     on_cancel: ModalCancelCallback,
@@ -3585,7 +3701,7 @@ pub fn render_conflict_resolution_modal(
                         div()
                             .truncate()
                             .text_color(ThemeTokens::color(tokens.danger))
-                            .child("（已被其他会话删除）"),
+                            .child(EditableTableMsg::ConflictDeletedRemotely.get(locale)),
                     );
             } else {
                 let latest = latest_opt.cloned().unwrap_or(CellValue::Null);
@@ -3654,7 +3770,11 @@ pub fn render_conflict_resolution_modal(
                         .child(col.clone()),
                 )
                 .when(is_true_conflict, |d| {
-                    d.child(tinted_badge("冲突", tokens.danger, tokens))
+                    d.child(tinted_badge(
+                        EditableTableMsg::ConflictBadge.get(locale),
+                        tokens.danger,
+                        tokens,
+                    ))
                 }),
         )
         .child(
@@ -3725,7 +3845,7 @@ pub fn render_conflict_resolution_modal(
                 )
                 .child(modal_header(
                     IconName::TriangleAlert,
-                    "数据并发冲突解决（Optimistic Concurrency）",
+                    EditableTableMsg::ConflictTitle.get(locale),
                     div().into_any_element(),
                     tokens,
                 ))
@@ -3754,7 +3874,13 @@ pub fn render_conflict_resolution_modal(
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .child(EditableTableMsg::ConflictColHeader.get(locale)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3764,7 +3890,7 @@ pub fn render_conflict_resolution_modal(
                                 .gap(px(SPACE_XS))
                                 .overflow_hidden()
                                 .child(pill_badge("BASE", tokens.text_secondary, tokens.surface_inset))
-                                .child("原始值"),
+                                .child(EditableTableMsg::ConflictBaseLabel.get(locale)),
                         )
                         .child(
                             div()
@@ -3775,7 +3901,7 @@ pub fn render_conflict_resolution_modal(
                                 .gap(px(SPACE_XS))
                                 .overflow_hidden()
                                 .child(tinted_badge("MINE", tokens.primary, tokens))
-                                .child("我的修改"),
+                                .child(EditableTableMsg::ConflictMineLabel.get(locale)),
                         )
                         .child(
                             div()
@@ -3794,7 +3920,7 @@ pub fn render_conflict_resolution_modal(
                                     },
                                     tokens,
                                 ))
-                                .child("数据库最新值"),
+                                .child(EditableTableMsg::ConflictLatestLabel.get(locale)),
                         ),
                 )
                 .child(
@@ -3817,7 +3943,7 @@ pub fn render_conflict_resolution_modal(
                         .child(
                             Button::new("conflict-cancel")
                                 .ghost()
-                                .label("取消")
+                                .label(CommonMsg::Cancel.get(locale))
                                 .on_click(move |_, window, cx| cancel_btn(window, cx)),
                         )
                         .child(
@@ -3829,7 +3955,7 @@ pub fn render_conflict_resolution_modal(
                                     Button::new("conflict-take-latest")
                                         .outline()
                                         .icon(IconName::RefreshCw)
-                                        .label("采用最新值")
+                                        .label(EditableTableMsg::ConflictTakeLatest.get(locale))
                                         .on_click(on_take_latest),
                                 )
                                 .child(
@@ -3837,9 +3963,9 @@ pub fn render_conflict_resolution_modal(
                                         .primary()
                                         .icon(IconName::Save)
                                         .label(if deleted_remotely {
-                                            "保留我的修改（将转为新增行）"
+                                            EditableTableMsg::ConflictKeepMineReinsert.get(locale)
                                         } else {
-                                            "保留我的修改"
+                                            EditableTableMsg::ConflictKeepMine.get(locale)
                                         })
                                         .on_click(on_keep_mine),
                                 ),

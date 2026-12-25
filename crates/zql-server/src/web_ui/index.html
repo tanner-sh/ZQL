@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>ZQL Web 工作台与管理控制台</title>
+<title>ZQL Web Workbench &amp; Admin Console</title>
 <style>
 :root {
   --bg: #14161a;
@@ -32,7 +32,7 @@
 }
 * { box-sizing: border-box; }
 body {
-  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "PingFang TC", "Microsoft JhengHei", sans-serif;
   background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45;
 }
 header {
@@ -60,10 +60,13 @@ main { padding: 14px; overflow-y: auto; background: var(--surface); }
 h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
 h3 { margin: 14px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.between h2 { margin: 0; }
 input, select, textarea {
   background: var(--bg); color: var(--text); border: 1px solid var(--border);
   border-radius: 4px; padding: 6px 8px; font-size: 13px;
 }
+.lang-select { padding: 4px 8px; font-size: 12px; }
 textarea { width: 100%; font-family: var(--mono); min-height: 120px; }
 button.btn {
   background: var(--surface-subtle); color: var(--text); border: 1px solid var(--border);
@@ -80,7 +83,7 @@ pre {
   overflow: auto; max-height: 320px; font-family: var(--mono); font-size: 12px;
 }
 .card { border: 1px solid var(--border); border-radius: 4px; padding: 12px; background: var(--surface-subtle); margin-bottom: 12px; }
-.login-wrap { max-width: 360px; margin: 10vh auto; }
+.login-wrap { max-width: 380px; margin: 10vh auto; }
 .msg { padding: 8px 10px; border-radius: 4px; margin-bottom: 10px; font-size: 12px; border: 1px solid var(--border); }
 .msg.err { border-color: var(--danger); color: var(--danger); }
 .msg.ok { border-color: var(--ok); color: var(--ok); }
@@ -92,65 +95,79 @@ pre {
   <div class="brand">
     <span>ZQL Web</span>
     <span id="sysVersion" class="badge">v1</span>
-    <span id="authBadge" class="badge">未登录</span>
+    <span id="authBadge" class="badge" data-i18n="notLoggedIn">Signed out</span>
   </div>
   <div class="row" style="margin:0">
-    <button class="btn" id="themeBtn" type="button">切换主题</button>
-    <button class="btn hidden" id="logoutBtn" type="button">退出登录</button>
+    <select id="langSelect" class="lang-select" aria-label="Language">
+      <option value="system" data-i18n="langFollowSystem">Follow System</option>
+      <option value="zh-CN">简体中文</option>
+      <option value="zh-TW">繁體中文</option>
+      <option value="en">English</option>
+    </select>
+    <button class="btn" id="themeBtn" type="button" data-i18n="toggleTheme">Toggle Theme</button>
+    <button class="btn hidden" id="logoutBtn" type="button" data-i18n="logout">Sign Out</button>
   </div>
 </header>
 
 <div id="loginView" class="login-wrap card hidden">
-  <h2>本地账号登录</h2>
+  <div class="between">
+    <h2 data-i18n="loginTitle">Local Account Sign In</h2>
+    <select id="loginLangSelect" class="lang-select" aria-label="Language">
+      <option value="system" data-i18n="langFollowSystem">Follow System</option>
+      <option value="zh-CN">简体中文</option>
+      <option value="zh-TW">繁體中文</option>
+      <option value="en">English</option>
+    </select>
+  </div>
   <div id="loginMsg" class="msg err hidden"></div>
   <form id="loginForm">
     <div style="margin-bottom:8px">
-      <label>用户名</label><br/>
+      <label for="loginUser" data-i18n="labelUsername">Username</label><br/>
       <input id="loginUser" style="width:100%" autocomplete="username" required />
     </div>
     <div style="margin-bottom:12px">
-      <label>密码</label><br/>
+      <label for="loginPass" data-i18n="labelPassword">Password</label><br/>
       <input id="loginPass" type="password" style="width:100%" autocomplete="current-password" required />
     </div>
-    <button class="btn primary" style="width:100%" type="submit">登录</button>
+    <button class="btn primary" style="width:100%" type="submit" data-i18n="btnLogin">Sign In</button>
   </form>
 </div>
 
 <div id="appView" class="layout hidden">
   <nav>
-    <button data-tab="sql" class="active">SQL 工作台</button>
-    <button data-tab="connections">连接管理</button>
-    <button data-tab="tokens">PAT 令牌</button>
-    <button data-tab="users" class="admin-only">用户与 RBAC</button>
-    <button data-tab="archive" class="admin-only">配置加密归档</button>
-    <button data-tab="mcp" class="admin-only">MCP 治理</button>
-    <button data-tab="audit" class="admin-only">审计与哈希链</button>
+    <button data-tab="sql" class="active" data-i18n="navSql">SQL Workbench</button>
+    <button data-tab="connections" data-i18n="navConnections">Connections</button>
+    <button data-tab="tokens" data-i18n="navTokens">Access Tokens (PAT)</button>
+    <button data-tab="users" class="admin-only" data-i18n="navUsers">Users &amp; RBAC</button>
+    <button data-tab="archive" class="admin-only" data-i18n="navArchive">Encrypted Archive</button>
+    <button data-tab="mcp" class="admin-only" data-i18n="navMcp">MCP Governance</button>
+    <button data-tab="audit" class="admin-only" data-i18n="navAudit">Audit &amp; Hash Chain</button>
   </nav>
   <main>
     <div id="globalMsg" class="msg hidden"></div>
 
     <section id="tab-sql" class="panel active">
-      <h2>SQL 执行与历史</h2>
+      <h2 data-i18n="sqlTitle">SQL Execution &amp; History</h2>
       <div class="row">
         <select id="sqlConn"></select>
-        <input id="sqlProdConfirm" placeholder="生产确认（输入连接名）" />
-        <label><input id="sqlUnscoped" type="checkbox" /> 确认无 WHERE 变更</label>
-        <button class="btn primary" id="btnSqlQuery" type="button">只读查询</button>
-        <button class="btn" id="btnSqlExec" type="button">执行 SQL</button>
-        <button class="btn" id="btnSqlHistory" type="button">刷新历史</button>
+        <input id="sqlProdConfirm" data-i18n-placeholder="sqlProdConfirmPlaceholder" placeholder="Production confirmation (connection name)" />
+        <label><input id="sqlUnscoped" type="checkbox" /> <span data-i18n="sqlUnscopedLabel">Confirm unscoped mutation (no WHERE)</span></label>
+        <button class="btn primary" id="btnSqlQuery" type="button" data-i18n="btnSqlQuery">Read-Only Query</button>
+        <button class="btn" id="btnSqlExec" type="button" data-i18n="btnSqlExec">Execute SQL</button>
+        <button class="btn" id="btnSqlHistory" type="button" data-i18n="btnSqlHistory">Refresh History</button>
       </div>
       <textarea id="sqlInput" placeholder="SELECT 1;"></textarea>
       <div id="sqlResult"></div>
-      <h3>最近执行历史</h3>
+      <h3 data-i18n="sqlRecentHistory">Recent Execution History</h3>
       <div id="sqlHistory"></div>
     </section>
 
     <section id="tab-connections" class="panel">
-      <h2>连接管理</h2>
+      <h2 data-i18n="connTitle">Connections</h2>
       <div class="card">
-        <h3>新建连接</h3>
+        <h3 data-i18n="connNewTitle">New Connection</h3>
         <div class="row">
-          <input id="cName" placeholder="连接名" />
+          <input id="cName" data-i18n-placeholder="connNamePlaceholder" placeholder="Connection name" />
           <select id="cType">
             <option value="sqlite">sqlite</option>
             <option value="postgresql">postgresql</option>
@@ -167,95 +184,95 @@ pre {
             <option value="test">test</option>
             <option value="prod">prod</option>
           </select>
-          <label><input id="cRo" type="checkbox" /> 只读</label>
+          <label><input id="cRo" type="checkbox" /> <span data-i18n="labelReadOnly">Read-Only</span></label>
         </div>
         <div class="row">
-          <input id="cUrl" style="flex:1;min-width:260px" placeholder="JDBC URL（如 jdbc:sqlite:/path/to.db）" />
-          <input id="cUser" placeholder="用户名" />
-          <input id="cPass" type="password" placeholder="密码" />
-          <button class="btn" id="btnConnTestDraft" type="button">测试草稿</button>
-          <button class="btn primary" id="btnConnCreate" type="button">创建连接</button>
+          <input id="cUrl" style="flex:1;min-width:260px" data-i18n-placeholder="connUrlPlaceholder" placeholder="JDBC URL (e.g. jdbc:sqlite:/path/to.db)" />
+          <input id="cUser" data-i18n-placeholder="labelUsername" placeholder="Username" />
+          <input id="cPass" type="password" data-i18n-placeholder="labelPassword" placeholder="Password" />
+          <button class="btn" id="btnConnTestDraft" type="button" data-i18n="btnConnTestDraft">Test Draft</button>
+          <button class="btn primary" id="btnConnCreate" type="button" data-i18n="btnConnCreate">Create Connection</button>
         </div>
       </div>
       <div id="connList"></div>
     </section>
 
     <section id="tab-tokens" class="panel">
-      <h2>个人访问令牌（PAT）</h2>
+      <h2 data-i18n="patTitle">Personal Access Tokens (PAT)</h2>
       <div class="row">
-        <input id="patName" placeholder="令牌名称" />
+        <input id="patName" data-i18n-placeholder="patNamePlaceholder" placeholder="Token name" />
         <input id="patDays" type="number" min="1" max="365" value="30" style="width:90px" />
-        <button class="btn primary" id="btnPatCreate" type="button">生成令牌</button>
-        <button class="btn" id="btnPatReload" type="button">刷新</button>
+        <button class="btn primary" id="btnPatCreate" type="button" data-i18n="btnPatCreate">Create Token</button>
+        <button class="btn" id="btnPatReload" type="button" data-i18n="btnRefresh">Refresh</button>
       </div>
       <div id="patCreated" class="msg ok hidden"></div>
       <div id="patList"></div>
     </section>
 
     <section id="tab-users" class="panel">
-      <h2>用户与访问控制（RBAC）</h2>
+      <h2 data-i18n="usersTitle">Users &amp; Access Control (RBAC)</h2>
       <div class="card">
-        <h3>创建本地用户</h3>
+        <h3 data-i18n="userCreateTitle">Create Local User</h3>
         <div class="row">
-          <input id="uName" placeholder="用户名" />
-          <input id="uDisplay" placeholder="显示名" />
-          <input id="uPass" type="password" placeholder="密码（>=12位）" />
+          <input id="uName" data-i18n-placeholder="labelUsername" placeholder="Username" />
+          <input id="uDisplay" data-i18n-placeholder="userDisplayPlaceholder" placeholder="Display name" />
+          <input id="uPass" type="password" data-i18n-placeholder="userPassPlaceholder" placeholder="Password (>=12 chars)" />
           <select id="uRole">
             <option value="VIEWER">VIEWER</option>
             <option value="OPERATOR">OPERATOR</option>
             <option value="ADMIN">ADMIN</option>
           </select>
-          <button class="btn primary" id="btnUserCreate" type="button">创建用户</button>
-          <button class="btn" id="btnUsersReload" type="button">刷新</button>
+          <button class="btn primary" id="btnUserCreate" type="button" data-i18n="btnUserCreate">Create User</button>
+          <button class="btn" id="btnUsersReload" type="button" data-i18n="btnRefresh">Refresh</button>
         </div>
       </div>
       <div id="userList"></div>
     </section>
 
     <section id="tab-archive" class="panel">
-      <h2>配置加密归档导入导出</h2>
+      <h2 data-i18n="archiveTitle">Encrypted Configuration Archive</h2>
       <div class="card">
-        <h3>导出加密归档</h3>
+        <h3 data-i18n="archiveExportTitle">Export Encrypted Archive</h3>
         <div class="row">
-          <input id="archExpPass" type="password" placeholder="归档口令（至少 12 位）" />
-          <label><input id="archExpMcp" type="checkbox" checked /> 包含 MCP 配置与代理</label>
-          <button class="btn primary" id="btnArchExport" type="button">导出归档</button>
+          <input id="archExpPass" type="password" data-i18n-placeholder="archiveExpPassPlaceholder" placeholder="Archive passphrase (min 12 chars)" />
+          <label><input id="archExpMcp" type="checkbox" checked /> <span data-i18n="archiveIncludeMcp">Include MCP settings &amp; agents</span></label>
+          <button class="btn primary" id="btnArchExport" type="button" data-i18n="btnArchExport">Export Archive</button>
         </div>
-        <textarea id="archPayload" placeholder="导出或待导入的 JSON 加密归档内容"></textarea>
+        <textarea id="archPayload" data-i18n-placeholder="archivePayloadPlaceholder" placeholder="Exported or incoming encrypted JSON archive payload"></textarea>
       </div>
       <div class="card">
-        <h3>导入加密归档</h3>
+        <h3 data-i18n="archiveImportTitle">Import Encrypted Archive</h3>
         <div class="row">
-          <input id="archImpPass" type="password" placeholder="解密口令" />
+          <input id="archImpPass" type="password" data-i18n-placeholder="archiveImpPassPlaceholder" placeholder="Decryption passphrase" />
           <select id="archStrategy">
-            <option value="skip">skip（跳过同名）</option>
-            <option value="rename">rename（自动重命名）</option>
-            <option value="overwrite">overwrite（覆盖同名）</option>
+            <option value="skip" data-i18n="archOptSkip">skip (skip duplicates)</option>
+            <option value="rename" data-i18n="archOptRename">rename (auto-rename)</option>
+            <option value="overwrite" data-i18n="archOptOverwrite">overwrite (overwrite duplicates)</option>
           </select>
-          <label><input id="archImpMcp" type="checkbox" checked /> 导入 MCP</label>
-          <button class="btn primary" id="btnArchImport" type="button">导入归档</button>
+          <label><input id="archImpMcp" type="checkbox" checked /> <span data-i18n="archiveImportMcp">Import MCP</span></label>
+          <button class="btn primary" id="btnArchImport" type="button" data-i18n="btnArchImport">Import Archive</button>
         </div>
         <pre id="archResult" class="hidden"></pre>
       </div>
     </section>
 
     <section id="tab-mcp" class="panel">
-      <h2>MCP 服务与代理治理</h2>
+      <h2 data-i18n="mcpTitle">MCP Service &amp; Agent Governance</h2>
       <div class="row">
-        <button class="btn" id="btnMcpReload" type="button">刷新 MCP 配置</button>
-        <button class="btn primary" id="btnMcpToggle" type="button">切换启停</button>
+        <button class="btn" id="btnMcpReload" type="button" data-i18n="btnMcpReload">Refresh MCP Config</button>
+        <button class="btn primary" id="btnMcpToggle" type="button" data-i18n="btnMcpToggle">Toggle Enabled</button>
       </div>
       <pre id="mcpView"></pre>
     </section>
 
     <section id="tab-audit" class="panel">
-      <h2>防篡改审计日志与哈希链校验</h2>
+      <h2 data-i18n="auditTitle">Tamper-Evident Audit Log &amp; Hash Chain</h2>
       <div class="row">
-        <input id="auditKeyword" placeholder="关键词筛选" />
-        <input id="auditFromId" type="number" placeholder="增量校验 fromId（可选）" style="width:180px" />
-        <button class="btn" id="btnAuditReload" type="button">查询日志</button>
-        <button class="btn primary" id="btnAuditVerify" type="button">校验哈希链</button>
-        <button class="btn" id="btnAuditExport" type="button">导出 CSV</button>
+        <input id="auditKeyword" data-i18n-placeholder="auditKeywordPlaceholder" placeholder="Filter by keyword" />
+        <input id="auditFromId" type="number" data-i18n-placeholder="auditFromIdPlaceholder" placeholder="Incremental verify fromId (optional)" style="width:200px" />
+        <button class="btn" id="btnAuditReload" type="button" data-i18n="btnAuditReload">Query Logs</button>
+        <button class="btn primary" id="btnAuditVerify" type="button" data-i18n="btnAuditVerify">Verify Hash Chain</button>
+        <button class="btn" id="btnAuditExport" type="button" data-i18n="btnAuditExport">Export CSV</button>
       </div>
       <pre id="auditChainOut" class="hidden"></pre>
       <div id="auditList"></div>
@@ -264,9 +281,497 @@ pre {
 </div>
 
 <script>
+const LANG_STORAGE_KEY = 'zql_lang';
+
+/* I18N_DICT_START */
+const I18N = {
+  'zh-CN': {
+    pageTitle: 'ZQL Web 工作台与管理控制台',
+    langFollowSystem: '跟随系统',
+    notLoggedIn: '未登录',
+    toggleTheme: '切换主题',
+    logout: '退出登录',
+    loginTitle: '本地账号登录',
+    labelUsername: '用户名',
+    labelPassword: '密码',
+    btnLogin: '登录',
+    navSql: 'SQL 工作台',
+    navConnections: '连接管理',
+    navTokens: 'PAT 令牌',
+    navUsers: '用户与 RBAC',
+    navArchive: '配置加密归档',
+    navMcp: 'MCP 治理',
+    navAudit: '审计与哈希链',
+    sqlTitle: 'SQL 执行与历史',
+    sqlProdConfirmPlaceholder: '生产确认（输入连接名）',
+    sqlUnscopedLabel: '确认无 WHERE 变更',
+    btnSqlQuery: '只读查询',
+    btnSqlExec: '执行 SQL',
+    btnSqlHistory: '刷新历史',
+    sqlRecentHistory: '最近执行历史',
+    connTitle: '连接管理',
+    connNewTitle: '新建连接',
+    connNamePlaceholder: '连接名',
+    labelReadOnly: '只读',
+    connUrlPlaceholder: 'JDBC URL（如 jdbc:sqlite:/path/to.db）',
+    btnConnTestDraft: '测试草稿',
+    btnConnCreate: '创建连接',
+    patTitle: '个人访问令牌（PAT）',
+    patNamePlaceholder: '令牌名称',
+    btnPatCreate: '生成令牌',
+    btnRefresh: '刷新',
+    usersTitle: '用户与访问控制（RBAC）',
+    userCreateTitle: '创建本地用户',
+    userDisplayPlaceholder: '显示名',
+    userPassPlaceholder: '密码（>=12位）',
+    btnUserCreate: '创建用户',
+    archiveTitle: '配置加密归档导入导出',
+    archiveExportTitle: '导出加密归档',
+    archiveExpPassPlaceholder: '归档口令（至少 12 位）',
+    archiveIncludeMcp: '包含 MCP 配置与代理',
+    btnArchExport: '导出归档',
+    archivePayloadPlaceholder: '导出或待导入的 JSON 加密归档内容',
+    archiveImportTitle: '导入加密归档',
+    archiveImpPassPlaceholder: '解密口令',
+    archOptSkip: 'skip（跳过同名）',
+    archOptRename: 'rename（自动重命名）',
+    archOptOverwrite: 'overwrite（覆盖同名）',
+    archiveImportMcp: '导入 MCP',
+    btnArchImport: '导入归档',
+    mcpTitle: 'MCP 服务与代理治理',
+    btnMcpReload: '刷新 MCP 配置',
+    btnMcpToggle: '切换启停',
+    auditTitle: '防篡改审计日志与哈希链校验',
+    auditKeywordPlaceholder: '关键词筛选',
+    auditFromIdPlaceholder: '增量校验 fromId（可选）',
+    btnAuditReload: '查询日志',
+    btnAuditVerify: '校验哈希链',
+    btnAuditExport: '导出 CSV',
+    thId: 'ID',
+    thName: '名称',
+    thType: '类型',
+    thEnv: '环境',
+    thReadOnly: '只读',
+    thActions: '操作',
+    thTime: '时间',
+    thStatus: '状态',
+    thElapsed: '耗时',
+    thSql: 'SQL',
+    thScope: '范围',
+    thExpires: '过期',
+    thUsername: '用户名',
+    thDisplayName: '显示名',
+    thRole: '角色',
+    thEnabled: '启用',
+    thActor: '操作人',
+    thAction: '动作',
+    thIp: 'IP',
+    thRequestId: 'Request ID',
+    thTarget: '目标',
+    yes: '是',
+    no: '否',
+    btnTest: '测试',
+    btnDelete: '删除',
+    btnRevoke: '吊销',
+    statusActive: '有效',
+    statusInactive: '失效',
+    msgConnOk: '连接成功',
+    msgConnFail: '连接失败',
+    confirmDeleteConn: '确认删除连接 #{id}？',
+    msgConnDeleted: '连接已删除',
+    msgSelectConnFirst: '请先创建并选择连接',
+    msgSqlExecOk: '执行成功：影响 {rows} 行（{ms} ms）',
+    msgSqlRowsSummary: '返回 {rows} 行 · {ms} ms',
+    msgPatRevoked: '已吊销令牌',
+    msgPatCreatedPrefix: '请立即保存令牌明文（仅展示一次）：',
+    confirmDeleteUser: '确认删除用户 #{id}？',
+    msgUserDeleted: '用户已删除',
+    msgTestOk: '测试成功',
+    msgTestFail: '测试失败',
+    msgConnCreated: '连接创建成功',
+    msgUserCreated: '用户已创建',
+    msgArchiveExported: '配置加密归档导出成功',
+    msgArchiveImported: '配置加密归档导入完成'
+  },
+  'zh-TW': {
+    pageTitle: 'ZQL Web 工作台與管理主控台',
+    langFollowSystem: '跟隨系統',
+    notLoggedIn: '未登入',
+    toggleTheme: '切換主題',
+    logout: '登出',
+    loginTitle: '本機帳號登入',
+    labelUsername: '使用者名稱',
+    labelPassword: '密碼',
+    btnLogin: '登入',
+    navSql: 'SQL 工作台',
+    navConnections: '連線管理',
+    navTokens: 'PAT 權杖',
+    navUsers: '使用者與 RBAC',
+    navArchive: '設定加密封存檔',
+    navMcp: 'MCP 治理',
+    navAudit: '稽核與雜湊鏈',
+    sqlTitle: 'SQL 執行與歷史',
+    sqlProdConfirmPlaceholder: '正式環境確認（輸入連線名稱）',
+    sqlUnscopedLabel: '確認無 WHERE 變更',
+    btnSqlQuery: '唯讀查詢',
+    btnSqlExec: '執行 SQL',
+    btnSqlHistory: '重新整理歷史',
+    sqlRecentHistory: '最近執行歷史',
+    connTitle: '連線管理',
+    connNewTitle: '新增連線',
+    connNamePlaceholder: '連線名稱',
+    labelReadOnly: '唯讀',
+    connUrlPlaceholder: 'JDBC URL（例如 jdbc:sqlite:/path/to.db）',
+    btnConnTestDraft: '測試草稿',
+    btnConnCreate: '建立連線',
+    patTitle: '個人存取權杖（PAT）',
+    patNamePlaceholder: '權杖名稱',
+    btnPatCreate: '產生權杖',
+    btnRefresh: '重新整理',
+    usersTitle: '使用者與存取控制（RBAC）',
+    userCreateTitle: '建立本機使用者',
+    userDisplayPlaceholder: '顯示名稱',
+    userPassPlaceholder: '密碼（>=12 字元）',
+    btnUserCreate: '建立使用者',
+    archiveTitle: '設定加密封存檔匯入與匯出',
+    archiveExportTitle: '匯出加密封存檔',
+    archiveExpPassPlaceholder: '封存密碼（至少 12 字元）',
+    archiveIncludeMcp: '包含 MCP 設定與代理程式',
+    btnArchExport: '匯出封存檔',
+    archivePayloadPlaceholder: '匯出或待匯入的 JSON 加密封存檔內容',
+    archiveImportTitle: '匯入加密封存檔',
+    archiveImpPassPlaceholder: '解密密碼',
+    archOptSkip: 'skip（略過同名）',
+    archOptRename: 'rename（自動重新命名）',
+    archOptOverwrite: 'overwrite（覆寫同名）',
+    archiveImportMcp: '匯入 MCP',
+    btnArchImport: '匯入封存檔',
+    mcpTitle: 'MCP 服務與代理程式治理',
+    btnMcpReload: '重新整理 MCP 設定',
+    btnMcpToggle: '切換啟停',
+    auditTitle: '防竄改稽核日誌與雜湊鏈驗證',
+    auditKeywordPlaceholder: '關鍵字篩選',
+    auditFromIdPlaceholder: '增量驗證 fromId（選填）',
+    btnAuditReload: '查詢日誌',
+    btnAuditVerify: '驗證雜湊鏈',
+    btnAuditExport: '匯出 CSV',
+    thId: 'ID',
+    thName: '名稱',
+    thType: '類型',
+    thEnv: '環境',
+    thReadOnly: '唯讀',
+    thActions: '操作',
+    thTime: '時間',
+    thStatus: '狀態',
+    thElapsed: '耗時',
+    thSql: 'SQL',
+    thScope: '範圍',
+    thExpires: '過期時間',
+    thUsername: '使用者名稱',
+    thDisplayName: '顯示名稱',
+    thRole: '角色',
+    thEnabled: '啟用',
+    thActor: '操作者',
+    thAction: '動作',
+    thIp: 'IP',
+    thRequestId: 'Request ID',
+    thTarget: '目標',
+    yes: '是',
+    no: '否',
+    btnTest: '測試',
+    btnDelete: '刪除',
+    btnRevoke: '撤銷',
+    statusActive: '有效',
+    statusInactive: '失效',
+    msgConnOk: '連線成功',
+    msgConnFail: '連線失敗',
+    confirmDeleteConn: '確認刪除連線 #{id}？',
+    msgConnDeleted: '連線已刪除',
+    msgSelectConnFirst: '請先建立並選擇連線',
+    msgSqlExecOk: '執行成功：影響 {rows} 列（{ms} ms）',
+    msgSqlRowsSummary: '回傳 {rows} 列 · {ms} ms',
+    msgPatRevoked: '已撤銷權杖',
+    msgPatCreatedPrefix: '請立即儲存權杖明文（僅顯示一次）：',
+    confirmDeleteUser: '確認刪除使用者 #{id}？',
+    msgUserDeleted: '使用者已刪除',
+    msgTestOk: '測試成功',
+    msgTestFail: '測試失敗',
+    msgConnCreated: '連線建立成功',
+    msgUserCreated: '使用者已建立',
+    msgArchiveExported: '設定加密封存檔匯出成功',
+    msgArchiveImported: '設定加密封存檔匯入完成'
+  },
+  'en': {
+    pageTitle: 'ZQL Web Workbench & Admin Console',
+    langFollowSystem: 'Follow System',
+    notLoggedIn: 'Signed out',
+    toggleTheme: 'Toggle Theme',
+    logout: 'Sign Out',
+    loginTitle: 'Local Account Sign In',
+    labelUsername: 'Username',
+    labelPassword: 'Password',
+    btnLogin: 'Sign In',
+    navSql: 'SQL Workbench',
+    navConnections: 'Connections',
+    navTokens: 'Access Tokens (PAT)',
+    navUsers: 'Users & RBAC',
+    navArchive: 'Encrypted Archive',
+    navMcp: 'MCP Governance',
+    navAudit: 'Audit & Hash Chain',
+    sqlTitle: 'SQL Execution & History',
+    sqlProdConfirmPlaceholder: 'Production confirmation (connection name)',
+    sqlUnscopedLabel: 'Confirm unscoped mutation (no WHERE)',
+    btnSqlQuery: 'Read-Only Query',
+    btnSqlExec: 'Execute SQL',
+    btnSqlHistory: 'Refresh History',
+    sqlRecentHistory: 'Recent Execution History',
+    connTitle: 'Connections',
+    connNewTitle: 'New Connection',
+    connNamePlaceholder: 'Connection name',
+    labelReadOnly: 'Read-Only',
+    connUrlPlaceholder: 'JDBC URL (e.g. jdbc:sqlite:/path/to.db)',
+    btnConnTestDraft: 'Test Draft',
+    btnConnCreate: 'Create Connection',
+    patTitle: 'Personal Access Tokens (PAT)',
+    patNamePlaceholder: 'Token name',
+    btnPatCreate: 'Create Token',
+    btnRefresh: 'Refresh',
+    usersTitle: 'Users & Access Control (RBAC)',
+    userCreateTitle: 'Create Local User',
+    userDisplayPlaceholder: 'Display name',
+    userPassPlaceholder: 'Password (>=12 chars)',
+    btnUserCreate: 'Create User',
+    archiveTitle: 'Encrypted Configuration Archive',
+    archiveExportTitle: 'Export Encrypted Archive',
+    archiveExpPassPlaceholder: 'Archive passphrase (min 12 chars)',
+    archiveIncludeMcp: 'Include MCP settings & agents',
+    btnArchExport: 'Export Archive',
+    archivePayloadPlaceholder: 'Exported or incoming encrypted JSON archive payload',
+    archiveImportTitle: 'Import Encrypted Archive',
+    archiveImpPassPlaceholder: 'Decryption passphrase',
+    archOptSkip: 'skip (skip duplicates)',
+    archOptRename: 'rename (auto-rename)',
+    archOptOverwrite: 'overwrite (overwrite duplicates)',
+    archiveImportMcp: 'Import MCP',
+    btnArchImport: 'Import Archive',
+    mcpTitle: 'MCP Service & Agent Governance',
+    btnMcpReload: 'Refresh MCP Config',
+    btnMcpToggle: 'Toggle Enabled',
+    auditTitle: 'Tamper-Evident Audit Log & Hash Chain',
+    auditKeywordPlaceholder: 'Filter by keyword',
+    auditFromIdPlaceholder: 'Incremental verify fromId (optional)',
+    btnAuditReload: 'Query Logs',
+    btnAuditVerify: 'Verify Hash Chain',
+    btnAuditExport: 'Export CSV',
+    thId: 'ID',
+    thName: 'Name',
+    thType: 'Type',
+    thEnv: 'Environment',
+    thReadOnly: 'Read-Only',
+    thActions: 'Actions',
+    thTime: 'Time',
+    thStatus: 'Status',
+    thElapsed: 'Duration',
+    thSql: 'SQL',
+    thScope: 'Scope',
+    thExpires: 'Expires',
+    thUsername: 'Username',
+    thDisplayName: 'Display Name',
+    thRole: 'Role',
+    thEnabled: 'Enabled',
+    thActor: 'Actor',
+    thAction: 'Action',
+    thIp: 'IP',
+    thRequestId: 'Request ID',
+    thTarget: 'Target',
+    yes: 'Yes',
+    no: 'No',
+    btnTest: 'Test',
+    btnDelete: 'Delete',
+    btnRevoke: 'Revoke',
+    statusActive: 'Active',
+    statusInactive: 'Inactive',
+    msgConnOk: 'Connection succeeded',
+    msgConnFail: 'Connection failed',
+    confirmDeleteConn: 'Delete connection #{id}?',
+    msgConnDeleted: 'Connection deleted',
+    msgSelectConnFirst: 'Please create and select a connection first',
+    msgSqlExecOk: 'Succeeded: {rows} {rowUnit} affected ({ms} ms)',
+    msgSqlRowsSummary: 'Returned {rows} {rowUnit} · {ms} ms',
+    msgPatRevoked: 'Token revoked',
+    msgPatCreatedPrefix: 'Save this token now (shown only once): ',
+    confirmDeleteUser: 'Delete user #{id}?',
+    msgUserDeleted: 'User deleted',
+    msgTestOk: 'Test succeeded',
+    msgTestFail: 'Test failed',
+    msgConnCreated: 'Connection created',
+    msgUserCreated: 'User created',
+    msgArchiveExported: 'Encrypted configuration archive exported',
+    msgArchiveImported: 'Encrypted configuration archive imported'
+  }
+};
+/* I18N_DICT_END */
+
 let csrfToken = null;
 let authState = null;
 let mcpEnabled = false;
+let langPref = 'system';
+let activeLocale = 'en';
+let lastConns = null;
+let lastSqlResult = null;
+let lastSqlHistory = null;
+let lastTokens = null;
+let lastUsers = null;
+let lastAuditItems = null;
+let lastPatPlaintext = null;
+
+function matchBcp47Tag(tag) {
+  if (!tag || typeof tag !== 'string') return null;
+  const base = tag.trim().split(/[.@]/)[0].toLowerCase().replace(/_/g, '-');
+  if (!base) return null;
+  const parts = base.split('-');
+  if (parts[0] === 'en') return 'en';
+  if (parts[0] === 'zh') {
+    const rest = parts.slice(1);
+    if (rest.includes('hant')) return 'zh-TW';
+    if (rest.includes('hans')) return 'zh-CN';
+    if (rest.some(s => s === 'tw' || s === 'hk' || s === 'mo')) return 'zh-TW';
+    return 'zh-CN';
+  }
+  return null;
+}
+
+function detectBrowserLocale() {
+  const langs = Array.isArray(navigator.languages) && navigator.languages.length
+    ? navigator.languages
+    : (navigator.language ? [navigator.language] : []);
+  for (const tag of langs) {
+    const matched = matchBcp47Tag(tag);
+    if (matched) return matched;
+  }
+  return 'en';
+}
+
+function normalizePref(raw) {
+  if (!raw || raw === 'system' || raw === 'auto') return 'system';
+  return matchBcp47Tag(raw) || 'system';
+}
+
+function resolveLocale(pref) {
+  if (pref === 'zh-CN' || pref === 'zh-TW' || pref === 'en') return pref;
+  return detectBrowserLocale();
+}
+
+function getActiveLocale() {
+  return activeLocale;
+}
+
+function t(key, vars) {
+  const dict = I18N[activeLocale] || I18N['en'];
+  let text = (dict && dict[key]) || I18N['en'][key] || key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      text = text.replace(new RegExp('\\{' + k + '\\}', 'g'), String(v));
+    }
+  }
+  return text;
+}
+
+function syncLangSelectors() {
+  for (const id of ['langSelect', 'loginLangSelect']) {
+    const el = document.getElementById(id);
+    if (el) el.value = langPref;
+  }
+}
+
+function renderAuthBadge() {
+  const el = document.getElementById('authBadge');
+  if (!el) return;
+  if (!authState || (authState.enabled && !authState.authenticated)) {
+    el.textContent = t('notLoggedIn');
+  } else {
+    el.textContent = `${authState.username || 'desktop'} (${authState.role || 'ADMIN'})`;
+  }
+}
+
+function renderConnectionsTable() {
+  if (!lastConns) return;
+  const sel = document.getElementById('sqlConn');
+  const prev = sel.value;
+  sel.innerHTML = lastConns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
+  if (prev) sel.value = prev;
+  document.getElementById('connList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thType'))}</th><th>${esc(t('thEnv'))}</th><th>${esc(t('thReadOnly'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${esc(c.environment)}</td><td>${c.readonly ? esc(t('yes')) : esc(t('no'))}</td><td>` +
+      `<button class="btn" onclick="testConn(${c.id})">${esc(t('btnTest'))}</button> ` +
+      `<button class="btn danger" onclick="delConn(${c.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table>`;
+}
+
+function renderSqlHistoryTable() {
+  if (!lastSqlHistory) return;
+  document.getElementById('sqlHistory').innerHTML = `<table><thead><tr><th>${esc(t('thTime'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thElapsed'))}</th><th>${esc(t('thSql'))}</th></tr></thead><tbody>` +
+    lastSqlHistory.map(r => `<tr><td>${esc(r.createdAt)}</td><td>${esc(r.status)}</td><td>${r.elapsedMs||0}ms</td><td><code>${esc(r.sql || r.sqlText)}</code></td></tr>`).join('') + `</tbody></table>`;
+}
+
+function renderTokensTable() {
+  if (!lastTokens) return;
+  document.getElementById('patList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thScope'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thExpires'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastTokens.map(tok => `<tr><td>${esc(tok.id)}</td><td>${esc(tok.name)}</td><td>${esc(tok.connectionScope)}</td><td>${tok.active ? esc(t('statusActive')) : esc(t('statusInactive'))}</td><td>${esc(tok.expiresAt)}</td><td><button class="btn danger" onclick="revokePat('${esc(tok.id)}')">${esc(t('btnRevoke'))}</button></td></tr>`).join('') + `</tbody></table>`;
+}
+
+function renderUsersTable() {
+  if (!lastUsers) return;
+  document.getElementById('userList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thUsername'))}</th><th>${esc(t('thDisplayName'))}</th><th>${esc(t('thRole'))}</th><th>${esc(t('thEnabled'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastUsers.map(u => `<tr><td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.displayName)}</td><td>${esc(u.role)}</td><td>${u.enabled ? esc(t('yes')) : esc(t('no'))}</td><td><button class="btn danger" onclick="delUser(${u.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table>`;
+}
+
+function renderAuditTable() {
+  if (!lastAuditItems) return;
+  document.getElementById('auditList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thTime'))}</th><th>${esc(t('thActor'))}</th><th>${esc(t('thAction'))}</th><th>${esc(t('thIp'))}</th><th>${esc(t('thRequestId'))}</th><th>${esc(t('thTarget'))}</th></tr></thead><tbody>` +
+    lastAuditItems.map(e => `<tr><td>${e.id}</td><td>${esc(e.createdAt)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.remoteAddress)}</td><td><code>${esc(e.requestId)}</code></td><td>${esc(e.target)}</td></tr>`).join('') + `</tbody></table>`;
+}
+
+function applyI18n() {
+  activeLocale = resolveLocale(langPref);
+  document.documentElement.lang = activeLocale;
+  document.title = t('pageTitle');
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    el.textContent = t(el.getAttribute('data-i18n'));
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+    el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+  });
+  syncLangSelectors();
+  renderAuthBadge();
+  renderConnectionsTable();
+  if (lastSqlResult) {
+    document.getElementById('sqlResult').innerHTML = renderSqlTable(lastSqlResult);
+  }
+  renderSqlHistoryTable();
+  renderTokensTable();
+  if (lastPatPlaintext) {
+    const box = document.getElementById('patCreated');
+    box.textContent = t('msgPatCreatedPrefix') + lastPatPlaintext;
+  }
+  renderUsersTable();
+  renderAuditTable();
+}
+
+function setLanguagePreference(nextPref) {
+  langPref = normalizePref(nextPref);
+  try { localStorage.setItem(LANG_STORAGE_KEY, langPref); } catch {}
+  applyI18n();
+}
+
+function initLanguage() {
+  let saved = 'system';
+  try { saved = localStorage.getItem(LANG_STORAGE_KEY) || 'system'; } catch {}
+  langPref = normalizePref(saved);
+  applyI18n();
+  for (const id of ['langSelect', 'loginLangSelect']) {
+    const el = document.getElementById(id);
+    if (el) el.onchange = (ev) => setLanguagePreference(ev.target.value);
+  }
+}
 
 function showMsg(text, isErr = false) {
   const el = document.getElementById('globalMsg');
@@ -280,7 +785,10 @@ function esc(v) {
 }
 
 async function api(path, opts = {}) {
-  const headers = Object.assign({'Accept': 'application/json'}, opts.headers || {});
+  const headers = Object.assign({
+    'Accept': 'application/json',
+    'X-Zql-Lang': getActiveLocale()
+  }, opts.headers || {});
   if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
@@ -308,12 +816,12 @@ async function bootstrap() {
     document.getElementById('loginView').classList.remove('hidden');
     document.getElementById('appView').classList.add('hidden');
     document.getElementById('logoutBtn').classList.add('hidden');
-    document.getElementById('authBadge').textContent = '未登录';
+    renderAuthBadge();
     return;
   }
   document.getElementById('loginView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
-  document.getElementById('authBadge').textContent = `${status.username || 'desktop'} (${status.role || 'ADMIN'})`;
+  renderAuthBadge();
   if (status.enabled) document.getElementById('logoutBtn').classList.remove('hidden');
   const isAdmin = !status.enabled || status.role === 'ADMIN';
   document.querySelectorAll('.admin-only').forEach(el => el.classList.toggle('hidden', !isAdmin));
@@ -321,38 +829,39 @@ async function bootstrap() {
 }
 
 async function loadConnections() {
-  const conns = await api('/api/connections');
-  const sel = document.getElementById('sqlConn');
-  sel.innerHTML = conns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
-  document.getElementById('connList').innerHTML = `<table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>环境</th><th>只读</th><th>操作</th></tr></thead><tbody>` +
-    conns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${esc(c.environment)}</td><td>${c.readonly ? '是' : '否'}</td><td>` +
-      `<button class="btn" onclick="testConn(${c.id})">测试</button> ` +
-      `<button class="btn danger" onclick="delConn(${c.id})">删除</button></td></tr>`).join('') + `</tbody></table>`;
+  lastConns = await api('/api/connections');
+  renderConnectionsTable();
 }
 
 window.testConn = async (id) => {
-  try { const r = await api(`/api/connections/${id}/test`, {method: 'POST'}); showMsg(r.message || (r.ok ? '连接成功' : '连接失败'), !r.ok); }
-  catch (e) { showMsg(e.message, true); }
+  try {
+    const r = await api(`/api/connections/${id}/test`, {method: 'POST'});
+    showMsg(r.message || (r.ok ? t('msgConnOk') : t('msgConnFail')), !r.ok);
+  } catch (e) { showMsg(e.message, true); }
 };
 window.delConn = async (id) => {
-  if (!confirm(`确认删除连接 #${id}？`)) return;
-  try { await api(`/api/connections/${id}`, {method: 'DELETE'}); showMsg('连接已删除'); await loadConnections(); }
+  if (!confirm(t('confirmDeleteConn', { id }))) return;
+  try { await api(`/api/connections/${id}`, {method: 'DELETE'}); showMsg(t('msgConnDeleted')); await loadConnections(); }
   catch (e) { showMsg(e.message, true); }
 };
 
 function renderSqlTable(res) {
   if (!res.columns || !res.columns.length) {
-    return `<div class="msg ok">执行成功：影响 ${res.affectedRows || 0} 行（${res.elapsedMs || 0} ms）</div>`;
+    const rows = res.affectedRows || 0;
+    const rowUnit = rows === 1 ? 'row' : 'rows';
+    return `<div class="msg ok">${esc(t('msgSqlExecOk', { rows, rowUnit, ms: res.elapsedMs || 0 }))}</div>`;
   }
   const head = res.columns.map(c => `<th>${esc(c.label || c.key)}</th>`).join('');
   const body = (res.rows || []).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('');
-  return `<div style="margin:6px 0;color:var(--muted)">返回 ${(res.rows||[]).length} 行 · ${res.elapsedMs||0} ms</div><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const count = (res.rows || []).length;
+  const rowUnit = count === 1 ? 'row' : 'rows';
+  return `<div style="margin:6px 0;color:var(--muted)">${esc(t('msgSqlRowsSummary', { rows: count, rowUnit, ms: res.elapsedMs || 0 }))}</div><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
 async function runSql(endpoint) {
   clearMsg();
   const connId = Number(document.getElementById('sqlConn').value);
-  if (!connId) return showMsg('请先创建并选择连接', true);
+  if (!connId) return showMsg(t('msgSelectConnFirst'), true);
   const prod = document.getElementById('sqlProdConfirm').value.trim();
   const body = {
     connectionId: connId,
@@ -362,6 +871,7 @@ async function runSql(endpoint) {
   };
   try {
     const res = await api(endpoint, {method: 'POST', body: JSON.stringify(body)});
+    lastSqlResult = res;
     document.getElementById('sqlResult').innerHTML = renderSqlTable(res);
   } catch (e) { showMsg(e.message, true); }
 }
@@ -369,29 +879,26 @@ async function runSql(endpoint) {
 async function loadHistory() {
   const connId = Number(document.getElementById('sqlConn').value);
   if (!connId) return;
-  const rows = await api(`/api/sql/history?connectionId=${connId}&limit=20`);
-  document.getElementById('sqlHistory').innerHTML = `<table><thead><tr><th>时间</th><th>状态</th><th>耗时</th><th>SQL</th></tr></thead><tbody>` +
-    rows.map(r => `<tr><td>${esc(r.createdAt)}</td><td>${esc(r.status)}</td><td>${r.elapsedMs||0}ms</td><td><code>${esc(r.sql || r.sqlText)}</code></td></tr>`).join('') + `</tbody></table>`;
+  lastSqlHistory = await api(`/api/sql/history?connectionId=${connId}&limit=20`);
+  renderSqlHistoryTable();
 }
 
 async function loadTokens() {
-  const list = await api('/api/tokens');
-  document.getElementById('patList').innerHTML = `<table><thead><tr><th>ID</th><th>名称</th><th>范围</th><th>状态</th><th>过期</th><th>操作</th></tr></thead><tbody>` +
-    list.map(t => `<tr><td>${esc(t.id)}</td><td>${esc(t.name)}</td><td>${esc(t.connectionScope)}</td><td>${t.active ? '有效' : '失效'}</td><td>${esc(t.expiresAt)}</td><td><button class="btn danger" onclick="revokePat('${esc(t.id)}')">吊销</button></td></tr>`).join('') + `</tbody></table>`;
+  lastTokens = await api('/api/tokens');
+  renderTokensTable();
 }
 window.revokePat = async (id) => {
-  try { await api(`/api/tokens/${encodeURIComponent(id)}`, {method: 'DELETE'}); showMsg('已吊销令牌'); await loadTokens(); }
+  try { await api(`/api/tokens/${encodeURIComponent(id)}`, {method: 'DELETE'}); showMsg(t('msgPatRevoked')); await loadTokens(); }
   catch (e) { showMsg(e.message, true); }
 };
 
 async function loadUsers() {
-  const users = await api('/api/admin/users');
-  document.getElementById('userList').innerHTML = `<table><thead><tr><th>ID</th><th>用户名</th><th>显示名</th><th>角色</th><th>启用</th><th>操作</th></tr></thead><tbody>` +
-    users.map(u => `<tr><td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.displayName)}</td><td>${esc(u.role)}</td><td>${u.enabled ? '是' : '否'}</td><td><button class="btn danger" onclick="delUser(${u.id})">删除</button></td></tr>`).join('') + `</tbody></table>`;
+  lastUsers = await api('/api/admin/users');
+  renderUsersTable();
 }
 window.delUser = async (id) => {
-  if (!confirm(`确认删除用户 #${id}？`)) return;
-  try { await api(`/api/admin/users/${id}`, {method: 'DELETE'}); showMsg('用户已删除'); await loadUsers(); }
+  if (!confirm(t('confirmDeleteUser', { id }))) return;
+  try { await api(`/api/admin/users/${id}`, {method: 'DELETE'}); showMsg(t('msgUserDeleted')); await loadUsers(); }
   catch (e) { showMsg(e.message, true); }
 };
 
@@ -404,9 +911,8 @@ async function loadMcp() {
 async function loadAudit() {
   const kw = encodeURIComponent(document.getElementById('auditKeyword').value.trim());
   const data = await api(`/api/audit?limit=50${kw ? '&keyword=' + kw : ''}`);
-  const items = data.items || [];
-  document.getElementById('auditList').innerHTML = `<table><thead><tr><th>ID</th><th>时间</th><th>操作人</th><th>动作</th><th>IP</th><th>Request ID</th><th>目标</th></tr></thead><tbody>` +
-    items.map(e => `<tr><td>${e.id}</td><td>${esc(e.createdAt)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.remoteAddress)}</td><td><code>${esc(e.requestId)}</code></td><td>${esc(e.target)}</td></tr>`).join('') + `</tbody></table>`;
+  lastAuditItems = data.items || [];
+  renderAuditTable();
 }
 
 document.getElementById('themeBtn').onclick = () => {
@@ -473,7 +979,7 @@ document.getElementById('btnConnTestDraft').onclick = async () => {
         password: document.getElementById('cPass').value || null
       })
     });
-    showMsg(r.message || (r.ok ? '测试成功' : '测试失败'), !r.ok);
+    showMsg(r.message || (r.ok ? t('msgTestOk') : t('msgTestFail')), !r.ok);
   } catch (e) { showMsg(e.message, true); }
 };
 
@@ -491,7 +997,7 @@ document.getElementById('btnConnCreate').onclick = async () => {
         readonly: document.getElementById('cRo').checked
       })
     });
-    showMsg('连接创建成功');
+    showMsg(t('msgConnCreated'));
     await loadConnections();
   } catch (e) { showMsg(e.message, true); }
 };
@@ -505,8 +1011,9 @@ document.getElementById('btnPatCreate').onclick = async () => {
         expiresInDays: Number(document.getElementById('patDays').value) || 30
       })
     });
+    lastPatPlaintext = r.plaintext;
     const box = document.getElementById('patCreated');
-    box.textContent = '请立即保存令牌明文（仅展示一次）：' + r.plaintext;
+    box.textContent = t('msgPatCreatedPrefix') + r.plaintext;
     box.classList.remove('hidden');
     await loadTokens();
   } catch (e) { showMsg(e.message, true); }
@@ -525,7 +1032,7 @@ document.getElementById('btnUserCreate').onclick = async () => {
         enabled: true
       })
     });
-    showMsg('用户已创建');
+    showMsg(t('msgUserCreated'));
     await loadUsers();
   } catch (e) { showMsg(e.message, true); }
 };
@@ -541,7 +1048,7 @@ document.getElementById('btnArchExport').onclick = async () => {
       })
     });
     document.getElementById('archPayload').value = JSON.stringify(res, null, 2);
-    showMsg('配置加密归档导出成功');
+    showMsg(t('msgArchiveExported'));
   } catch (e) { showMsg(e.message, true); }
 };
 
@@ -560,7 +1067,7 @@ document.getElementById('btnArchImport').onclick = async () => {
     const pre = document.getElementById('archResult');
     pre.textContent = JSON.stringify(res, null, 2);
     pre.classList.remove('hidden');
-    showMsg('配置加密归档导入完成');
+    showMsg(t('msgArchiveImported'));
     await loadConnections();
   } catch (e) { showMsg(e.message, true); }
 };
@@ -586,6 +1093,7 @@ document.getElementById('btnAuditExport').onclick = () => {
   window.location.href = `/api/audit/export${kw ? '?keyword=' + kw : ''}`;
 };
 
+initLanguage();
 bootstrap().catch(e => showMsg(e.message, true));
 </script>
 </body>

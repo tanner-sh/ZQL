@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use std::path::{Component, Path, PathBuf};
 
 use crate::auth::{ServerMode, ServerState};
+use crate::i18n::web::WebMsg;
 
 pub const STATIC_DIR_ENV: &str = "ZQL_WEB_STATIC_DIR";
 
@@ -29,10 +30,16 @@ pub async fn web_static_fallback(State(state): State<ServerState>, uri: Uri) -> 
         || raw_path == "/mcp"
         || raw_path.starts_with("/mcp/")
     {
+        let body = serde_json::json!({
+            "status": 404,
+            "code": "NOT_FOUND",
+            "message": WebMsg::ApiPathNotFound.text(),
+        })
+        .to_string();
         return (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            r#"{"status":404,"code":"NOT_FOUND","message":"接口路径不存在。"}"#,
+            body,
         )
             .into_response();
     }
@@ -63,11 +70,7 @@ fn serve_embedded_index() -> Response {
 
 async fn serve_from_dir(root: &Path, raw_path: &str) -> Response {
     let Ok(canon_root) = tokio::fs::canonicalize(root).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            "配置的静态前端目录不存在。",
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, WebMsg::StaticDirNotFound.text()).into_response();
     };
 
     let rel = sanitize_relative_path(raw_path);

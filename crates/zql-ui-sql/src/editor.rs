@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod interaction_tests;
 mod popup;
+use crate::i18n::{EditorMsg, editor as i18n_editor};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _, HighlightStyle,
     HitboxBehavior, InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent,
@@ -28,6 +29,7 @@ use gpui_kit::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{
     DbType, Environment, SchemaObjectKind,
     join_inference::{
@@ -46,8 +48,8 @@ use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
     DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD,
     SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font,
-    connection_avatar, connection_env_badge, is_staging_tags, populate_connection_menu,
-    readonly_badge,
+    connection_avatar, connection_env_badge, is_staging_tags, populate_connection_menu_for,
+    readonly_badge_for,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
     status_beacon, tinted_badge,
 };
@@ -314,6 +316,7 @@ pub fn compute_sql_completions_rich(
         knowledge,
         db_type,
         prefix,
+        current_locale(),
     )
 }
 
@@ -413,6 +416,7 @@ fn statement_completions(
     knowledge: Option<&RelationKnowledge>,
     db_type: DbType,
     prefix: &str,
+    locale: Locale,
 ) -> Vec<CompletionItem> {
     let needle = prefix.trim().to_ascii_lowercase();
     let before = sql_before_cursor
@@ -507,9 +511,11 @@ fn statement_completions(
                 primary_keys: pks_for(t, cols),
             })
             .collect();
-        for suggestion in infer_join_conditions(&joined, &existing, knowledge)
-            .into_iter()
-            .take(5)
+        for suggestion in with_locale(locale, || {
+            infer_join_conditions(&joined, &existing, knowledge)
+        })
+        .into_iter()
+        .take(5)
         {
             let text = join_condition_text(&suggestion, |id| id.to_string());
             let insert_prefix = if sql_before_cursor.ends_with(char::is_whitespace) {
@@ -572,7 +578,7 @@ fn statement_completions(
                     label: kw.to_string(),
                     insert_text: kw.to_string(),
                     kind: "KW",
-                    detail: Some("关键字".to_string()),
+                    detail: Some(EditorMsg::CompletionKeyword.get(locale).to_string()),
                 });
             }
         }
@@ -580,6 +586,7 @@ fn statement_completions(
 
     // 6. Dialect-specific + Common SQL Functions
     if !object_context {
+        let fn_detail = i18n_editor::format_dialect_function(db_type.label_for(locale), locale);
         for &func in dialect_sql_functions(db_type)
             .iter()
             .chain(COMMON_SQL_FUNCTIONS.iter())
@@ -589,7 +596,7 @@ fn statement_completions(
                     label: func.to_string(),
                     insert_text: func.to_string(),
                     kind: "FN",
-                    detail: Some(format!("{} 函数", db_type.label())),
+                    detail: Some(fn_detail.clone()),
                 });
             }
         }
@@ -1304,17 +1311,16 @@ impl SqlEditorView {
         let app_ev_sub = cx.subscribe_in(
             &app_state,
             window,
-            move |this, _, ev: &WorkbenchEvent, _, cx| {
-                if let WorkbenchEvent::MetadataInvalidated {
+            move |this, _, ev: &WorkbenchEvent, _, cx| match ev {
+                WorkbenchEvent::MetadataInvalidated {
                     connection_id,
                     schema,
-                } = ev
-                    && *connection_id == this.connection_id
+                } if *connection_id == this.connection_id
                     && schema.as_ref().is_none_or(|s| {
                         this.metadata_schema
                             .as_ref()
                             .is_none_or(|current| current.eq_ignore_ascii_case(s))
-                    })
+                    }) =>
                 {
                     if let Ok(mut shared) = SHARED_EDITOR_METADATA.lock() {
                         shared.invalidate(*connection_id, schema.as_deref());
@@ -1323,6 +1329,13 @@ impl SqlEditorView {
                     this.recompute_intelligence(false, cx);
                     cx.notify();
                 }
+                WorkbenchEvent::LanguageChanged(_) => {
+                    let sql = this.sql_arc(cx);
+                    this.sync_editor_diagnostics(&sql, cx);
+                    this.recompute_intelligence(false, cx);
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let mut view = Self {
@@ -1663,6 +1676,7 @@ impl SqlEditorView {
     }
 
     fn sync_editor_diagnostics(&self, sql: &str, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let marks = &self.diagnostics;
         self.editor_state.update(cx, |st, cx| {
             if let Some(diag_set) = st.diagnostics_mut() {
@@ -1672,10 +1686,10 @@ impl SqlEditorView {
                     let end_pos = byte_offset_to_lsp_position(sql, mark.end);
                     let diag = Diagnostic::new(
                         start_pos..end_pos,
-                        format!("当前 Schema 中未找到对象「{}」", mark.name),
+                        i18n_editor::format_unknown_object_diagnostic(&mark.name, locale),
                     )
                     .with_severity(DiagnosticSeverity::Warning)
-                    .with_source("ZQL Schema 检查");
+                    .with_source(EditorMsg::DiagnosticSource.get(locale));
                     diag_set.push(diag);
                 }
             }
@@ -1919,6 +1933,7 @@ impl SqlEditorView {
                         && completion_context_trigger(prefix_src));
                 self.completion_anchor = trigger.then_some(cursor);
             }
+            let locale = state.locale();
             let mut candidates = if self.completion_anchor_valid(cx) {
                 statement_completions(
                     &statement,
@@ -1929,6 +1944,7 @@ impl SqlEditorView {
                     Some(&self.relation_knowledge),
                     db_type,
                     &prefix,
+                    locale,
                 )
             } else {
                 self.completion_anchor = None;
@@ -2248,6 +2264,7 @@ impl SqlEditorView {
     }
 
     fn open_catalog_item_tab(&self, item: CatalogObjectItem, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let tab = if let Some(kind) = item.kind {
             DocumentTab {
                 id: DocumentTabId::SchemaObject {
@@ -2270,7 +2287,7 @@ impl SqlEditorView {
                     name: item.name.clone(),
                     object_type: item.object_type,
                 },
-                title: format!("{} · 结构", item.name),
+                title: i18n_editor::format_object_structure_tab_title(&item.name, locale),
                 connection_id: item.connection_id,
                 execution_schema: item.schema,
                 dirty: false,
@@ -2294,6 +2311,7 @@ impl SqlEditorView {
         }
         // Fallback when sidebar catalog is paginated (e.g. 200 / 453 tables), filtered, or
         // references another schema: open ObjectDetail directly so the engine fetches live metadata.
+        let locale = self.app_state.read(cx).locale();
         let fallback_schema = obj_ref
             .schema_name
             .clone()
@@ -2312,7 +2330,7 @@ impl SqlEditorView {
                 name: obj_ref.name.clone(),
                 object_type: "TABLE".to_string(),
             },
-            title: format!("{} · 结构", obj_ref.name),
+            title: i18n_editor::format_object_structure_tab_title(&obj_ref.name, locale),
             connection_id: self.connection_id,
             execution_schema: fallback_schema,
             dirty: false,
@@ -2443,7 +2461,7 @@ impl SqlEditorView {
 
 impl Render for SqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, conn_opt, sorted_conns, fav_conns, schemas, active_tab_id) = {
+        let (tokens, locale, conn_opt, sorted_conns, fav_conns, schemas, active_tab_id) = {
             let s = self.app_state.read(cx);
             let conn = s.connection_by_id(self.connection_id).cloned();
             let sorted_conns = s
@@ -2459,6 +2477,7 @@ impl Render for SqlEditorView {
                 .unwrap_or_default();
             (
                 s.tokens(),
+                s.locale(),
                 conn,
                 sorted_conns,
                 fav_conns,
@@ -2491,16 +2510,15 @@ impl Render for SqlEditorView {
                         Environment::Test => " · TEST",
                         Environment::Dev => "",
                     };
-                    let ro_tag = if c.readonly { " · 只读" } else { "" };
-                    format!(
-                        "{}（{}{}{}）— 点击切换当前标签页连接",
-                        c.name,
-                        c.db_type.label(),
+                    i18n_editor::format_tab_conn_tooltip(
+                        &c.name,
+                        c.db_type.label_for(locale),
                         env_tag,
-                        ro_tag
+                        c.readonly,
+                        locale,
                     )
                 }
-                None => "切换当前标签页数据库连接".to_string(),
+                None => EditorMsg::SwitchConnTooltipEmpty.get(locale).to_string(),
             };
             let trigger = div()
                 .flex()
@@ -2547,13 +2565,14 @@ impl Render for SqlEditorView {
                                 s.set_tab_connection(&t_sel, cid, None, cx);
                             });
                         });
-                    populate_connection_menu(
+                    populate_connection_menu_for(
                         menu,
                         &sorted_conns,
                         &fav_conns,
                         Some(cur_cid),
                         on_select,
                         None,
+                        locale,
                     )
                 })
                 .into_any_element()
@@ -2579,9 +2598,9 @@ impl Render for SqlEditorView {
             tokens.primary
         };
         let schema_tip = if tx_locked {
-            "手动事务进行中，当前执行 Schema 已锁定"
+            EditorMsg::SchemaLockedTooltip.get(locale)
         } else {
-            "切换当前标签页执行 Schema"
+            EditorMsg::SwitchSchemaTooltip.get(locale)
         };
         let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
             && let Some(tid) = active_tab_id
@@ -2625,7 +2644,7 @@ impl Render for SqlEditorView {
                         ),
                 )
                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                    menu = menu.min_w(px(180.0)).max_h(px(280.0)).scrollable(true);
+                    menu = menu.min_w(px(196.0)).max_h(px(280.0)).scrollable(true);
                     for sc in &schemas {
                         let sc_val = sc.clone();
                         let st = st_sc.clone();
@@ -2689,7 +2708,7 @@ impl Render for SqlEditorView {
                     crumb_left.child(connection_env_badge(conn.environment, &conn.tags, &tokens));
             }
             if conn.readonly {
-                crumb_left = crumb_left.child(readonly_badge(&tokens));
+                crumb_left = crumb_left.child(readonly_badge_for(locale, &tokens));
             }
         }
 
@@ -2721,7 +2740,7 @@ impl Render for SqlEditorView {
                             .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(run_fg)
-                            .child(format!("运行中 · {secs:.1}s")),
+                            .child(i18n_editor::format_running_elapsed(secs, locale)),
                     ),
             );
         }
@@ -2758,17 +2777,19 @@ impl Render for SqlEditorView {
                             .flex_shrink_0()
                             .text_color(diag_fg),
                     )
-                    .child(div().max_w(px(300.0)).truncate().child(format!(
-                        "未知对象: {} (L{} · 共 {} 处)",
-                        first.name,
-                        line_num,
-                        self.diagnostics.len()
-                    ))),
+                    .child(div().max_w(px(300.0)).truncate().child(
+                        i18n_editor::format_unknown_object_pill(
+                            &first.name,
+                            line_num,
+                            self.diagnostics.len(),
+                            locale,
+                        ),
+                    )),
             );
         }
         if let Some(ref delim) = self.delimiter {
             crumb_right = crumb_right.child(tinted_badge(
-                format!("分隔符 {delim}"),
+                i18n_editor::format_delimiter_badge(delim, locale),
                 tokens.code_keyword,
                 &tokens,
             ));
@@ -2809,6 +2830,7 @@ impl Render for SqlEditorView {
                 prefix_shared,
                 scroll,
                 tokens_for_popup,
+                locale,
                 on_accept,
             ))
         } else {
@@ -2915,12 +2937,12 @@ impl Render for SqlEditorView {
                 let sql_for_snip = target_sql.clone();
                 let sql_for_copy = target_sql;
 
-                menu.min_w(px(196.0))
+                menu.min_w(px(240.0))
                     .item(
                         PopupMenuItem::new(if has_selection {
-                            "加入 SQL 片段库（选中）"
+                            EditorMsg::CtxAddSnippetSelection.get(locale)
                         } else {
-                            "加入 SQL 片段库"
+                            EditorMsg::CtxAddSnippet.get(locale)
                         })
                         .icon(IconName::BookOpen)
                         .disabled(!has_sql)
@@ -2933,9 +2955,9 @@ impl Render for SqlEditorView {
                     .separator()
                     .item(
                         PopupMenuItem::new(if has_selection {
-                            "执行选中语句"
+                            EditorMsg::CtxRunSelection.get(locale)
                         } else {
-                            "执行当前语句"
+                            EditorMsg::CtxRunCurrent.get(locale)
                         })
                         .icon(IconName::Play)
                         .disabled(!has_sql)
@@ -2948,7 +2970,7 @@ impl Render for SqlEditorView {
                         }),
                     )
                     .item(
-                        PopupMenuItem::new("格式化 SQL")
+                        PopupMenuItem::new(EditorMsg::CtxFormatSql.get(locale))
                             .icon(IconName::Sparkles)
                             .disabled(!has_sql)
                             .on_click(move |_, _, cx| {
@@ -2960,7 +2982,7 @@ impl Render for SqlEditorView {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("查看执行计划 (EXPLAIN)")
+                        PopupMenuItem::new(EditorMsg::CtxExplain.get(locale))
                             .icon(IconName::Zap)
                             .disabled(!has_sql)
                             .on_click(move |_, _, cx| {
@@ -2974,9 +2996,9 @@ impl Render for SqlEditorView {
                     .separator()
                     .item(
                         PopupMenuItem::new(if has_selection {
-                            "复制选中 SQL"
+                            EditorMsg::CtxCopySelection.get(locale)
                         } else {
-                            "复制当前语句"
+                            EditorMsg::CtxCopyCurrent.get(locale)
                         })
                         .icon(IconName::Copy)
                         .disabled(!has_sql)
@@ -3308,6 +3330,7 @@ mod tests {
             Some(&knowledge),
             DbType::PostgreSql,
             "",
+            Locale::ZhCn,
         );
         assert!(
             dot_cols

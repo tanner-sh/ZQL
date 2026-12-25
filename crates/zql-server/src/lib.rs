@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod i18n;
 pub mod lifecycle;
 pub mod mcp;
 pub mod scheduler;
@@ -66,6 +67,7 @@ pub struct ZqlServerOptions {
     pub cookie_secure: Option<bool>,
     pub sse_max_duration: Option<Duration>,
     pub login_limiter: Option<Arc<LoginRateLimiter>>,
+    pub default_locale: Option<zql_core::i18n::Locale>,
 }
 
 impl From<ZqlServerConfig> for ZqlServerOptions {
@@ -78,6 +80,7 @@ impl From<ZqlServerConfig> for ZqlServerOptions {
             cookie_secure: None,
             sse_max_duration: None,
             login_limiter: None,
+            default_locale: None,
         }
     }
 }
@@ -97,7 +100,7 @@ pub fn build_router(state: ServerState) -> Router {
             tracing::error!(
                 target: "zql_server",
                 error = %err,
-                "CORS 配置无效，回退至同源默认策略"
+                "Invalid CORS configuration; falling back to same-origin default policy"
             );
             build_router_with_cors(state, &[]).expect("same-origin default CORS is always valid")
         }
@@ -120,6 +123,10 @@ pub fn build_router_with_cors(
     }
 
     Ok(router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            i18n::locale_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security::audit_context_middleware,
@@ -231,6 +238,9 @@ impl ZqlServer {
         }
         if let Some(limiter) = options.login_limiter {
             state.login_limiter = limiter;
+        }
+        if let Some(locale) = options.default_locale {
+            state.default_locale = Some(locale);
         }
 
         // Validate CORS & build router before binding listener so bad config fails cleanly

@@ -1,3 +1,13 @@
+use crate::i18n::governance::{
+    GovernanceMsg, format_access_mode_badge, format_access_template_applied,
+    format_access_toolbar_summary, format_audit_csv_exported, format_audit_entry_meta,
+    format_audit_jump_invalid, format_audit_record_count, format_audit_target,
+    format_audit_verify_summary, format_group_member_header, format_group_section_title,
+    format_pat_issued_list_title, format_pat_scope_selected_count, format_user_created,
+    format_user_list_title, format_user_password_reset, format_user_role_menu_label,
+    format_user_total_count, format_webhook_client_init_failed, format_webhook_ping_non_success,
+    format_webhook_ping_ok, format_webhook_post_failed, format_webhook_serialize_failed,
+};
 use crate::runtime::{
     delete_user_group, get_connection_access_policy, list_all_access_tokens,
     list_connection_access_grants, reset_local_user_password, run_on_tokio,
@@ -26,7 +36,10 @@ use gpui_kit::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
-use zql_core::{AuditLogEntry, ConnectionPermission, Environment};
+use zql_core::i18n::{Locale, current_locale};
+use zql_core::{
+    AuditLogEntry, ConnectionPermission, ConnectionProfile, Environment, audit_action_meta_for,
+};
 use zql_ops::AppServices;
 use zql_store::{
     AppAccessTokenRecord, AppUserGroupRecord, AppUserRecord, AuditChainStatus,
@@ -36,22 +49,60 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, ICON_LG, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
     OVERLAY_WORKSPACE_PRIORITY, ROW_LIST_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, animate_modal_card, connection_avatar,
-    connection_env_badge, connection_menu_item, inline_feedback_banner, readonly_badge,
-    segmented_text_item, segmented_trough, shortcuts::CloseModal, window_overlay,
+    SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WorkbenchEvent, animate_modal_card,
+    connection_avatar, connection_env_badge, connection_menu_item_for, inline_feedback_banner,
+    readonly_badge_for, segmented_text_item, segmented_trough, shortcuts::CloseModal,
+    window_overlay,
 };
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
 
 pub const ALL_CONNECTION_PERMISSIONS: &[(ConnectionPermission, &str)] = &[
-    (ConnectionPermission::ViewMetadata, "查看元数据"),
-    (ConnectionPermission::Query, "只读查询"),
-    (ConnectionPermission::DataWrite, "数据写入"),
-    (ConnectionPermission::Ddl, "结构变更 DDL"),
-    (ConnectionPermission::Export, "数据导出"),
-    (ConnectionPermission::BackupRestore, "备份恢复"),
-    (ConnectionPermission::ConnectionAdmin, "连接管理"),
+    (
+        ConnectionPermission::ViewMetadata,
+        GovernanceMsg::PermViewMetadata.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::Query,
+        GovernanceMsg::PermQuery.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::DataWrite,
+        GovernanceMsg::PermDataWrite.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::Ddl,
+        GovernanceMsg::PermDdl.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::Export,
+        GovernanceMsg::PermExport.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::BackupRestore,
+        GovernanceMsg::PermBackupRestore.get(Locale::ZhCn),
+    ),
+    (
+        ConnectionPermission::ConnectionAdmin,
+        GovernanceMsg::PermConnectionAdmin.get(Locale::ZhCn),
+    ),
 ];
+
+/// Localized label for a granular [`ConnectionPermission`] in `locale`.
+pub const fn connection_permission_label(
+    perm: ConnectionPermission,
+    locale: Locale,
+) -> &'static str {
+    match perm {
+        ConnectionPermission::ViewMetadata => GovernanceMsg::PermViewMetadata.get(locale),
+        ConnectionPermission::Query => GovernanceMsg::PermQuery.get(locale),
+        ConnectionPermission::DataWrite => GovernanceMsg::PermDataWrite.get(locale),
+        ConnectionPermission::Ddl => GovernanceMsg::PermDdl.get(locale),
+        ConnectionPermission::Export => GovernanceMsg::PermExport.get(locale),
+        ConnectionPermission::BackupRestore => GovernanceMsg::PermBackupRestore.get(locale),
+        ConnectionPermission::ConnectionAdmin => GovernanceMsg::PermConnectionAdmin.get(locale),
+    }
+}
 
 /// Permission preset templates matching `ORIGINAL_SPEC.md` §2.6.
 pub fn permission_template_grants(template: &str) -> Vec<ConnectionPermission> {
@@ -196,22 +247,107 @@ pub fn pat_lifecycle_spec(
     now: DateTime<Utc>,
     tokens: &ThemeTokens,
 ) -> (&'static str, Option<u32>, bool) {
+    pat_lifecycle_spec_for(revoked_at, expires_at, now, tokens, current_locale())
+}
+
+/// Evaluate PAT (`zql_pat_*`) lifecycle status `(label, optional_accent, is_inactive)` in `locale`.
+pub fn pat_lifecycle_spec_for(
+    revoked_at: Option<&str>,
+    expires_at: Option<&str>,
+    now: DateTime<Utc>,
+    tokens: &ThemeTokens,
+    locale: Locale,
+) -> (&'static str, Option<u32>, bool) {
     if revoked_at.is_some_and(|s| !s.trim().is_empty()) {
-        return ("已吊销", Some(tokens.danger), true);
+        return (
+            GovernanceMsg::PatStatusRevoked.get(locale),
+            Some(tokens.danger),
+            true,
+        );
     }
     if let Some(exp_str) = expires_at.filter(|s| !s.trim().is_empty())
         && let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str)
     {
         let exp_utc = exp_dt.with_timezone(&Utc);
         if exp_utc <= now {
-            return ("已过期", Some(tokens.danger), true);
+            return (
+                GovernanceMsg::PatStatusExpired.get(locale),
+                Some(tokens.danger),
+                true,
+            );
         }
         if exp_utc <= now + Duration::days(7) {
-            return ("7天内到期", Some(tokens.warning), false);
+            return (
+                GovernanceMsg::PatStatusExpiringSoon.get(locale),
+                Some(tokens.warning),
+                false,
+            );
         }
-        return ("有效", Some(tokens.success), false);
+        return (
+            GovernanceMsg::PatStatusValid.get(locale),
+            Some(tokens.success),
+            false,
+        );
     }
-    ("长期有效", None, false)
+    (GovernanceMsg::PatStatusNeverExpires.get(locale), None, false)
+}
+
+fn execution_guard_summary_bar(
+    conn_guard: &ConnectionProfile,
+    access_mode: &str,
+    locale: Locale,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
+    div()
+        .px(px(SPACE_MD))
+        .py(px(SPACE_SM))
+        .rounded(ThemeTokens::radius_md())
+        .bg(control_well_bg(tokens))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .flex_wrap()
+        .child(
+            div()
+                .text_size(px(FONT_SM))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(GovernanceMsg::AccessGuardLabel.get(locale)),
+        )
+        .child(if conn_guard.readonly {
+            readonly_badge_for(locale, tokens)
+        } else {
+            soft_pill(
+                GovernanceMsg::AccessWritableConnBadge.get(locale),
+                tokens.success,
+                tokens,
+            )
+        })
+        .child(if conn_guard.environment == Environment::Prod {
+            soft_pill(
+                GovernanceMsg::AccessProdConfirmEnforcedBadge.get(locale),
+                tokens.danger,
+                tokens,
+            )
+        } else {
+            neutral_pill(GovernanceMsg::AccessNonProdBadge.get(locale), tokens)
+        })
+        .child(soft_pill(
+            GovernanceMsg::AccessUnscopedWriteEnforcedBadge.get(locale),
+            tokens.warning,
+            tokens,
+        ))
+        .child(soft_pill(
+            format_access_mode_badge(access_mode, locale),
+            if access_mode == "RESTRICTED" {
+                tokens.danger
+            } else {
+                tokens.primary
+            },
+            tokens,
+        ))
 }
 
 fn gov_empty_block(
@@ -274,6 +410,7 @@ pub struct AuditLogPanelView {
     busy: bool,
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
+    _lang_sub: Subscription,
 }
 
 impl AuditLogPanelView {
@@ -283,25 +420,109 @@ impl AuditLogPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let _lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.actor_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterActorPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.action_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterActionPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.conn_id_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterConnIdPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.keyword_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterKeywordPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.from_date_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterFromDatePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.to_date_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditFilterToDatePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.webhook_url_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditWebhookUrlPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.webhook_secret_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::AuditWebhookSecretPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
-            actor_input: cx.new(|cx| InputState::new(window, cx).placeholder("操作人")),
-            action_input: cx.new(|cx| InputState::new(window, cx).placeholder("动作码")),
-            conn_id_input: cx.new(|cx| InputState::new(window, cx).placeholder("连接 ID")),
-            keyword_input: cx.new(|cx| InputState::new(window, cx).placeholder("关键字检索...")),
-            from_date_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("起始 YYYY-MM-DD")),
-            to_date_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("截止 YYYY-MM-DD")),
+            actor_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterActorPlaceholder.get(locale))
+            }),
+            action_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterActionPlaceholder.get(locale))
+            }),
+            conn_id_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterConnIdPlaceholder.get(locale))
+            }),
+            keyword_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterKeywordPlaceholder.get(locale))
+            }),
+            from_date_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterFromDatePlaceholder.get(locale))
+            }),
+            to_date_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditFilterToDatePlaceholder.get(locale))
+            }),
             webhook_open: false,
             webhook_url_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("https://hooks.example.com/zql-audit")
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::AuditWebhookUrlPlaceholder.get(locale))
             }),
             webhook_secret_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("HMAC 签名密钥（可选）")
+                    .placeholder(GovernanceMsg::AuditWebhookSecretPlaceholder.get(locale))
                     .masked(true)
             }),
             entries: Vec::new(),
@@ -310,6 +531,7 @@ impl AuditLogPanelView {
             busy: false,
             status_msg: None,
             _app_state_sub,
+            _lang_sub,
         };
         view.query(cx);
         view
@@ -370,9 +592,13 @@ impl AuditLogPanelView {
     }
 
     fn test_webhook_ping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let url = self.webhook_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
-            self.status_msg = Some((false, "请先填写告警 Webhook URL。".into()));
+            self.status_msg = Some((
+                false,
+                GovernanceMsg::AuditWebhookUrlRequired.get(locale).into(),
+            ));
             cx.notify();
             return;
         }
@@ -395,12 +621,12 @@ impl AuditLogPanelView {
                     "timestamp": Utc::now().to_rfc3339(),
                 });
                 let body = serde_json::to_vec(&payload)
-                    .map_err(|e| format!("序列化测试负载失败：{e}"))?;
+                    .map_err(|e| format_webhook_serialize_failed(&e.to_string(), locale))?;
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(std::time::Duration::from_secs(8))
                     .build()
-                    .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+                    .map_err(|e| format_webhook_client_init_failed(&e.to_string(), locale))?;
                 let mut req = client
                     .post(&url)
                     .header("Content-Type", "application/json")
@@ -409,19 +635,14 @@ impl AuditLogPanelView {
                     let sig = AuditWebhookService::sign_payload(sec, &body);
                     req = req.header("X-ZQL-Signature", sig);
                 }
-                let resp = req
-                    .body(body)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Webhook POST 请求失败：{}", e.without_url()))?;
+                let resp = req.body(body).send().await.map_err(|e| {
+                    format_webhook_post_failed(&e.without_url().to_string(), locale)
+                })?;
                 let status = resp.status();
                 if status.is_success() {
-                    Ok(format!("Webhook 测试 Ping 成功（HTTP {}）", status.as_u16()))
+                    Ok(format_webhook_ping_ok(status.as_u16(), locale))
                 } else {
-                    Err(format!(
-                        "Webhook 返回非成功状态码（HTTP {}）",
-                        status.as_u16()
-                    ))
+                    Err(format_webhook_ping_non_success(status.as_u16(), locale))
                 }
             })
             .await;
@@ -460,16 +681,17 @@ impl AuditLogPanelView {
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(p) => {
                         let path_str = p.display().to_string();
-                        let msg = format!("已导出审计 CSV（单次上限 10,000 行）→ {path_str}");
+                        let msg = format_audit_csv_exported(&path_str, locale);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.remember_export_dir(&p, cx);
                             s.push_notification(
                                 zql_ui_shell::NotificationKind::Success,
-                                "导出审计日志",
+                                GovernanceMsg::AuditExportNotifTitle.get(locale),
                                 msg,
                                 Some(path_str),
                                 cx,
@@ -487,7 +709,10 @@ impl AuditLogPanelView {
 
 impl Render for AuditLogPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         let mono_font = cx.theme().mono_font_family.clone();
         let selected_id = self.selected_entry.as_ref().map(|e| e.id);
         let entry_count = self.entries.len();
@@ -515,13 +740,16 @@ impl Render for AuditLogPanelView {
                                     .gap(px(SPACE_SM))
                                     .min_w_0()
                                     .flex_wrap()
-                                    .child(neutral_pill(format!("共 {entry_count} 条记录"), &tokens))
+                                    .child(neutral_pill(
+                                        format_audit_record_count(entry_count, locale),
+                                        &tokens,
+                                    ))
                                     .child(
                                         Button::new("audit-verify-chain")
                                             .outline()
                                             .small()
                                             .icon(IconName::CircleCheck)
-                                            .label("SHA-256 哈希链校验")
+                                            .label(GovernanceMsg::AuditVerifyChainButton.get(locale))
                                             .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.verify_chain(window, cx);
@@ -529,7 +757,7 @@ impl Render for AuditLogPanelView {
                                     )
                                     .when(self.verification.is_none(), |d| {
                                         d.child(neutral_pill(
-                                            "11 字段 SHA-256 链式防篡改保护中",
+                                            GovernanceMsg::AuditChainProtectedBadge.get(locale),
                                             &tokens,
                                         ))
                                     }),
@@ -545,7 +773,9 @@ impl Render for AuditLogPanelView {
                                             .small()
                                             .when(self.webhook_open, |b| b.secondary())
                                             .when(!self.webhook_open, |b| b.ghost())
-                                            .label("告警 Webhook 测试")
+                                            .label(
+                                                GovernanceMsg::AuditWebhookToggleButton.get(locale),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.webhook_open = !this.webhook_open;
                                                 cx.notify();
@@ -556,8 +786,10 @@ impl Render for AuditLogPanelView {
                                             .outline()
                                             .small()
                                             .icon(IconName::Download)
-                                            .label("导出 CSV")
-                                            .tooltip("按当前筛选条件导出 CSV（单次上限 10,000 行）")
+                                            .label(GovernanceMsg::AuditExportCsvButton.get(locale))
+                                            .tooltip(
+                                                GovernanceMsg::AuditExportCsvTooltip.get(locale),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.export_csv(window, cx);
                                             })),
@@ -567,7 +799,7 @@ impl Render for AuditLogPanelView {
                                             .primary()
                                             .small()
                                             .icon(IconName::Search)
-                                            .label("查询日志")
+                                            .label(GovernanceMsg::AuditSearchButton.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
                                     ),
                             ),
@@ -604,13 +836,13 @@ impl Render for AuditLogPanelView {
                             )
                             .child(
                                 div()
-                                    .w(px(84.0))
+                                    .w(px(96.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&self.conn_id_input).small().cleanable(true)),
                             )
                             .child(
                                 div()
-                                    .w(px(152.0))
+                                    .w(px(160.0))
                                     .flex_shrink_0()
                                     .child(
                                         Input::new(&self.from_date_input).small().cleanable(true),
@@ -618,7 +850,7 @@ impl Render for AuditLogPanelView {
                             )
                             .child(
                                 div()
-                                    .w(px(152.0))
+                                    .w(px(160.0))
                                     .flex_shrink_0()
                                     .child(Input::new(&self.to_date_input).small().cleanable(true)),
                             ),
@@ -636,13 +868,13 @@ impl Render for AuditLogPanelView {
                                 .items_end()
                                 .gap(px(SPACE_MD))
                                 .child(labeled_field(
-                                    "告警 Webhook URL",
+                                    GovernanceMsg::AuditWebhookUrlLabel.get(locale),
                                     Input::new(&self.webhook_url_input).into_any_element(),
                                     None,
                                     &tokens,
                                 ))
-                                .child(div().w(px(220.0)).flex_shrink_0().child(labeled_field(
-                                    "HMAC Secret（可选）",
+                                .child(div().w(px(236.0)).flex_shrink_0().child(labeled_field(
+                                    GovernanceMsg::AuditWebhookSecretLabel.get(locale),
                                     Input::new(&self.webhook_secret_input).into_any_element(),
                                     None,
                                     &tokens,
@@ -650,7 +882,9 @@ impl Render for AuditLogPanelView {
                                 .child(
                                     Button::new("audit-webhook-ping")
                                         .secondary()
-                                        .label("发送测试 Ping")
+                                        .label(
+                                            GovernanceMsg::AuditWebhookSendPingButton.get(locale),
+                                        )
                                         .loading(self.busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.test_webhook_ping(window, cx);
@@ -662,17 +896,17 @@ impl Render for AuditLogPanelView {
             .when_some(self.verification.clone(), |d, v| {
                 let (label, color, is_invalid) = match v.status {
                     AuditChainStatus::Valid => (
-                        "VERIFIED · SHA-256 防篡改链完整",
+                        GovernanceMsg::AuditChainVerified.get(locale),
                         tokens.success,
                         false,
                     ),
                     AuditChainStatus::Partial => (
-                        "PARTIAL · 含未入链历史记录",
+                        GovernanceMsg::AuditChainPartial.get(locale),
                         tokens.warning,
                         false,
                     ),
                     AuditChainStatus::Invalid => (
-                        "TAMPER ALERT · 检测到篡改或断链",
+                        GovernanceMsg::AuditChainInvalid.get(locale),
                         tokens.danger,
                         true,
                     ),
@@ -681,7 +915,7 @@ impl Render for AuditLogPanelView {
                     .anchor_hash
                     .as_deref()
                     .map(|h| format!("Head:{}", &h[..h.len().min(14)]))
-                    .unwrap_or_else(|| "Head:空链".into());
+                    .unwrap_or_else(|| GovernanceMsg::AuditChainHeadEmpty.get(locale).into());
                 let first_bad = v.first_invalid_id;
                 let mut box_el = callout_box(color);
                 if is_invalid {
@@ -719,9 +953,11 @@ impl Render for AuditLogPanelView {
                                             div()
                                                 .text_size(px(FONT_SM))
                                                 .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!(
-                                                    "已验 {} 条 · 未入链 {} 条 · {}",
-                                                    v.checked_count, v.unchained_count, v.message
+                                                .child(format_audit_verify_summary(
+                                                    v.checked_count,
+                                                    v.unchained_count,
+                                                    &v.message,
+                                                    locale,
                                                 )),
                                         ),
                                 )
@@ -730,7 +966,7 @@ impl Render for AuditLogPanelView {
                                         Button::new("audit-jump-invalid")
                                             .danger()
                                             .small()
-                                            .label(format!("定位异常 #{bad_id}"))
+                                            .label(format_audit_jump_invalid(bad_id, locale))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(found) = this
                                                     .entries
@@ -757,10 +993,19 @@ impl Render for AuditLogPanelView {
                     .prev_hash
                     .clone()
                     .unwrap_or_else(|| "GENESIS (0x00…00)".into());
-                let hash_full = sel.event_hash.clone().unwrap_or_else(|| "未入链".into());
+                let hash_full = sel
+                    .event_hash
+                    .clone()
+                    .unwrap_or_else(|| GovernanceMsg::AuditUnchained.get(locale).into());
                 let hash_copy = hash_full.clone();
                 let (sel_color, _) = audit_action_style(&sel.action, &tokens);
+                let sel_action_label =
+                    audit_action_meta_for(&sel.action, locale).map(|meta| meta.label);
                 let chan_pill = audit_channel_badge(&sel, &tokens);
+                let conn_id_txt = sel
+                    .connection_id
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".into());
                 d.child(
                     div().flex_shrink_0().child(
                         subtle_card(&tokens)
@@ -786,6 +1031,9 @@ impl Render for AuditLogPanelView {
                                                 sel_color,
                                                 &tokens,
                                             ))
+                                            .when_some(sel_action_label, |d2, lbl| {
+                                                d2.child(neutral_pill(lbl, &tokens))
+                                            })
                                             .child(chan_pill)
                                             .child(
                                                 div()
@@ -812,7 +1060,10 @@ impl Render for AuditLogPanelView {
                                                         .ghost()
                                                         .small()
                                                         .icon(IconName::Copy)
-                                                        .label("复制哈希")
+                                                        .label(
+                                                            GovernanceMsg::AuditCopyHashButton
+                                                                .get(locale),
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 ClipboardItem::new_string(
@@ -826,7 +1077,10 @@ impl Render for AuditLogPanelView {
                                                 Button::new("audit-close-sel")
                                                     .ghost()
                                                     .small()
-                                                    .label("收起")
+                                                    .label(
+                                                        GovernanceMsg::AuditCollapseButton
+                                                            .get(locale),
+                                                    )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.selected_entry = None;
                                                         cx.notify();
@@ -838,15 +1092,13 @@ impl Render for AuditLogPanelView {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!(
-                                        "目标：{} · 连接 ID：{} · 来源地址：{} · RequestID：{} · 详情：{}",
+                                    .child(format_audit_entry_meta(
                                         sel.target.as_deref().unwrap_or("-"),
-                                        sel.connection_id
-                                            .map(|c| c.to_string())
-                                            .unwrap_or_else(|| "-".into()),
+                                        &conn_id_txt,
                                         sel.remote_address.as_deref().unwrap_or("in-process"),
                                         sel.request_id.as_deref().unwrap_or("-"),
-                                        sel.detail.as_deref().unwrap_or("-")
+                                        sel.detail.as_deref().unwrap_or("-"),
+                                        locale,
                                     )),
                             )
                             .child(
@@ -901,8 +1153,8 @@ impl Render for AuditLogPanelView {
                     .child(if self.entries.is_empty() {
                         gov_empty_block(
                             IconName::FileText,
-                            "暂无匹配的审计日志记录",
-                            "所有数据库连接管理、SQL 执行、备份恢复与 MCP 调用均会自动写入防篡改哈希链",
+                            GovernanceMsg::AuditEmptyTitle.get(locale),
+                            GovernanceMsg::AuditEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()
@@ -917,16 +1169,25 @@ impl Render for AuditLogPanelView {
                                 let is_selected = selected_id == Some(e.id);
                                 let (action_color, is_guard_blocked) =
                                     audit_action_style(&e.action, &tokens);
+                                let action_label =
+                                    audit_action_meta_for(&e.action, locale).map(|meta| meta.label);
                                 let chan_badge = audit_channel_badge(e, &tokens);
                                 let mono1 = mono_font.clone();
                                 let hash_pill = match e.event_hash.as_deref() {
                                     Some(h) if !h.is_empty() => {
                                         mono_code_pill(format!("⛓ #{}", &h[..h.len().min(10)]), &tokens)
                                     }
-                                    _ => soft_pill("未入链", tokens.warning, &tokens),
+                                    _ => soft_pill(
+                                        GovernanceMsg::AuditUnchained.get(locale),
+                                        tokens.warning,
+                                        &tokens,
+                                    ),
                                 };
                                 let target_txt = e.target.as_deref().unwrap_or("-");
-                                let detail_txt = e.detail.as_deref().unwrap_or("无附加详情");
+                                let detail_txt = e
+                                    .detail
+                                    .as_deref()
+                                    .unwrap_or_else(|| GovernanceMsg::AuditNoExtraDetail.get(locale));
 
                                 list_row(("audit-row", e.id as usize), is_selected, &tokens)
                                     .relative()
@@ -992,6 +1253,9 @@ impl Render for AuditLogPanelView {
                                                                 action_color,
                                                                 &tokens,
                                                             ))
+                                                            .when_some(action_label, |d2, lbl| {
+                                                                d2.child(neutral_pill(lbl, &tokens))
+                                                            })
                                                             .child(chan_badge)
                                                             .child(
                                                                 div()
@@ -1014,8 +1278,8 @@ impl Render for AuditLogPanelView {
                                                                     .text_color(ThemeTokens::color(
                                                                         tokens.text_secondary,
                                                                     ))
-                                                                    .child(format!(
-                                                                        "目标：{target_txt}"
+                                                                    .child(format_audit_target(
+                                                                        target_txt, locale,
                                                                     )),
                                                             ),
                                                     )
@@ -1078,6 +1342,7 @@ pub struct UserManagementPanelView {
     reset_pass_input: Entity<InputState>,
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
+    _lang_sub: Subscription,
 }
 
 impl UserManagementPanelView {
@@ -1087,27 +1352,72 @@ impl UserManagementPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let _lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.username_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::UserUsernamePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.display_name_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::UserDisplayNamePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.password_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::UserPasswordPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.reset_pass_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::UserResetPasswordPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             users: Vec::new(),
-            username_input: cx.new(|cx| InputState::new(window, cx).placeholder("登录用户名")),
-            display_name_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("显示名称（可选）")),
+            username_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::UserUsernamePlaceholder.get(locale))
+            }),
+            display_name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::UserDisplayNamePlaceholder.get(locale))
+            }),
             password_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("初始密码（至少 8 位）")
+                    .placeholder(GovernanceMsg::UserPasswordPlaceholder.get(locale))
                     .masked(true)
             }),
             new_role: "OPERATOR".into(),
             reset_pass_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("输入新密码（至少 8 位）后点击用户行「重置密码」")
+                    .placeholder(GovernanceMsg::UserResetPasswordPlaceholder.get(locale))
                     .masked(true)
             }),
             status_msg: None,
             _app_state_sub,
+            _lang_sub,
         };
         view.reload(cx);
         view
@@ -1119,6 +1429,7 @@ impl UserManagementPanelView {
     }
 
     fn create_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let u = self.username_input.read(cx).value().trim().to_string();
         let d = self.display_name_input.read(cx).value().trim().to_string();
         let p = self.password_input.read(cx).value().to_string();
@@ -1129,10 +1440,7 @@ impl UserManagementPanelView {
             .create_local_user(&u, &disp, &p, &self.new_role)
         {
             Ok(rec) => {
-                self.status_msg = Some((
-                    true,
-                    format!("已创建本地用户「{}」({})", rec.username, rec.role),
-                ));
+                self.status_msg = Some((true, format_user_created(&rec.username, &rec.role, locale)));
                 self.username_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.display_name_input
@@ -1151,7 +1459,10 @@ impl UserManagementPanelView {
 
 impl Render for UserManagementPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let st = self.app_state.read(cx);
+            (st.tokens(), st.locale())
+        };
         div()
             .id("users-scroll")
             .size_full()
@@ -1169,74 +1480,78 @@ impl Render for UserManagementPanelView {
                                 div()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format!("共 {} 位本地或 SSO 用户", self.users.len())),
+                                    .child(format_user_total_count(self.users.len(), locale)),
                             )
                             .child(
                                 Button::new("usr-create")
                                     .primary()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .label("新建本地用户")
+                                    .label(GovernanceMsg::UserCreateButton.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.create_user(window, cx);
                                     })),
                             ),
                     )
                     .child(
-                        form_section("新建用户配置", None, &tokens)
-                            .child(
-                                form_row()
-                                    .child(labeled_field(
-                                        "用户名 *",
-                                        Input::new(&self.username_input).into_any_element(),
-                                        None,
-                                        &tokens,
-                                    ))
-                                    .child(labeled_field(
-                                        "显示名称",
-                                        Input::new(&self.display_name_input).into_any_element(),
-                                        None,
-                                        &tokens,
-                                    )),
-                            )
-                            .child(
-                                form_row()
-                                    .child(labeled_field(
-                                        "初始密码 *",
-                                        Input::new(&self.password_input).into_any_element(),
-                                        None,
-                                        &tokens,
-                                    ))
-                                    .child(labeled_field(
-                                        "系统角色",
-                                        segmented_trough(&tokens)
-                                            .w_full()
-                                            .children(
-                                                ALL_USER_ROLES.iter().copied().enumerate().map(
-                                                    |(i, r)| {
-                                                        let active = self.new_role == r;
-                                                        segmented_text_item(
-                                                            ("usr-role", i),
-                                                            r,
-                                                            active,
-                                                            r == "ADMIN",
-                                                            &tokens,
-                                                        )
-                                                        .flex_1()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.new_role = r.into();
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                    },
-                                                ),
-                                            )
-                                            .into_any_element(),
-                                        None,
-                                        &tokens,
-                                    )),
-                            ),
+                        form_section(
+                            GovernanceMsg::UserCreateSectionTitle.get(locale),
+                            None,
+                            &tokens,
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    GovernanceMsg::UserUsernameLabel.get(locale),
+                                    Input::new(&self.username_input).into_any_element(),
+                                    None,
+                                    &tokens,
+                                ))
+                                .child(labeled_field(
+                                    GovernanceMsg::UserDisplayNameLabel.get(locale),
+                                    Input::new(&self.display_name_input).into_any_element(),
+                                    None,
+                                    &tokens,
+                                )),
+                        )
+                        .child(
+                            form_row()
+                                .child(labeled_field(
+                                    GovernanceMsg::UserInitialPasswordLabel.get(locale),
+                                    Input::new(&self.password_input).into_any_element(),
+                                    None,
+                                    &tokens,
+                                ))
+                                .child(labeled_field(
+                                    GovernanceMsg::UserSystemRoleLabel.get(locale),
+                                    segmented_trough(&tokens)
+                                        .w_full()
+                                        .children(
+                                            ALL_USER_ROLES.iter().copied().enumerate().map(
+                                                |(i, r)| {
+                                                    let active = self.new_role == r;
+                                                    segmented_text_item(
+                                                        ("usr-role", i),
+                                                        r,
+                                                        active,
+                                                        r == "ADMIN",
+                                                        &tokens,
+                                                    )
+                                                    .flex_1()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.new_role = r.into();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            ),
+                                        )
+                                        .into_any_element(),
+                                    None,
+                                    &tokens,
+                                )),
+                        ),
                     )
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
@@ -1244,21 +1559,21 @@ impl Render for UserManagementPanelView {
                     .child(if self.users.is_empty() {
                         gov_empty_block(
                             IconName::Settings,
-                            "暂无系统用户记录",
-                            "桌面单机模式默认免登录运行；创建用户后可用于多角色访问控制与 PAT 签发",
+                            GovernanceMsg::UserEmptyTitle.get(locale),
+                            GovernanceMsg::UserEmptySubtitle.get(locale),
                             &tokens,
                         )
                         .into_any_element()
                     } else {
                         section_card(&tokens)
                             .child(group_header(
-                                format!("用户列表 ({})", self.users.len()),
+                                format_user_list_title(self.users.len(), locale),
                                 None,
                                 None,
                                 &tokens,
                             ))
                             .child(labeled_field(
-                                "密码重置输入区（填写后点击对应本地用户的「重置密码」）",
+                                GovernanceMsg::UserResetPasswordFieldLabel.get(locale),
                                 Input::new(&self.reset_pass_input).into_any_element(),
                                 None,
                                 &tokens,
@@ -1284,7 +1599,10 @@ impl Render for UserManagementPanelView {
                                             .child(neutral_pill(u.provider.clone(), &tokens))
                                             .child(soft_pill(u.role.clone(), role_color, &tokens))
                                             .when(!enabled, |d| {
-                                                d.child(neutral_pill("已禁用", &tokens))
+                                                d.child(neutral_pill(
+                                                    GovernanceMsg::UserDisabledBadge.get(locale),
+                                                    &tokens,
+                                                ))
                                             })
                                             .child(
                                                 div()
@@ -1308,7 +1626,9 @@ impl Render for UserManagementPanelView {
                                                 Button::new(("usr-role-menu", uid as usize))
                                                     .outline()
                                                     .small()
-                                                    .label(format!("角色: {role}"))
+                                                    .label(format_user_role_menu_label(
+                                                        &role, locale,
+                                                    ))
                                                     .dropdown_caret(true)
                                                     .dropdown_menu(
                                                         move |mut menu: PopupMenu, _, _| {
@@ -1347,7 +1667,11 @@ impl Render for UserManagementPanelView {
                                                 Button::new(("usr-toggle-en", uid as usize))
                                                     .ghost()
                                                     .small()
-                                                    .label(if enabled { "禁用" } else { "启用" })
+                                                    .label(if enabled {
+                                                        GovernanceMsg::UserDisableButton.get(locale)
+                                                    } else {
+                                                        GovernanceMsg::UserEnableButton.get(locale)
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let _ = update_user_role_and_enabled(
                                                             &this.services.store,
@@ -1364,9 +1688,14 @@ impl Render for UserManagementPanelView {
                                                         .secondary()
                                                         .small()
                                                         .icon(IconName::Key)
-                                                        .label("重置密码")
+                                                        .label(
+                                                            GovernanceMsg::UserResetPasswordButton
+                                                                .get(locale),
+                                                        )
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
+                                                                let locale =
+                                                                    this.app_state.read(cx).locale();
                                                                 let np = this
                                                                     .reset_pass_input
                                                                     .read(cx)
@@ -1380,8 +1709,8 @@ impl Render for UserManagementPanelView {
                                                                     Ok(_) => {
                                                                         this.status_msg = Some((
                                                                             true,
-                                                                            format!(
-                                                                                "已重置用户 #{uid} 密码"
+                                                                            format_user_password_reset(
+                                                                                uid, locale,
                                                                             ),
                                                                         ));
                                                                         this.reset_pass_input
@@ -1435,6 +1764,7 @@ pub struct AccessTokenModal {
     revealed_token: Option<String>,
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
+    _lang_sub: Subscription,
 }
 
 impl AccessTokenModal {
@@ -1444,7 +1774,32 @@ impl AccessTokenModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let _lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.token_name_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::PatNamePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.expiry_days_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::PatExpiryDaysPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         Self {
             services,
             app_state,
@@ -1454,11 +1809,13 @@ impl AccessTokenModal {
             users: Vec::new(),
             selected_user_id: None,
             tokens_list: Vec::new(),
-            token_name_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("例如 ci-deploy")),
+            token_name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::PatNamePlaceholder.get(locale))
+            }),
             expiry_days_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("留空永不过期")
+                    .placeholder(GovernanceMsg::PatExpiryDaysPlaceholder.get(locale))
                     .default_value("90")
             }),
             scope_selected: false,
@@ -1466,6 +1823,7 @@ impl AccessTokenModal {
             revealed_token: None,
             status_msg: None,
             _app_state_sub,
+            _lang_sub,
         }
     }
 
@@ -1495,14 +1853,18 @@ impl AccessTokenModal {
     }
 
     fn create_pat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(uid) = self.selected_user_id else {
-            self.status_msg = Some((false, "请先在「用户管理」中创建至少一个用户。".into()));
+            self.status_msg = Some((
+                false,
+                GovernanceMsg::PatRequireUserFirst.get(locale).into(),
+            ));
             cx.notify();
             return;
         };
         let name = self.token_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.status_msg = Some((false, "令牌名称不能为空。".into()));
+            self.status_msg = Some((false, GovernanceMsg::PatNameRequired.get(locale).into()));
             cx.notify();
             return;
         }
@@ -1530,7 +1892,7 @@ impl AccessTokenModal {
                 self.token_name_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.status_msg =
-                    Some((true, "已生成个人访问令牌 (zql_pat_*)，请立即复制保存！".into()));
+                    Some((true, GovernanceMsg::PatCreatedNotice.get(locale).into()));
                 self.reload(cx);
             }
             Err(e) => {
@@ -1551,9 +1913,9 @@ impl Render for AccessTokenModal {
             self.was_open = true;
             window.focus(&self.focus_handle, cx);
         }
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (st.tokens(), st.locale(), st.connections.clone())
         };
         let mono_font = cx.theme().mono_font_family.clone();
         let revealed = self.revealed_token.clone();
@@ -1561,7 +1923,11 @@ impl Render for AccessTokenModal {
             .selected_user_id
             .and_then(|uid| self.users.iter().find(|u| u.id == uid))
             .map(|u| format!("{} ({})", u.display_name, u.username))
-            .unwrap_or_else(|| "请选择归属用户".to_string());
+            .unwrap_or_else(|| {
+                GovernanceMsg::PatSelectOwnerPlaceholder
+                    .get(locale)
+                    .to_string()
+            });
         let users_menu = self.users.clone();
         let sel_uid = self.selected_user_id;
         let entity = cx.entity().clone();
@@ -1624,7 +1990,7 @@ impl Render for AccessTokenModal {
                                             .text_size(px(FONT_LG))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("个人访问令牌 (PAT · zql_pat_*)"),
+                                            .child(GovernanceMsg::PatModalTitle.get(locale)),
                                     ),
                             )
                             .child(
@@ -1651,7 +2017,7 @@ impl Render for AccessTokenModal {
                                     .child(
                                         form_row()
                                             .child(labeled_field(
-                                                "归属用户 *",
+                                                GovernanceMsg::PatOwnerLabel.get(locale),
                                                 Button::new("pat-user-select")
                                                     .outline()
                                                     .w_full()
@@ -1679,8 +2045,11 @@ impl Render for AccessTokenModal {
                                                                 .scrollable(true);
                                                             if users_menu.is_empty() {
                                                                 menu = menu.item(
-                                                                    PopupMenuItem::new("暂无用户")
-                                                                        .disabled(true),
+                                                                    PopupMenuItem::new(
+                                                                        GovernanceMsg::PatNoUsersOption
+                                                                            .get(locale),
+                                                                    )
+                                                                    .disabled(true),
                                                                 );
                                                             } else {
                                                                 for u in &users_menu {
@@ -1720,7 +2089,7 @@ impl Render for AccessTokenModal {
                                                 &tokens,
                                             ))
                                             .child(labeled_field(
-                                                "令牌名称 *",
+                                                GovernanceMsg::PatNameLabel.get(locale),
                                                 Input::new(&self.token_name_input)
                                                     .into_any_element(),
                                                 None,
@@ -1730,20 +2099,21 @@ impl Render for AccessTokenModal {
                                     .child(
                                         form_row()
                                             .child(labeled_field(
-                                                "有效天数（留空永不过期）",
+                                                GovernanceMsg::PatExpiryDaysLabel.get(locale),
                                                 Input::new(&self.expiry_days_input)
                                                     .into_any_element(),
                                                 None,
                                                 &tokens,
                                             ))
                                             .child(labeled_field(
-                                                "连接访问范围",
+                                                GovernanceMsg::PatScopeLabel.get(locale),
                                                 segmented_trough(&tokens)
                                                     .w_full()
                                                     .child(
                                                         segmented_text_item(
                                                             "pat-scope-all",
-                                                            "全部连接",
+                                                            GovernanceMsg::PatScopeAllOption
+                                                                .get(locale),
                                                             !self.scope_selected,
                                                             false,
                                                             &tokens,
@@ -1757,7 +2127,8 @@ impl Render for AccessTokenModal {
                                                     .child(
                                                         segmented_text_item(
                                                             "pat-scope-sel",
-                                                            "指定连接",
+                                                            GovernanceMsg::PatScopeSelectedOption
+                                                                .get(locale),
                                                             self.scope_selected,
                                                             false,
                                                             &tokens,
@@ -1779,7 +2150,11 @@ impl Render for AccessTokenModal {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(SPACE_XS))
-                                                .child(field_label("勾选允许该 PAT 访问的连接", &tokens))
+                                                .child(field_label(
+                                                    GovernanceMsg::PatAllowedConnectionsLabel
+                                                        .get(locale),
+                                                    &tokens,
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex()
@@ -1844,7 +2219,10 @@ impl Render for AccessTokenModal {
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::Copy)
-                                                            .label("复制")
+                                                            .label(
+                                                                GovernanceMsg::PatCopyButton
+                                                                    .get(locale),
+                                                            )
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(
@@ -1862,7 +2240,10 @@ impl Render for AccessTokenModal {
                                     .child(
                                         section_card(&tokens)
                                             .child(group_header(
-                                                format!("已签发令牌 ({})", self.tokens_list.len()),
+                                                format_pat_issued_list_title(
+                                                    self.tokens_list.len(),
+                                                    locale,
+                                                ),
                                                 None,
                                                 None,
                                                 &tokens,
@@ -1879,23 +2260,26 @@ impl Render for AccessTokenModal {
                                                             &t.id[..t.id.len().min(8)]
                                                         );
                                                         let (life_lbl, life_hex, inactive) =
-                                                            pat_lifecycle_spec(
+                                                            pat_lifecycle_spec_for(
                                                                 t.revoked_at.as_deref(),
                                                                 t.expires_at.as_deref(),
                                                                 now_utc,
                                                                 &tokens,
+                                                                locale,
                                                             );
                                                         let (scope_lbl, scope_hex) =
                                                             if t.connection_scope == "ALL" {
                                                                 (
-                                                                    "全部连接".to_string(),
+                                                                    GovernanceMsg::PatScopeAllBadge
+                                                                        .get(locale)
+                                                                        .to_string(),
                                                                     tokens.warning,
                                                                 )
                                                             } else {
                                                                 (
-                                                                    format!(
-                                                                        "指定 {} 连接",
-                                                                        t.connection_ids.len()
+                                                                    format_pat_scope_selected_count(
+                                                                        t.connection_ids.len(),
+                                                                        locale,
                                                                     ),
                                                                     tokens.primary,
                                                                 )
@@ -1947,7 +2331,10 @@ impl Render for AccessTokenModal {
                                                                 Button::new(("pat-rev", i))
                                                                     .ghost()
                                                                     .small()
-                                                                    .label("吊销")
+                                                                    .label(
+                                                                        GovernanceMsg::PatRevokeButton
+                                                                            .get(locale),
+                                                                    )
                                                                     .disabled(revoked)
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
@@ -1973,26 +2360,30 @@ impl Render for AccessTokenModal {
                             .bg(ThemeTokens::color(tokens.surface_raised))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("PAT 仅用于 CLI/CI 数据访问，禁止调用管理员接口"),
+                                    .child(GovernanceMsg::PatFooterHint.get(locale)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
+                                    .flex_shrink_0()
                                     .child(
                                         Button::new("pat-cancel-btn")
                                             .ghost()
-                                            .label("关闭")
+                                            .label(GovernanceMsg::PatCloseButton.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     )
                                     .child(
                                         Button::new("pat-create-btn")
                                             .primary()
                                             .icon(IconName::Plus)
-                                            .label("签发 PAT")
+                                            .label(GovernanceMsg::PatIssueButton.get(locale))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.create_pat(window, cx);
                                             })),
@@ -2020,6 +2411,7 @@ pub struct AccessManagementPanelView {
     pat_modal: Entity<AccessTokenModal>,
     status_msg: Option<(bool, String)>,
     _app_state_sub: Subscription,
+    _lang_sub: Subscription,
 }
 
 impl AccessManagementPanelView {
@@ -2029,17 +2421,48 @@ impl AccessManagementPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let active_cid = app_state.read(cx).active_connection_id;
         let pat_modal =
             cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let _lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let locale = *locale;
+                    this.group_name_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::GroupNamePlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.group_desc_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            GovernanceMsg::GroupDescPlaceholder.get(locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
             groups: Vec::new(),
             users: Vec::new(),
-            group_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 dba-team")),
-            group_desc_input: cx.new(|cx| InputState::new(window, cx).placeholder("职责描述（可选）")),
+            group_name_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::GroupNamePlaceholder.get(locale))
+            }),
+            group_desc_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(GovernanceMsg::GroupDescPlaceholder.get(locale))
+            }),
             selected_conn_id: active_cid,
             selected_grantee_is_group: false,
             selected_grantee_id: None,
@@ -2048,6 +2471,7 @@ impl AccessManagementPanelView {
             pat_modal,
             status_msg: None,
             _app_state_sub,
+            _lang_sub,
         };
         view.reload(cx);
         view
@@ -2085,6 +2509,7 @@ impl AccessManagementPanelView {
         let (Some(cid), Some(gid)) = (self.selected_conn_id, self.selected_grantee_id) else {
             return;
         };
+        let locale = self.app_state.read(cx).locale();
         let gtype = if self.selected_grantee_is_group {
             "GROUP"
         } else {
@@ -2105,16 +2530,22 @@ impl AccessManagementPanelView {
                     .revoke_connection_permission(cid, gtype, gid, perm);
             }
         }
-        self.status_msg = Some((true, format!("已应用权限模板「{tpl}」")));
+        let tpl_label = match tpl {
+            "readonly" => GovernanceMsg::AccessTemplateReadonly.get(locale),
+            "dev" => GovernanceMsg::AccessTemplateDev.get(locale),
+            "full" => GovernanceMsg::AccessTemplateFull.get(locale),
+            other => other,
+        };
+        self.status_msg = Some((true, format_access_template_applied(tpl_label, locale)));
         self.reload(cx);
     }
 }
 
 impl Render for AccessManagementPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, locale, connections) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (st.tokens(), st.locale(), st.connections.clone())
         };
         let access_mode = self
             .policy
@@ -2153,15 +2584,15 @@ impl Render for AccessManagementPanelView {
                     } else {
                         tokens.text_muted
                     }))
-                    .child(
-                        selected_conn
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| "请选择连接".to_string()),
-                    ),
+                    .child(selected_conn.map(|c| c.name.clone()).unwrap_or_else(|| {
+                        GovernanceMsg::AccessSelectConnectionPlaceholder
+                            .get(locale)
+                            .to_string()
+                    })),
             )
             .when_some(selected_conn, |d, c| {
                 d.child(connection_env_badge(c.environment, &c.tags, &tokens))
-                    .when(c.readonly, |d2| d2.child(readonly_badge(&tokens)))
+                    .when(c.readonly, |d2| d2.child(readonly_badge_for(locale, &tokens)))
             });
         let conns_menu = connections.clone();
         let sel_cid = self.selected_conn_id;
@@ -2188,9 +2619,9 @@ impl Render for AccessManagementPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "{} 个用户组 · 按连接配置 7 项细粒度权限矩阵",
-                                                self.groups.len()
+                                            .child(format_access_toolbar_summary(
+                                                self.groups.len(),
+                                                locale,
                                             )),
                                     )
                                     .child(
@@ -2198,7 +2629,9 @@ impl Render for AccessManagementPanelView {
                                             .secondary()
                                             .small()
                                             .icon(IconName::Key)
-                                            .label("管理个人访问令牌 (PAT)")
+                                            .label(
+                                                GovernanceMsg::AccessManagePatButton.get(locale),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pat_modal.update(cx, |m, cx| m.open(cx));
                                             })),
@@ -2210,7 +2643,7 @@ impl Render for AccessManagementPanelView {
                             // User groups CRUD (hairline rows, no nested bordered cards)
                             .child(
                                 form_section(
-                                    format!("用户组管理 ({})", self.groups.len()),
+                                    format_group_section_title(self.groups.len(), locale),
                                     None,
                                     &tokens,
                                 )
@@ -2222,13 +2655,13 @@ impl Render for AccessManagementPanelView {
                                         .items_end()
                                         .gap(px(SPACE_MD))
                                         .child(labeled_field(
-                                            "用户组名称 *",
+                                            GovernanceMsg::GroupNameLabel.get(locale),
                                             Input::new(&self.group_name_input).into_any_element(),
                                             None,
                                             &tokens,
                                         ))
                                         .child(labeled_field(
-                                            "描述（可选）",
+                                            GovernanceMsg::GroupDescLabel.get(locale),
                                             Input::new(&self.group_desc_input).into_any_element(),
                                             None,
                                             &tokens,
@@ -2237,7 +2670,7 @@ impl Render for AccessManagementPanelView {
                                             Button::new("grp-create")
                                                 .primary()
                                                 .icon(IconName::Plus)
-                                                .label("新建用户组")
+                                                .label(GovernanceMsg::GroupCreateButton.get(locale))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     let n = this
                                                         .group_name_input
@@ -2300,10 +2733,10 @@ impl Render for AccessManagementPanelView {
                                                         .text_size(px(FONT_MD))
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(ThemeTokens::color(tokens.text))
-                                                        .child(format!(
-                                                            "{} ({} 成员)",
-                                                            g.name,
-                                                            g.member_user_ids.len()
+                                                        .child(format_group_member_header(
+                                                            &g.name,
+                                                            g.member_user_ids.len(),
+                                                            locale,
                                                         )),
                                                 )
                                                 .child(
@@ -2349,7 +2782,7 @@ impl Render for AccessManagementPanelView {
                                                 .ghost()
                                                 .small()
                                                 .icon(IconName::Trash)
-                                                .label("移除")
+                                                .label(GovernanceMsg::GroupRemoveButton.get(locale))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let _ = delete_user_group(
                                                         &this.services.store,
@@ -2362,384 +2795,294 @@ impl Render for AccessManagementPanelView {
                             )
                             // Per-connection access policy & 7-permission grant matrix
                             .child(
-                                form_section("连接级访问策略与权限矩阵", None, &tokens)
-                                    .child(
-                                        form_row()
-                                            .child(labeled_field(
-                                                "目标数据库连接",
-                                                Button::new("acc-conn-select")
-                                                    .outline()
+                                form_section(
+                                    GovernanceMsg::AccessPolicySectionTitle.get(locale),
+                                    None,
+                                    &tokens,
+                                )
+                                .child(
+                                    form_row()
+                                        .child(labeled_field(
+                                            GovernanceMsg::AccessTargetConnLabel.get(locale),
+                                            Button::new("acc-conn-select")
+                                                .outline()
+                                                .w_full()
+                                                .dropdown_caret(true)
+                                                .child(conn_trigger)
+                                                .dropdown_menu(
+                                                    move |mut menu: PopupMenu, _, _| {
+                                                        menu = menu
+                                                            .min_w(px(296.0))
+                                                            .max_h(px(300.0))
+                                                            .scrollable(true)
+                                                            .check_side(Side::Right);
+                                                        for c in &conns_menu {
+                                                            let cid = c.id;
+                                                            let ent = ent_conn.clone();
+                                                            menu = menu.item(
+                                                                connection_menu_item_for(
+                                                                    c,
+                                                                    false,
+                                                                    sel_cid == Some(cid),
+                                                                    locale,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    ent.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.selected_conn_id =
+                                                                                Some(cid);
+                                                                            this.reload(cx);
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            );
+                                                        }
+                                                        menu
+                                                    },
+                                                )
+                                                .into_any_element(),
+                                            None,
+                                            &tokens,
+                                        ))
+                                        .when_some(selected_conn, |d, conn_guard| {
+                                            d.child(execution_guard_summary_bar(
+                                                conn_guard,
+                                                access_mode,
+                                                locale,
+                                                &tokens,
+                                            ))
+                                        })
+                                        .when_some(self.selected_conn_id, |d, cid| {
+                                            d.child(labeled_field(
+                                                GovernanceMsg::AccessModeLabel.get(locale),
+                                                segmented_trough(&tokens)
                                                     .w_full()
-                                                    .dropdown_caret(true)
-                                                    .child(conn_trigger)
-                                                    .dropdown_menu(
-                                                        move |mut menu: PopupMenu, _, _| {
-                                                            menu = menu
-                                                                .min_w(px(296.0))
-                                                                .max_h(px(300.0))
-                                                                .scrollable(true)
-                                                                .check_side(Side::Right);
-                                                            for c in &conns_menu {
-                                                                let cid = c.id;
-                                                                let ent = ent_conn.clone();
-                                                                menu = menu.item(
-                                                                    connection_menu_item(
-                                                                        c,
-                                                                        false,
-                                                                        sel_cid == Some(cid),
-                                                                    )
-                                                                    .on_click(move |_, _, cx| {
-                                                                        ent.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.selected_conn_id =
-                                                                                    Some(cid);
-                                                                                this.reload(cx);
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                                );
-                                                            }
-                                                            menu
-                                                        },
+                                                    .child(
+                                                        segmented_text_item(
+                                                            "acc-mode-open",
+                                                            GovernanceMsg::AccessModeOpen
+                                                                .get(locale),
+                                                            access_mode == "OPEN",
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .flex_1()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let _ = this
+                                                                    .services
+                                                                    .store
+                                                                    .set_connection_access_policy(
+                                                                        cid, "OPEN", None,
+                                                                    );
+                                                                this.reload(cx);
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        segmented_text_item(
+                                                            "acc-mode-rest",
+                                                            GovernanceMsg::AccessModeRestricted
+                                                                .get(locale),
+                                                            access_mode == "RESTRICTED",
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .flex_1()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let _ = this
+                                                                    .services
+                                                                    .store
+                                                                    .set_connection_access_policy(
+                                                                        cid,
+                                                                        "RESTRICTED",
+                                                                        None,
+                                                                    );
+                                                                this.reload(cx);
+                                                            },
+                                                        )),
                                                     )
                                                     .into_any_element(),
                                                 None,
                                                 &tokens,
                                             ))
-                                            .when_some(selected_conn, |d, conn_guard| {
-                                        d.child(
-                                            div()
-                                                .px(px(SPACE_MD))
-                                                .py(px(SPACE_SM))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(control_well_bg(&tokens))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(tokens.border))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_SM))
-                                                        .font_weight(
-                                                            gpui_kit::FontWeight::SEMIBOLD,
-                                                        )
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
-                                                        ))
-                                                        .child("ExecutionGuard 生效门禁："),
-                                                )
-                                                .child(if conn_guard.readonly {
-                                                    readonly_badge(&tokens)
-                                                } else {
-                                                    soft_pill("可写连接", tokens.success, &tokens)
-                                                })
-                                                .child(if conn_guard.environment
-                                                    == Environment::Prod
-                                                {
-                                                    soft_pill(
-                                                        "PROD 精确连接名确认：强制",
-                                                        tokens.danger,
-                                                        &tokens,
-                                                    )
-                                                } else {
-                                                    neutral_pill("非生产环境", &tokens)
-                                                })
-                                                .child(soft_pill(
-                                                    "无 WHERE 变更拦截：强制",
-                                                    tokens.warning,
-                                                    &tokens,
-                                                ))
-                                                .child(soft_pill(
-                                                    format!("访问模式：{access_mode}"),
-                                                    if access_mode == "RESTRICTED" {
-                                                        tokens.danger
-                                                    } else {
-                                                        tokens.primary
-                                                    },
-                                                    &tokens,
-                                                )),
-                                        )
-                                    })
-                                    .when_some(self.selected_conn_id, |d, cid| {
-                                                d.child(labeled_field(
-                                                    "连接访问模式",
-                                                    segmented_trough(&tokens)
-                                                        .w_full()
-                                                        .child(
-                                                            segmented_text_item(
-                                                                "acc-mode-open",
-                                                                "OPEN（开放）",
-                                                                access_mode == "OPEN",
-                                                                false,
-                                                                &tokens,
-                                                            )
-                                                            .flex_1()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .set_connection_access_policy(
-                                                                            cid, "OPEN", None,
-                                                                        );
-                                                                    this.reload(cx);
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            segmented_text_item(
-                                                                "acc-mode-rest",
-                                                                "RESTRICTED（受控授权）",
-                                                                access_mode == "RESTRICTED",
-                                                                true,
-                                                                &tokens,
-                                                            )
-                                                            .flex_1()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .set_connection_access_policy(
-                                                                            cid,
-                                                                            "RESTRICTED",
-                                                                            None,
-                                                                        );
-                                                                    this.reload(cx);
-                                                                },
-                                                            )),
-                                                        )
-                                                        .into_any_element(),
-                                                    None,
-                                                    &tokens,
-                                                ))
-                                            })
-                                            .when(self.selected_conn_id.is_none(), |d| {
-                                                d.child(form_cell())
-                                            }),
-                                    )
-                                    .when_some(selected_conn, |d, conn_guard| {
-                                        d.child(
-                                            div()
-                                                .px(px(SPACE_MD))
-                                                .py(px(SPACE_SM))
-                                                .rounded(ThemeTokens::radius_md())
-                                                .bg(control_well_bg(&tokens))
-                                                .border_1()
-                                                .border_color(ThemeTokens::color(tokens.border))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_SM))
-                                                        .font_weight(
-                                                            gpui_kit::FontWeight::SEMIBOLD,
-                                                        )
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
-                                                        ))
-                                                        .child("ExecutionGuard 生效门禁："),
-                                                )
-                                                .child(if conn_guard.readonly {
-                                                    readonly_badge(&tokens)
-                                                } else {
-                                                    soft_pill("可写连接", tokens.success, &tokens)
-                                                })
-                                                .child(if conn_guard.environment
-                                                    == Environment::Prod
-                                                {
-                                                    soft_pill(
-                                                        "PROD 精确连接名确认：强制",
-                                                        tokens.danger,
-                                                        &tokens,
-                                                    )
-                                                } else {
-                                                    neutral_pill("非生产环境", &tokens)
-                                                })
-                                                .child(soft_pill(
-                                                    "无 WHERE 变更拦截：强制",
-                                                    tokens.warning,
-                                                    &tokens,
-                                                ))
-                                                .child(soft_pill(
-                                                    format!("访问模式：{access_mode}"),
-                                                    if access_mode == "RESTRICTED" {
-                                                        tokens.danger
-                                                    } else {
-                                                        tokens.primary
-                                                    },
-                                                    &tokens,
-                                                )),
-                                        )
-                                    })
-                                    .when_some(self.selected_conn_id, |d, cid| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_MD))
-                                                .flex_wrap()
-                                                .child(
-                                                    segmented_trough(&tokens)
-                                                        .child(
-                                                            segmented_text_item(
-                                                                "acc-gt-user",
-                                                                "按用户授权",
-                                                                !self.selected_grantee_is_group,
-                                                                false,
-                                                                &tokens,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.selected_grantee_is_group =
-                                                                        false;
-                                                                    this.selected_grantee_id = this
-                                                                        .users
-                                                                        .first()
-                                                                        .map(|u| u.id);
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            segmented_text_item(
-                                                                "acc-gt-grp",
-                                                                "按用户组授权",
-                                                                self.selected_grantee_is_group,
-                                                                false,
-                                                                &tokens,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.selected_grantee_is_group =
-                                                                        true;
-                                                                    this.selected_grantee_id = this
-                                                                        .groups
-                                                                        .first()
-                                                                        .map(|g| g.id);
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                        ),
-                                                )
-                                                .children(
-                                                    if self.selected_grantee_is_group {
-                                                        self.groups
-                                                            .iter()
-                                                            .map(|g| (g.id, g.name.clone()))
-                                                            .collect::<Vec<_>>()
-                                                    } else {
-                                                        self.users
-                                                            .iter()
-                                                            .map(|u| (u.id, u.username.clone()))
-                                                            .collect::<Vec<_>>()
-                                                    }
-                                                    .into_iter()
-                                                    .map(|(gid, name)| {
-                                                        let active =
-                                                            self.selected_grantee_id == Some(gid);
-                                                        Button::new(("acc-gid", gid as usize))
-                                                            .small()
-                                                            .label(name)
-                                                            .when(active, |b| b.secondary())
-                                                            .when(!active, |b| b.ghost())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.selected_grantee_id =
-                                                                        Some(gid);
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                    }),
-                                                ),
-                                        )
-                                        .when_some(self.selected_grantee_id, |d2, gid| {
-                                            d2.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_XS))
-                                                    .child(field_label("快速应用权限模板：", &tokens))
+                                        })
+                                        .when(self.selected_conn_id.is_none(), |d| {
+                                            d.child(form_cell())
+                                        }),
+                                )
+                                .when_some(selected_conn, |d, conn_guard| {
+                                    d.child(execution_guard_summary_bar(
+                                        conn_guard,
+                                        access_mode,
+                                        locale,
+                                        &tokens,
+                                    ))
+                                })
+                                .when_some(self.selected_conn_id, |d, cid| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_MD))
+                                            .flex_wrap()
+                                            .child(
+                                                segmented_trough(&tokens)
                                                     .child(
-                                                        Button::new("acc-tpl-ro")
-                                                            .outline()
-                                                            .small()
-                                                            .label("只读查询")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.apply_template(
-                                                                        "readonly", cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                                        segmented_text_item(
+                                                            "acc-gt-user",
+                                                            GovernanceMsg::AccessGrantByUser
+                                                                .get(locale),
+                                                            !self.selected_grantee_is_group,
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.selected_grantee_is_group = false;
+                                                            this.selected_grantee_id =
+                                                                this.users.first().map(|u| u.id);
+                                                            cx.notify();
+                                                        })),
                                                     )
                                                     .child(
-                                                        Button::new("acc-tpl-dev")
-                                                            .outline()
-                                                            .small()
-                                                            .label("开发读写")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.apply_template("dev", cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("acc-tpl-full")
-                                                            .outline()
-                                                            .small()
-                                                            .label("完整管理")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.apply_template("full", cx);
-                                                                },
-                                                            )),
+                                                        segmented_text_item(
+                                                            "acc-gt-grp",
+                                                            GovernanceMsg::AccessGrantByGroup
+                                                                .get(locale),
+                                                            self.selected_grantee_is_group,
+                                                            false,
+                                                            &tokens,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.selected_grantee_is_group = true;
+                                                            this.selected_grantee_id =
+                                                                this.groups.first().map(|g| g.id);
+                                                            cx.notify();
+                                                        })),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap(px(SPACE_LG))
-                                                    .children(
-                                                        ALL_CONNECTION_PERMISSIONS
-                                                            .iter()
-                                                            .enumerate()
-                                                            .map(|(i, &(perm, lbl))| {
-                                                                let granted =
-                                                                    self.grants.iter().any(|g| {
-                                                                        g.grantee_type == gtype
-                                                                            && g.grantee_id == gid
-                                                                            && g.permission == perm
-                                                                    });
-                                                                let risk_hex =
-                                                                    permission_risk_accent(
-                                                                        perm, &tokens,
-                                                                    );
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(SPACE_2XS))
-                                                                    .child(
-                                                                        div()
-                                                                            .size(px(6.0))
-                                                                            .rounded(px(99.0))
-                                                                            .bg(ThemeTokens::color(
-                                                                                risk_hex,
-                                                                            ))
-                                                                            .flex_shrink_0(),
-                                                                    )
-                                                                    .child(
-                                                                        Checkbox::new((
-                                                                            "acc-perm", i,
+                                            .children(
+                                                if self.selected_grantee_is_group {
+                                                    self.groups
+                                                        .iter()
+                                                        .map(|g| (g.id, g.name.clone()))
+                                                        .collect::<Vec<_>>()
+                                                } else {
+                                                    self.users
+                                                        .iter()
+                                                        .map(|u| (u.id, u.username.clone()))
+                                                        .collect::<Vec<_>>()
+                                                }
+                                                .into_iter()
+                                                .map(|(gid, name)| {
+                                                    let active =
+                                                        self.selected_grantee_id == Some(gid);
+                                                    Button::new(("acc-gid", gid as usize))
+                                                        .small()
+                                                        .label(name)
+                                                        .when(active, |b| b.secondary())
+                                                        .when(!active, |b| b.ghost())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.selected_grantee_id =
+                                                                    Some(gid);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                }),
+                                            ),
+                                    )
+                                    .when_some(self.selected_grantee_id, |d2, gid| {
+                                        d2.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .child(field_label(
+                                                    GovernanceMsg::AccessQuickTemplateLabel
+                                                        .get(locale),
+                                                    &tokens,
+                                                ))
+                                                .child(
+                                                    Button::new("acc-tpl-ro")
+                                                        .outline()
+                                                        .small()
+                                                        .label(
+                                                            GovernanceMsg::AccessTemplateReadonly
+                                                                .get(locale),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_template("readonly", cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("acc-tpl-dev")
+                                                        .outline()
+                                                        .small()
+                                                        .label(
+                                                            GovernanceMsg::AccessTemplateDev
+                                                                .get(locale),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_template("dev", cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("acc-tpl-full")
+                                                        .outline()
+                                                        .small()
+                                                        .label(
+                                                            GovernanceMsg::AccessTemplateFull
+                                                                .get(locale),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.apply_template("full", cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(SPACE_LG))
+                                                .children(
+                                                    ALL_CONNECTION_PERMISSIONS
+                                                        .iter()
+                                                        .enumerate()
+                                                        .map(|(i, &(perm, _))| {
+                                                            let granted =
+                                                                self.grants.iter().any(|g| {
+                                                                    g.grantee_type == gtype
+                                                                        && g.grantee_id == gid
+                                                                        && g.permission == perm
+                                                                });
+                                                            let risk_hex =
+                                                                permission_risk_accent(
+                                                                    perm, &tokens,
+                                                                );
+                                                            let perm_label =
+                                                                connection_permission_label(
+                                                                    perm, locale,
+                                                                );
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(SPACE_2XS))
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(6.0))
+                                                                        .rounded(px(99.0))
+                                                                        .bg(ThemeTokens::color(
+                                                                            risk_hex,
                                                                         ))
+                                                                        .flex_shrink_0(),
+                                                                )
+                                                                .child(
+                                                                    Checkbox::new(("acc-perm", i))
                                                                         .checked(granted)
-                                                                        .label(lbl)
+                                                                        .label(perm_label)
                                                                         .on_click(cx.listener(
                                                                             move |this,
                                                                                   checked: &bool,
@@ -2769,12 +3112,12 @@ impl Render for AccessManagementPanelView {
                                                                                 this.reload(cx);
                                                                             },
                                                                         )),
-                                                                    )
-                                                            }),
-                                                    ),
-                                            )
-                                        })
-                                    }),
+                                                                )
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                }),
                             ),
                     ),
             )
@@ -2848,6 +3191,92 @@ mod tests {
         assert_eq!(
             classify_audit_action_risk("SQL_QUERY_SELECT"),
             AuditActionRiskTier::ReadOnlyOrMeta
+        );
+    }
+
+    #[test]
+    fn connection_permission_labels_are_trilingual_and_clean() {
+        use zql_core::i18n::contains_cjk;
+
+        for &(perm, _) in ALL_CONNECTION_PERMISSIONS {
+            for &loc in Locale::ALL {
+                let lbl = connection_permission_label(perm, loc);
+                assert!(!lbl.trim().is_empty(), "{perm:?} empty for {loc:?}");
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "{perm:?} en has CJK: {lbl:?}");
+                }
+            }
+        }
+        assert_eq!(
+            connection_permission_label(ConnectionPermission::Query, Locale::ZhTw),
+            "唯讀查詢"
+        );
+        assert_eq!(
+            connection_permission_label(ConnectionPermission::BackupRestore, Locale::ZhTw),
+            "備份還原"
+        );
+        assert_eq!(
+            connection_permission_label(ConnectionPermission::ConnectionAdmin, Locale::En),
+            "Connection Admin"
+        );
+    }
+
+    #[test]
+    fn pat_lifecycle_spec_supports_all_three_locales() {
+        use zql_core::i18n::contains_cjk;
+
+        let tokens = ThemeTokens::light();
+        let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let past = "2026-05-01T00:00:00Z";
+        let soon = "2026-06-05T00:00:00Z";
+        let far = "2026-09-01T00:00:00Z";
+
+        for &loc in Locale::ALL {
+            for (rev, exp, expected_inactive) in [
+                (Some(past), None, true),
+                (None, Some(past), true),
+                (None, Some(soon), false),
+                (None, Some(far), false),
+                (None, None, false),
+            ] {
+                let (lbl, _, inactive) = pat_lifecycle_spec_for(rev, exp, now, &tokens, loc);
+                assert_eq!(inactive, expected_inactive);
+                assert!(!lbl.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "PAT en label has CJK: {lbl:?}");
+                }
+            }
+        }
+        assert_eq!(
+            pat_lifecycle_spec_for(Some(past), None, now, &tokens, Locale::ZhCn).0,
+            "已吊销"
+        );
+        assert_eq!(
+            pat_lifecycle_spec_for(Some(past), None, now, &tokens, Locale::ZhTw).0,
+            "已撤銷"
+        );
+        assert_eq!(
+            pat_lifecycle_spec_for(Some(past), None, now, &tokens, Locale::En).0,
+            "Revoked"
+        );
+    }
+
+    #[test]
+    fn audit_action_meta_for_resolves_trilingual_labels_without_altering_raw_code() {
+        let raw_code = "SQL_EXECUTE";
+        assert_eq!(
+            audit_action_meta_for(raw_code, Locale::ZhCn).unwrap().label,
+            "执行 SQL"
+        );
+        assert_eq!(
+            audit_action_meta_for(raw_code, Locale::ZhTw).unwrap().label,
+            "執行 SQL"
+        );
+        assert_eq!(
+            audit_action_meta_for(raw_code, Locale::En).unwrap().label,
+            "Execute SQL"
         );
     }
 }

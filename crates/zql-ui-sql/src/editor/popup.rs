@@ -1,6 +1,7 @@
 //! 在编辑器完成本帧预绘制后，使用同一帧的插入点定位补全菜单。
 
 use super::CompletionItem;
+use crate::i18n::EditorMsg;
 use crate::style::keycap;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, InteractiveElement as _, IntoElement, MouseButton,
@@ -12,6 +13,7 @@ use gpui_kit::{
     deferred, div, point, px, relative, size,
 };
 use std::rc::Rc;
+use zql_core::i18n::Locale;
 use zql_ui_shell::{
     FONT_MD, FONT_SM, FONT_XS, ICON_SM, ROW_LIST, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, matched_text,
@@ -66,6 +68,7 @@ pub(super) fn positioned_popup(
     popup_bounds(caret, viewport, count)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn completion_popover(
     editor: WeakEntity<EditorState>,
     completions: Vec<CompletionItem>,
@@ -73,6 +76,7 @@ pub(super) fn completion_popover(
     query_prefix: SharedString,
     scroll_handle: ScrollHandle,
     tokens: ThemeTokens,
+    locale: Locale,
     on_accept: AcceptHandler,
 ) -> AnyElement {
     deferred(
@@ -135,7 +139,7 @@ pub(super) fn completion_popover(
                                         div()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("智能补全"),
+                                            .child(EditorMsg::PopupTitle.get(locale)),
                                     )
                                     .child(
                                         div()
@@ -153,9 +157,9 @@ pub(super) fn completion_popover(
                                     .gap(px(SPACE_XS))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child(keycap("↑↓", false, &tokens))
-                                    .child("选择")
+                                    .child(EditorMsg::PopupKeySelect.get(locale))
                                     .child(keycap("Tab/↵", false, &tokens))
-                                    .child("确认")
+                                    .child(EditorMsg::PopupKeyConfirm.get(locale))
                                     .child(keycap("Esc", false, &tokens)),
                             ),
                     )

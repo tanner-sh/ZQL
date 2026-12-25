@@ -111,15 +111,15 @@ impl ChangeRequest {
         let mut batch = self.batch;
         if let Some(changes) = self.changes {
             if !batch.inserts.is_empty() || !batch.updates.is_empty() || !batch.deletes.is_empty() {
-                return Err(ZqlError::bad_request("不能混用两种表变更格式。").into());
+                return Err(ZqlError::bad_request(ApiMsg::TableChangeCannotMixFormats.text()).into());
             }
             for change in changes {
                 match change.kind.to_ascii_uppercase().as_str() {
                     "INSERT" => batch.inserts.push(change.values.unwrap_or_default()),
                     "UPDATE" | "DELETE" => {
-                        let row_locator = change
-                            .key_token
-                            .ok_or_else(|| ZqlError::bad_request("缺少行定位令牌 keyToken。"))?;
+                        let row_locator = change.key_token.ok_or_else(|| {
+                            ZqlError::bad_request(ApiMsg::TableChangeMissingKeyToken.text())
+                        })?;
                         let original_values = change.original_values.unwrap_or_default();
                         if change.kind.eq_ignore_ascii_case("UPDATE") {
                             batch.updates.push(RowUpdateChange {
@@ -134,12 +134,18 @@ impl ChangeRequest {
                             });
                         }
                     }
-                    _ => return Err(ZqlError::bad_request("无法识别表变更类型。").into()),
+                    _ => {
+                        return Err(
+                            ZqlError::bad_request(ApiMsg::TableChangeUnknownType.text()).into(),
+                        );
+                    }
                 }
             }
         }
         if batch.inserts.is_empty() && batch.updates.is_empty() && batch.deletes.is_empty() {
-            return Err(ZqlError::bad_request("请至少提交一条变更。").into());
+            return Err(
+                ZqlError::bad_request(ApiMsg::TableChangeAtLeastOneRequired.text()).into(),
+            );
         }
         if batch.inserts.iter().any(HashMap::is_empty)
             || batch
@@ -148,7 +154,7 @@ impl ChangeRequest {
                 .any(|u| u.updates.is_empty() || u.original_values.is_empty())
             || batch.deletes.iter().any(|d| d.original_values.is_empty())
         {
-            return Err(ZqlError::bad_request("缺少变更值或用于冲突校验的原始值。").into());
+            return Err(ZqlError::bad_request(ApiMsg::TableChangeMissingValues.text()).into());
         }
         Ok(batch)
     }
@@ -219,7 +225,7 @@ pub(super) async fn post_data_conflict_row(
         (None, Some([change])) => change.key_token.clone(),
         _ => None,
     }
-    .ok_or_else(|| ZqlError::bad_request("请选择一条带 keyToken 的冲突记录。"))?;
+    .ok_or_else(|| ZqlError::bad_request(ApiMsg::ConflictRowRequiresKeyToken.text()))?;
     let row = state
         .services
         .engine

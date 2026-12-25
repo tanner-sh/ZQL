@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod editable_table;
+pub mod i18n;
 pub mod lifecycle;
 pub mod object_detail;
 pub mod query_builder;
@@ -21,7 +22,8 @@ pub use editable_table::{
     build_fk_navigation_query, find_foreign_key_for_column, format_cell_copy,
     format_row_insert_sql, format_row_text, is_oracle_empty_string_dialect,
     parse_and_validate_inline_edit, parse_inline_edit_value, parse_small_csv_for_staging,
-    parse_small_json_for_staging, render_conflict_resolution_modal, validate_cell_value,
+    parse_small_json_for_staging, render_conflict_resolution_modal,
+    render_conflict_resolution_modal_for, validate_cell_value,
 };
 pub use lifecycle::{
     TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel, TableLifecycleView,
@@ -31,7 +33,7 @@ pub use object_detail::{
 };
 pub use query_builder::{
     ALL_FILTER_OPERATORS, FilterValueArity, OnApplyQuery, OnCloseDrawer, TableQueryBuilderDrawer,
-    filter_operator_arity, filter_operator_label, parse_in_values,
+    filter_operator_arity, filter_operator_label, filter_operator_label_for, parse_in_values,
 };
 pub use routine_invoke::{
     ParsedRoutineParam, RoutineInvokeModal, build_background_call_sql, extract_routine_params,
