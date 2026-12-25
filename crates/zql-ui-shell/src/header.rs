@@ -6,11 +6,12 @@ use crate::{
             format_fav_conns_heading, format_fav_conns_tooltip, format_toggle_fav_conn,
         },
     },
+    layout::control_well_bg,
     primitives::{
         connection_avatar, connection_env_badge, inline_kbd_chip, is_staging_tags,
         readonly_short_badge, zql_icon_button,
     },
-    state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
+    state::{AppState, HeaderDockAction, HeaderDockMenuItem, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_2XS, SPACE_MD,
         SPACE_SM, SPACE_XS, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
@@ -215,6 +216,7 @@ impl Render for HeaderDockView {
             locale,
             header_dock,
             badge_tone,
+            header_dock_menus,
             active_delim,
             default_delim_label,
             sql_run_sc,
@@ -226,6 +228,7 @@ impl Render for HeaderDockView {
                 state.locale(),
                 state.header_dock.clone(),
                 state.header_dock_badge_tone,
+                state.header_dock_menus.clone(),
                 normalize_delim_key(&state.active_sql_delimiter),
                 default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
                 state.effective_shortcut_display("sql.execute"),
@@ -333,6 +336,65 @@ impl Render for HeaderDockView {
                 let show_keycap = action.primary && resolved_shortcut.is_some();
 
                 let btn_id = SharedString::from(format!("dock-act-{action_id}"));
+                if let Some(menu_items) = header_dock_menus
+                    .get(&action_id)
+                    .filter(|items| !items.is_empty())
+                {
+                    let menu_items: Vec<HeaderDockMenuItem> = menu_items.clone();
+                    let st_menu = self.app_state.clone();
+                    let mut menu_btn = Button::new(btn_id)
+                        .small()
+                        .dropdown_caret(true)
+                        .disabled(action.disabled)
+                        .label(action.label.clone());
+                    if action.primary {
+                        menu_btn = menu_btn.primary();
+                    } else if action.danger {
+                        menu_btn = menu_btn.danger();
+                    } else {
+                        menu_btn = menu_btn
+                            .outline()
+                            .when(tokens.mode.is_dark(), |b| b.bg(control_well_bg(&tokens)));
+                    }
+                    if let Some(ic) = icon {
+                        menu_btn = menu_btn.icon(ic);
+                    }
+                    if let Some(sc) = &resolved_shortcut {
+                        menu_btn = menu_btn.tooltip(format!("{} ({sc})", action.label));
+                    }
+                    let menu_popover = menu_btn.dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        menu = menu.min_w(px(184.0));
+                        for item in &menu_items {
+                            let item_id = item.id.clone();
+                            let st = st_menu.clone();
+                            let mut mi = PopupMenuItem::new(item.label.clone())
+                                .checked(item.checked)
+                                .disabled(item.disabled);
+                            if item.danger {
+                                mi = mi.danger();
+                            }
+                            if !item.disabled {
+                                mi = mi.on_click(move |_, _, cx| {
+                                    let emit_id = item_id.clone();
+                                    st.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::HeaderDockActionClicked(emit_id));
+                                    });
+                                });
+                            }
+                            menu = menu.item(mi);
+                        }
+                        menu
+                    });
+                    current_group_els.push(
+                        div()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .child(menu_popover)
+                            .into_any_element(),
+                    );
+                    continue;
+                }
+
                 let mut btn = if !action.primary && !action.danger && !show_label {
                     if let Some(ic) = icon {
                         zql_icon_button(btn_id, ic)

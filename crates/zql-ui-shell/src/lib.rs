@@ -14,6 +14,7 @@ pub mod modals;
 pub mod overlays;
 pub mod palettes;
 pub mod primitives;
+pub mod select;
 pub mod shortcuts;
 pub mod sql_highlighter;
 pub mod state;
@@ -25,7 +26,7 @@ pub use brand::{
     ZQL_BRAND_GLYPH_SVG, ZQL_BRAND_MARK_PNG, zql_brand_emblem, zql_brand_glyph, zql_brand_icon,
 };
 pub use db_icons::{db_type_icon, db_type_svg_bytes};
-pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
+pub use explorer::{ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::{
     ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, DockBadgeTone,
@@ -46,8 +47,8 @@ pub use modals::{CellViewerModal, TypedConfirmationModal, compute_cell_viewer_di
 pub use overlays::{
     ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
     ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
-    OverlayCloseCallback, classify_conflict_column, render_conflict_modal,
-    render_conflict_modal_for, render_export_modal, render_export_modal_for,
+    OverlayCloseCallback, OverlayKeyDownCallback, classify_conflict_column, guard_overlay_backdrop,
+    render_conflict_modal, render_conflict_modal_for, render_export_modal, render_export_modal_for,
 };
 pub use palettes::{
     CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
@@ -67,6 +68,10 @@ pub use primitives::{
     type_chip, window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button,
     zql_tool_button,
 };
+pub use select::{
+    DropdownOption, DropdownSelect, DropdownSelectCallback, DropdownSize, DropdownTone,
+    PlainSelectItem, SelectTone, ToneSelectItem, styled_form_select,
+};
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
     format_keystroke_for_display, keystroke_to_binding_str, keystroke_to_binding_str_for,
@@ -80,12 +85,12 @@ pub use sql_highlighter::{
 pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
     CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
-    EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockState,
-    NotificationEntry, NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog,
-    SettingsSection, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind,
-    default_sql_delimiter_label, is_settings_section, is_system_schema, management_tab_title,
-    management_tab_title_for, resolve_configured_default_schema, resolve_effective_default_schema,
-    resolve_startup_locale,
+    EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockMenuItem,
+    HeaderDockState, NamespaceListState, NotificationEntry, NotificationKind, NotificationTab,
+    PendingConfirmation, SchemaCatalog, SettingsSection, TableColumnCacheKey, TableColumnsEntry,
+    WorkbenchEvent, WorkspaceToolKind, default_sql_delimiter_label, is_settings_section,
+    is_system_schema, management_tab_title, management_tab_title_for, normalize_schema_key,
+    resolve_configured_default_schema, resolve_effective_default_schema, resolve_startup_locale,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
@@ -104,6 +109,9 @@ pub use theme::{
 };
 pub use zql_core;
 pub use zql_store;
+
+#[cfg(test)]
+mod interaction_tests;
 
 #[cfg(test)]
 mod tests {

@@ -18,12 +18,13 @@ use crate::{
     },
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Deferred, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    AnyElement, App, ClickEvent, Deferred, Div, ElementId, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName,
+        Disableable as _, GlobalState, Icon, IconName as ComponentIconName,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
         switch::Switch,
@@ -32,12 +33,134 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 use zql_core::CellValue;
 use zql_core::i18n::{Locale, current_locale};
 
 /// Shared close/dismiss callback for [`ModalShell`] and [`DrawerShell`].
 pub type OverlayCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Optional extra `KeyDownEvent` handler attached to a guarded overlay backdrop (e.g. ↑/↓/Enter
+/// navigation in palettes or confirmation modals). Executed only for non-`escape` keys when no
+/// inner deferred popover/select/menu is currently open.
+pub type OverlayKeyDownCallback = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+
+/// Attach unified single-layer dismissal guards (`Esc` / `CloseModal` + outer backdrop click)
+/// to any `window_overlay` backdrop [`Stateful<Div>`]:
+///
+/// 1. `CloseModal` action and raw `"escape"` key-down return early when
+///    [`GlobalState::is_in_deferred_context`] is `true`, so `Esc` closes only the active inner
+///    `Select` / `DropdownSelect` / `PopupMenu` and never dismisses the enclosing overlay.
+/// 2. `capture_mouse_down(MouseButton::Left, ...)` snapshots `is_in_deferred_context(cx)` into a
+///    keyed `Cell<bool>` BEFORE capture-phase `on_mouse_down_out` closes the inner popup; the
+///    subsequent backdrop `on_click` resets the cell and skips dismissing the overlay (1st outside
+///    click closes the popup, 2nd outside click closes the overlay).
+pub fn guard_overlay_backdrop(
+    backdrop: Stateful<Div>,
+    guard_id: impl Into<ElementId>,
+    dismissible: bool,
+    on_close: Option<OverlayCloseCallback>,
+    extra_key_down: Option<OverlayKeyDownCallback>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let deferred_on_mouse_down = window
+        .use_keyed_state(guard_id.into(), cx, |_, _| Rc::new(Cell::new(false)))
+        .read(cx)
+        .clone();
+
+    let md_flag = deferred_on_mouse_down.clone();
+    let mut backdrop = backdrop.capture_any_mouse_down(move |ev: &MouseDownEvent, _, cx| {
+        if ev.button == MouseButton::Left {
+            md_flag.set(GlobalState::is_in_deferred_context(cx));
+        }
+    });
+
+    if let Some(cb) = on_close.clone() {
+        backdrop = backdrop.on_action(move |_: &CloseModal, window, cx| {
+            if GlobalState::is_in_deferred_context(cx) {
+                return;
+            }
+            if dismissible {
+                cb(window, cx);
+            }
+        });
+    }
+
+    if on_close.is_some() || extra_key_down.is_some() {
+        let close_key = on_close.clone();
+        backdrop = backdrop.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if ev.keystroke.key == "escape" {
+                if GlobalState::is_in_deferred_context(cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                if dismissible
+                    && let Some(ref cb) = close_key
+                {
+                    cb(window, cx);
+                }
+                return;
+            }
+            if GlobalState::is_in_deferred_context(cx) {
+                return;
+            }
+            if let Some(ref extra) = extra_key_down {
+                extra(ev, window, cx);
+            }
+        });
+    }
+
+    if let Some(cb) = on_close {
+        let click_flag = deferred_on_mouse_down;
+        backdrop = backdrop.on_click(move |_, window, cx| {
+            if click_flag.replace(false) || GlobalState::is_in_deferred_context(cx) {
+                return;
+            }
+            if dismissible {
+                cb(window, cx);
+            }
+        });
+    }
+
+    backdrop
+}
+
+#[derive(IntoElement)]
+struct GuardedOverlayHost {
+    id: SharedString,
+    focus_handle: Option<FocusHandle>,
+    dismissible: bool,
+    on_close: Option<OverlayCloseCallback>,
+    justify_end: bool,
+    scrim: Hsla,
+    child: AnyElement,
+}
+
+impl RenderOnce for GuardedOverlayHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let backdrop = div()
+            .id(SharedString::from(format!("{}-backdrop", self.id)))
+            .absolute()
+            .inset_0()
+            .bg(self.scrim)
+            .flex()
+            .when(self.justify_end, |d| d.justify_end())
+            .when(!self.justify_end, |d| d.items_center().justify_center())
+            .when_some(self.focus_handle, |d, fh| d.track_focus(&fh))
+            .child(self.child);
+
+        guard_overlay_backdrop(
+            backdrop,
+            SharedString::from(format!("{}-dismiss-guard", self.id)),
+            self.dismissible,
+            self.on_close,
+            None,
+            window,
+            cx,
+        )
+    }
+}
 
 /// Single-track `window_overlay` centered modal shell enforcing ZQL's unified geometry:
 /// - `PAGE_HEADER_HEIGHT` (`52px`) single-row header with icon, title, optional badges/actions & close `×`
@@ -190,9 +313,7 @@ impl ModalShell {
         let id = self.id;
         let locale = self.locale.unwrap_or_else(current_locale);
         let dismissible = self.dismissible;
-        let close_backdrop = self.on_close.clone();
-        let close_action = self.on_close.clone();
-        let close_key = self.on_close.clone();
+        let close_host = self.on_close.clone();
         let close_btn = self.on_close;
 
         let icon_hex = self.icon_color.unwrap_or(tokens.primary);
@@ -299,48 +420,17 @@ impl ModalShell {
             .when_some(self.body, |d, body| d.child(body))
             .when_some(footer_el, |d, f| d.child(f));
 
-        let mut backdrop = div()
-            .id(SharedString::from(format!("{id}-backdrop")))
-            .absolute()
-            .inset_0()
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .items_center()
-            .justify_center();
-
-        if let Some(ref fh) = self.focus_handle {
-            backdrop = backdrop.track_focus(fh);
-        }
-        if let Some(cb) = close_action {
-            backdrop = backdrop.on_action(move |_: &CloseModal, window, cx| {
-                if dismissible {
-                    cb(window, cx);
-                }
-            });
-        }
-        if let Some(cb) = close_key {
-            backdrop = backdrop.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    if dismissible {
-                        cb(window, cx);
-                    }
-                }
-            });
-        }
-        if let Some(cb) = close_backdrop {
-            backdrop = backdrop.on_click(move |_, window, cx| {
-                if dismissible {
-                    cb(window, cx);
-                }
-            });
-        }
-
-        let backdrop = backdrop.child(animate_modal_card(
-            SharedString::from(format!("{id}-anim")),
-            card,
-        ));
-        window_overlay(window, self.priority, backdrop)
+        let host = GuardedOverlayHost {
+            id: id.clone(),
+            focus_handle: self.focus_handle,
+            dismissible,
+            on_close: close_host,
+            justify_end: false,
+            scrim: tokens.overlay_scrim(),
+            child: animate_modal_card(SharedString::from(format!("{id}-anim")), card)
+                .into_any_element(),
+        };
+        window_overlay(window, self.priority, host)
     }
 }
 
@@ -456,9 +546,7 @@ impl DrawerShell {
         let id = self.id;
         let locale = self.locale.unwrap_or_else(current_locale);
         let dismissible = self.dismissible;
-        let close_backdrop = self.on_close.clone();
-        let close_action = self.on_close.clone();
-        let close_key = self.on_close.clone();
+        let close_host = self.on_close.clone();
         let close_btn = self.on_close;
 
         let icon_hex = self.icon_color.unwrap_or(tokens.primary);
@@ -549,47 +637,17 @@ impl DrawerShell {
             .when_some(self.body, |d, body| d.child(body))
             .when_some(footer_el, |d, f| d.child(f));
 
-        let mut backdrop = div()
-            .id(SharedString::from(format!("{id}-backdrop")))
-            .absolute()
-            .inset_0()
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .justify_end();
-
-        if let Some(ref fh) = self.focus_handle {
-            backdrop = backdrop.track_focus(fh);
-        }
-        if let Some(cb) = close_action {
-            backdrop = backdrop.on_action(move |_: &CloseModal, window, cx| {
-                if dismissible {
-                    cb(window, cx);
-                }
-            });
-        }
-        if let Some(cb) = close_key {
-            backdrop = backdrop.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    if dismissible {
-                        cb(window, cx);
-                    }
-                }
-            });
-        }
-        if let Some(cb) = close_backdrop {
-            backdrop = backdrop.on_click(move |_, window, cx| {
-                if dismissible {
-                    cb(window, cx);
-                }
-            });
-        }
-
-        let backdrop = backdrop.child(animate_drawer_panel(
-            SharedString::from(format!("{id}-anim")),
-            panel,
-        ));
-        window_overlay(window, self.priority, backdrop)
+        let host = GuardedOverlayHost {
+            id: id.clone(),
+            focus_handle: self.focus_handle,
+            dismissible,
+            on_close: close_host,
+            justify_end: true,
+            scrim: tokens.overlay_scrim(),
+            child: animate_drawer_panel(SharedString::from(format!("{id}-anim")), panel)
+                .into_any_element(),
+        };
+        window_overlay(window, self.priority, host)
     }
 }
 

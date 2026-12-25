@@ -40,17 +40,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, uniform_list,
 };
-use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplorerFilterTab {
-    All,
-    Favorites,
-    Recent,
-}
+/// Threshold above which explorer search input enables an 80ms debounce (<= 2,000 keeps 0ms instant filter).
+pub(crate) const EXPLORER_FILTER_DEBOUNCE_THRESHOLD: usize = 2_000;
+const EXPLORER_FILTER_DEBOUNCE_MS: u64 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ExplorerObjectKind {
@@ -133,6 +130,7 @@ pub(crate) struct ExplorerWatchFingerprint {
     pub(crate) collapsed: bool,
     pub(crate) active_connection_id: Option<i64>,
     pub(crate) connections_revision: u64,
+    pub(crate) namespaces_revision: u64,
     pub(crate) explorer_schema: Option<String>,
     pub(crate) catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
     pub(crate) columns_revision: u64,
@@ -176,9 +174,15 @@ enum ExplorerVirtualRow {
     EmptyGroupHint {
         kind: ExplorerObjectKind,
     },
-    ObjectItem {
+    FavoriteItem {
         seq: usize,
         item: Arc<CatalogObjectItem>,
+        is_expanded: bool,
+    },
+    ObjectItem {
+        seq: usize,
+        kind: ExplorerObjectKind,
+        item_idx: usize,
         is_fav: bool,
         is_expanded: bool,
     },
@@ -268,24 +272,46 @@ pub struct ResourceExplorerView {
     expanded_tables: HashSet<TableColumnCacheKey>,
     local_tree_version: u64,
     last_watch: Option<ExplorerWatchFingerprint>,
+    cached_catalog: Arc<SchemaCatalog>,
     cached_tree_key: Option<ExplorerTreeCacheKey>,
     cached_rows: Vec<ExplorerVirtualRow>,
     cached_fav_empty: bool,
+    debounced_keyword: String,
+    filter_debounce_seq: u64,
+    filter_debounce_task: Option<gpui_kit::Task<()>>,
     drag_armed: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
+fn resolve_explorer_catalog(
+    state: &AppState,
+    connection_id: i64,
+    explorer_schema: Option<&str>,
+) -> Option<Arc<SchemaCatalog>> {
+    if let Some(cat) = state.catalogs.get(&connection_id)
+        && (cat.loading || cat.error.is_some())
+        && cat.matches_schema(explorer_schema)
+    {
+        return Some(Arc::new(cat.clone()));
+    }
+    state
+        .schema_catalog(connection_id, explorer_schema)
+        .or_else(|| state.catalogs.get(&connection_id).map(|c| Arc::new(c.clone())))
+}
+
 impl ResourceExplorerView {
     pub(crate) fn compute_watch_fingerprint(state: &AppState) -> ExplorerWatchFingerprint {
-        let catalog_state = state.active_catalog().map(|c| {
-            (
-                c.revision,
-                c.loading,
-                c.loading_more,
-                c.error.is_some(),
-                c.page,
-                c.total_count,
-            )
+        let catalog_state = state.active_connection_id.and_then(|cid| {
+            resolve_explorer_catalog(state, cid, state.explorer_schema.as_deref()).map(|c| {
+                (
+                    c.revision,
+                    c.loading,
+                    c.loading_more,
+                    c.error.is_some(),
+                    c.page,
+                    c.total_count,
+                )
+            })
         });
         ExplorerWatchFingerprint {
             theme_mode: state.theme_mode,
@@ -293,6 +319,7 @@ impl ResourceExplorerView {
             collapsed: state.explorer_collapsed,
             active_connection_id: state.active_connection_id,
             connections_revision: state.connections_revision,
+            namespaces_revision: state.namespaces_revision,
             explorer_schema: state.explorer_schema.clone(),
             catalog_state,
             columns_revision: state.explorer_columns_revision,
@@ -317,22 +344,67 @@ impl ResourceExplorerView {
         let input_sub = cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => {
-                    cx.notify();
+                    let next_kw = input.read(cx).value().trim().to_lowercase();
+                    let total_objects = {
+                        let st = this.app_state.read(cx);
+                        st.active_connection_id
+                            .and_then(|cid| {
+                                resolve_explorer_catalog(st, cid, st.explorer_schema.as_deref())
+                            })
+                            .map_or(0, |c| c.loaded_count())
+                    };
+                    this.filter_debounce_seq = this.filter_debounce_seq.wrapping_add(1);
+                    if next_kw.is_empty() || total_objects <= EXPLORER_FILTER_DEBOUNCE_THRESHOLD {
+                        this.filter_debounce_task = None;
+                        if this.debounced_keyword != next_kw {
+                            this.debounced_keyword = next_kw;
+                            cx.notify();
+                        }
+                    } else {
+                        let seq = this.filter_debounce_seq;
+                        this.filter_debounce_task = Some(cx.spawn(async move |view, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(EXPLORER_FILTER_DEBOUNCE_MS))
+                                .await;
+                            let _ = view.update(cx, |this, cx| {
+                                if this.filter_debounce_seq == seq
+                                    && this.debounced_keyword != next_kw
+                                {
+                                    this.debounced_keyword = next_kw;
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
                 }
                 InputEvent::PressEnter { .. } => {
-                    let kw = input.read(cx).value().trim().to_string();
+                    let kw_raw = input.read(cx).value().trim().to_string();
+                    let kw_lower = kw_raw.to_lowercase();
+                    this.filter_debounce_seq = this.filter_debounce_seq.wrapping_add(1);
+                    this.filter_debounce_task = None;
+                    if this.debounced_keyword != kw_lower {
+                        this.debounced_keyword = kw_lower;
+                        cx.notify();
+                    }
                     let (cid_opt, sc, should_server_search) = {
                         let st = this.app_state.read(cx);
-                        let cat = st.active_catalog();
-                        let server_mode = cat.is_some_and(|c| c.has_more || !c.loaded_keyword.is_empty());
-                        (st.active_connection_id, st.explorer_schema.clone(), server_mode)
+                        let cat = st.active_connection_id.and_then(|cid| {
+                            resolve_explorer_catalog(st, cid, st.explorer_schema.as_deref())
+                        });
+                        let server_mode =
+                            cat.is_some_and(|c| c.has_more || !c.loaded_keyword.is_empty());
+                        (
+                            st.active_connection_id,
+                            st.explorer_schema.clone(),
+                            server_mode,
+                        )
                     };
                     if should_server_search && let Some(cid) = cid_opt {
                         this.app_state.update(cx, |_, cx| {
                             cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
                                 connection_id: cid,
                                 schema: sc,
-                                keyword: kw,
+                                keyword: kw_raw,
                                 page: 0,
                             });
                         });
@@ -381,9 +453,13 @@ impl ResourceExplorerView {
             expanded_tables: HashSet::new(),
             local_tree_version: 0,
             last_watch: Some(initial_watch),
+            cached_catalog: Arc::new(SchemaCatalog::default()),
             cached_tree_key: None,
             cached_rows: Vec::new(),
             cached_fav_empty: true,
+            debounced_keyword: String::new(),
+            filter_debounce_seq: 0,
+            filter_debounce_task: None,
             drag_armed: Rc::new(Cell::new(false)),
             _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
@@ -733,14 +809,19 @@ impl ResourceExplorerView {
     fn render_explorer_body(&mut self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let (locale, active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
             let state = self.app_state.read(cx);
-            let cat = state.active_catalog();
+            let active_cid = state.active_connection_id;
+            let cat = active_cid
+                .and_then(|cid| resolve_explorer_catalog(state, cid, state.explorer_schema.as_deref()));
+            let schemas = active_cid
+                .map(|cid| state.connection_schema_names(cid).to_vec())
+                .unwrap_or_default();
             (
                 state.locale(),
-                state.active_connection_id,
+                active_cid,
                 state.explorer_schema.clone(),
-                cat.is_some_and(|c| c.loading),
-                cat.and_then(|c| c.error.clone()),
-                cat.map(|c| c.schemas.clone()).unwrap_or_default(),
+                cat.as_ref().is_some_and(|c| c.loading),
+                cat.as_ref().and_then(|c| c.error.clone()),
+                schemas,
             )
         };
 
@@ -784,7 +865,7 @@ impl ResourceExplorerView {
                 .into_any_element();
         };
 
-        let keyword = self.search_input.read(cx).value().trim().to_lowercase();
+        let keyword = self.debounced_keyword.clone();
         let schema_label = explorer_schema
             .clone()
             .unwrap_or_else(|| ExplorerMsg::SchemaDefault.get(locale).to_string());
@@ -956,8 +1037,9 @@ impl ResourceExplorerView {
         favorites_only: bool,
         local_tree_version: u64,
     ) -> ExplorerTreeCacheKey {
-        let empty_cat = SchemaCatalog::default();
-        let cat = state.catalogs.get(&connection_id).unwrap_or(&empty_cat);
+        let cat_arc = resolve_explorer_catalog(state, connection_id, explorer_schema.as_deref())
+            .unwrap_or_else(|| Arc::new(SchemaCatalog::default()));
+        let cat = cat_arc.as_ref();
         ExplorerTreeCacheKey {
             connection_id,
             locale: state.locale(),
@@ -984,8 +1066,6 @@ impl ResourceExplorerView {
         cx: &gpui_kit::App,
     ) {
         let state = self.app_state.read(cx);
-        let empty_cat = SchemaCatalog::default();
-        let cat = state.catalogs.get(&connection_id).unwrap_or(&empty_cat);
         let key = Self::build_tree_cache_key(
             state,
             connection_id,
@@ -998,99 +1078,95 @@ impl ResourceExplorerView {
             return;
         }
 
+        let cat_arc = resolve_explorer_catalog(state, connection_id, explorer_schema.as_deref())
+            .unwrap_or_else(|| Arc::new(SchemaCatalog::default()));
+        let cat = cat_arc.as_ref();
         let searching = !keyword.is_empty();
+        let has_expanded_tables = !self.expanded_tables.is_empty();
         let mut rows = Vec::new();
         let mut row_seq = 0usize;
 
-        let push_object_and_columns =
+        let push_expanded_columns =
             |rows: &mut Vec<ExplorerVirtualRow>,
-             seq: &mut usize,
-             item: Arc<CatalogObjectItem>,
-             is_fav: bool,
-             expanded_tables: &HashSet<TableColumnCacheKey>,
+             cur_seq: usize,
+             table_name: &str,
+             col_key: &TableColumnCacheKey,
              state: &AppState| {
-                let is_table = item.kind.is_none();
-                let col_key = is_table.then(|| {
-                    TableColumnCacheKey::new(item.connection_id, item.schema.clone(), &item.name)
-                });
-                let is_expanded = col_key
-                    .as_ref()
-                    .is_some_and(|k| expanded_tables.contains(k));
-                let cur_seq = *seq;
-                *seq += 1;
-                rows.push(ExplorerVirtualRow::ObjectItem {
-                    seq: cur_seq,
-                    item: item.clone(),
-                    is_fav,
-                    is_expanded,
-                });
-                if is_expanded
-                    && let Some(ref k) = col_key
-                {
-                    match state.explorer_table_columns.get(k) {
-                        None => rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq }),
-                        Some(entry) if entry.loading => {
-                            rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq });
-                        }
-                        Some(entry) if entry.error.is_some() => {
-                            rows.push(ExplorerVirtualRow::ColumnsError {
-                                seq: cur_seq,
-                                message: entry.error.clone().unwrap_or_default(),
+                match state.explorer_table_columns.get(col_key) {
+                    None => rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq }),
+                    Some(entry) if entry.loading => {
+                        rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq });
+                    }
+                    Some(entry) if entry.error.is_some() => {
+                        rows.push(ExplorerVirtualRow::ColumnsError {
+                            seq: cur_seq,
+                            message: entry.error.clone().unwrap_or_default(),
+                        });
+                    }
+                    Some(entry) if entry.columns.is_empty() => {
+                        rows.push(ExplorerVirtualRow::ColumnsEmpty { seq: cur_seq });
+                    }
+                    Some(entry) => {
+                        let tbl_shared = SharedString::from(table_name.to_string());
+                        for (col_ix, col) in entry.columns.iter().enumerate() {
+                            rows.push(ExplorerVirtualRow::ColumnItem {
+                                obj_seq: cur_seq,
+                                col_ix,
+                                table_name: tbl_shared.clone(),
+                                col: col.clone(),
                             });
-                        }
-                        Some(entry) if entry.columns.is_empty() => {
-                            rows.push(ExplorerVirtualRow::ColumnsEmpty { seq: cur_seq });
-                        }
-                        Some(entry) => {
-                            let tbl_shared = SharedString::from(item.name.clone());
-                            for (col_ix, col) in entry.columns.iter().enumerate() {
-                                rows.push(ExplorerVirtualRow::ColumnItem {
-                                    obj_seq: cur_seq,
-                                    col_ix,
-                                    table_name: tbl_shared.clone(),
-                                    col: col.clone(),
-                                });
-                            }
                         }
                     }
                 }
             };
 
-        let fav_items: Vec<Arc<CatalogObjectItem>> = state
+        // Pre-build a local favorite lookup set for `connection_id` once (O(F)) instead of O(N×F).
+        let fav_set: HashSet<(Option<&str>, String)> = state
             .favorite_objects
             .iter()
-            .filter(|o| {
-                o.connection_id == connection_id
-                    && (!searching || contains_ignore_case(&o.object_name, keyword))
-            })
-            .map(|o| {
-                let kind = object_type_to_kind(&o.object_type);
-                let bucket = match kind {
-                    None => &cat.tables,
-                    Some(SchemaObjectKind::View) => &cat.views,
-                    Some(SchemaObjectKind::MaterializedView) => &cat.materialized_views,
-                    Some(SchemaObjectKind::Sequence) => &cat.sequences,
-                    Some(SchemaObjectKind::Trigger) => &cat.triggers,
-                    Some(SchemaObjectKind::Procedure) => &cat.procedures,
-                    Some(SchemaObjectKind::Function) => &cat.functions,
-                };
-                let comment = bucket
-                    .iter()
-                    .find(|it| {
-                        it.schema == o.schema_name
-                            && it.name.eq_ignore_ascii_case(&o.object_name)
-                    })
-                    .and_then(|it| it.comment.clone());
-                Arc::new(CatalogObjectItem {
-                    connection_id: o.connection_id,
-                    schema: o.schema_name.clone(),
-                    name: o.object_name.clone(),
-                    kind,
-                    object_type: o.object_type.clone(),
-                    comment,
-                })
-            })
+            .filter(|o| o.connection_id == connection_id)
+            .map(|o| (o.schema_name.as_deref(), o.object_name.to_ascii_lowercase()))
             .collect();
+
+        let fav_items: Vec<Arc<CatalogObjectItem>> = if fav_set.is_empty() {
+            Vec::new()
+        } else {
+            state
+                .favorite_objects
+                .iter()
+                .filter(|o| {
+                    o.connection_id == connection_id
+                        && (!searching || contains_ignore_case(&o.object_name, keyword))
+                })
+                .map(|o| {
+                    let kind = object_type_to_kind(&o.object_type);
+                    let bucket = match kind {
+                        None => &cat.tables,
+                        Some(SchemaObjectKind::View) => &cat.views,
+                        Some(SchemaObjectKind::MaterializedView) => &cat.materialized_views,
+                        Some(SchemaObjectKind::Sequence) => &cat.sequences,
+                        Some(SchemaObjectKind::Trigger) => &cat.triggers,
+                        Some(SchemaObjectKind::Procedure) => &cat.procedures,
+                        Some(SchemaObjectKind::Function) => &cat.functions,
+                    };
+                    let comment = bucket
+                        .iter()
+                        .find(|it| {
+                            it.schema == o.schema_name
+                                && it.name.eq_ignore_ascii_case(&o.object_name)
+                        })
+                        .and_then(|it| it.comment.clone());
+                    Arc::new(CatalogObjectItem {
+                        connection_id: o.connection_id,
+                        schema: o.schema_name.clone(),
+                        name: o.object_name.clone(),
+                        kind,
+                        object_type: o.object_type.clone(),
+                        comment,
+                    })
+                })
+                .collect()
+        };
 
         self.cached_fav_empty = fav_items.is_empty();
         if !fav_items.is_empty() {
@@ -1101,19 +1177,32 @@ impl ResourceExplorerView {
             });
             if fav_expanded {
                 for item in fav_items {
-                    push_object_and_columns(
-                        &mut rows,
-                        &mut row_seq,
+                    let is_table = item.kind.is_none();
+                    let col_key = (is_table && has_expanded_tables).then(|| {
+                        TableColumnCacheKey::new(item.connection_id, item.schema.clone(), &item.name)
+                    });
+                    let is_expanded = col_key
+                        .as_ref()
+                        .is_some_and(|k| self.expanded_tables.contains(k));
+                    let cur_seq = row_seq;
+                    row_seq += 1;
+                    let tbl_name = item.name.clone();
+                    rows.push(ExplorerVirtualRow::FavoriteItem {
+                        seq: cur_seq,
                         item,
-                        true,
-                        &self.expanded_tables,
-                        state,
-                    );
+                        is_expanded,
+                    });
+                    if is_expanded
+                        && let Some(ref k) = col_key
+                    {
+                        push_expanded_columns(&mut rows, cur_seq, &tbl_name, k, state);
+                    }
                 }
             }
         }
 
         if self.favorites_only {
+            self.cached_catalog = cat_arc;
             self.cached_rows = rows;
             self.cached_tree_key = Some(key);
             return;
@@ -1131,19 +1220,24 @@ impl ResourceExplorerView {
 
         for kind in ExplorerObjectKind::ALL {
             let all_items = kind.items(cat);
-            let matched: Vec<&CatalogObjectItem> = all_items
-                .iter()
-                .filter(|i| {
-                    !searching
-                        || contains_ignore_case(&i.name, keyword)
-                        || i.comment
-                            .as_deref()
-                            .is_some_and(|c| contains_ignore_case(c, keyword))
-                })
-                .collect();
+            let matched_indices: Vec<usize> = if !searching {
+                (0..all_items.len()).collect()
+            } else {
+                all_items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, i)| {
+                        let ok = contains_ignore_case(&i.name, keyword)
+                            || i.comment
+                                .as_deref()
+                                .is_some_and(|c| contains_ignore_case(c, keyword));
+                        ok.then_some(idx)
+                    })
+                    .collect()
+            };
 
             let hosts_load_more = cat.has_more && kind == load_more_host_kind;
-            if matched.is_empty()
+            if matched_indices.is_empty()
                 && !hosts_load_more
                 && (searching || kind != ExplorerObjectKind::Tables)
             {
@@ -1152,30 +1246,47 @@ impl ResourceExplorerView {
             let expanded = searching || self.expanded_kinds.contains(&kind);
             rows.push(ExplorerVirtualRow::KindHeader {
                 kind,
-                count: matched.len(),
+                count: matched_indices.len(),
                 expanded,
                 connection_id,
                 schema: explorer_schema.clone(),
             });
 
             if expanded {
-                if matched.is_empty() && !hosts_load_more {
+                if matched_indices.is_empty() && !hosts_load_more {
                     rows.push(ExplorerVirtualRow::EmptyGroupHint { kind });
                 } else {
-                    for item in matched {
-                        let is_fav = state.is_favorite_object(
-                            item.connection_id,
-                            item.schema.as_deref(),
-                            &item.name,
-                        );
-                        push_object_and_columns(
-                            &mut rows,
-                            &mut row_seq,
-                            Arc::new(item.clone()),
+                    let has_favs = !fav_set.is_empty();
+                    for item_idx in matched_indices {
+                        let item = &all_items[item_idx];
+                        let is_fav = has_favs
+                            && fav_set
+                                .contains(&(item.schema.as_deref(), item.name.to_ascii_lowercase()));
+                        let is_table = item.kind.is_none();
+                        let col_key = (is_table && has_expanded_tables).then(|| {
+                            TableColumnCacheKey::new(
+                                item.connection_id,
+                                item.schema.clone(),
+                                &item.name,
+                            )
+                        });
+                        let is_expanded = col_key
+                            .as_ref()
+                            .is_some_and(|k| self.expanded_tables.contains(k));
+                        let cur_seq = row_seq;
+                        row_seq += 1;
+                        rows.push(ExplorerVirtualRow::ObjectItem {
+                            seq: cur_seq,
+                            kind,
+                            item_idx,
                             is_fav,
-                            &self.expanded_tables,
-                            state,
-                        );
+                            is_expanded,
+                        });
+                        if is_expanded
+                            && let Some(ref k) = col_key
+                        {
+                            push_expanded_columns(&mut rows, cur_seq, &item.name, k, state);
+                        }
                     }
                     if hosts_load_more {
                         let loaded = cat.tables.len();
@@ -1193,7 +1304,11 @@ impl ResourceExplorerView {
             }
         }
 
-        if searching && (cat.has_more || !cat.loaded_keyword.eq_ignore_ascii_case(keyword)) {
+        if searching
+            && (cat.has_more
+                || (!cat.loaded_keyword.is_empty()
+                    && !cat.loaded_keyword.eq_ignore_ascii_case(keyword)))
+        {
             rows.push(ExplorerVirtualRow::ServerSearch {
                 connection_id,
                 schema: explorer_schema.clone(),
@@ -1201,6 +1316,7 @@ impl ResourceExplorerView {
             });
         }
 
+        self.cached_catalog = cat_arc;
         self.cached_rows = rows;
         self.cached_tree_key = Some(key);
     }
@@ -1234,12 +1350,7 @@ impl ResourceExplorerView {
                 .into_any_element();
         }
 
-        let cat_has_more = self
-            .app_state
-            .read(cx)
-            .catalogs
-            .get(&connection_id)
-            .is_some_and(|c| c.has_more);
+        let cat_has_more = self.cached_catalog.has_more;
         if self.cached_rows.is_empty() && !cat_has_more {
             return div()
                 .flex_1()
@@ -1268,7 +1379,7 @@ impl ResourceExplorerView {
                         st.tokens(),
                         st.locale(),
                         st.active_tab_id.clone(),
-                        this.search_input.read(cx).value().trim().to_string(),
+                        this.debounced_keyword.clone(),
                     )
                 };
                 let mut elements = Vec::with_capacity(visible_range.len());
@@ -1509,16 +1620,15 @@ impl ResourceExplorerView {
                 .text_color(ThemeTokens::color(tokens.text_disabled))
                 .child(ExplorerMsg::EmptyGroupHint.get(locale))
                 .into_any_element(),
-            ExplorerVirtualRow::ObjectItem {
+            ExplorerVirtualRow::FavoriteItem {
                 seq,
                 item,
-                is_fav,
                 is_expanded,
             } => self
                 .render_virtual_object_row(
                     seq,
                     item,
-                    is_fav,
+                    true,
                     is_expanded,
                     active_tab_id,
                     search_kw,
@@ -1527,6 +1637,28 @@ impl ResourceExplorerView {
                     cx,
                 )
                 .into_any_element(),
+            ExplorerVirtualRow::ObjectItem {
+                seq,
+                kind,
+                item_idx,
+                is_fav,
+                is_expanded,
+            } => match kind.items(&self.cached_catalog).get(item_idx) {
+                Some(item_ref) => self
+                    .render_virtual_object_row(
+                        seq,
+                        Arc::new(item_ref.clone()),
+                        is_fav,
+                        is_expanded,
+                        active_tab_id,
+                        search_kw,
+                        locale,
+                        tokens,
+                        cx,
+                    )
+                    .into_any_element(),
+                None => div().h(px(ROW_TREE)).into_any_element(),
+            },
             ExplorerVirtualRow::ColumnsLoading { seq } => div()
                 .id(("exp-col-loading", seq))
                 .ml(px(SPACE_2XL + SPACE_LG))
@@ -2364,4 +2496,28 @@ fn sidebar_filter_input(input: &Entity<InputState>, tokens: &ThemeTokens) -> gpu
                 )
                 .cleanable(true),
         )
+}
+
+#[cfg(test)]
+impl ResourceExplorerView {
+    pub(crate) fn cached_rows_len(&self) -> usize {
+        self.cached_rows.len()
+    }
+
+    pub(crate) fn has_load_more_or_server_search_row(&self) -> bool {
+        self.cached_rows.iter().any(|r| {
+            matches!(
+                r,
+                ExplorerVirtualRow::LoadMore { .. } | ExplorerVirtualRow::ServerSearch { .. }
+            )
+        })
+    }
+
+    pub(crate) fn debounced_keyword_for_test(&self) -> &str {
+        &self.debounced_keyword
+    }
+
+    pub(crate) fn search_input_for_test(&self) -> Entity<InputState> {
+        self.search_input.clone()
+    }
 }

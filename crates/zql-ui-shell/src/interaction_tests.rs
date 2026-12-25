@@ -1,0 +1,1121 @@
+//! Unit and headless `#[gpui_kit::test]` interaction tests covering:
+//! - Track A (`PlainSelectItem`, `ToneSelectItem`, `styled_form_select`) & Track B (`DropdownSelect`)
+//! - Wide-screen `HeaderDock` dropdown menu actions
+//! - Single-layer `window_overlay` backdrop dismissal guard (`Esc` & outer backdrop click)
+//! - Shared `(connection_id, schema)` catalog, `NamespaceListState` isolation, `objects_loaded`
+//!   semantics, and O(N) `SchemaCatalog::merge_page`
+//! - Unthrottled `ResourceExplorerView` full display & >2,000 object filter debounce
+//! - `ObjectSearchModal` Top-80 caching & active SQL tab context priority
+
+use crate::{
+    AppState, CatalogObjectItem, DockBadgeTone, DocumentTab, DocumentTabId, DrawerShell,
+    DropdownOption, DropdownSelect, DropdownTone, HeaderDockAction, HeaderDockMenuItem,
+    HeaderDockState, HeaderDockView, ModalShell, ObjectSearchModal, PlainSelectItem,
+    ResourceExplorerView, SchemaCatalog, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent,
+    palettes::{ObjectSearchKindFilter, resolve_object_search_catalog},
+    register_keybindings, styled_form_select,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext, Window, WindowHandle,
+    assets::IconName,
+    base::Root,
+    component::{
+        GlobalState, IndexPath,
+        searchable_list::SearchableListItem,
+        select::SelectState,
+    },
+    div, point, px, size,
+    test::{TestEventExt as _, TestSupportExt as _, TestWindowExt as _},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zql_core::{
+    ConnectionProfile, DbType, DriverMode, Environment, SchemaObjectKind, SshTunnelSummary,
+};
+
+fn make_profile(id: i64, name: &str, env: Environment) -> ConnectionProfile {
+    ConnectionProfile {
+        id,
+        name: name.to_string(),
+        db_type: DbType::PostgreSql,
+        jdbc_url: "jdbc:postgresql://localhost:5432/demo".to_string(),
+        username: "postgres".to_string(),
+        environment: env,
+        readonly: false,
+        driver_mode: DriverMode::Auto,
+        group_name: None,
+        tags: Vec::new(),
+        default_schema: Some("public".to_string()),
+        init_sql: None,
+        description: None,
+        ssh: SshTunnelSummary::default(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    }
+}
+
+fn make_table(connection_id: i64, schema: &str, name: &str) -> CatalogObjectItem {
+    CatalogObjectItem {
+        connection_id,
+        schema: Some(schema.to_string()),
+        name: name.to_string(),
+        object_type: "TABLE".to_string(),
+        kind: None,
+        comment: None,
+    }
+}
+
+fn make_view(connection_id: i64, schema: &str, name: &str) -> CatalogObjectItem {
+    CatalogObjectItem {
+        connection_id,
+        schema: Some(schema.to_string()),
+        name: name.to_string(),
+        object_type: "VIEW".to_string(),
+        kind: Some(SchemaObjectKind::View),
+        comment: None,
+    }
+}
+
+fn dispatch_and_render(
+    window: WindowHandle<Root>,
+    cx: &mut TestAppContext,
+    action: impl FnOnce(&mut Window, &mut App),
+) {
+    cx.update_window(window.into(), |_, window, cx| action(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn click_window_point(window: WindowHandle<Root>, cx: &mut TestAppContext, pos: Point<Pixels>) {
+    dispatch_and_render(window, cx, |window, cx| {
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Left, cx);
+        window.pointer_up(pos, MouseButton::Left, cx);
+    });
+}
+
+// ============================================================================
+// 1. Track A & Track B Unit Tests
+// ============================================================================
+
+#[test]
+fn plain_and_tone_select_items_support_search_subtitle_disabled_and_display_title() {
+    let plain = PlainSelectItem::new(500usize, "每页 500 行").disabled(true);
+    assert_eq!(plain.title().as_ref(), "每页 500 行");
+    assert_eq!(*plain.value(), 500usize);
+    assert!(SearchableListItem::disabled(&plain));
+    assert!(plain.matches("500"));
+    assert!(!plain.matches("1000"));
+
+    let normal = ToneSelectItem::new(Environment::Dev, "开发环境").subtitle("dev-db");
+    assert!(normal.display_title().is_none());
+    assert!(normal.matches("DEV-DB"));
+    assert!(normal.matches("开发"));
+    assert!(!normal.matches("prod"));
+
+    let prod = ToneSelectItem::new(Environment::Prod, "生产环境 (PROD)")
+        .subtitle("orders-primary")
+        .icon(IconName::ShieldAlert)
+        .tone(SelectTone::Danger);
+    assert!(prod.display_title().is_some());
+    assert!(prod.matches("orders"));
+    assert!(prod.matches("prod"));
+    assert!(!SearchableListItem::disabled(&prod));
+
+    let dot = ToneSelectItem::new(Environment::Test, "测试环境")
+        .tone(SelectTone::SemanticDot(ThemeTokens::light().env_test))
+        .disabled(true);
+    assert!(dot.display_title().is_some());
+    assert!(SearchableListItem::disabled(&dot));
+}
+
+// ============================================================================
+// 2. Shared Catalog, NamespaceListState & O(N) merge_page Unit Tests
+// ============================================================================
+
+#[test]
+fn merge_page_is_linear_deduplicates_case_insensitively_and_marks_objects_loaded() {
+    let mut cat = SchemaCatalog::default();
+    assert!(!cat.objects_loaded, "default SchemaCatalog must start unloaded");
+    assert!(!cat.truncated);
+
+    // 10,000 unique tables + 2,000 case-variant duplicates + 1,000 views = 13,000 inputs
+    let mut page0 = Vec::with_capacity(13_000);
+    for i in 0..10_000usize {
+        page0.push(make_table(1, "public", &format!("tbl_{i:05}")));
+    }
+    for i in 0..2_000usize {
+        page0.push(make_table(1, "public", &format!("TBL_{i:05}")));
+    }
+    for i in 0..1_000usize {
+        page0.push(make_view(1, "public", &format!("vw_{i:04}")));
+    }
+
+    let start = Instant::now();
+    cat.merge_page(page0, 0, 15_000, 11_000, false, String::new());
+    let elapsed = start.elapsed();
+
+    assert!(cat.objects_loaded);
+    assert!(!cat.loading);
+    assert!(!cat.loading_more);
+    assert!(cat.error.is_none());
+    assert_eq!(cat.tables.len(), 10_000);
+    assert_eq!(cat.views.len(), 1_000);
+    assert_eq!(cat.loaded_count(), 11_000);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "O(N) merge_page for 13k items took too long: {elapsed:?}"
+    );
+
+    // Page 1 append deduplicates against existing page 0 entries without clearing page 0
+    let page1 = vec![
+        make_table(1, "public", "tbl_00001"),
+        make_table(1, "public", "tbl_10000"),
+    ];
+    cat.merge_page(page1, 1, 100, 11_001, false, String::new());
+    assert_eq!(cat.tables.len(), 10_001);
+}
+
+#[test]
+fn namespace_list_state_never_fabricates_empty_schema_catalog() {
+    let mut state = AppState::new(None);
+    let mut pg = make_profile(1, "pg-dev", Environment::Dev);
+    pg.default_schema = None;
+    state.apply_set_connections(vec![pg]);
+
+    let sql_tab = DocumentTabId::Sql("sql-ns-test".into());
+    state.tabs.push(DocumentTab {
+        id: sql_tab.clone(),
+        title: "Query 1".into(),
+        connection_id: 1,
+        execution_schema: None,
+        dirty: false,
+        initial_sql: None,
+    });
+    state.active_tab_id = Some(sql_tab.clone());
+
+    let events = state.apply_set_connection_namespaces(
+        1,
+        vec!["pg_catalog".into(), "public".into(), "analytics".into()],
+    );
+    assert!(
+        state.catalogs.is_empty(),
+        "setting namespaces must never write a fake empty SchemaCatalog into AppState::catalogs"
+    );
+    assert!(
+        state.schema_catalogs.is_empty(),
+        "setting namespaces must never populate AppState::schema_catalogs"
+    );
+    assert!(state.schema_catalog(1, Some("public")).is_none());
+    assert_eq!(
+        state.connection_namespaces(1).map(|n| n.schemas.as_slice()),
+        Some(
+            &[
+                "pg_catalog".to_string(),
+                "public".to_string(),
+                "analytics".to_string()
+            ][..]
+        )
+    );
+    assert_eq!(state.explorer_schema.as_deref(), Some("public"));
+    assert_eq!(state.tabs[0].execution_schema.as_deref(), Some("public"));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        WorkbenchEvent::SelectTabSchema { tab_id, schema }
+            if tab_id == &sql_tab && schema.as_deref() == Some("public")
+    )));
+}
+
+#[test]
+fn shared_schema_catalogs_store_per_schema_arcs_and_invalidate_precisely() {
+    let mut state = AppState::new(None);
+    state.apply_set_connections(vec![
+        make_profile(1, "pg-1", Environment::Dev),
+        make_profile(2, "pg-2", Environment::Test),
+    ]);
+
+    let mut pub_cat = SchemaCatalog {
+        active_schema: Some("public".into()),
+        schemas: vec!["public".into(), "analytics".into()],
+        ..Default::default()
+    };
+    pub_cat.merge_page(
+        vec![make_table(1, "public", "users")],
+        0,
+        100,
+        1,
+        false,
+        String::new(),
+    );
+    let mut ana_cat = SchemaCatalog {
+        active_schema: Some("analytics".into()),
+        schemas: vec!["public".into(), "analytics".into()],
+        ..Default::default()
+    };
+    ana_cat.merge_page(
+        vec![make_table(1, "analytics", "events")],
+        0,
+        100,
+        1,
+        false,
+        String::new(),
+    );
+    let mut conn2_cat = SchemaCatalog {
+        active_schema: Some("public".into()),
+        schemas: vec!["public".into()],
+        ..Default::default()
+    };
+    conn2_cat.merge_page(
+        vec![make_table(2, "public", "billing")],
+        0,
+        100,
+        1,
+        false,
+        String::new(),
+    );
+
+    state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(pub_cat));
+    state.apply_set_schema_catalog(1, Some("analytics".into()), Arc::new(ana_cat));
+    state.apply_set_schema_catalog(2, Some("public".into()), Arc::new(conn2_cat));
+
+    // Case-insensitive lookup returns identical shared Arc
+    let got_ana_1 = state
+        .schema_catalog(1, Some("ANALYTICS"))
+        .expect("analytics catalog present");
+    let got_ana_2 = state
+        .schema_catalog(1, Some("analytics"))
+        .expect("analytics catalog present");
+    assert!(Arc::ptr_eq(&got_ana_1, &got_ana_2));
+    assert_eq!(got_ana_1.tables[0].name, "events");
+    assert!(got_ana_1.objects_loaded);
+
+    let got_pub = state
+        .schema_catalog(1, Some("public"))
+        .expect("public catalog present");
+    assert_eq!(got_pub.tables[0].name, "users");
+    assert!(got_ana_1.revision > got_pub.revision);
+
+    // Single-schema invalidation removes only `public` on conn 1
+    assert!(state.apply_invalidate_schema_catalog(1, Some("PUBLIC")));
+    assert!(state.schema_catalog(1, Some("public")).is_none());
+    assert!(state.schema_catalog(1, Some("analytics")).is_some());
+    assert!(state.schema_catalog(2, Some("public")).is_some());
+
+    // Connection invalidation removes all conn 1 catalogs & namespaces without touching conn 2
+    assert!(state.apply_invalidate_connection_catalogs(1));
+    assert!(state.schema_catalog(1, Some("analytics")).is_none());
+    assert!(state.connection_namespaces(1).is_none());
+    assert!(state.schema_catalog(2, Some("public")).is_some());
+}
+
+#[test]
+fn all_six_window_overlay_backdrops_use_unified_dismiss_guard() {
+    let files = [
+        ("overlays.rs", include_str!("overlays.rs"), 1usize),
+        ("status_bar.rs", include_str!("status_bar.rs"), 1usize),
+        ("palettes.rs", include_str!("palettes.rs"), 2usize),
+        ("modals.rs", include_str!("modals.rs"), 1usize),
+    ];
+    for (name, src, expected_min_calls) in files {
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let calls = prod.matches("guard_overlay_backdrop(").count();
+        assert!(
+            calls >= expected_min_calls,
+            "{name} expected at least {expected_min_calls} guard_overlay_backdrop call(s), found {calls}"
+        );
+    }
+    // Verify ModalShell and DrawerShell both construct GuardedOverlayHost
+    let overlays_prod = include_str!("overlays.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_eq!(
+        overlays_prod.matches("let host = GuardedOverlayHost {").count(),
+        2,
+        "both ModalShell and DrawerShell must route through GuardedOverlayHost"
+    );
+}
+
+// ============================================================================
+// 3. Headless GPUI Interaction Tests: DropdownSelect, HeaderDock, Backdrop Guard
+// ============================================================================
+
+struct DropdownHarness {
+    selected: String,
+    disabled_clicked: Rc<Cell<bool>>,
+}
+
+impl Render for DropdownHarness {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view_a = cx.entity().downgrade();
+        let view_b = cx.entity().downgrade();
+        let dis_flag = self.disabled_clicked.clone();
+        let selected = self.selected.clone();
+
+        div()
+            .size_full()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .id("dd-slot-container")
+                    .test_support()
+                    .w(px(280.0))
+                    .child(
+                        DropdownSelect::new("dd-full-width")
+                            .sm()
+                            .full_width()
+                            .item(
+                                DropdownOption::new("opt-alpha", "Alpha Option")
+                                    .selected(selected == "alpha")
+                                    .on_select(move |_, cx| {
+                                        let _ = view_a.update(cx, |this, cx| {
+                                            this.selected = "alpha".into();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                DropdownOption::new("opt-danger", "Danger Option")
+                                    .tone(DropdownTone::Danger)
+                                    .selected(selected == "danger")
+                                    .on_select(move |_, cx| {
+                                        let _ = view_b.update(cx, |this, cx| {
+                                            this.selected = "danger".into();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                DropdownOption::new("opt-disabled", "Disabled Option")
+                                    .disabled(true)
+                                    .on_select(move |_, _| {
+                                        dis_flag.set(true);
+                                    }),
+                            ),
+                    ),
+            )
+            .child(DropdownSelect::new("dd-empty").md())
+    }
+}
+
+#[gpui_kit::test]
+fn dropdown_select_full_width_stretches_and_handles_selection_and_disabled(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let disabled_clicked = Rc::new(Cell::new(false));
+    let mut harness_ent = None;
+    let window = cx.open_window(size(px(640.), px(420.)), |window, cx| {
+        let ent = cx.new(|_| DropdownHarness {
+            selected: "alpha".into(),
+            disabled_clicked: disabled_clicked.clone(),
+        });
+        harness_ent = Some(ent.clone());
+        Root::new(ent, window, cx)
+    });
+    let harness = harness_ent.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+
+    // 1. Verify `.full_width()` stretches trigger button to match parent slot width (280px)
+    cx.update_window(window.into(), |_, window, _| {
+        let slot_w: f32 = window.find("dd-slot-container").bounds().size.width.into();
+        let trigger_w: f32 = window.find("dd-full-width").bounds().size.width.into();
+        assert!(
+            (slot_w - 280.0).abs() <= 1.0,
+            "expected 280px slot, got {slot_w}"
+        );
+        assert!(
+            (trigger_w - slot_w).abs() <= 1.0,
+            "DropdownSelect::full_width() must stretch trigger ({trigger_w}px) to slot width ({slot_w}px)"
+        );
+    })
+    .unwrap();
+
+    // 2. Click trigger to open popup menu
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("dd-full-width", cx);
+    });
+    cx.update(|cx| {
+        assert!(
+            GlobalState::is_in_deferred_context(cx),
+            "opening DropdownSelect must register deferred context"
+        );
+    });
+
+    // 3. Click the disabled item (index 2) — should NOT invoke callback
+    // Navigate via arrow key to "Danger Option" and press Enter
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("enter", cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(harness.read(cx).selected, "danger");
+        assert!(!disabled_clicked.get());
+        assert!(
+            !GlobalState::is_in_deferred_context(cx),
+            "selecting an option must dismiss the dropdown popup"
+        );
+    });
+}
+
+#[derive(Clone, Copy)]
+enum ModalTestKind {
+    ModalDropdown,
+    ModalSelect,
+    DrawerDropdown,
+}
+
+struct OverlayGuardHarness {
+    kind: ModalTestKind,
+    open: bool,
+    selected: String,
+    select_state: Entity<SelectState<Vec<ToneSelectItem<Environment>>>>,
+    focus_handle: gpui_kit::FocusHandle,
+}
+
+impl Render for OverlayGuardHarness {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = ThemeTokens::light();
+        let view_close = cx.entity().downgrade();
+        let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = view_close.update(cx, |this, cx| {
+                this.open = false;
+                cx.notify();
+            });
+        });
+
+        let mut root = div().size_full().child("background-workspace");
+        if self.open {
+            match self.kind {
+                ModalTestKind::ModalDropdown => {
+                    let vw = cx.entity().downgrade();
+                    let body = div().p(px(20.0)).child(
+                        DropdownSelect::new("inside-modal-dd")
+                            .sm()
+                            .full_width()
+                            .item(
+                                DropdownOption::new("m-opt-1", "Option One")
+                                    .selected(self.selected == "one")
+                                    .on_select(move |_, cx| {
+                                        let _ = vw.update(cx, |this, cx| {
+                                            this.selected = "one".into();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(DropdownOption::new("m-opt-2", "Option Two")),
+                    );
+                    root = root.child(
+                        ModalShell::new("guard-test-modal", IconName::Settings, "Test Modal")
+                            .width(420.0)
+                            .focus_handle(self.focus_handle.clone())
+                            .body(body)
+                            .on_close(on_close)
+                            .render(window, &tokens),
+                    );
+                }
+                ModalTestKind::ModalSelect => {
+                    let danger = self
+                        .select_state
+                        .read(cx)
+                        .selected_value()
+                        .copied()
+                        == Some(Environment::Prod);
+                    let body = div().p(px(20.0)).child(
+                        styled_form_select(&self.select_state, &tokens, danger)
+                            .id("inside-modal-select"),
+                    );
+                    root = root.child(
+                        ModalShell::new("guard-select-modal", IconName::Database, "Select Modal")
+                            .width(420.0)
+                            .focus_handle(self.focus_handle.clone())
+                            .body(body)
+                            .on_close(on_close)
+                            .render(window, &tokens),
+                    );
+                }
+                ModalTestKind::DrawerDropdown => {
+                    let body = div().p(px(20.0)).child(
+                        DropdownSelect::new("inside-drawer-dd")
+                            .sm()
+                            .item(DropdownOption::new("d-opt-1", "Choice A").selected(true))
+                            .item(DropdownOption::new("d-opt-2", "Choice B")),
+                    );
+                    root = root.child(
+                        DrawerShell::new("guard-test-drawer", IconName::Search, "Test Drawer")
+                            .width(360.0)
+                            .focus_handle(self.focus_handle.clone())
+                            .body(body)
+                            .on_close(on_close)
+                            .render(window, &tokens),
+                    );
+                }
+            }
+        }
+        root
+    }
+}
+
+fn open_overlay_guard_harness(
+    kind: ModalTestKind,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Root>, Entity<OverlayGuardHarness>) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+    let mut ent_slot = None;
+    let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+        let select_state = cx.new(|cx| {
+            let items = vec![
+                ToneSelectItem::new(Environment::Dev, "DEV")
+                    .tone(SelectTone::SemanticDot(ThemeTokens::light().success)),
+                ToneSelectItem::new(Environment::Prod, "PROD").tone(SelectTone::Danger),
+            ];
+            SelectState::new(items, Some(IndexPath::default()), window, cx)
+        });
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let ent = cx.new(|_| OverlayGuardHarness {
+            kind,
+            open: true,
+            selected: "one".into(),
+            select_state,
+            focus_handle,
+        });
+        ent_slot = Some(ent.clone());
+        Root::new(ent, window, cx)
+    });
+    let ent = ent_slot.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+    (window, ent)
+}
+
+#[gpui_kit::test]
+fn modal_shell_esc_and_backdrop_click_dismiss_only_dropdown_first_then_modal(
+    cx: &mut TestAppContext,
+) {
+    let (window, harness) = open_overlay_guard_harness(ModalTestKind::ModalDropdown, cx);
+
+    // 1. Open inner DropdownSelect inside ModalShell
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("inside-modal-dd", cx);
+    });
+    cx.update(|cx| {
+        assert!(GlobalState::is_in_deferred_context(cx));
+        assert!(harness.read(cx).open);
+    });
+
+    // 2. First Escape closes ONLY the inner dropdown, modal stays open!
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("escape", cx);
+    });
+    cx.update(|cx| {
+        assert!(
+            !GlobalState::is_in_deferred_context(cx),
+            "first Esc must close the inner DropdownSelect"
+        );
+        assert!(
+            harness.read(cx).open,
+            "first Esc while dropdown is open must NOT close ModalShell"
+        );
+    });
+
+    // 3. Re-open dropdown, then click outer modal backdrop (top-left corner outside centered card)
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("inside-modal-dd", cx);
+    });
+    cx.update(|cx| assert!(GlobalState::is_in_deferred_context(cx)));
+
+    click_window_point(window, cx, point(px(16.), px(16.)));
+    cx.update(|cx| {
+        assert!(
+            !GlobalState::is_in_deferred_context(cx),
+            "first outer backdrop click must close the inner DropdownSelect"
+        );
+        assert!(
+            harness.read(cx).open,
+            "first outer backdrop click while dropdown is open must NOT close ModalShell"
+        );
+    });
+
+    // 4. Second outer backdrop click closes the modal itself
+    click_window_point(window, cx, point(px(16.), px(16.)));
+    cx.update(|cx| {
+        assert!(
+            !harness.read(cx).open,
+            "second outer backdrop click must close ModalShell"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn modal_shell_esc_and_backdrop_click_guard_works_for_track_a_select(cx: &mut TestAppContext) {
+    let (window, harness) = open_overlay_guard_harness(ModalTestKind::ModalSelect, cx);
+
+    // Open Select via clicking its input trigger inside ModalShell
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("inside-modal-select", cx);
+    });
+    cx.update(|cx| {
+        assert!(
+            GlobalState::is_in_deferred_context(cx),
+            "clicking Select trigger must open popup and enter deferred context"
+        );
+    });
+
+    // First Esc closes Select only
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("escape", cx);
+    });
+    cx.update(|cx| {
+        assert!(!GlobalState::is_in_deferred_context(cx));
+        assert!(
+            harness.read(cx).open,
+            "Esc while Select popup is open must NOT close ModalShell"
+        );
+    });
+
+    // Re-open Select, click outer backdrop -> closes Select only
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("inside-modal-select", cx);
+    });
+    cx.update(|cx| assert!(GlobalState::is_in_deferred_context(cx)));
+
+    click_window_point(window, cx, point(px(16.), px(16.)));
+    cx.update(|cx| {
+        assert!(!GlobalState::is_in_deferred_context(cx));
+        assert!(
+            harness.read(cx).open,
+            "first backdrop click while Select popup is open must NOT close ModalShell"
+        );
+    });
+
+    // Second Esc now closes ModalShell cleanly
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("escape", cx);
+    });
+    cx.update(|cx| {
+        assert!(
+            !harness.read(cx).open,
+            "Esc with no popup open must close ModalShell"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn drawer_shell_backdrop_click_dismisses_inner_dropdown_before_drawer(cx: &mut TestAppContext) {
+    let (window, harness) = open_overlay_guard_harness(ModalTestKind::DrawerDropdown, cx);
+
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("inside-drawer-dd", cx);
+    });
+    cx.update(|cx| assert!(GlobalState::is_in_deferred_context(cx)));
+
+    // Click left side of window (outside right-docked 360px drawer)
+    click_window_point(window, cx, point(px(24.), px(24.)));
+    cx.update(|cx| {
+        assert!(!GlobalState::is_in_deferred_context(cx));
+        assert!(
+            harness.read(cx).open,
+            "first backdrop click must only dismiss inner dropdown inside DrawerShell"
+        );
+    });
+
+    click_window_point(window, cx, point(px(24.), px(24.)));
+    cx.update(|cx| {
+        assert!(
+            !harness.read(cx).open,
+            "second backdrop click must close DrawerShell"
+        );
+    });
+}
+
+// ============================================================================
+// 4. Wide-Screen HeaderDock Dropdown Support Test
+// ============================================================================
+
+#[gpui_kit::test]
+fn header_dock_action_menu_renders_dropdown_and_emits_clicked_item_id(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let received = Rc::new(RefCell::new(Vec::<String>::new()));
+    let mut state_slot = None;
+    let window = cx.open_window(size(px(1400.), px(400.)), |window, cx| {
+        let state = cx.new(|_| AppState::new(None));
+        let rec = received.clone();
+        window
+            .subscribe(&state, cx, move |_, ev: &WorkbenchEvent, _, _| {
+                if let WorkbenchEvent::HeaderDockActionClicked(id) = ev {
+                    rec.borrow_mut().push(id.clone());
+                }
+            })
+            .detach();
+        state.update(cx, |s, cx| {
+            let dock = HeaderDockState {
+                actions: vec![HeaderDockAction {
+                    id: "cmd.on_error".into(),
+                    label: "出错停止".into(),
+                    shortcut: None,
+                    primary: false,
+                    danger: false,
+                    disabled: false,
+                }],
+                badge_text: None,
+            };
+            let mut menus = HashMap::new();
+            menus.insert(
+                "cmd.on_error".into(),
+                vec![
+                    HeaderDockMenuItem::new("cmd.on_error.stop", "出错即停").checked(true),
+                    HeaderDockMenuItem::new("cmd.on_error.continue", "出错继续").danger(true),
+                ],
+            );
+            s.set_header_dock_with_menus(dock, DockBadgeTone::Default, menus, cx);
+        });
+        state_slot = Some(state.clone());
+        let view = cx.new(|cx| HeaderDockView::new(state, cx));
+        Root::new(view, window, cx)
+    });
+    let state = state_slot.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+
+    // Open the dock dropdown menu and pick the second item ("cmd.on_error.continue")
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("dock-act-cmd.on_error", cx);
+    });
+    cx.update(|cx| {
+        assert!(
+            GlobalState::is_in_deferred_context(cx),
+            "HeaderDock dropdown action must open popup menu"
+        );
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("enter", cx);
+    });
+    assert_eq!(
+        received.borrow().as_slice(),
+        &["cmd.on_error.continue".to_string()]
+    );
+
+    // Clearing header dock clears attached menus too
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_header_dock(HeaderDockState::default(), cx);
+            assert!(s.header_dock_menus.is_empty());
+        });
+    });
+}
+
+// ============================================================================
+// 5. ObjectSearchModal Top-80 Cache, Active SQL Tab Priority & Backdrop Guard
+// ============================================================================
+
+#[gpui_kit::test]
+fn object_search_prioritizes_active_sql_tab_caches_top80_and_guards_backdrop(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let mut state_slot = None;
+    let mut modal_slot = None;
+    let window = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+        let state = cx.new(|_| {
+            let mut s = AppState::new(None);
+            s.apply_set_connections(vec![
+                make_profile(1, "sidebar-conn", Environment::Dev),
+                make_profile(2, "sql-tab-conn", Environment::Test),
+            ]);
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("public".into());
+
+            // Sidebar catalog: conn 1 / public
+            let mut sidebar_cat = SchemaCatalog {
+                active_schema: Some("public".into()),
+                schemas: vec!["public".into()],
+                ..Default::default()
+            };
+            sidebar_cat.merge_page(
+                vec![
+                    make_table(1, "public", "pub_orders"),
+                    make_table(1, "public", "pub_users"),
+                ],
+                0,
+                100,
+                2,
+                false,
+                String::new(),
+            );
+            s.apply_set_schema_catalog(1, Some("public".into()), Arc::new(sidebar_cat));
+
+            // Active SQL tab catalog: conn 2 / analytics with 150 tables + 5 views
+            let mut ana_cat = SchemaCatalog {
+                active_schema: Some("analytics".into()),
+                schemas: vec!["analytics".into()],
+                ..Default::default()
+            };
+            let mut items = Vec::new();
+            for i in 0..150usize {
+                items.push(make_table(2, "analytics", &format!("ana_table_{i:03}")));
+            }
+            items.push(make_table(2, "analytics", "mid_events_log"));
+            items.push(make_table(2, "analytics", "events_daily"));
+            for i in 0..5usize {
+                items.push(make_view(2, "analytics", &format!("ana_view_{i}")));
+            }
+            ana_cat.merge_page(items, 0, 200, 157, false, String::new());
+            s.apply_set_schema_catalog(2, Some("analytics".into()), Arc::new(ana_cat));
+
+            let sql_tab_id = DocumentTabId::Sql("sql-active".into());
+            s.tabs.push(DocumentTab {
+                id: sql_tab_id.clone(),
+                title: "Query 1".into(),
+                connection_id: 2,
+                execution_schema: Some("analytics".into()),
+                dirty: false,
+                initial_sql: None,
+            });
+            s.active_tab_id = Some(sql_tab_id);
+            s.object_search_open = true;
+            s
+        });
+        state_slot = Some(state.clone());
+        let modal = cx.new(|cx| ObjectSearchModal::new(state, window, cx));
+        modal_slot = Some(modal.clone());
+        Root::new(modal, window, cx)
+    });
+    let state = state_slot.unwrap();
+    let modal = modal_slot.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+
+    // 1. Active SQL tab's `(2, "analytics")` takes priority over sidebar `(1, "public")` & caps at Top 80
+    cx.update(|cx| {
+        let (cid, schema, _) = resolve_object_search_catalog(state.read(cx)).unwrap();
+        assert_eq!(cid, 2);
+        assert_eq!(schema.as_deref(), Some("analytics"));
+
+        modal.update(cx, |m, cx| {
+            let before = m.cache_recompute_count();
+            let first = m.ensure_matches(cx);
+            assert_eq!(first.len(), 80);
+            assert!(first.iter().all(|item| item.connection_id == 2));
+            // Calling ensure_matches again with unchanged inputs MUST hit cache (0 recomputes)
+            let _ = m.ensure_matches(cx);
+            assert_eq!(m.cache_recompute_count(), before);
+        });
+    });
+
+    // 2. Arrow key navigation does NOT trigger cache recomputation
+    let recomputes_before_arrows = cx.update(|cx| modal.read(cx).cache_recompute_count());
+    dispatch_and_render(window, cx, |window, cx| window.press("down", cx));
+    dispatch_and_render(window, cx, |window, cx| window.press("down", cx));
+    dispatch_and_render(window, cx, |window, cx| window.press("up", cx));
+    let recomputes_after_arrows = cx.update(|cx| modal.read(cx).cache_recompute_count());
+    assert_eq!(
+        recomputes_before_arrows, recomputes_after_arrows,
+        "arrow navigation in ObjectSearchModal must hit Top-80 cache without recomputing"
+    );
+
+    // 3. Query prefix ranking + kind filter invalidates cache cleanly
+    let q_input = cx.update(|cx| modal.read(cx).query_input_for_test());
+    dispatch_and_render(window, cx, |window, cx| {
+        q_input.update(cx, |inp, cx| inp.set_value("events", window, cx));
+    });
+    cx.update(|cx| {
+        modal.update(cx, |m, cx| {
+            let hits = m.ensure_matches(cx);
+            assert_eq!(hits.len(), 2);
+            // Prefix match `events_daily` must rank ahead of substring match `mid_events_log`
+            assert_eq!(hits[0].name, "events_daily");
+            assert_eq!(hits[1].name, "mid_events_log");
+        });
+    });
+
+    // 4. Kind filter change invalidates cache cleanly
+    cx.update(|cx| {
+        modal.update(cx, |m, cx| {
+            let before = m.cache_recompute_count();
+            m.set_kind_filter_for_test(ObjectSearchKindFilter::Views);
+            let _ = m.ensure_matches(cx);
+            assert_eq!(m.cache_recompute_count(), before + 1);
+        });
+    });
+
+    // 5. Opening the migrated `obj-search-filter` DropdownSelect + clicking outer backdrop closes
+    //    ONLY the dropdown; second backdrop click closes ObjectSearchModal!
+    dispatch_and_render(window, cx, |window, cx| {
+        window.click("obj-search-filter", cx);
+    });
+    cx.update(|cx| assert!(GlobalState::is_in_deferred_context(cx)));
+
+    click_window_point(window, cx, point(px(16.), px(16.)));
+    cx.update(|cx| {
+        assert!(!GlobalState::is_in_deferred_context(cx));
+        assert!(
+            state.read(cx).object_search_open,
+            "first backdrop click must only close obj-search-filter dropdown"
+        );
+    });
+
+    // 6. Switching away from SQL tab falls back to sidebar catalog `(1, "public")`
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.active_tab_id = Some(DocumentTabId::Management);
+            cx.notify();
+        });
+        let (cid, schema, cat) = resolve_object_search_catalog(state.read(cx)).unwrap();
+        assert_eq!(cid, 1);
+        assert_eq!(schema.as_deref(), Some("public"));
+        assert_eq!(cat.tables.len(), 2);
+    });
+
+    // 7. Second outer backdrop click closes ObjectSearchModal
+    click_window_point(window, cx, point(px(16.), px(16.)));
+    cx.update(|cx| {
+        assert!(!state.read(cx).object_search_open);
+    });
+}
+
+// ============================================================================
+// 6. ResourceExplorerView Unthrottled Display & Filter Debounce Test
+// ============================================================================
+
+#[gpui_kit::test]
+fn resource_explorer_renders_3000_tables_unthrottled_and_debounces_large_filter(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let mut explorer_slot = None;
+    let window = cx.open_window(size(px(320.), px(640.)), |window, cx| {
+        let state = cx.new(|_| {
+            let mut s = AppState::new(None);
+            s.apply_set_connections(vec![make_profile(1, "big-pg", Environment::Dev)]);
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("public".into());
+            let mut big_cat = SchemaCatalog {
+                active_schema: Some("public".into()),
+                schemas: vec!["public".into()],
+                ..Default::default()
+            };
+            let items: Vec<_> = (0..3_000usize)
+                .map(|i| make_table(1, "public", &format!("t_{i:04}")))
+                .collect();
+            big_cat.merge_page(items, 0, 3_000, 3_000, false, String::new());
+            s.apply_set_schema_catalog(1, Some("public".into()), Arc::new(big_cat));
+            s
+        });
+        let explorer = cx.new(|cx| ResourceExplorerView::new(state, window, cx));
+        explorer_slot = Some(explorer.clone());
+        Root::new(explorer, window, cx)
+    });
+    let explorer = explorer_slot.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+
+    // All 3,000 tables + 1 KindHeader row = 3,001 virtual rows, zero truncation & no LoadMore/ServerSearch
+    cx.update(|cx| {
+        let view = explorer.read(cx);
+        assert_eq!(view.cached_rows_len(), 3_001);
+        assert!(!view.has_load_more_or_server_search_row());
+    });
+
+    // Typing filter with > 2,000 objects debounces (not applied synchronously at t=0ms)
+    let search_input = cx.update(|cx| explorer.read(cx).search_input_for_test());
+    dispatch_and_render(window, cx, |window, cx| {
+        search_input.update(cx, |inp, cx| inp.focus(window, cx));
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.input("t_2999", cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            explorer.read(cx).debounced_keyword_for_test(),
+            "",
+            "catalog with > 2,000 objects must debounce filter input instead of rebuilding immediately"
+        );
+    });
+
+    // Advance background timer past 80ms debounce window and verify filtered virtual tree
+    cx.background_executor.advance_clock(Duration::from_millis(100));
+    dispatch_and_render(window, cx, |_, _| {});
+    cx.update(|cx| {
+        let view = explorer.read(cx);
+        assert_eq!(view.debounced_keyword_for_test(), "t_2999");
+        // 1 KindHeader + 1 matched table ("t_2999"), still NO LoadMore / ServerSearch row
+        assert_eq!(view.cached_rows_len(), 2);
+        assert!(!view.has_load_more_or_server_search_row());
+    });
+}
+
+#[gpui_kit::test]
+fn resource_explorer_filters_immediately_without_debounce_at_or_below_2000_objects(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let mut explorer_slot = None;
+    let window = cx.open_window(size(px(320.), px(640.)), |window, cx| {
+        let state = cx.new(|_| {
+            let mut s = AppState::new(None);
+            s.apply_set_connections(vec![make_profile(1, "small-pg", Environment::Dev)]);
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("public".into());
+            let mut cat = SchemaCatalog {
+                active_schema: Some("public".into()),
+                schemas: vec!["public".into()],
+                ..Default::default()
+            };
+            let items: Vec<_> = (0..50usize)
+                .map(|i| make_table(1, "public", &format!("tbl_{i:02}")))
+                .collect();
+            cat.merge_page(items, 0, 50, 50, false, String::new());
+            s.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
+            s
+        });
+        let explorer = cx.new(|cx| ResourceExplorerView::new(state, window, cx));
+        explorer_slot = Some(explorer.clone());
+        Root::new(explorer, window, cx)
+    });
+    let explorer = explorer_slot.unwrap();
+    dispatch_and_render(window, cx, |window, _| window.activate_window());
+
+    let search_input = cx.update(|cx| explorer.read(cx).search_input_for_test());
+    dispatch_and_render(window, cx, |window, cx| {
+        search_input.update(cx, |inp, cx| inp.focus(window, cx));
+    });
+    dispatch_and_render(window, cx, |window, cx| {
+        window.input("tbl_42", cx);
+    });
+    // Without advancing background clock, <= 2,000 objects updates immediately (0ms)
+    cx.update(|cx| {
+        let view = explorer.read(cx);
+        assert_eq!(view.debounced_keyword_for_test(), "tbl_42");
+        assert_eq!(view.cached_rows_len(), 2);
+        assert!(!view.has_load_more_or_server_search_row());
+    });
+}

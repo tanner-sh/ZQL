@@ -349,7 +349,7 @@ pub struct DocumentTab {
 }
 
 /// Contextual toolbar item rendered inside the wide-screen `HeaderDock` (viewport >= 1200px).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderDockAction {
     pub id: String,
     pub label: String,
@@ -357,6 +357,45 @@ pub struct HeaderDockAction {
     pub primary: bool,
     pub danger: bool,
     pub disabled: bool,
+}
+
+/// Pure-data dropdown menu item attached to a [`HeaderDockAction`] via
+/// [`AppState::header_dock_menus`]. Clicking an item emits
+/// `WorkbenchEvent::HeaderDockActionClicked(item.id)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderDockMenuItem {
+    pub id: String,
+    pub label: String,
+    pub checked: bool,
+    pub danger: bool,
+    pub disabled: bool,
+}
+
+impl HeaderDockMenuItem {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            checked: false,
+            danger: false,
+            disabled: false,
+        }
+    }
+
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
 }
 
 /// Semantic tone for `HeaderDockState::badge_text`, replacing localized substring matching.
@@ -369,7 +408,7 @@ pub enum DockBadgeTone {
     Danger,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderDockState {
     pub actions: Vec<HeaderDockAction>,
     pub badge_text: Option<String>,
@@ -402,6 +441,25 @@ impl ActiveOperations {
     }
 }
 
+/// Normalize an optional schema / database name into a canonical lowercase lookup key
+/// (`""` when unset or whitespace-only) for shared `(connection_id, schema)` catalog indexing.
+pub fn normalize_schema_key(schema: Option<&str>) -> String {
+    schema
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// Per-connection namespace (schema / database) list state, decoupled from object-level
+/// [`SchemaCatalog`] so listing schemas never writes a fake empty `SchemaCatalog` into `catalogs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamespaceListState {
+    pub schemas: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 /// Cached database object entry for `ResourceExplorer` and `ObjectSearchModal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogObjectItem {
@@ -415,7 +473,7 @@ pub struct CatalogObjectItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct SchemaCatalog {
-    /// 由 apply_set_catalog 在发布时递增，供编辑器识别同一连接下的等量对象替换。
+    /// 由 apply_set_catalog / apply_set_schema_catalog 在发布时递增，供编辑器识别同一连接下的等量对象替换。
     pub revision: u64,
     pub active_schema: Option<String>,
     pub schemas: Vec<String>,
@@ -426,6 +484,10 @@ pub struct SchemaCatalog {
     pub triggers: Vec<CatalogObjectItem>,
     pub procedures: Vec<CatalogObjectItem>,
     pub functions: Vec<CatalogObjectItem>,
+    /// 仅当对象清单真正从引擎加载完成后置为 `true`；仅拉取命名空间列表时保持 `false`。
+    pub objects_loaded: bool,
+    /// 后端引擎是否报告目录存在截断（常规全量加载下为 `false`）。
+    pub truncated: bool,
     pub loading: bool,
     pub loading_more: bool,
     pub error: Option<String>,
@@ -462,6 +524,19 @@ impl SchemaCatalog {
             + self.functions.len()
     }
 
+    fn push_item_unchecked(&mut self, item: CatalogObjectItem) {
+        let target = match item.kind {
+            None => &mut self.tables,
+            Some(SchemaObjectKind::View) => &mut self.views,
+            Some(SchemaObjectKind::MaterializedView) => &mut self.materialized_views,
+            Some(SchemaObjectKind::Sequence) => &mut self.sequences,
+            Some(SchemaObjectKind::Trigger) => &mut self.triggers,
+            Some(SchemaObjectKind::Procedure) => &mut self.procedures,
+            Some(SchemaObjectKind::Function) => &mut self.functions,
+        };
+        target.push(item);
+    }
+
     pub fn push_item_dedup(&mut self, item: CatalogObjectItem) {
         let target = match item.kind {
             None => &mut self.tables,
@@ -476,6 +551,31 @@ impl SchemaCatalog {
             existing.name.eq_ignore_ascii_case(&item.name) && existing.schema == item.schema
         }) {
             target.push(item);
+        }
+    }
+
+    /// Batch O(N) deduplicated append backed by a local [`HashSet`] instead of repeated O(N²) scans.
+    pub fn push_items_dedup(&mut self, items: impl IntoIterator<Item = CatalogObjectItem>) {
+        let iter = items.into_iter();
+        let (lower_hint, _) = iter.size_hint();
+        let mut seen: HashSet<(Option<SchemaObjectKind>, Option<String>, String)> =
+            HashSet::with_capacity(self.loaded_count() + lower_hint);
+        for existing in self.all_items() {
+            seen.insert((
+                existing.kind,
+                existing.schema.as_deref().map(str::to_ascii_lowercase),
+                existing.name.to_ascii_lowercase(),
+            ));
+        }
+        for item in iter {
+            let key = (
+                item.kind,
+                item.schema.as_deref().map(str::to_ascii_lowercase),
+                item.name.to_ascii_lowercase(),
+            );
+            if seen.insert(key) {
+                self.push_item_unchecked(item);
+            }
         }
     }
 
@@ -497,14 +597,13 @@ impl SchemaCatalog {
             self.procedures.clear();
             self.functions.clear();
         }
-        for item in items {
-            self.push_item_dedup(item);
-        }
+        self.push_items_dedup(items);
         self.page = page;
         self.page_size = page_size;
         self.total_count = total_count;
         self.has_more = has_more;
         self.loaded_keyword = loaded_keyword;
+        self.objects_loaded = true;
         self.loading = false;
         self.loading_more = false;
         self.error = None;
@@ -850,6 +949,13 @@ pub struct AppState {
     pub explorer_width: f32,
     pub explorer_schema: Option<String>,
     pub catalogs: HashMap<i64, SchemaCatalog>,
+    /// Shared per-`(connection_id, normalized_schema)` read-only object catalog cache reused by
+    /// Resource Explorer, SQL completion, and `ObjectSearchModal` (`⌘P`).
+    pub schema_catalogs: HashMap<(i64, String), Arc<SchemaCatalog>>,
+    /// Per-connection namespace (schema / database) list decoupled from object-level `SchemaCatalog`.
+    pub namespaces: HashMap<i64, NamespaceListState>,
+    pub namespaces_revision: u64,
+    catalog_revision_counter: u64,
 
     pub favorite_objects: Vec<ObjectRef>,
     pub recent_objects: Vec<ObjectRef>,
@@ -864,6 +970,8 @@ pub struct AppState {
 
     pub header_dock: HeaderDockState,
     pub header_dock_badge_tone: DockBadgeTone,
+    /// Optional dropdown menu definitions for [`HeaderDockAction`] entries keyed by `action.id`.
+    pub header_dock_menus: HashMap<String, Vec<HeaderDockMenuItem>>,
     /// Currently active SQL statement delimiter key (`"auto"` | `"semicolon"` | `"go"` | `"slash"`)
     /// surfaced as `.checked(...)` inside `HeaderDockView`'s split run menu.
     pub active_sql_delimiter: String,
@@ -981,6 +1089,10 @@ impl AppState {
             explorer_width: prefs.explorer_width.clamp(200.0, 560.0),
             explorer_schema: None,
             catalogs: HashMap::new(),
+            schema_catalogs: HashMap::new(),
+            namespaces: HashMap::new(),
+            namespaces_revision: 0,
+            catalog_revision_counter: 0,
             favorite_objects: prefs.favorite_objects,
             recent_objects: prefs.recent_objects,
             recent_commands: prefs.recent_commands,
@@ -992,6 +1104,7 @@ impl AppState {
             next_sql_tab_seq: prefs.sql_session_tabs.len() + 1,
             header_dock: HeaderDockState::default(),
             header_dock_badge_tone: DockBadgeTone::Default,
+            header_dock_menus: HashMap::new(),
             active_sql_delimiter: "auto".to_string(),
             active_operations: ActiveOperations::default(),
             status: WorkspaceStatus {
@@ -1112,6 +1225,326 @@ impl AppState {
             .and_then(|cid| self.catalogs.get(&cid))
     }
 
+    fn next_catalog_revision(&mut self) -> u64 {
+        self.catalog_revision_counter = self.catalog_revision_counter.wrapping_add(1).max(1);
+        self.catalog_revision_counter
+    }
+
+    /// Return the namespace list state for `connection_id` without ever fabricating an empty
+    /// [`SchemaCatalog`].
+    pub fn connection_namespaces(&self, connection_id: i64) -> Option<&NamespaceListState> {
+        self.namespaces.get(&connection_id)
+    }
+
+    /// Return discovered schema / database names for `connection_id`, preferring [`Self::namespaces`]
+    /// and falling back to [`Self::catalogs`] for backwards compatibility.
+    pub fn connection_schema_names(&self, connection_id: i64) -> &[String] {
+        if let Some(ns) = self.namespaces.get(&connection_id)
+            && !ns.schemas.is_empty()
+        {
+            return ns.schemas.as_slice();
+        }
+        self.catalogs
+            .get(&connection_id)
+            .map(|cat| cat.schemas.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn reconcile_schemas_for_connection(
+        &mut self,
+        connection_id: i64,
+        schemas: &[String],
+        preferred_active_schema: Option<&str>,
+    ) -> Vec<WorkbenchEvent> {
+        let resolved_default = self
+            .connection_by_id(connection_id)
+            .and_then(|c| resolve_effective_default_schema(c, schemas));
+        if self.active_connection_id == Some(connection_id) {
+            if let Some(ref cur) = self.explorer_schema {
+                if let Some(matched) = schemas.iter().find(|s| s.eq_ignore_ascii_case(cur)) {
+                    self.explorer_schema = Some(matched.clone());
+                }
+            } else {
+                self.explorer_schema = resolved_default
+                    .clone()
+                    .or_else(|| preferred_active_schema.map(ToOwned::to_owned))
+                    .or_else(|| schemas.first().cloned());
+            }
+        }
+        let fallback_schema = resolved_default
+            .or_else(|| preferred_active_schema.map(ToOwned::to_owned))
+            .or_else(|| schemas.iter().find(|s| !is_system_schema(s)).cloned())
+            .or_else(|| schemas.first().cloned());
+        let mut backfilled_tabs = Vec::new();
+        if let Some(ref schema) = fallback_schema {
+            for tab in &mut self.tabs {
+                if tab.connection_id == connection_id
+                    && matches!(tab.id, DocumentTabId::Sql(_))
+                    && tab.execution_schema.is_none()
+                {
+                    tab.execution_schema = Some(schema.clone());
+                    backfilled_tabs.push(tab.id.clone());
+                }
+            }
+        }
+        let mut events = Vec::new();
+        if let Some(schema) = fallback_schema {
+            for tab_id in backfilled_tabs {
+                events.push(WorkbenchEvent::SelectTabSchema {
+                    tab_id,
+                    schema: Some(schema.clone()),
+                });
+            }
+        }
+        events
+    }
+
+    /// Pure namespace list update: writes ONLY to [`Self::namespaces`] (never creates an empty
+    /// [`SchemaCatalog`] shell in `catalogs` or `schema_catalogs`).
+    pub fn apply_set_connection_namespaces(
+        &mut self,
+        connection_id: i64,
+        schemas: Vec<String>,
+    ) -> Vec<WorkbenchEvent> {
+        self.namespaces.insert(
+            connection_id,
+            NamespaceListState {
+                schemas: schemas.clone(),
+                loading: false,
+                error: None,
+            },
+        );
+        self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        if let Some(existing) = self.catalogs.get_mut(&connection_id) {
+            existing.schemas = schemas.clone();
+        }
+        self.reconcile_schemas_for_connection(connection_id, &schemas, None)
+    }
+
+    pub fn set_connection_namespaces(
+        &mut self,
+        connection_id: i64,
+        schemas: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        for ev in self.apply_set_connection_namespaces(connection_id, schemas) {
+            cx.emit(ev);
+        }
+        cx.notify();
+    }
+
+    pub fn set_connection_namespaces_loading(
+        &mut self,
+        connection_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.namespaces.entry(connection_id).or_default();
+        entry.loading = true;
+        entry.error = None;
+        self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn set_connection_namespaces_error(
+        &mut self,
+        connection_id: i64,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.namespaces.entry(connection_id).or_default();
+        entry.loading = false;
+        entry.error = Some(error);
+        self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Look up the shared read-only [`Arc<SchemaCatalog>`] for `(connection_id, schema)`.
+    /// Only returns catalogs whose objects have actually been loaded (`objects_loaded == true`
+    /// or non-empty object buckets), never an empty namespace-only shell.
+    pub fn schema_catalog(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> Option<Arc<SchemaCatalog>> {
+        let key = normalize_schema_key(schema);
+        if let Some(arc) = self.schema_catalogs.get(&(connection_id, key)) {
+            return Some(Arc::clone(arc));
+        }
+        if schema.is_none()
+            && let Some(active_sc) = self
+                .catalogs
+                .get(&connection_id)
+                .and_then(|c| c.active_schema.as_deref())
+        {
+            let active_key = normalize_schema_key(Some(active_sc));
+            if let Some(arc) = self.schema_catalogs.get(&(connection_id, active_key)) {
+                return Some(Arc::clone(arc));
+            }
+        }
+        self.catalogs
+            .get(&connection_id)
+            .filter(|c| (c.objects_loaded || c.loaded_count() > 0) && c.matches_schema(schema))
+            .map(|c| Arc::new(c.clone()))
+    }
+
+    /// Return the active sidebar connection's [`Arc<SchemaCatalog>`], preferring the shared
+    /// `(connection_id, explorer_schema)` cache when not overridden by a loading/error state.
+    pub fn active_catalog_arc(&self) -> Option<Arc<SchemaCatalog>> {
+        let cid = self.active_connection_id?;
+        if let Some(cat) = self.catalogs.get(&cid)
+            && (cat.loading || cat.error.is_some())
+            && cat.matches_schema(self.explorer_schema.as_deref())
+        {
+            return Some(Arc::new(cat.clone()));
+        }
+        self.schema_catalog(cid, self.explorer_schema.as_deref())
+            .or_else(|| self.catalogs.get(&cid).map(|c| Arc::new(c.clone())))
+    }
+
+    /// Pure shared catalog publication keyed by `(connection_id, normalized_schema)`.
+    pub fn apply_set_schema_catalog(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        mut catalog: Arc<SchemaCatalog>,
+    ) -> Vec<WorkbenchEvent> {
+        let effective_schema = schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                catalog
+                    .active_schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let rev = self.next_catalog_revision();
+        {
+            let inner = Arc::make_mut(&mut catalog);
+            inner.revision = rev;
+            if inner.active_schema.is_none() {
+                inner.active_schema = effective_schema.clone();
+            }
+            if !inner.loading && inner.error.is_none() {
+                inner.objects_loaded = true;
+            }
+            if inner.schemas.is_empty()
+                && let Some(ns) = self.namespaces.get(&connection_id)
+                && !ns.schemas.is_empty()
+            {
+                inner.schemas = ns.schemas.clone();
+            }
+        }
+
+        if !catalog.schemas.is_empty() {
+            self.namespaces.insert(
+                connection_id,
+                NamespaceListState {
+                    schemas: catalog.schemas.clone(),
+                    loading: false,
+                    error: None,
+                },
+            );
+            self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        }
+
+        let key = normalize_schema_key(effective_schema.as_deref());
+        if catalog.objects_loaded {
+            self.schema_catalogs
+                .insert((connection_id, key), Arc::clone(&catalog));
+        }
+
+        let schemas_for_reconcile = self.connection_schema_names(connection_id).to_vec();
+        let events = self.reconcile_schemas_for_connection(
+            connection_id,
+            &schemas_for_reconcile,
+            effective_schema.as_deref(),
+        );
+
+        let should_sync_active = !self.catalogs.contains_key(&connection_id)
+            || (self.active_connection_id == Some(connection_id)
+                && catalog.matches_schema(self.explorer_schema.as_deref()))
+            || self
+                .catalogs
+                .get(&connection_id)
+                .is_some_and(|existing| existing.matches_schema(effective_schema.as_deref()));
+        if should_sync_active {
+            self.catalogs.insert(connection_id, (*catalog).clone());
+        }
+
+        events
+    }
+
+    pub fn set_schema_catalog(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        catalog: Arc<SchemaCatalog>,
+        cx: &mut Context<Self>,
+    ) {
+        for ev in self.apply_set_schema_catalog(connection_id, schema, catalog) {
+            cx.emit(ev);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_invalidate_schema_catalog(
+        &mut self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> bool {
+        let key = normalize_schema_key(schema);
+        let removed_shared = self.schema_catalogs.remove(&(connection_id, key)).is_some();
+        let removed_legacy = if self
+            .catalogs
+            .get(&connection_id)
+            .is_some_and(|c| c.matches_schema(schema))
+        {
+            self.catalogs.remove(&connection_id).is_some()
+        } else {
+            false
+        };
+        removed_shared || removed_legacy
+    }
+
+    pub fn invalidate_schema_catalog(
+        &mut self,
+        connection_id: i64,
+        schema: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_invalidate_schema_catalog(connection_id, schema) {
+            cx.notify();
+        }
+    }
+
+    pub fn apply_invalidate_connection_catalogs(&mut self, connection_id: i64) -> bool {
+        let before_shared = self.schema_catalogs.len();
+        self.schema_catalogs
+            .retain(|(cid, _), _| *cid != connection_id);
+        let removed_shared = self.schema_catalogs.len() != before_shared;
+        let removed_legacy = self.catalogs.remove(&connection_id).is_some();
+        let removed_ns = self.namespaces.remove(&connection_id).is_some();
+        self.invalidate_explorer_columns_for_connection(connection_id);
+        if removed_ns {
+            self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        }
+        removed_shared || removed_legacy || removed_ns
+    }
+
+    pub fn invalidate_connection_catalogs(
+        &mut self,
+        connection_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_invalidate_connection_catalogs(connection_id) {
+            cx.notify();
+        }
+    }
+
     /// Pure connection-list reconciliation: updates active connection, schema,
     /// removes ghost tabs pointing at deleted connections, and returns events to emit.
     pub fn apply_set_connections(&mut self, connections: Vec<ConnectionProfile>) -> Vec<WorkbenchEvent> {
@@ -1134,21 +1567,13 @@ impl AppState {
             .and_then(resolve_configured_default_schema);
         if self.active_connection_id != prev_active || next_configured_schema != prev_configured_schema {
             self.explorer_schema = self.active_connection().and_then(|conn| {
-                let schemas = self
-                    .catalogs
-                    .get(&conn.id)
-                    .map(|cat| cat.schemas.as_slice())
-                    .unwrap_or(&[]);
+                let schemas = self.connection_schema_names(conn.id);
                 resolve_effective_default_schema(conn, schemas)
             });
         } else if self.explorer_schema.is_none()
             && let Some(conn) = self.active_connection()
         {
-            let schemas = self
-                .catalogs
-                .get(&conn.id)
-                .map(|cat| cat.schemas.as_slice())
-                .unwrap_or(&[]);
+            let schemas = self.connection_schema_names(conn.id);
             self.explorer_schema = resolve_effective_default_schema(conn, schemas);
         }
 
@@ -1207,11 +1632,7 @@ impl AppState {
     pub fn select_connection(&mut self, connection_id: i64, cx: &mut Context<Self>) {
         self.active_connection_id = Some(connection_id);
         self.explorer_schema = self.connection_by_id(connection_id).and_then(|c| {
-            let schemas = self
-                .catalogs
-                .get(&connection_id)
-                .map(|cat| cat.schemas.as_slice())
-                .unwrap_or(&[]);
+            let schemas = self.connection_schema_names(connection_id);
             resolve_effective_default_schema(c, schemas)
         });
         self.persist_preferences();
@@ -1239,70 +1660,48 @@ impl AppState {
         cx.notify();
     }
 
-    /// Pure catalog update that also backfills missing `execution_schema` on SQL tabs
-    /// belonging to `connection_id`.
+    /// Pure catalog update that also syncs [`Self::namespaces`], populates the shared
+    /// `(connection_id, normalized_schema)` cache when objects are loaded, and backfills
+    /// missing `execution_schema` on SQL tabs belonging to `connection_id`.
     pub fn apply_set_catalog(
         &mut self,
         connection_id: i64,
-        catalog: SchemaCatalog,
+        mut catalog: SchemaCatalog,
     ) -> Vec<WorkbenchEvent> {
-        let resolved_default = self
-            .connection_by_id(connection_id)
-            .and_then(|c| resolve_effective_default_schema(c, &catalog.schemas));
-        if self.active_connection_id == Some(connection_id) {
-            if let Some(ref cur) = self.explorer_schema {
-                // Normalize case against discovered schemas if matched.
-                if let Some(matched) = catalog
-                    .schemas
-                    .iter()
-                    .find(|s| s.eq_ignore_ascii_case(cur))
-                {
-                    self.explorer_schema = Some(matched.clone());
-                }
-            } else {
-                self.explorer_schema = resolved_default
-                    .clone()
-                    .or_else(|| catalog.active_schema.clone())
-                    .or_else(|| catalog.schemas.first().cloned());
-            }
+        if !catalog.schemas.is_empty() {
+            self.namespaces.insert(
+                connection_id,
+                NamespaceListState {
+                    schemas: catalog.schemas.clone(),
+                    loading: false,
+                    error: None,
+                },
+            );
+            self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        } else if let Some(ns) = self.namespaces.get(&connection_id)
+            && !ns.schemas.is_empty()
+        {
+            catalog.schemas = ns.schemas.clone();
         }
-        let fallback_schema = resolved_default
-            .or_else(|| catalog.active_schema.clone())
-            .or_else(|| {
-                catalog
-                    .schemas
-                    .iter()
-                    .find(|s| !is_system_schema(s))
-                    .cloned()
-            })
-            .or_else(|| catalog.schemas.first().cloned());
-        let mut backfilled_tabs = Vec::new();
-        if let Some(ref schema) = fallback_schema {
-            for tab in &mut self.tabs {
-                if tab.connection_id == connection_id
-                    && matches!(tab.id, DocumentTabId::Sql(_))
-                    && tab.execution_schema.is_none()
-                {
-                    tab.execution_schema = Some(schema.clone());
-                    backfilled_tabs.push(tab.id.clone());
-                }
-            }
+
+        let schemas_for_reconcile = catalog.schemas.clone();
+        let active_sc = catalog.active_schema.clone();
+        let events = self.reconcile_schemas_for_connection(
+            connection_id,
+            &schemas_for_reconcile,
+            active_sc.as_deref(),
+        );
+
+        catalog.revision = self.next_catalog_revision();
+        if !catalog.loading && catalog.error.is_none() && catalog.loaded_count() > 0 {
+            catalog.objects_loaded = true;
         }
-        let mut catalog = catalog;
-        catalog.revision = self
-            .catalogs
-            .get(&connection_id)
-            .map_or(1, |old| old.revision.wrapping_add(1));
+        if catalog.objects_loaded && !catalog.loading && catalog.error.is_none() {
+            let key = normalize_schema_key(catalog.active_schema.as_deref());
+            self.schema_catalogs
+                .insert((connection_id, key), Arc::new(catalog.clone()));
+        }
         self.catalogs.insert(connection_id, catalog);
-        let mut events = Vec::new();
-        if let Some(schema) = fallback_schema {
-            for tab_id in backfilled_tabs {
-                events.push(WorkbenchEvent::SelectTabSchema {
-                    tab_id,
-                    schema: Some(schema.clone()),
-                });
-            }
-        }
         events
     }
 
@@ -1616,11 +2015,7 @@ impl AppState {
             })
             .or_else(|| {
                 self.connection_by_id(connection_id).and_then(|c| {
-                    let schemas = self
-                        .catalogs
-                        .get(&connection_id)
-                        .map(|cat| cat.schemas.as_slice())
-                        .unwrap_or(&[]);
+                    let schemas = self.connection_schema_names(connection_id);
                     resolve_effective_default_schema(c, schemas)
                 })
             });
@@ -2011,11 +2406,7 @@ impl AppState {
     ) -> Option<WorkbenchEvent> {
         let resolved_schema = schema.or_else(|| {
             self.connection_by_id(connection_id).and_then(|c| {
-                let schemas = self
-                    .catalogs
-                    .get(&connection_id)
-                    .map(|cat| cat.schemas.as_slice())
-                    .unwrap_or(&[]);
+                let schemas = self.connection_schema_names(connection_id);
                 resolve_effective_default_schema(c, schemas)
             })
         });
@@ -2279,11 +2670,13 @@ impl AppState {
     pub fn clear_header_dock(&mut self) {
         self.header_dock = HeaderDockState::default();
         self.header_dock_badge_tone = DockBadgeTone::Default;
+        self.header_dock_menus.clear();
     }
 
     pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
         self.header_dock = dock;
         self.header_dock_badge_tone = DockBadgeTone::Default;
+        self.header_dock_menus.clear();
         cx.notify();
     }
 
@@ -2295,6 +2688,38 @@ impl AppState {
     ) {
         self.header_dock = dock;
         self.header_dock_badge_tone = badge_tone;
+        self.header_dock_menus.clear();
+        cx.notify();
+    }
+
+    /// Attach or update dropdown menu items for a single [`HeaderDockAction`] id.
+    /// Passing an empty `items` vec removes the dropdown override for that action.
+    pub fn set_header_dock_action_menu(
+        &mut self,
+        action_id: impl Into<String>,
+        items: Vec<HeaderDockMenuItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = action_id.into();
+        if items.is_empty() {
+            self.header_dock_menus.remove(&id);
+        } else {
+            self.header_dock_menus.insert(id, items);
+        }
+        cx.notify();
+    }
+
+    /// Atomically set [`HeaderDockState`], [`DockBadgeTone`], and per-action dropdown menus.
+    pub fn set_header_dock_with_menus(
+        &mut self,
+        dock: HeaderDockState,
+        badge_tone: DockBadgeTone,
+        menus: HashMap<String, Vec<HeaderDockMenuItem>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_dock = dock;
+        self.header_dock_badge_tone = badge_tone;
+        self.header_dock_menus = menus;
         cx.notify();
     }
 

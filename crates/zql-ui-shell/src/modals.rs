@@ -7,12 +7,11 @@ use crate::{
             format_confirm_unscoped_title, format_invalid_json_error,
         },
     },
-    overlays::ModalShell,
+    overlays::{ModalShell, guard_overlay_backdrop},
     primitives::{
         OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, animate_modal_card, tinted_badge,
         window_overlay, zql_icon_button,
     },
-    shortcuts::CloseModal,
     state::{
         AppState, CellViewerRequest, ConfirmationPrompt, ConfirmationResult, PendingConfirmation,
         WorkbenchEvent,
@@ -567,26 +566,29 @@ impl Render for TypedConfirmationModal {
             }
         };
 
-        let backdrop = div()
+        let view_weak_close = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak_close.update(cx, |this, cx| this.cancel(cx));
+        });
+        let view_weak_enter = cx.entity().downgrade();
+        let extra_key = Rc::new(
+            move |ev: &KeyDownEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                if allow_enter_confirm && ev.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                    let _ = view_weak_enter.update(cx, |this, cx| this.try_confirm(window, cx));
+                }
+            },
+        );
+
+        let backdrop_base = div()
             .id("typed-confirm-backdrop")
             .absolute()
             .inset_0()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.cancel(cx)))
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.cancel(cx);
-                } else if allow_enter_confirm && ev.keystroke.key == "enter" {
-                    cx.stop_propagation();
-                    this.try_confirm(window, cx);
-                }
-            }))
             .bg(tokens.overlay_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
             .child(animate_modal_card(
                 "typed-confirm-anim",
                 div()
@@ -687,6 +689,16 @@ impl Render for TypedConfirmationModal {
                             .child(ok_btn),
                     ),
             ));
+
+        let backdrop = guard_overlay_backdrop(
+            backdrop_base,
+            "typed-confirm-dismiss-guard",
+            true,
+            Some(on_close),
+            Some(extra_key),
+            window,
+            cx,
+        );
 
         window_overlay(window, OVERLAY_CONFIRM_PRIORITY, backdrop).into_any_element()
     }

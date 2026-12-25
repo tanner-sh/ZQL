@@ -7,6 +7,10 @@ zql_core::define_messages! {
         // Default status
         StatusReady => ("就绪", "就緒", "Ready"),
 
+        // Unified select / dropdown helpers
+        SelectPlaceholder => ("请选择", "請選擇", "Select…"),
+        SelectEmptyOptions => ("暂无可选项", "暫無可選項", "No options"),
+
         // Settings sections
         SettingsTitle => ("系统设置", "系統設定", "Settings"),
         SettingsGeneral => ("通用", "一般", "General"),

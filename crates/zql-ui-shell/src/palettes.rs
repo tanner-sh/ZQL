@@ -7,13 +7,16 @@ use crate::{
             palette_command_keywords,
         },
     },
+    overlays::guard_overlay_backdrop,
     primitives::{
-        OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
-        animate_modal_card, connection_avatar, kbd_chip, matched_text, object_type_badge,
-        tinted_badge, window_overlay,
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, connection_avatar, kbd_chip,
+        matched_text, object_type_badge, tinted_badge, window_overlay,
     },
-    shortcuts::{ALL_SHORTCUT_DESCRIPTORS, CloseModal},
-    state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
+    select::{DropdownOption, DropdownSelect, DropdownTone},
+    shortcuts::ALL_SHORTCUT_DESCRIPTORS,
+    state::{
+        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog, WorkbenchEvent,
+    },
     theme::{
         FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, SPACE_2XS, SPACE_LG,
         SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
@@ -33,6 +36,7 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::{rc::Rc, sync::Arc};
 use zql_core::command_palette::{
     PaletteCommand, ScoredCommand, filter_commands, group_commands, move_command_selection,
 };
@@ -776,144 +780,261 @@ impl Render for CommandPaletteModal {
             }
         };
 
-        let backdrop = div()
-            .id("cmd-palette-backdrop")
-            .absolute()
-            .inset_0()
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .justify_center()
-            .pt(px(PALETTE_TOP_OFFSET))
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+        let view_weak_close = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak_close.update(cx, |this, cx| this.close(cx));
+        });
+        let view_weak_key = cx.entity().downgrade();
+        let extra_key = Rc::new(
+            move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut gpui_kit::App| {
                 match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.close(cx);
-                    }
                     "down" => {
-                        let items = this.filtered(cx);
-                        this.selected_idx = move_command_selection(this.selected_idx, 1, &items);
-                        cx.notify();
+                        let _ = view_weak_key.update(cx, |this, cx| {
+                            let items = this.filtered(cx);
+                            this.selected_idx = move_command_selection(this.selected_idx, 1, &items);
+                            cx.notify();
+                        });
                     }
                     "up" => {
-                        let items = this.filtered(cx);
-                        this.selected_idx = move_command_selection(this.selected_idx, -1, &items);
-                        cx.notify();
+                        let _ = view_weak_key.update(cx, |this, cx| {
+                            let items = this.filtered(cx);
+                            this.selected_idx = move_command_selection(this.selected_idx, -1, &items);
+                            cx.notify();
+                        });
                     }
                     _ => {}
                 }
-            }))
-            .child(animate_modal_card(
-                "cmd-palette-anim",
-                div()
-                    .id("cmd-palette-card")
-                    .w(px(PALETTE_WIDTH))
-                    .h(px(CMD_PALETTE_HEIGHT))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .h(px(PALETTE_INPUT_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size(px(ICON_MD))
-                                    .flex_shrink_0()
-                                    .text_color(ThemeTokens::color(tokens.primary)),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().overflow_hidden().child(
-                                    Input::new(&self.query_input)
-                                        .appearance(false)
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(
-                                Button::new("cmd-palette-toggle-shortcuts")
-                                    .ghost()
-                                    .small()
-                                    .label(if self.show_shortcuts_guide {
-                                        PaletteMsg::BackToCommands.get(locale)
-                                    } else {
-                                        PaletteMsg::ShortcutsButton.get(locale)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_shortcuts_guide = !this.show_shortcuts_guide;
-                                        if !this.show_shortcuts_guide {
-                                            this.query_input.update(cx, |i, cx| i.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(kbd_chip("Esc", &tokens)),
-                    )
-                    .child(content_view)
-                    .child(
-                        div()
-                            .h(px(FOOTER_BAR_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_LG))
-                                    .child(palette_footer_hint(
-                                        "↑↓",
-                                        PaletteMsg::FooterSelect.get(locale),
-                                        &tokens,
-                                    ))
-                                    .child(palette_footer_hint(
-                                        "↵",
-                                        PaletteMsg::FooterRun.get(locale),
-                                        &tokens,
-                                    ))
-                                    .child(palette_footer_hint(
-                                        "Esc",
-                                        PaletteMsg::FooterClose.get(locale),
-                                        &tokens,
-                                    )),
-                            )
-                            .child(palette_footer_hint(
-                                "⌘P",
-                                PaletteMsg::FooterObjectSearch.get(locale),
-                                &tokens,
-                            )),
-                    ),
-            ));
+            },
+        );
+
+        let backdrop = guard_overlay_backdrop(
+            div()
+                .id("cmd-palette-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(tokens.overlay_scrim())
+                .flex()
+                .justify_center()
+                .pt(px(PALETTE_TOP_OFFSET))
+                .child(animate_modal_card(
+                    "cmd-palette-anim",
+                    div()
+                        .id("cmd-palette-card")
+                        .w(px(PALETTE_WIDTH))
+                        .h(px(CMD_PALETTE_HEIGHT))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow(tokens.popover_shadow())
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h(px(PALETTE_INPUT_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(SPACE_LG))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size(px(ICON_MD))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(tokens.primary)),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().overflow_hidden().child(
+                                        Input::new(&self.query_input)
+                                            .appearance(false)
+                                            .cleanable(true),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("cmd-palette-toggle-shortcuts")
+                                        .ghost()
+                                        .small()
+                                        .label(if self.show_shortcuts_guide {
+                                            PaletteMsg::BackToCommands.get(locale)
+                                        } else {
+                                            PaletteMsg::ShortcutsButton.get(locale)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.show_shortcuts_guide = !this.show_shortcuts_guide;
+                                            if !this.show_shortcuts_guide {
+                                                this.query_input
+                                                    .update(cx, |i, cx| i.focus(window, cx));
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(kbd_chip("Esc", &tokens)),
+                        )
+                        .child(content_view)
+                        .child(
+                            div()
+                                .h(px(FOOTER_BAR_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(SPACE_LG))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_LG))
+                                        .child(palette_footer_hint(
+                                            "↑↓",
+                                            PaletteMsg::FooterSelect.get(locale),
+                                            &tokens,
+                                        ))
+                                        .child(palette_footer_hint(
+                                            "↵",
+                                            PaletteMsg::FooterRun.get(locale),
+                                            &tokens,
+                                        ))
+                                        .child(palette_footer_hint(
+                                            "Esc",
+                                            PaletteMsg::FooterClose.get(locale),
+                                            &tokens,
+                                        )),
+                                )
+                                .child(palette_footer_hint(
+                                    "⌘P",
+                                    PaletteMsg::FooterObjectSearch.get(locale),
+                                    &tokens,
+                                )),
+                        ),
+                )),
+            "cmd-palette-dismiss-guard",
+            true,
+            Some(on_close),
+            Some(extra_key),
+            window,
+            cx,
+        );
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObjectSearchKindFilter {
+pub(crate) enum ObjectSearchKindFilter {
     All,
     Tables,
     Views,
     Routines,
+}
+
+const OBJECT_SEARCH_TOP_LIMIT: usize = 80;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectSearchCacheKey {
+    pub(crate) query: String,
+    pub(crate) kind_filter: ObjectSearchKindFilter,
+    pub(crate) connection_id: Option<i64>,
+    pub(crate) schema: Option<String>,
+    pub(crate) catalog_revision: u64,
+}
+
+/// Resolve the target catalog for `ObjectSearchModal` (`⌘P`):
+/// 1. Prefer the active SQL tab's `(connection_id, execution_schema)` shared catalog;
+/// 2. Fall back to the sidebar's `active_catalog_arc()`.
+pub(crate) fn resolve_object_search_catalog(
+    state: &AppState,
+) -> Option<(i64, Option<String>, Arc<SchemaCatalog>)> {
+    if let Some(tab) = state.active_tab()
+        && matches!(tab.id, DocumentTabId::Sql(_))
+        && let Some(cat) = state.schema_catalog(tab.connection_id, tab.execution_schema.as_deref())
+    {
+        return Some((tab.connection_id, tab.execution_schema.clone(), cat));
+    }
+    let cid = state.active_connection_id?;
+    let cat = state.active_catalog_arc()?;
+    Some((cid, state.explorer_schema.clone(), cat))
+}
+
+fn contains_ci_search(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Compute Top-80 matched objects from `catalog` without cloning non-winning objects or
+/// re-lowercasing inside the sort comparator.
+pub(crate) fn compute_top_object_matches(
+    catalog: &SchemaCatalog,
+    kind_filter: ObjectSearchKindFilter,
+    query_lower: &str,
+) -> Vec<CatalogObjectItem> {
+    let slices: &[&[CatalogObjectItem]] = match kind_filter {
+        ObjectSearchKindFilter::All => &[
+            &catalog.tables,
+            &catalog.views,
+            &catalog.materialized_views,
+            &catalog.sequences,
+            &catalog.triggers,
+            &catalog.procedures,
+            &catalog.functions,
+        ],
+        ObjectSearchKindFilter::Tables => &[&catalog.tables],
+        ObjectSearchKindFilter::Views => &[&catalog.views, &catalog.materialized_views],
+        ObjectSearchKindFilter::Routines => &[
+            &catalog.functions,
+            &catalog.procedures,
+            &catalog.triggers,
+            &catalog.sequences,
+        ],
+    };
+
+    let mut scored: Vec<(bool, String, &CatalogObjectItem)> = Vec::new();
+    for slice in slices {
+        for item in *slice {
+            if query_lower.is_empty() {
+                scored.push((false, item.name.to_lowercase(), item));
+                continue;
+            }
+            let name_lower = item.name.to_lowercase();
+            let matched = name_lower.contains(query_lower)
+                || contains_ci_search(&item.object_type, query_lower)
+                || item
+                    .comment
+                    .as_deref()
+                    .is_some_and(|c| contains_ci_search(c, query_lower));
+            if matched {
+                let is_prefix = name_lower.starts_with(query_lower);
+                scored.push((is_prefix, name_lower, item));
+            }
+        }
+    }
+
+    let cmp = |a: &(bool, String, &CatalogObjectItem), b: &(bool, String, &CatalogObjectItem)| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    };
+    if scored.len() > OBJECT_SEARCH_TOP_LIMIT {
+        scored.select_nth_unstable_by(OBJECT_SEARCH_TOP_LIMIT, cmp);
+        scored.truncate(OBJECT_SEARCH_TOP_LIMIT);
+    }
+    scored.sort_by(cmp);
+    scored.into_iter().map(|(_, _, item)| item.clone()).collect()
 }
 
 /// Object Search Palette (`Ctrl/Cmd+P`) for instant cross-type DB object jumping (Data / Structure / Source).
@@ -924,6 +1045,9 @@ pub struct ObjectSearchModal {
     kind_filter: ObjectSearchKindFilter,
     selected_idx: usize,
     was_open: bool,
+    cached_key: Option<ObjectSearchCacheKey>,
+    cached_matches: Vec<CatalogObjectItem>,
+    cache_recompute_count: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -975,57 +1099,52 @@ impl ObjectSearchModal {
             kind_filter: ObjectSearchKindFilter::All,
             selected_idx: 0,
             was_open: false,
+            cached_key: None,
+            cached_matches: Vec::new(),
+            cache_recompute_count: 0,
             _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
 
-    fn matches(&self, cx: &Context<Self>) -> Vec<CatalogObjectItem> {
+    /// Refresh the cached Top-80 matches only when `(query, kind_filter, target_conn, target_schema,
+    /// catalog.revision)` changes, avoiding per-arrow-key full catalog scans and clones.
+    pub(crate) fn ensure_matches(&mut self, cx: &Context<Self>) -> &[CatalogObjectItem] {
         let q = self.query_input.read(cx).value().trim().to_lowercase();
-        let state = self.app_state.read(cx);
-        let Some(cat) = state.active_catalog() else {
-            return Vec::new();
+        let resolved = {
+            let state = self.app_state.read(cx);
+            resolve_object_search_catalog(state)
         };
-        let mut items: Vec<CatalogObjectItem> = cat
-            .all_items()
-            .into_iter()
-            .filter(|item| {
-                let kind_ok = match self.kind_filter {
-                    ObjectSearchKindFilter::All => true,
-                    ObjectSearchKindFilter::Tables => item.kind.is_none(),
-                    ObjectSearchKindFilter::Views => matches!(
-                        item.kind,
-                        Some(SchemaObjectKind::View | SchemaObjectKind::MaterializedView)
-                    ),
-                    ObjectSearchKindFilter::Routines => matches!(
-                        item.kind,
-                        Some(
-                            SchemaObjectKind::Function
-                                | SchemaObjectKind::Procedure
-                                | SchemaObjectKind::Trigger
-                                | SchemaObjectKind::Sequence
-                        )
-                    ),
-                };
-                kind_ok
-                    && (q.is_empty()
-                        || item.name.to_lowercase().contains(&q)
-                        || item.object_type.to_lowercase().contains(&q)
-                        || item
-                            .comment
-                            .as_deref()
-                            .is_some_and(|c| c.to_lowercase().contains(&q)))
-            })
-            .cloned()
-            .collect();
-        items.sort_by(|a, b| {
-            let a_pre = !q.is_empty() && a.name.to_lowercase().starts_with(&q);
-            let b_pre = !q.is_empty() && b.name.to_lowercase().starts_with(&q);
-            b_pre
-                .cmp(&a_pre)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        items.truncate(80);
-        items
+        let (key, cat_opt) = match resolved {
+            Some((cid, schema, cat)) => (
+                ObjectSearchCacheKey {
+                    query: q.clone(),
+                    kind_filter: self.kind_filter,
+                    connection_id: Some(cid),
+                    schema,
+                    catalog_revision: cat.revision,
+                },
+                Some(cat),
+            ),
+            None => (
+                ObjectSearchCacheKey {
+                    query: q.clone(),
+                    kind_filter: self.kind_filter,
+                    connection_id: None,
+                    schema: None,
+                    catalog_revision: 0,
+                },
+                None,
+            ),
+        };
+        if self.cached_key.as_ref() != Some(&key) {
+            self.cached_matches = match cat_opt {
+                Some(cat) => compute_top_object_matches(&cat, self.kind_filter, &q),
+                None => Vec::new(),
+            };
+            self.cached_key = Some(key);
+            self.cache_recompute_count = self.cache_recompute_count.wrapping_add(1);
+        }
+        &self.cached_matches
     }
 
     fn open_item(&mut self, item: &CatalogObjectItem, structure_only: bool, cx: &mut Context<Self>) {
@@ -1090,9 +1209,10 @@ impl ObjectSearchModal {
         if !self.app_state.read(cx).object_search_open {
             return;
         }
-        let items = self.matches(cx);
-        if let Some(item) = items.get(self.selected_idx) {
-            self.open_item(item, structure_only, cx);
+        let selected_idx = self.selected_idx;
+        let selected_item = self.ensure_matches(cx).get(selected_idx).cloned();
+        if let Some(item) = selected_item {
+            self.open_item(&item, structure_only, cx);
         }
     }
 
@@ -1127,15 +1247,15 @@ impl Render for ObjectSearchModal {
         }
 
         let query_str = self.query_input.read(cx).value().to_string();
-        let items = self.matches(cx);
-        if self.selected_idx >= items.len() {
+        let items_len = self.ensure_matches(cx).len();
+        if self.selected_idx >= items_len {
             self.selected_idx = 0;
         }
-        if !items.is_empty() {
+        if items_len > 0 {
             self.scroll_handle.scroll_to_item(self.selected_idx);
         }
 
-        let list_body = if items.is_empty() {
+        let list_body = if self.cached_matches.is_empty() {
             PanelEmpty::render(
                 IconName::Search,
                 PaletteMsg::NoMatchingObjects.get(locale),
@@ -1154,7 +1274,7 @@ impl Render for ObjectSearchModal {
                 .flex_col()
                 .gap(px(SPACE_2XS))
                 .py(px(SPACE_XS))
-                .children(items.iter().enumerate().map(|(ix, item)| {
+                .children(self.cached_matches.iter().enumerate().map(|(ix, item)| {
                     let is_sel = ix == self.selected_idx;
                     let it_open = item.clone();
                     let it_struct = item.clone();
@@ -1273,9 +1393,9 @@ impl Render for ObjectSearchModal {
                                active: bool,
                                cx: &mut Context<Self>| {
             let view_weak = cx.entity().downgrade();
-            SegmentedOption::new(id, label)
+            DropdownOption::new(id, label)
                 .selected(active)
-                .tone(SegmentedTone::Accent)
+                .tone(DropdownTone::Accent)
                 .on_select(move |_, cx| {
                     let _ = view_weak.update(cx, |this, cx| {
                         this.kind_filter = kind;
@@ -1296,8 +1416,9 @@ impl Render for ObjectSearchModal {
             .justify_between()
             .gap(px(SPACE_MD))
             .child(
-                SegmentedControl::new("obj-search-filter")
+                DropdownSelect::new("obj-search-filter")
                     .sm()
+                    .locale(locale)
                     .item(make_filter_opt(
                         "obj-filter-all",
                         PaletteMsg::FilterAll.get(locale),
@@ -1332,128 +1453,158 @@ impl Render for ObjectSearchModal {
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .flex_shrink_0()
-                    .child(format_object_count(items.len(), locale)),
+                    .child(format_object_count(items_len, locale)),
             );
 
-        let backdrop = div()
-            .id("obj-search-backdrop")
-            .absolute()
-            .inset_0()
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .justify_center()
-            .pt(px(PALETTE_TOP_OFFSET))
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                let len = this.matches(cx).len();
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.close(cx);
+        let view_weak_close = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak_close.update(cx, |this, cx| this.close(cx));
+        });
+        let view_weak_key = cx.entity().downgrade();
+        let extra_key = Rc::new(
+            move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut gpui_kit::App| {
+                let _ = view_weak_key.update(cx, |this, cx| {
+                    let len = this.ensure_matches(cx).len();
+                    match ev.keystroke.key.as_str() {
+                        "enter"
+                            if ev.keystroke.modifiers.platform
+                                || ev.keystroke.modifiers.control =>
+                        {
+                            cx.stop_propagation();
+                            this.open_selected(true, cx);
+                        }
+                        "down" if len > 0 => {
+                            this.selected_idx = (this.selected_idx + 1) % len;
+                            cx.notify();
+                        }
+                        "up" if len > 0 => {
+                            this.selected_idx = if this.selected_idx == 0 {
+                                len - 1
+                            } else {
+                                this.selected_idx - 1
+                            };
+                            cx.notify();
+                        }
+                        _ => {}
                     }
-                    "enter" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
-                        cx.stop_propagation();
-                        this.open_selected(true, cx);
-                    }
-                    "down" if len > 0 => {
-                        this.selected_idx = (this.selected_idx + 1) % len;
-                        cx.notify();
-                    }
-                    "up" if len > 0 => {
-                        this.selected_idx = if this.selected_idx == 0 {
-                            len - 1
-                        } else {
-                            this.selected_idx - 1
-                        };
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            }))
-            .child(animate_modal_card(
-                "obj-search-anim",
-                div()
-                    .id("obj-search-card")
-                    .w(px(PALETTE_WIDTH))
-                    .h(px(OBJ_SEARCH_HEIGHT))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .h(px(PALETTE_INPUT_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size(px(ICON_MD))
-                                    .flex_shrink_0()
-                                    .text_color(ThemeTokens::color(tokens.primary)),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().overflow_hidden().child(
-                                    Input::new(&self.query_input)
-                                        .appearance(false)
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(kbd_chip("Esc", &tokens)),
-                    )
-                    .child(filter_strip)
-                    .child(list_body)
-                    .child(
-                        div()
-                            .h(px(FOOTER_BAR_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_LG))
-                                    .child(palette_footer_hint(
-                                        "↑↓",
-                                        PaletteMsg::FooterSelect.get(locale),
-                                        &tokens,
-                                    ))
-                                    .child(palette_footer_hint(
-                                        "↵",
-                                        PaletteMsg::FooterOpen.get(locale),
-                                        &tokens,
-                                    ))
-                                    .child(palette_footer_hint(
-                                        "⌘↵",
-                                        PaletteMsg::FooterStructureOrSource.get(locale),
-                                        &tokens,
-                                    )),
-                            )
-                            .child(palette_footer_hint(
-                                "Esc",
-                                PaletteMsg::FooterClose.get(locale),
-                                &tokens,
-                            )),
-                    ),
-            ));
+                });
+            },
+        );
+
+        let backdrop = guard_overlay_backdrop(
+            div()
+                .id("obj-search-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(tokens.overlay_scrim())
+                .flex()
+                .justify_center()
+                .pt(px(PALETTE_TOP_OFFSET))
+                .child(animate_modal_card(
+                    "obj-search-anim",
+                    div()
+                        .id("obj-search-card")
+                        .w(px(PALETTE_WIDTH))
+                        .h(px(OBJ_SEARCH_HEIGHT))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow(tokens.popover_shadow())
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h(px(PALETTE_INPUT_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(SPACE_LG))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size(px(ICON_MD))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(tokens.primary)),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().overflow_hidden().child(
+                                        Input::new(&self.query_input)
+                                            .appearance(false)
+                                            .cleanable(true),
+                                    ),
+                                )
+                                .child(kbd_chip("Esc", &tokens)),
+                        )
+                        .child(filter_strip)
+                        .child(list_body)
+                        .child(
+                            div()
+                                .h(px(FOOTER_BAR_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(SPACE_LG))
+                                .border_t_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_MD))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_LG))
+                                        .child(palette_footer_hint(
+                                            "↑↓",
+                                            PaletteMsg::FooterSelect.get(locale),
+                                            &tokens,
+                                        ))
+                                        .child(palette_footer_hint(
+                                            "↵",
+                                            PaletteMsg::FooterOpen.get(locale),
+                                            &tokens,
+                                        ))
+                                        .child(palette_footer_hint(
+                                            "⌘↵",
+                                            PaletteMsg::FooterStructureOrSource.get(locale),
+                                            &tokens,
+                                        )),
+                                )
+                                .child(palette_footer_hint(
+                                    "Esc",
+                                    PaletteMsg::FooterClose.get(locale),
+                                    &tokens,
+                                )),
+                        ),
+                )),
+            "obj-search-dismiss-guard",
+            true,
+            Some(on_close),
+            Some(extra_key),
+            window,
+            cx,
+        );
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl ObjectSearchModal {
+    pub(crate) fn cache_recompute_count(&self) -> u64 {
+        self.cache_recompute_count
+    }
+
+    pub(crate) fn set_kind_filter_for_test(&mut self, kind: ObjectSearchKindFilter) {
+        self.kind_filter = kind;
+    }
+
+    pub(crate) fn query_input_for_test(&self) -> Entity<InputState> {
+        self.query_input.clone()
     }
 }

@@ -9,12 +9,12 @@ use crate::{
         },
     },
     layout::progress_bar,
+    overlays::guard_overlay_backdrop,
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
         animate_popover_card, is_staging_tags, readonly_short_badge, staging_badge, status_beacon,
         status_dot, tinted_badge, window_overlay, zql_icon_button,
     },
-    shortcuts::CloseModal,
     state::{
         AppState, DocumentTabId, EditorCursorModel, NotificationKind, NotificationTab,
         WorkbenchEvent,
@@ -26,9 +26,9 @@ use crate::{
     },
 };
 use gpui_kit::{
-    ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
@@ -41,7 +41,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 use zql_core::i18n::Locale;
 use zql_core::{Environment, ManagementSection, StatusKind};
 
@@ -1192,80 +1192,81 @@ impl Render for BackgroundTasksPopoverView {
             NotificationTab::All | NotificationTab::Tasks => !notifications.is_empty(),
         };
 
-        let backdrop = div()
-            .id("bg-tasks-popover-backdrop")
-            .absolute()
-            .inset_0()
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(cx);
-                }
-            }))
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_popover_card(
-                "bg-tasks-popover-anim",
-                div()
-                    .id("bg-tasks-popover-card")
-                    .absolute()
-                    .right(px(SPACE_LG))
-                    .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
-                    .w(px(452.0))
-                    .max_h(px(popover_max_h))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .h(px(38.0))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(
-                                        Icon::new(IconName::Bell)
-                                            .size(px(ICON_SM))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(StatusBarMsg::NotifTitle.get(locale)),
-                                    )
-                                    .when(error_count > 0, |d| {
-                                        d.child(tinted_badge(
-                                            format_notif_error_badge(error_count, locale),
-                                            tokens.danger,
-                                            &tokens,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_2XS))
-                                    .when(error_count > 0, |d| {
-                                        d.child(
-                                            zql_icon_button("notif-copy-all-errors", IconName::Copy)
+        let view_weak = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak.update(cx, |this, cx| this.close(cx));
+        });
+
+        let backdrop = guard_overlay_backdrop(
+            div()
+                .id("bg-tasks-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .child(animate_popover_card(
+                    "bg-tasks-popover-anim",
+                    div()
+                        .id("bg-tasks-popover-card")
+                        .absolute()
+                        .right(px(SPACE_LG))
+                        .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
+                        .w(px(452.0))
+                        .max_h(px(popover_max_h))
+                        .rounded(ThemeTokens::radius_lg())
+                        .bg(ThemeTokens::color(tokens.surface_raised))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow(tokens.popover_shadow())
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h(px(38.0))
+                                .flex_shrink_0()
+                                .px(px(SPACE_LG))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_SM))
+                                        .child(
+                                            Icon::new(IconName::Bell)
+                                                .size(px(ICON_SM))
+                                                .text_color(ThemeTokens::color(tokens.primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(StatusBarMsg::NotifTitle.get(locale)),
+                                        )
+                                        .when(error_count > 0, |d| {
+                                            d.child(tinted_badge(
+                                                format_notif_error_badge(error_count, locale),
+                                                tokens.danger,
+                                                &tokens,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_2XS))
+                                        .when(error_count > 0, |d| {
+                                            d.child(
+                                                zql_icon_button(
+                                                    "notif-copy-all-errors",
+                                                    IconName::Copy,
+                                                )
                                                 .tooltip(
                                                     StatusBarMsg::NotifCopyAllErrorsTooltip
                                                         .get(locale),
@@ -1277,29 +1278,41 @@ impl Render for BackgroundTasksPopoverView {
                                                         ),
                                                     );
                                                 }),
+                                            )
+                                        })
+                                        .child(
+                                            zql_icon_button("notif-clear-all", IconName::Trash)
+                                                .tooltip(
+                                                    StatusBarMsg::NotifClearListTooltip.get(locale),
+                                                )
+                                                .disabled(!has_clearable)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.app_state.update(cx, |s, cx| {
+                                                        s.clear_notifications(active_tab, cx);
+                                                    });
+                                                })),
                                         )
-                                    })
-                                    .child(
-                                        zql_icon_button("notif-clear-all", IconName::Trash)
-                                            .tooltip(StatusBarMsg::NotifClearListTooltip.get(locale))
-                                            .disabled(!has_clearable)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.app_state.update(cx, |s, cx| {
-                                                    s.clear_notifications(active_tab, cx);
-                                                });
-                                            })),
-                                    )
-                                    .child(
-                                        zql_icon_button("bg-tasks-close", ComponentIconName::Close)
+                                        .child(
+                                            zql_icon_button(
+                                                "bg-tasks-close",
+                                                ComponentIconName::Close,
+                                            )
                                             .tooltip(StatusBarMsg::NotifCloseTooltip.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                                    ),
-                            ),
-                    )
-                    .child(tab_bar)
-                    .child(body)
-                    .children(mcp_footer),
-            ));
+                                        ),
+                                ),
+                        )
+                        .child(tab_bar)
+                        .child(body)
+                        .children(mcp_footer),
+                )),
+            "bg-tasks-popover-dismiss-guard",
+            true,
+            Some(on_close),
+            None,
+            window,
+            cx,
+        );
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
