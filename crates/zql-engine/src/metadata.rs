@@ -785,6 +785,22 @@ impl MetadataCacheService {
         })
     }
 
+    /// Cache-only lookup that never borrows a remote pool session (safe to invoke while holding a pool permit).
+    pub async fn try_cached_object_detail(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        object_name: &str,
+    ) -> Option<Arc<ObjectDetail>> {
+        let req_schema = clean_schema_param(schema);
+        let key = (
+            connection_id,
+            normalize_schema_key(req_schema),
+            object_name.trim().to_lowercase(),
+        );
+        self.detail_cache.get(&key).await
+    }
+
     pub async fn object_detail_shared(
         &self,
         connection_id: i64,

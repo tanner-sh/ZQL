@@ -366,35 +366,43 @@ async fn post_system_driver_import(
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| name.to_ascii_lowercase().ends_with(".jar"))
+        .map(ToOwned::to_owned)
         .ok_or_else(|| ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(req.content_base64.trim())
-        .map_err(|err| ZqlError::bad_request(format_driver_import_invalid_base64(err)))?;
-    const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err(ZqlError::new(
-            413,
-            ErrorCode::ArtifactFileMissing,
-            ApiMsg::DriverImportTooLarge.text(),
-        )
-        .into());
-    }
     let drivers_root = state.services.engine.store.home().drivers_dir();
-    let staging = zql_engine::drivers::components::staging_dir(&drivers_root);
-    fs::create_dir_all(&staging)
-        .map_err(|err| ZqlError::internal(format_driver_staging_dir_failed(err)))?;
-    let staged = staging.join(format!("{}.{}", Uuid::new_v4(), file_name));
-    fs::write(&staged, bytes)
-        .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
-    let result = zql_engine::drivers::components::import_jdbc_jar(
-        &staged,
-        &drivers_root,
-        req.db_type,
-        req.expected_sha256.as_deref(),
-    );
-    let _ = fs::remove_file(&staged);
-    let state = result?;
-    Ok(Json(serde_json::to_value(state).map_err(|err| {
+    let content_base64 = req.content_base64;
+    let db_type = req.db_type;
+    let expected_sha256 = req.expected_sha256;
+
+    let driver_state = state
+        .run_blocking(move || {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(content_base64.trim())
+                .map_err(|err| ZqlError::bad_request(format_driver_import_invalid_base64(err)))?;
+            const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
+            if bytes.len() > MAX_IMPORT_BYTES {
+                return Err(ZqlError::new(
+                    413,
+                    ErrorCode::ArtifactFileMissing,
+                    ApiMsg::DriverImportTooLarge.text(),
+                ));
+            }
+            let staging = zql_engine::drivers::components::staging_dir(&drivers_root);
+            fs::create_dir_all(&staging)
+                .map_err(|err| ZqlError::internal(format_driver_staging_dir_failed(err)))?;
+            let staged = staging.join(format!("{}.{}", Uuid::new_v4(), file_name));
+            fs::write(&staged, bytes)
+                .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
+            let result = zql_engine::drivers::components::import_jdbc_jar(
+                &staged,
+                &drivers_root,
+                db_type,
+                expected_sha256.as_deref(),
+            );
+            let _ = fs::remove_file(&staged);
+            result
+        })
+        .await?;
+    Ok(Json(serde_json::to_value(driver_state).map_err(|err| {
         ZqlError::internal(format_serialize_driver_state_failed(err))
     })?))
 }
@@ -529,10 +537,12 @@ async fn post_login(
         return Ok(resp);
     }
 
+    let store = state.services.store.clone();
+    let auth_username = req.username.clone();
+    let auth_password = req.password;
     let user = state
-        .services
-        .store
-        .authenticate_local_user(&req.username, &req.password)
+        .run_crypto_blocking(move || store.authenticate_local_user(&auth_username, &auth_password))
+        .await
         .inspect_err(|_| {
             state.login_limiter.record_failure(&client_ip, &req.username);
             let _ = crate::security::append_audit_with_context(
@@ -809,7 +819,11 @@ async fn get_audit_verification(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
-    let verification = state.services.store.verify_audit_chain_from(q.from_id)?;
+    let store = state.services.store.clone();
+    let from_id = q.from_id;
+    let verification = state
+        .run_blocking(move || store.verify_audit_chain_from(from_id))
+        .await?;
     Ok(Json(
         serde_json::to_value(verification).unwrap_or_else(|_| json!({})),
     ))
@@ -822,7 +836,11 @@ async fn get_audit_export(
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
-    let exported = state.services.store.export_audit_csv(&query.into_query()?)?;
+    let parsed_query = query.into_query()?;
+    let store = state.services.store.clone();
+    let exported = state
+        .run_blocking(move || store.export_audit_csv(&parsed_query))
+        .await?;
     let _ = crate::security::append_audit_with_context(
         &state.services.store,
         zql_store::NewAuditEvent {
@@ -878,9 +896,11 @@ async fn post_connections_archive_export(
         include_mcp: req.include_mcp,
         actor: Some(ctx.actor),
     };
+    let services = state.services.clone();
+    let passphrase = req.passphrase;
     let archive = state
-        .services
-        .export_config_archive_with_options(&req.passphrase, &options)?;
+        .run_crypto_blocking(move || services.export_config_archive_with_options(&passphrase, &options))
+        .await?;
     let mut resp = Json(archive).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -922,9 +942,16 @@ async fn post_connections_archive_import(
         include_mcp: req.include_mcp,
         actor: Some(ctx.actor),
     };
+    let _crypto_permit = state
+        .crypto_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ZqlError::internal("Crypto concurrency semaphore closed"))?;
     let summary = state
         .services
-        .import_config_archive_with_options(&req.archive, &req.passphrase, &options).await?;
+        .import_config_archive_with_options(&req.archive, &req.passphrase, &options)
+        .await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1546,13 +1573,152 @@ struct HttpSqlRequest {
     unscoped_mutation_confirmed: bool,
 }
 
-fn serialize_sql_result(res: &zql_core::SqlResult) -> Value {
-    let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("resultSet".into(), json!(!res.columns.is_empty()));
-        obj.insert("truncated".into(), json!(res.has_more));
+fn serialize_sql_result_fields<S: serde::ser::SerializeStruct>(
+    st: &mut S,
+    res: &zql_core::SqlResult,
+) -> Result<(), S::Error> {
+    st.serialize_field("columns", &res.columns)?;
+    st.serialize_field("rows", &res.rows)?;
+    st.serialize_field("rowLocators", &res.row_locators)?;
+    if !res.edit_pk_columns.is_empty() {
+        st.serialize_field("editPkColumns", &res.edit_pk_columns)?;
     }
-    val
+    st.serialize_field("affectedRows", &res.affected_rows)?;
+    st.serialize_field("elapsedMs", &res.elapsed_ms)?;
+    st.serialize_field("hasMore", &res.has_more)?;
+    st.serialize_field("offset", &res.offset)?;
+    st.serialize_field("pageSize", &res.page_size)?;
+    st.serialize_field("pageable", &res.pageable)?;
+    st.serialize_field("editable", &res.editable)?;
+    st.serialize_field("editSchema", &res.edit_schema)?;
+    st.serialize_field("editTable", &res.edit_table)?;
+    st.serialize_field("warnings", &res.warnings)?;
+    st.serialize_field("compilationErrors", &res.compilation_errors)?;
+    st.serialize_field("resultSet", &(!res.columns.is_empty()))?;
+    st.serialize_field("truncated", &res.has_more)?;
+    Ok(())
+}
+
+/// Zero-copy JSON serializer for `zql_core::SqlResult` that appends `resultSet` and `truncated`
+/// without materializing an intermediate `serde_json::Value` DOM tree.
+struct HttpSqlResult<'a>(&'a zql_core::SqlResult);
+
+impl Serialize for HttpSqlResult<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.0.edit_pk_columns.is_empty() { 16 } else { 17 };
+        let mut st = serializer.serialize_struct("HttpSqlResult", len)?;
+        serialize_sql_result_fields(&mut st, self.0)?;
+        st.end()
+    }
+}
+
+struct HttpExplainResult<'a>(&'a zql_engine::ExplainResponse);
+
+impl Serialize for HttpExplainResult<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let len = if self.0.result.edit_pk_columns.is_empty() {
+            17
+        } else {
+            18
+        };
+        let mut st = serializer.serialize_struct("HttpExplainResult", len)?;
+        serialize_sql_result_fields(&mut st, &self.0.result)?;
+        st.serialize_field("insights", &self.0.insights)?;
+        st.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmptyStatementResult {
+    columns: [(); 0],
+    rows: [(); 0],
+    affected_rows: i64,
+    elapsed_ms: u64,
+    result_set: bool,
+}
+
+enum StatementResultRef<'a> {
+    Present(HttpSqlResult<'a>),
+    Empty,
+}
+
+impl Serialize for StatementResultRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Present(r) => r.serialize(serializer),
+            Self::Empty => EmptyStatementResult {
+                columns: [],
+                rows: [],
+                affected_rows: 0,
+                elapsed_ms: 0,
+                result_set: false,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpStatementResult<'a> {
+    index: usize,
+    status: &'a str,
+    error_message: &'a Option<String>,
+    sql: &'a str,
+    start_line: usize,
+    end_line: usize,
+    result: StatementResultRef<'a>,
+}
+
+struct HttpStatementResultList<'a>(&'a [zql_engine::SqlStatementResult]);
+
+impl Serialize for HttpStatementResultList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for s in self.0 {
+            let item = HttpStatementResult {
+                index: s.index,
+                status: &s.status,
+                error_message: &s.error,
+                sql: &s.sql,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                result: match s.result.as_ref() {
+                    Some(r) => StatementResultRef::Present(HttpSqlResult(r)),
+                    None => StatementResultRef::Empty,
+                },
+            };
+            seq.serialize_element(&item)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpScriptResponse<'a> {
+    status: &'a str,
+    elapsed_ms: u64,
+    executed_count: usize,
+    results: HttpStatementResultList<'a>,
+    transaction_message: &'a Option<String>,
+    notices: [(); 0],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpTxExecuteResponse<'a> {
+    status: &'a str,
+    elapsed_ms: u64,
+    executed_count: usize,
+    results: HttpStatementResultList<'a>,
+    transaction_message: Option<()>,
+    notices: [(); 0],
+    transaction: &'a zql_engine::SqlTransactionInfo,
 }
 
 fn required_permissions_for_classification(
@@ -1618,7 +1784,7 @@ async fn post_sql_query(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<HttpSqlRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
     let prod_confirm = req
@@ -1677,14 +1843,14 @@ async fn post_sql_query(
             .await?
     };
 
-    Ok(Json(serialize_sql_result(&result)))
+    Ok(Json(HttpSqlResult(&result)).into_response())
 }
 
 async fn post_sql_execute(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<HttpSqlRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     authorize_sql(&state, &ctx, req.connection_id, &req.sql, None)?;
     let prod_confirm = req
@@ -1718,7 +1884,7 @@ async fn post_sql_execute(
         )
         .await?;
 
-    Ok(Json(serialize_sql_result(&result)))
+    Ok(Json(HttpSqlResult(&result)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1743,7 +1909,7 @@ async fn post_sql_execute_script(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<HttpSqlScriptRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
     let prod_confirm = req
@@ -1776,55 +1942,22 @@ async fn post_sql_execute_script(
         })
         .await?;
 
-    Ok(Json(serialize_script_response(&res)))
-}
-
-fn serialize_statement_results(items: &[zql_engine::SqlStatementResult]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|s| {
-            let result_val = s
-                .result
-                .as_ref()
-                .map(serialize_sql_result)
-                .unwrap_or_else(|| {
-                    json!({
-                        "columns": [],
-                        "rows": [],
-                        "affectedRows": 0,
-                        "elapsedMs": 0,
-                        "resultSet": false,
-                    })
-                });
-            json!({
-                "index": s.index,
-                "status": s.status,
-                "errorMessage": s.error,
-                "sql": s.sql,
-                "startLine": s.start_line,
-                "endLine": s.end_line,
-                "result": result_val,
-            })
-        })
-        .collect()
-}
-
-fn serialize_script_response(res: &zql_engine::SqlScriptResponse) -> Value {
-    json!({
-        "status": res.status,
-        "elapsedMs": res.elapsed_ms,
-        "executedCount": res.executed_count,
-        "results": serialize_statement_results(&res.results),
-        "transactionMessage": res.transaction_outcome,
-        "notices": [],
+    Ok(Json(HttpScriptResponse {
+        status: &res.status,
+        elapsed_ms: res.elapsed_ms,
+        executed_count: res.executed_count,
+        results: HttpStatementResultList(&res.results),
+        transaction_message: &res.transaction_outcome,
+        notices: [],
     })
+    .into_response())
 }
 
 async fn post_sql_explain(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(req): Json<HttpSqlRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query])?;
     let prod_confirm = req
@@ -1855,14 +1988,7 @@ async fn post_sql_explain(
         })
         .await?;
 
-    let mut out = serialize_sql_result(&resp.result);
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert(
-            "insights".into(),
-            serde_json::to_value(&resp.insights).unwrap_or_else(|_| json!([])),
-        );
-    }
-    Ok(Json(out))
+    Ok(Json(HttpExplainResult(&resp)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2064,7 +2190,7 @@ async fn post_tx_execute(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<TxExecRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     let cid = enforce_tx_connection_scope(&state, &ctx, &id).await?;
     authorize_sql(&state, &ctx, cid, &req.sql, None)?;
@@ -2085,15 +2211,16 @@ async fn post_tx_execute(
             }
         }
     }
-    Ok(Json(json!({
-        "status": resp.status,
-        "elapsedMs": resp.elapsed_ms,
-        "executedCount": resp.executed_count,
-        "results": serialize_statement_results(&resp.results),
-        "transactionMessage": Value::Null,
-        "notices": [],
-        "transaction": resp.transaction,
-    })))
+    Ok(Json(HttpTxExecuteResponse {
+        status: &resp.status,
+        elapsed_ms: resp.elapsed_ms,
+        executed_count: resp.executed_count,
+        results: HttpStatementResultList(&resp.results),
+        transaction_message: None,
+        notices: [],
+        transaction: &resp.transaction,
+    })
+    .into_response())
 }
 
 async fn post_tx_commit(
@@ -2553,8 +2680,21 @@ async fn get_script_status(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    let rec = state.services.store.get_sql_file_execution(id)?;
-    check_file(&state,&ctx,&rec)?;
+    let mut rec = state.services.store.get_sql_file_execution(id)?;
+    check_file(&state, &ctx, &rec)?;
+    // While `start_file` has accepted the job (202) and the spawned `execute_existing` task is
+    // running off-thread preflight prior to `claim_sql_file_execution`, never regress status back
+    // to `READY` for polling callers.
+    if rec.status == "READY"
+        && state
+            .claiming_sql_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    {
+        rec.status = "RUNNING".into();
+        rec.phase = Some("PREPARING".into());
+    }
     Ok(Json(file_view(&rec)))
 }
 
@@ -3024,12 +3164,12 @@ async fn post_table_data(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(mut request): Json<TableDataRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<zql_core::TablePage>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::Query])?;
     request.actor = Some(ctx.actor);
     let page = state.services.engine.data_edit.browse_table(&request).await?;
-    Ok(Json(serde_json::to_value(page).unwrap_or_else(|_| json!({}))))
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -3312,4 +3452,63 @@ async fn stream_active_operations(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     ))
+}
+
+#[cfg(test)]
+mod perf_serializer_tests {
+    use super::*;
+    use zql_core::{CompilationError, ResultColumn, SqlResult};
+
+    #[test]
+    fn http_sql_result_matches_legacy_value_serialization_exact_fields() {
+        for edit_pk_columns in [vec![], vec![("id".to_string(), 0usize)]] {
+            let res = SqlResult {
+                columns: vec![ResultColumn {
+                    key: "id".into(),
+                    label: "id".into(),
+                    type_name: Some("INTEGER".into()),
+                    nullable: false,
+                    source_table: Some("users".into()),
+                    source_column: Some("id".into()),
+                    editable: true,
+                    remarks: Some("pk".into()),
+                }],
+                rows: vec![
+                    vec![CellValue::Int(1)],
+                    vec![CellValue::Null],
+                    vec![CellValue::String(String::new())],
+                ],
+                row_locators: vec![Some("loc1".into()), None, None],
+                edit_pk_columns,
+                affected_rows: 3,
+                elapsed_ms: 12,
+                has_more: true,
+                offset: 10,
+                page_size: 50,
+                pageable: true,
+                editable: true,
+                edit_schema: Some("public".into()),
+                edit_table: Some("users".into()),
+                warnings: vec!["w1".into()],
+                compilation_errors: vec![CompilationError {
+                    line: 1,
+                    position: 2,
+                    text: "err".into(),
+                }],
+            };
+
+            let mut legacy = serde_json::to_value(&res).unwrap();
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .insert("resultSet".into(), json!(!res.columns.is_empty()));
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .insert("truncated".into(), json!(res.has_more));
+
+            let zero_copy = serde_json::to_value(HttpSqlResult(&res)).unwrap();
+            assert_eq!(zero_copy, legacy);
+        }
+    }
 }

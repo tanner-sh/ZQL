@@ -18,7 +18,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{
             Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
-            MoveUp,
+            MoveUp, Rope, RopeExt as _,
         },
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -931,6 +931,27 @@ pub fn byte_offset_to_lsp_position(text: &str, byte_offset: usize) -> Position {
     Position::new(line, col_utf16)
 }
 
+/// O(log N + line_len) Rope-backed UTF-8 byte offset -> 0-based LSP `Position` (line, UTF-16 col).
+fn rope_offset_to_lsp_position(rope: &Rope, byte_offset: usize) -> Position {
+    let clamped = byte_offset.min(rope.len());
+    let pt = rope.offset_to_point(clamped);
+    let line_start = rope.line_start_offset(pt.row);
+    let col_bytes = clamped.saturating_sub(line_start);
+    let line_slice = rope.slice_line(pt.row);
+    let col_utf16: u32 = match line_slice.as_str() {
+        Some(s) => {
+            let safe = s.floor_char_boundary(col_bytes.min(s.len()));
+            s[..safe].chars().map(|ch| ch.len_utf16() as u32).sum()
+        }
+        None => {
+            let owned = line_slice.to_string();
+            let safe = owned.floor_char_boundary(col_bytes.min(owned.len()));
+            owned[..safe].chars().map(|ch| ch.len_utf16() as u32).sum()
+        }
+    };
+    Position::new(pt.row as u32, col_utf16)
+}
+
 fn tokenize_simple(sql: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -1368,8 +1389,7 @@ pub type SaveSnippetCallback =
     std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
 
 type KnownObjectsCacheKey = (u64, String, usize);
-type StmtCountCacheKey = (u64, DbType, Option<String>);
-type CursorSyncKey = (u64, usize, usize, usize, DbType, Option<String>);
+type CursorSyncKey = (u64, usize, usize, usize);
 
 /// 只有这些共享状态参与补全和诊断。仅追踪当前连接的命名空间与当前页签目标 Schema 目录，
 /// 避免无关连接更新触发当前编辑器重算与重绘。
@@ -1417,6 +1437,7 @@ pub struct SqlEditorView {
     tx_locked: bool,
     deferred_diagnostic: Option<UnknownObjectMark>,
     pub diagnostics: Vec<UnknownObjectMark>,
+    first_diagnostic_line: Option<u32>,
     diagnostic_cycle_idx: usize,
     pub completions: Vec<CompletionItem>,
     pub known_columns: Vec<(String, Vec<JoinColumn>)>,
@@ -1438,7 +1459,6 @@ pub struct SqlEditorView {
     buffer_revision: u64,
     cached_sql: Option<Arc<String>>,
     cached_known_objects: Option<(KnownObjectsCacheKey, Arc<KnownSchemaObjects>)>,
-    cached_stmt_count: Option<(StmtCountCacheKey, usize)>,
     last_cursor_sync_key: Option<CursorSyncKey>,
     large_script_debounce_seq: u64,
     def_link_decorations: TextDecorationCollection,
@@ -1581,8 +1601,7 @@ impl SqlEditorView {
                     }
                 }
                 WorkbenchEvent::LanguageChanged(_) => {
-                    let sql = this.sql_arc(cx);
-                    this.sync_editor_diagnostics(&sql, cx);
+                    this.sync_editor_diagnostics(cx);
                     this.recompute_intelligence(false, cx);
                     cx.notify();
                 }
@@ -1609,6 +1628,7 @@ impl SqlEditorView {
             tx_locked: false,
             deferred_diagnostic: None,
             diagnostics: Vec::new(),
+            first_diagnostic_line: None,
             diagnostic_cycle_idx: 0,
             completions: Vec::new(),
             known_columns: Vec::new(),
@@ -1630,7 +1650,6 @@ impl SqlEditorView {
             buffer_revision: 1,
             cached_sql: None,
             cached_known_objects: None,
-            cached_stmt_count: None,
             last_cursor_sync_key: None,
             large_script_debounce_seq: 0,
             def_link_decorations,
@@ -1773,7 +1792,6 @@ impl SqlEditorView {
     fn bump_buffer_revision(&mut self) {
         self.buffer_revision = self.buffer_revision.wrapping_add(1);
         self.cached_sql = None;
-        self.cached_stmt_count = None;
         self.last_cursor_sync_key = None;
     }
 
@@ -1782,7 +1800,7 @@ impl SqlEditorView {
     }
 
     pub fn sql_arc(&mut self, cx: &gpui_kit::App) -> Arc<String> {
-        let current_len = self.editor_state.read(cx).value().len();
+        let current_len = self.editor_state.read(cx).text().len();
         if let Some(ref cached) = self.cached_sql
             && cached.len() == current_len
         {
@@ -1890,7 +1908,7 @@ impl SqlEditorView {
             if let Some(mark) = self.deferred_diagnostic.take() {
                 self.diagnostics.push(mark);
                 self.diagnostics.sort_by_key(|m| m.start);
-                self.sync_editor_diagnostics(&self.sql_text(cx), cx);
+                self.sync_editor_diagnostics(cx);
             }
             cx.notify();
         }
@@ -1995,15 +2013,20 @@ impl SqlEditorView {
         cx.notify();
     }
 
-    fn sync_editor_diagnostics(&self, sql: &str, cx: &mut Context<Self>) {
+    fn sync_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         let marks = &self.diagnostics;
+        let mut first_line = None;
         self.editor_state.update(cx, |st, cx| {
+            let rope = st.text().clone();
+            first_line = marks
+                .first()
+                .map(|first| rope.offset_to_point(first.start.min(rope.len())).row as u32 + 1);
             if let Some(diag_set) = st.diagnostics_mut() {
                 diag_set.clear();
                 for mark in marks {
-                    let start_pos = byte_offset_to_lsp_position(sql, mark.start);
-                    let end_pos = byte_offset_to_lsp_position(sql, mark.end);
+                    let start_pos = rope_offset_to_lsp_position(&rope, mark.start);
+                    let end_pos = rope_offset_to_lsp_position(&rope, mark.end);
                     let diag = Diagnostic::new(
                         start_pos..end_pos,
                         i18n_editor::format_unknown_object_diagnostic(&mark.name, locale),
@@ -2015,6 +2038,7 @@ impl SqlEditorView {
             }
             cx.notify();
         });
+        self.first_diagnostic_line = first_line;
     }
 
     fn rebuild_known_columns_order(&mut self, referenced_tables: &[ReferencedTable]) {
@@ -2033,28 +2057,6 @@ impl SqlEditorView {
             }
         }
         self.known_columns = ordered;
-    }
-
-    fn known_schema_objects_for(&mut self, cat: &SchemaCatalog) -> Arc<KnownSchemaObjects> {
-        let schema_name = self.metadata_schema.clone().unwrap_or_default();
-        let key = (cat.revision, schema_name.clone(), cat.loaded_count());
-        if let Some((ref cached_key, ref arc_known)) = self.cached_known_objects
-            && cached_key == &key
-        {
-            return Arc::clone(arc_known);
-        }
-        let built = Arc::new(KnownSchemaObjects {
-            has_more: false,
-            loaded_keyword: String::new(),
-            schema_name,
-            names: cat
-                .all_items()
-                .into_iter()
-                .map(|i| i.name.clone())
-                .collect(),
-        });
-        self.cached_known_objects = Some((key, Arc::clone(&built)));
-        built
     }
 
     fn apply_shared_table_columns(
@@ -2252,15 +2254,37 @@ impl SqlEditorView {
             }
         };
 
-        if !defer_large_diagnostics && complete_known.is_some() {
-            let known_opt = {
-                let state = self.app_state.read(cx);
-                self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
-                    .filter(|c| complete_catalog(c) && !c.truncated)
-                    .cloned()
+        if !defer_large_diagnostics && let Some(ref key) = complete_known {
+            // 零拷贝缓存键命中路径：优先按 `(revision, schema_name, loaded_count)` 复用 `Arc<KnownSchemaObjects>`，
+            // 未命中时直接在 `app_state.read(cx)` 借用内构建，彻底消除逐键整份 `SchemaCatalog::clone()`。
+            let known_opt = if let Some((ref cached_key, ref arc_known)) = self.cached_known_objects
+                && cached_key == key
+            {
+                Some(Arc::clone(arc_known))
+            } else {
+                let built = {
+                    let state = self.app_state.read(cx);
+                    self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
+                        .filter(|c| complete_catalog(c) && !c.truncated)
+                        .map(|cat| {
+                            Arc::new(KnownSchemaObjects {
+                                has_more: false,
+                                loaded_keyword: String::new(),
+                                schema_name: key.1.clone(),
+                                names: cat
+                                    .all_items()
+                                    .into_iter()
+                                    .map(|i| i.name.clone())
+                                    .collect(),
+                            })
+                        })
+                };
+                if let Some(ref arc_known) = built {
+                    self.cached_known_objects = Some((key.clone(), Arc::clone(arc_known)));
+                }
+                built
             };
-            if let Some(ref cat_val) = known_opt {
-                let known = self.known_schema_objects_for(cat_val);
+            if let Some(known) = known_opt {
                 self.diagnostics = find_unknown_objects(&sql, &known);
             }
         } else if defer_large_diagnostics {
@@ -2274,7 +2298,7 @@ impl SqlEditorView {
                 let _ = this.update(cx, |this, cx| {
                     if this.large_script_debounce_seq == seq && this.buffer_revision == rev {
                         this.recompute_intelligence_inner(false, true, cx);
-                        this.sync_cursor_to_status_bar_inner(true, cx);
+                        this.sync_cursor_to_status_bar(cx);
                         cx.notify();
                     }
                 });
@@ -2424,7 +2448,7 @@ impl SqlEditorView {
         if !defer_large_diagnostics
             && (old_marks != self.diagnostics || (from_user_edit && !old_marks.is_empty()))
         {
-            self.sync_editor_diagnostics(&sql, cx);
+            self.sync_editor_diagnostics(cx);
         }
 
         if let Some(exec_sc) = schema_to_fetch
@@ -2656,13 +2680,33 @@ impl SqlEditorView {
         let InputHitArea::Text { offset, .. } = hit.area else {
             return None;
         };
-        let sql = st.value();
-        let candidate = find_sql_object_ref_at_offset(&sql, offset).or_else(|| {
-            (offset > 0).then(|| {
-                let prev = sql.floor_char_boundary(offset.saturating_sub(1));
-                find_sql_object_ref_at_offset(&sql, prev)
-            })?
-        })?;
+        // 仅提取光标所在单行识别符号，避免 Cmd/Ctrl 悬停逐像素把整篇 Rope 物化为 String。
+        let rope = st.text();
+        if offset > rope.len() {
+            return None;
+        }
+        let row = rope.offset_to_point(offset).row;
+        let line_start = rope.line_start_offset(row);
+        let local_offset = offset.saturating_sub(line_start);
+        let line_slice = rope.slice_line(row);
+        let find_in_line = |line_str: &str| -> Option<SqlObjectRef> {
+            let safe_off = line_str.floor_char_boundary(local_offset.min(line_str.len()));
+            find_sql_object_ref_at_offset(line_str, safe_off).or_else(|| {
+                (safe_off > 0).then(|| {
+                    let prev = line_str.floor_char_boundary(safe_off.saturating_sub(1));
+                    find_sql_object_ref_at_offset(line_str, prev)
+                })?
+            })
+        };
+        let mut candidate = match line_slice.as_str() {
+            Some(s) => find_in_line(s),
+            None => {
+                let owned = line_slice.to_string();
+                find_in_line(&owned)
+            }
+        }?;
+        candidate.start += line_start;
+        candidate.end += line_start;
         // Verify the pointer physically lies inside the rendered glyph bounds of the identifier
         // so hovering or Cmd-clicking trailing whitespace to the right of a line never triggers.
         let bounds = st.range_to_bounds(&(candidate.start..candidate.end))?;
@@ -2874,60 +2918,28 @@ impl SqlEditorView {
         true
     }
     pub fn sync_cursor_to_status_bar(&mut self, cx: &mut Context<Self>) {
-        self.sync_cursor_to_status_bar_inner(false, cx);
-    }
-
-    fn sync_cursor_to_status_bar_inner(&mut self, force_stmt_split: bool, cx: &mut Context<Self>) {
-        let (raw_cursor, sel) = {
+        let (raw_cursor, sel, pos, sel_chars) = {
             let st = self.editor_state.read(cx);
-            (st.cursor(), st.selected_range())
+            let raw_cursor = st.cursor();
+            let sel = st.selected_range();
+            let sync_key = (self.buffer_revision, raw_cursor, sel.start, sel.end);
+            if self.last_cursor_sync_key.as_ref() == Some(&sync_key) {
+                return;
+            }
+            let rope = st.text();
+            let rope_len = rope.len();
+            let start = sel.start.min(rope_len);
+            let end = sel.end.min(rope_len);
+            let sel_chars = if end > start {
+                rope.slice(start..end).chars().count()
+            } else {
+                0
+            };
+            let cursor = raw_cursor.min(end.max(start));
+            let pos = rope_offset_to_lsp_position(rope, cursor);
+            (raw_cursor, sel, pos, sel_chars)
         };
-        let db_type = self.db_type(cx);
-        let sync_key = (
-            self.buffer_revision,
-            raw_cursor,
-            sel.start,
-            sel.end,
-            db_type,
-            self.delimiter.clone(),
-        );
-        if !force_stmt_split && self.last_cursor_sync_key.as_ref() == Some(&sync_key) {
-            return;
-        }
-        self.last_cursor_sync_key = Some(sync_key);
-
-        let sql = self.sql_arc(cx);
-        let start = sel.start.min(sql.len());
-        let end = sel.end.min(sql.len());
-        let safe_start = sql.floor_char_boundary(start);
-        let safe_end = sql.floor_char_boundary(end);
-        let sel_chars = if safe_end > safe_start {
-            sql[safe_start..safe_end].chars().count()
-        } else {
-            0
-        };
-        let cursor = raw_cursor.min(end.max(start));
-        let pos = byte_offset_to_lsp_position(&sql, cursor);
-
-        let stmt_key = (self.buffer_revision, db_type, self.delimiter.clone());
-        let stmt_count = if let Some((ref k, count)) = self.cached_stmt_count
-            && k == &stmt_key
-        {
-            count
-        } else if sql.trim().is_empty() {
-            self.cached_stmt_count = Some((stmt_key, 0));
-            0
-        } else if !force_stmt_split && sql.len() > LARGE_SQL_DEBOUNCE_BYTES {
-            // Defer full-script statement counting on >64KiB scripts until the 100ms debounce timer fires
-            self.cached_stmt_count.as_ref().map(|(_, c)| *c).unwrap_or(1)
-        } else {
-            let count = SqlSplitter::split(&sql, db_type, self.delimiter.as_deref())
-                .into_iter()
-                .filter(|s| !s.sql.trim().is_empty())
-                .count();
-            self.cached_stmt_count = Some((stmt_key, count));
-            count
-        };
+        self.last_cursor_sync_key = Some((self.buffer_revision, raw_cursor, sel.start, sel.end));
 
         self.app_state.update(cx, |s, cx| {
             s.set_editor_cursor(
@@ -2935,7 +2947,7 @@ impl SqlEditorView {
                     line: pos.line as usize + 1,
                     column: pos.character as usize + 1,
                     selected_chars: sel_chars,
-                    statement_count: stmt_count,
+                    statement_count: 0,
                 }),
                 cx,
             );
@@ -2961,26 +2973,22 @@ impl SqlEditorView {
 
 impl Render for SqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, conn_opt, sorted_conns, fav_conns, schemas, ns_state, effective_tab_id) = {
+        let (tokens, locale, conn_opt, has_conns, has_schemas, ns_has_error, effective_tab_id) = {
             let s = self.app_state.read(cx);
             let conn = s.connection_by_id(self.connection_id).cloned();
-            let sorted_conns = s
-                .sorted_connections()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            let fav_conns = s.favorite_connection_ids.clone();
-            let schemas = s.connection_schema_names(self.connection_id).to_vec();
-            let ns_state = s.connection_namespaces(self.connection_id).cloned();
+            let has_conns = !s.connections.is_empty();
+            let has_schemas = !s.connection_schema_names(self.connection_id).is_empty();
+            let ns_has_error = s
+                .connection_namespaces(self.connection_id)
+                .is_some_and(|n| n.error.is_some());
             let tab_id = self.tab_id.clone().or_else(|| s.active_tab_id.clone());
             (
                 s.tokens(),
                 s.locale(),
                 conn,
-                sorted_conns,
-                fav_conns,
-                schemas,
-                ns_state,
+                has_conns,
+                has_schemas,
+                ns_has_error,
                 tab_id,
             )
         };
@@ -2998,7 +3006,7 @@ impl Render for SqlEditorView {
             .unwrap_or_else(|| "default".to_string());
 
         // Interactive connection switcher for this SQL tab (independent per tab).
-        let conn_crumb_el: gpui_kit::AnyElement = if !sorted_conns.is_empty()
+        let conn_crumb_el: gpui_kit::AnyElement = if has_conns
             && let Some(tid_conn) = effective_tab_id.clone()
         {
             let st_conn = self.app_state.clone();
@@ -3056,7 +3064,19 @@ impl Render for SqlEditorView {
                 .dropdown_caret(true)
                 .tooltip(conn_tip)
                 .child(trigger)
-                .dropdown_menu(move |menu: PopupMenu, _window, _cx| {
+                .dropdown_menu(move |menu: PopupMenu, _window, cx| {
+                    // 仅在点击展开面包屑连接菜单时按需读取，避免每次编辑器渲染全量克隆连接表。
+                    let (sorted_conns, fav_conns, menu_locale) = {
+                        let s = st_conn.read(cx);
+                        (
+                            s.sorted_connections()
+                                .into_iter()
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                            s.favorite_connection_ids.clone(),
+                            s.locale(),
+                        )
+                    };
                     let st_sel = st_conn.clone();
                     let t_sel = tid_conn.clone();
                     let on_select: ConnectionSelectCallback =
@@ -3072,7 +3092,7 @@ impl Render for SqlEditorView {
                         Some(cur_cid),
                         on_select,
                         None,
-                        locale,
+                        menu_locale,
                     )
                 })
                 .into_any_element()
@@ -3102,10 +3122,11 @@ impl Render for SqlEditorView {
         } else {
             EditorMsg::SwitchSchemaTooltip.get(locale)
         };
-        let schema_crumb_el: gpui_kit::AnyElement = if !schemas.is_empty()
+        let schema_crumb_el: gpui_kit::AnyElement = if has_schemas
             && let Some(tid) = effective_tab_id
         {
             let st_sc = self.app_state.clone();
+            let cur_cid = self.connection_id;
             let cur_sc = schema_crumb.clone();
             Button::new("sql-ed-crumb-schema")
                 .ghost()
@@ -3143,9 +3164,13 @@ impl Render for SqlEditorView {
                                 .child(schema_crumb),
                         ),
                 )
-                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                .dropdown_menu(move |mut menu: PopupMenu, _, cx| {
+                    let schemas = st_sc
+                        .read(cx)
+                        .connection_schema_names(cur_cid)
+                        .to_vec();
                     menu = menu.min_w(px(196.0)).max_h(px(280.0)).scrollable(true);
-                    for sc in &schemas {
+                    for sc in schemas {
                         let sc_val = sc.clone();
                         let st = st_sc.clone();
                         let t = tid.clone();
@@ -3163,10 +3188,7 @@ impl Render for SqlEditorView {
                 })
                 .into_any_element()
         } else {
-            let ns_error_color = ns_state
-                .as_ref()
-                .and_then(|n| n.error.as_ref())
-                .map(|_| tokens.danger);
+            let ns_error_color = ns_has_error.then_some(tokens.danger);
             div()
                 .h(px(CONTROL_SM))
                 .px(px(SPACE_XS))
@@ -3253,8 +3275,10 @@ impl Render for SqlEditorView {
             );
         }
         if let Some(first) = self.diagnostics.first() {
-            let sql_snapshot = self.editor_state.read(cx).value();
-            let line_num = byte_offset_to_lsp_position(&sql_snapshot, first.start).line + 1;
+            let line_num = self.first_diagnostic_line.unwrap_or_else(|| {
+                let rope = self.editor_state.read(cx).text();
+                rope.offset_to_point(first.start.min(rope.len())).row as u32 + 1
+            });
             let (diag_fg, diag_bg, diag_border) = tokens.badge_tint(tokens.warning);
             let hover_bg = ThemeTokens::color_alpha(tokens.warning, 0.22);
             crumb_right = crumb_right.child(
@@ -3870,6 +3894,16 @@ mod tests {
         let pos = byte_offset_to_lsp_position(sql, offset);
         assert_eq!(pos.line, 1);
         assert_eq!(pos.character, 14);
+        let rope = Rope::from(sql);
+        assert_eq!(rope_offset_to_lsp_position(&rope, offset), pos);
+        let emoji_sql = "SELECT '🚀中' AS x\nFROM t_user";
+        let emoji_rope = Rope::from(emoji_sql);
+        for (byte_idx, _) in emoji_sql.char_indices() {
+            assert_eq!(
+                rope_offset_to_lsp_position(&emoji_rope, byte_idx),
+                byte_offset_to_lsp_position(emoji_sql, byte_idx)
+            );
+        }
     }
 
     #[test]

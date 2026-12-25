@@ -8,7 +8,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Focusable as _, TaskExt as _, TitlebarOptions, WeakEntity,
     WindowBounds, WindowOptions, component::TitleBar, point, px, size,
 };
-use zql_store::PreferencesStore;
+use zql_store::{PreferencesStore, UserPreferences};
 use zql_ui_shell::{
     AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings_with_overrides,
     shortcuts::{
@@ -42,7 +42,7 @@ pub fn parse_window_size_override(raw: &str) -> Option<(f32, f32)> {
 }
 
 /// Launch the native GPUI desktop application bound to `runtime`.
-pub fn run_desktop_app(runtime: DesktopRuntime) {
+pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPreferences>) {
     // Enter the shared Tokio runtime on the GPUI main thread so all sibling UI crates
     // (`zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`) share the exact same runtime handle.
     let _rt_guard = runtime.tokio_rt.enter();
@@ -72,12 +72,13 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
         .and_then(|v| parse_window_size_override(&v));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(crate::assets::ZqlAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
 
             let prefs_store = PreferencesStore::new(prefs_path.clone());
-            let mut initial_state = AppState::new(Some(prefs_store));
+            let mut initial_state =
+                AppState::new_with_preloaded_prefs(Some(prefs_store), preloaded_prefs);
             if let Some(mode) = theme_override {
                 initial_state.theme_mode = mode;
             }
@@ -330,25 +331,29 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                 if quit_after_ms.is_none() && !cfg!(debug_assertions) {
                     crate::updates::request(window, cx, false);
                 }
+                // 将系统托盘图标 CPU 超采样光栅化与菜单注册延后至首窗口构建之后，不阻塞冷启动首帧呈现。
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let tray_handle = if std::env::var("ZQL_TRAY").as_deref() != Ok("0") {
-                    let tray_locale = app_state.read(cx).locale();
-                    crate::tray::install(window, cx, &url_for_win, tray_locale)
-                } else {
-                    None
-                };
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let tray_available = tray_handle.is_some();
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                let tray_available = false;
-                root.update(cx, |r, _| {
-                    r.set_tray_available(tray_available);
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    r.set_tray_handle(tray_handle);
-                });
+                if std::env::var("ZQL_TRAY").as_deref() != Ok("0") {
+                    let app_state_tray = app_state.clone();
+                    let url_for_tray = url_for_win.clone();
+                    let root_for_tray = root_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let tray_locale = app_state_tray.read(cx).locale();
+                        let tray_handle =
+                            crate::tray::install(window, cx, &url_for_tray, tray_locale);
+                        let tray_available = tray_handle.is_some();
+                        let _ = root_for_tray.update(cx, |r, _| {
+                            r.set_tray_available(tray_available);
+                            r.set_tray_handle(tray_handle);
+                        });
+                    });
+                }
 
                 let shutdown_for_close = shutdown_for_win.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
+                    let tray_available = root_weak
+                        .read_with(cx, |root, _| root.tray_available())
+                        .unwrap_or(false);
                     if tray_available {
                         app_state.read(cx).flush_sql_session();
                         #[cfg(target_os = "macos")]

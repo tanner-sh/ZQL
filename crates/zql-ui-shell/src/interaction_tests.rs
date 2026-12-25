@@ -1259,3 +1259,162 @@ fn set_explorer_show_comments_emits_event_only_on_change(cx: &mut TestAppContext
 
     assert_eq!(*emitted.borrow(), vec![true, false]);
 }
+
+#[gpui_kit::test]
+fn header_dock_updates_are_isolated_from_app_state_notifications(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let state = cx.new(|_| AppState::new(None));
+    let dock_model = cx.update(|cx| state.update(cx, |s, cx| s.ensure_header_dock_entity(cx)));
+
+    let app_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let dock_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let app_notifies_cb = app_notifies.clone();
+    let dock_notifies_cb = dock_notifies.clone();
+
+    let _sub_app = cx.update(|cx| {
+        cx.observe(&state, move |_, _| {
+            app_notifies_cb.set(app_notifies_cb.get() + 1);
+        })
+    });
+    let _sub_dock = cx.update(|cx| {
+        cx.observe(&dock_model, move |_, _| {
+            dock_notifies_cb.set(dock_notifies_cb.get() + 1);
+        })
+    });
+
+    let dock_1 = HeaderDockState {
+        actions: vec![HeaderDockAction {
+            id: "sql.cancel".into(),
+            label: "Cancel".into(),
+            shortcut: None,
+            primary: false,
+            danger: true,
+            disabled: false,
+        }],
+        badge_text: Some("0.2s".into()),
+    };
+    let dock_2 = HeaderDockState {
+        actions: vec![HeaderDockAction {
+            id: "sql.cancel".into(),
+            label: "Cancel".into(),
+            shortcut: None,
+            primary: false,
+            danger: true,
+            disabled: false,
+        }],
+        badge_text: Some("0.4s".into()),
+    };
+
+    // 第 1 次设置：通知 HeaderDockModel 1 次，不通知 AppState
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_header_dock_with_tone(dock_1.clone(), DockBadgeTone::Running, cx);
+        });
+    });
+    assert_eq!(dock_notifies.get(), 1);
+    assert_eq!(app_notifies.get(), 0);
+
+    // 相同内容重复调用必须被 PartialEq 守卫拦截（通知数保持 1）
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_header_dock_with_tone(dock_1, DockBadgeTone::Running, cx);
+        });
+    });
+    assert_eq!(
+        dock_notifies.get(),
+        1,
+        "重复相同的 set_header_dock_with_tone 不得重复通知"
+    );
+    assert_eq!(app_notifies.get(), 0);
+
+    // 经过时间跳变仅唤醒 HeaderDockModel（通知数升至 2），仍不触发全局 AppState::notify()
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_header_dock_with_tone(dock_2, DockBadgeTone::Running, cx);
+        });
+    });
+
+    assert_eq!(
+        app_notifies.get(),
+        0,
+        "HeaderDockModel 挂载后高频耗时刷新不得触发全局 AppState::notify()"
+    );
+    assert_eq!(dock_notifies.get(), 2);
+}
+
+#[gpui_kit::test]
+fn transient_explorer_width_drag_skips_disk_writes_and_subpixel_noise(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = std::env::temp_dir().join(format!("zql-drag-width-{}", uuid::Uuid::new_v4()));
+    let store = zql_store::PreferencesStore::new(dir.join("preferences.json"));
+    let state = cx.new(|_| AppState::new(Some(store.clone())));
+
+    let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let notifies_cb = notifies.clone();
+    let _sub = cx.update(|cx| {
+        cx.observe(&state, move |_, _| {
+            notifies_cb.set(notifies_cb.get() + 1);
+        })
+    });
+
+    // 小于 0.5px 抖动直接跳过（0 次通知、0 次写盘）
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            let start_w = s.explorer_width;
+            s.set_explorer_width_transient(start_w + 0.2, cx);
+            assert_eq!(s.explorer_width, start_w);
+        });
+    });
+    assert_eq!(notifies.get(), 0);
+
+    // 连续拖拽 40 像素步进（每帧一次独立 update），全程零磁盘写
+    for step in 1..=40 {
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.set_explorer_width_transient(240.0 + step as f32 * 2.0, cx);
+            });
+        });
+    }
+    cx.update(|cx| {
+        state.update(cx, |s, _| {
+            assert_eq!(s.prefs_write_count(), 0);
+            assert_eq!(s.explorer_width, 320.0);
+            // 松手时持久化并刷盘验证
+            s.commit_explorer_width();
+            s.flush_preferences_sync();
+            assert_eq!(s.prefs_write_count(), 1);
+        });
+    });
+
+    assert_eq!(notifies.get(), 40);
+    assert_eq!(store.load().unwrap().explorer_width, 320.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tab_strip_watch_fingerprint_ignores_initial_sql_and_detects_meta_changes() {
+    use crate::tab_strip::TabStripWatchFingerprint;
+
+    let mut state = AppState::new(None);
+    let tid = DocumentTabId::Sql("sql-fp-1".into());
+    state.tabs.push(DocumentTab {
+        id: tid.clone(),
+        title: "SQL 1".into(),
+        connection_id: 1,
+        execution_schema: Some("public".into()),
+        dirty: false,
+        initial_sql: Some(std::sync::Arc::from("SELECT 1")),
+    });
+    state.active_tab_id = Some(tid.clone());
+
+    let fp1 = TabStripWatchFingerprint::from_state(&state);
+    // 仅改变后台 SQL 内容（未改变 dirty/title）时标签栏指纹保持不变
+    state.tabs[0].initial_sql = Some(std::sync::Arc::from("SELECT ".to_string() + &"1".repeat(8192)));
+    let fp2 = TabStripWatchFingerprint::from_state(&state);
+    assert_eq!(fp1, fp2);
+
+    // 改变 dirty 标记时指纹立即变化
+    state.tabs[0].dirty = true;
+    let fp3 = TabStripWatchFingerprint::from_state(&state);
+    assert_ne!(fp2, fp3);
+}

@@ -184,8 +184,8 @@ async fn bench_editor(
         let s = state.read(cx);
         assert_eq!(s.tabs.len(), count);
         assert_eq!(
-            s.active_tab().unwrap().initial_sql.as_ref().unwrap(),
-            &(sql + &"1".repeat(N + WARMUP))
+            s.active_tab().unwrap().initial_sql.as_deref().unwrap(),
+            (sql + &"1".repeat(N + WARMUP)).as_str()
         );
     })
     .unwrap();

@@ -816,17 +816,25 @@ impl DataEditService {
             .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
             .await?;
 
-        let bytes = export_result_with_dialect(
-            req.format,
-            &raw.columns,
-            &raw.rows,
-            &ExportOptions {
-                csv_bom: req.csv_bom,
-                target_table: Some(qualified),
-                sheet_name: Some(req.table_name.clone()),
-            },
-            Some(profile.db_type),
-        )?;
+        let row_count = raw.rows.len();
+        let truncated = raw.has_more;
+        let format = req.format;
+        let opts = ExportOptions {
+            csv_bom: req.csv_bom,
+            target_table: Some(qualified),
+            sheet_name: Some(req.table_name.clone()),
+        };
+        let db_type = profile.db_type;
+        let columns = raw.columns;
+        let rows = raw.rows;
+        let locale = zql_core::i18n::current_locale();
+        let bytes = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                export_result_with_dialect(format, &columns, &rows, &opts, Some(db_type))
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Export formatting task failed: {e}")))??;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -834,15 +842,15 @@ impl DataEditService {
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
             ..Default::default()
         });
 
         Ok(ExportArtifact {
             file_name: format!("{}.{}", req.table_name, req.format.extension()),
             content_type: req.format.content_type().into(),
-            row_count: raw.rows.len(),
-            truncated: raw.has_more,
+            row_count,
+            truncated,
             row_limit: Some(max_rows),
             bytes,
         })
@@ -893,18 +901,33 @@ impl DataEditService {
             .execute_query(&pushed_sql, &binds, max_rows, 120, CancellationToken::new())
             .await?;
 
-        let byte_len = export_result_to_file_with_dialect(
-            destination,
-            req.format,
-            &raw.columns,
-            &raw.rows,
-            &ExportOptions {
-                csv_bom: req.csv_bom,
-                target_table: Some(qualified),
-                sheet_name: Some(req.table_name.clone()),
-            },
-            Some(profile.db_type),
-        )?;
+        let row_count = raw.rows.len();
+        let truncated = raw.has_more;
+        let dest_owned = destination.to_path_buf();
+        let format = req.format;
+        let opts = ExportOptions {
+            csv_bom: req.csv_bom,
+            target_table: Some(qualified),
+            sheet_name: Some(req.table_name.clone()),
+        };
+        let db_type = profile.db_type;
+        let columns = raw.columns;
+        let rows = raw.rows;
+        let locale = zql_core::i18n::current_locale();
+        let byte_len = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                export_result_to_file_with_dialect(
+                    &dest_owned,
+                    format,
+                    &columns,
+                    &rows,
+                    &opts,
+                    Some(db_type),
+                )
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Export file task failed: {e}")))??;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -912,14 +935,14 @@ impl DataEditService {
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
             ..Default::default()
         });
 
         Ok(FileExportSummary {
-            row_count: raw.rows.len(),
+            row_count,
             byte_len,
-            truncated: raw.has_more,
+            truncated,
             row_limit: Some(max_rows),
         })
     }
@@ -984,33 +1007,40 @@ impl DataEditService {
             }
         };
 
+        let row_count = raw.rows.len();
+        let truncated = raw.has_more;
         let cols: Vec<ResultColumn> = raw.columns;
-        let bytes = export_result_with_dialect(
-            req.format,
-            &cols,
-            &raw.rows,
-            &ExportOptions {
-                csv_bom: req.csv_bom,
-                target_table: req.target_table.clone(),
-                sheet_name: Some("QueryResult".into()),
-            },
-            Some(profile.db_type),
-        )?;
+        let rows = raw.rows;
+        let format = req.format;
+        let opts = ExportOptions {
+            csv_bom: req.csv_bom,
+            target_table: req.target_table.clone(),
+            sheet_name: Some("QueryResult".into()),
+        };
+        let db_type = profile.db_type;
+        let locale = zql_core::i18n::current_locale();
+        let bytes = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                export_result_with_dialect(format, &cols, &rows, &opts, Some(db_type))
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Export formatting task failed: {e}")))??;
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{}", profile.id)),
-            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
             ..Default::default()
         });
 
         Ok(ExportArtifact {
             file_name: format!("export.{}", req.format.extension()),
             content_type: req.format.content_type().into(),
-            row_count: raw.rows.len(),
-            truncated: raw.has_more,
+            row_count,
+            truncated,
             row_limit: Some(max_rows),
             bytes,
         })
@@ -1098,32 +1128,47 @@ impl DataEditService {
             });
         }
 
-        let byte_len = export_result_to_file_with_dialect(
-            destination,
-            req.format,
-            &raw.columns,
-            &raw.rows,
-            &ExportOptions {
-                csv_bom: req.csv_bom,
-                target_table: req.target_table.clone(),
-                sheet_name: Some("QueryResult".into()),
-            },
-            Some(profile.db_type),
-        )?;
+        let row_count = raw.rows.len();
+        let truncated = raw.has_more;
+        let dest_owned = destination.to_path_buf();
+        let format = req.format;
+        let opts = ExportOptions {
+            csv_bom: req.csv_bom,
+            target_table: req.target_table.clone(),
+            sheet_name: Some("QueryResult".into()),
+        };
+        let db_type = profile.db_type;
+        let columns = raw.columns;
+        let rows = raw.rows;
+        let locale = zql_core::i18n::current_locale();
+        let byte_len = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                export_result_to_file_with_dialect(
+                    &dest_owned,
+                    format,
+                    &columns,
+                    &rows,
+                    &opts,
+                    Some(db_type),
+                )
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Export file task failed: {e}")))??;
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{}", profile.id)),
-            detail: Some(format!("format={:?}, rows={}", req.format, raw.rows.len())),
+            detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
             ..Default::default()
         });
 
         Ok(FileExportSummary {
-            row_count: raw.rows.len(),
+            row_count,
             byte_len,
-            truncated: raw.has_more,
+            truncated,
             row_limit: Some(max_rows),
         })
     }

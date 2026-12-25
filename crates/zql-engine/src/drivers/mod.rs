@@ -589,6 +589,25 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
     Ok(session)
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Append lowercase hexadecimal digits for `bytes` directly into `out` without per-byte allocations.
+pub(crate) fn encode_hex_into(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Encode `bytes` as lowercase hex with a leading prefix (e.g. `"0x"` or `"\\x"`) in a single allocation.
+pub(crate) fn encode_hex_prefixed(prefix: &str, bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(prefix.len() + bytes.len() * 2);
+    out.push_str(prefix);
+    encode_hex_into(&mut out, bytes);
+    out
+}
+
 #[allow(deprecated)]
 fn install_component_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -638,5 +657,18 @@ mod tests {
         assert_eq!(ora.host, "ora.local");
         assert_eq!(ora.port, 1521);
         assert_eq!(ora.database, "ORCLPDB1");
+    }
+
+    #[test]
+    fn encodes_hex_lut_matches_format_bytes() {
+        assert_eq!(encode_hex_prefixed("0x", &[]), "0x");
+        assert_eq!(
+            encode_hex_prefixed("0x", &[0x00, 0x0a, 0x7f, 0xde, 0xad, 0xbe, 0xef, 0xff]),
+            "0x000a7fdeadbeefff"
+        );
+        assert_eq!(encode_hex_prefixed("\\x", &[0x12, 0xab]), "\\x12ab");
+        let mut buf = String::from("p:");
+        encode_hex_into(&mut buf, &[0x01, 0xfe]);
+        assert_eq!(buf, "p:01fe");
     }
 }

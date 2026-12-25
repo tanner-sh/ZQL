@@ -301,12 +301,7 @@ fn from_mysql_bytes_typed(
         Ok(s) => CellValue::String(s),
         Err(err) => {
             let raw = err.into_bytes();
-            let mut hex = String::with_capacity(2 + raw.len() * 2);
-            hex.push_str("0x");
-            for byte in raw {
-                hex.push_str(&format!("{byte:02x}"));
-            }
-            CellValue::String(hex)
+            CellValue::String(super::encode_hex_prefixed("0x", &raw))
         }
     }
 }

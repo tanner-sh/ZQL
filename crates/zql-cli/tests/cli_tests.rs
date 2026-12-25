@@ -2357,3 +2357,122 @@ fn i18n_binary_subprocess_lang_priority_and_invalid_locale_exit_code() {
     let stderr = String::from_utf8_lossy(&out_bad.stderr);
     assert!(stderr.contains("INVALID_LOCALE"), "unexpected stderr: {stderr}");
 }
+
+// ===========================================================================
+// 10. Loopback Fast-Path, Lazy Desktop Probe & Numeric Connection ID Resolution
+// ===========================================================================
+
+#[test]
+fn loopback_http_url_detection_only_matches_plain_http_loopback() {
+    use zql_cli::client::is_loopback_http_url;
+
+    for yes in [
+        "http://127.0.0.1:15173",
+        "http://127.0.0.2:8080",
+        "http://localhost:15173",
+        "http://LOCALHOST:15173",
+        "http://[::1]:15173",
+    ] {
+        let u = reqwest::Url::parse(yes).unwrap();
+        assert!(is_loopback_http_url(&u), "expected loopback HTTP for {yes}");
+    }
+
+    for no in [
+        "https://127.0.0.1:8443",
+        "https://localhost:8443",
+        "https://[::1]:8443",
+        "http://db.internal:15173",
+        "http://192.168.1.10:15173",
+    ] {
+        let u = reqwest::Url::parse(no).unwrap();
+        assert!(!is_loopback_http_url(&u), "expected non-loopback/TLS for {no}");
+    }
+}
+
+#[tokio::test]
+async fn desktop_client_skips_upfront_probe_and_resolves_numeric_id_directly() {
+    use std::sync::{Arc, Mutex};
+    use zql_cli::commands::resolve_connection;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen_paths.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Expect 2 requests total:
+        // 1) GET /api/connections/7 (direct ID lookup, no upfront /api/system/info!)
+        // 2) GET /api/connections/999 -> 404 (triggers lazy fallback probe /api/system/info -> 3rd req)
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            seen_srv.lock().unwrap().push(path.clone());
+
+            let (status, body) = match path.as_str() {
+                "/api/connections/7" => {
+                    assert!(
+                        req.to_ascii_lowercase().contains("x-user: admin"),
+                        "desktop direct request must include x-user: admin: {req}"
+                    );
+                    (
+                        "200 OK",
+                        r#"{"id":7,"name":"local-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}"#,
+                    )
+                }
+                "/api/connections/999" => (
+                    "404 Not Found",
+                    r#"{"code":"CONNECTION_NOT_FOUND","message":"not found"}"#,
+                ),
+                "/api/system/info" => (
+                    "200 OK",
+                    r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"desktop","authMode":"DISABLED"}"#,
+                ),
+                _ => ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let instance = ResolvedInstance {
+        label: "local".into(),
+        url: format!("http://{addr}"),
+        token: None,
+        headers: BTreeMap::new(),
+        basic_auth: None,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+        source: InstanceSource::Desktop,
+    };
+
+    let client = ApiClient::new(instance, Duration::from_secs(5), true, HashMap::new()).unwrap();
+    let conn = resolve_connection(&client, "7").await.unwrap();
+    assert_eq!(conn.id, 7);
+    assert_eq!(conn.name, "local-pg");
+    assert_eq!(
+        *seen_paths.lock().unwrap(),
+        vec!["/api/connections/7".to_string()],
+        "desktop numeric lookup should take 1 RTT without /api/system/info or /api/connections list"
+    );
+
+    let err = resolve_connection(&client, "999").await.unwrap_err();
+    assert_eq!(err.code, "CONNECTION_NOT_FOUND");
+    assert_eq!(
+        *seen_paths.lock().unwrap(),
+        vec![
+            "/api/connections/7".to_string(),
+            "/api/connections/999".to_string(),
+            "/api/system/info".to_string(),
+        ]
+    );
+
+    server_task.await.unwrap();
+}

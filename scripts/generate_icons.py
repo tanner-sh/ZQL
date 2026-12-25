@@ -23,6 +23,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -341,33 +342,237 @@ def resize_png_sips(src_png: Path, dst_png: Path, size: int) -> None:
     )
 
 
-def build_icns(master_1024: Path, out_icns: Path) -> None:
-    """使用 macOS 原生 iconutil 构建完整多分辨率 .icns。"""
-    specs = [
-        ("icon_16x16.png", 16),
-        ("icon_16x16@2x.png", 32),
-        ("icon_32x32.png", 32),
-        ("icon_32x32@2x.png", 64),
-        ("icon_128x128.png", 128),
-        ("icon_128x128@2x.png", 256),
-        ("icon_256x256.png", 256),
-        ("icon_256x256@2x.png", 512),
-        ("icon_512x512.png", 512),
-        ("icon_512x512@2x.png", 1024),
-    ]
-    with tempfile.TemporaryDirectory(prefix="zql-iconset-") as tmp:
-        iconset_dir = Path(tmp) / "zql.iconset"
-        iconset_dir.mkdir(parents=True)
-        for filename, px_size in specs:
-            target = iconset_dir / filename
-            if px_size == 1024:
-                shutil.copy2(master_1024, target)
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """组装标准 PNG 块（长度 + 类型 + 载荷 + CRC32）。"""
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _unfilter_scanlines(raw: bytes, width: int, height: int, bpp: int) -> list[bytes]:
+    """还原 PNG 逐行滤波后的原始像素扫描行。"""
+    stride = width * bpp
+    expected = height * (1 + stride)
+    if len(raw) != expected:
+        raise ValueError(f"PNG 扫描行长度异常: got {len(raw)}, expected {expected}")
+    rows: list[bytes] = []
+    prev = bytes(stride)
+    pos = 0
+    for _ in range(height):
+        ftype = raw[pos]
+        line = raw[pos + 1 : pos + 1 + stride]
+        pos += 1 + stride
+        recon = bytearray(stride)
+        if ftype == 0:
+            recon[:] = line
+        elif ftype == 1:
+            for i in range(stride):
+                left = recon[i - bpp] if i >= bpp else 0
+                recon[i] = (line[i] + left) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                recon[i] = (line[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = recon[i - bpp] if i >= bpp else 0
+                recon[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = recon[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                recon[i] = (line[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            raise ValueError(f"不支持的 PNG 滤波类型: {ftype}")
+        row_bytes = bytes(recon)
+        rows.append(row_bytes)
+        prev = row_bytes
+    return rows
+
+
+def _filter_scanlines_adaptive(rows: list[bytes], bpp: int) -> bytes:
+    """按 PNG 最小绝对残差启发式为每行择优滤波（100% 像素级无损）。"""
+    if not rows:
+        return b""
+    stride = len(rows[0])
+    out = bytearray()
+    prev = bytes(stride)
+    for row in rows:
+        best_score = 1 << 60
+        best_line: bytes = b""
+        for ftype in (0, 1, 2, 3, 4):
+            cand = bytearray(1 + stride)
+            cand[0] = ftype
+            score = 0
+            if ftype == 0:
+                for i in range(stride):
+                    v = row[i]
+                    cand[1 + i] = v
+                    score += v if v < 128 else 256 - v
+            elif ftype == 1:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    v = (row[i] - left) & 0xFF
+                    cand[1 + i] = v
+                    score += v if v < 128 else 256 - v
+            elif ftype == 2:
+                for i in range(stride):
+                    v = (row[i] - prev[i]) & 0xFF
+                    cand[1 + i] = v
+                    score += v if v < 128 else 256 - v
+            elif ftype == 3:
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    v = (row[i] - ((left + prev[i]) >> 1)) & 0xFF
+                    cand[1 + i] = v
+                    score += v if v < 128 else 256 - v
             else:
-                resize_png_sips(master_1024, target, px_size)
-        subprocess.run(
-            ["iconutil", "-c", "icns", str(iconset_dir), "-o", str(out_icns)],
-            check=True,
-        )
+                for i in range(stride):
+                    left = row[i - bpp] if i >= bpp else 0
+                    up = prev[i]
+                    up_left = prev[i - bpp] if i >= bpp else 0
+                    v = (row[i] - _paeth_predictor(left, up, up_left)) & 0xFF
+                    cand[1 + i] = v
+                    score += v if v < 128 else 256 - v
+            if score < best_score:
+                best_score = score
+                best_line = bytes(cand)
+        out.extend(best_line)
+        prev = row
+    return bytes(out)
+
+
+def optimize_png_lossless(png_bytes: bytes) -> bytes:
+    """无损压缩 PNG：剥离 eXIf/iCCP/pHYs 等非必要元数据块并执行自适应滤波 + zlib level 9 重压缩。"""
+    png_sig = b"\x89PNG\r\n\x1a\n"
+    if not png_bytes.startswith(png_sig):
+        return png_bytes
+
+    pos = 8
+    ihdr_data: bytes | None = None
+    kept_pre_idat: list[tuple[bytes, bytes]] = []
+    idat_payload = bytearray()
+
+    # 仅保留关键渲染块与 sRGB 色彩意图（13B），剥离 eXIf/iCCP/tEXt/zTXt/iTXt/pHYs/tIME 等冗余元数据
+    keep_types = {b"PLTE", b"tRNS", b"sRGB"}
+
+    while pos + 12 <= len(png_bytes):
+        length = struct.unpack_from(">I", png_bytes, pos)[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            ihdr_data = cdata
+        elif ctype == b"IDAT":
+            idat_payload.extend(cdata)
+        elif ctype in keep_types:
+            kept_pre_idat.append((ctype, cdata))
+        elif ctype == b"IEND":
+            break
+
+    if ihdr_data is None or not idat_payload:
+        return png_bytes
+
+    raw_scanlines = zlib.decompress(bytes(idat_payload))
+    best_compressed = zlib.compress(raw_scanlines, level=9)
+
+    width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(
+        ">IIBBBBB", ihdr_data
+    )
+    channels_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if (
+        bit_depth == 8
+        and comp == 0
+        and flt == 0
+        and interlace == 0
+        and color_type in channels_map
+    ):
+        bpp = channels_map[color_type]
+        try:
+            rows = _unfilter_scanlines(raw_scanlines, width, height, bpp)
+            adaptive_raw = _filter_scanlines_adaptive(rows, bpp)
+            # 像素级无损自检，确保重建后与原图逐字节一致
+            if _unfilter_scanlines(adaptive_raw, width, height, bpp) == rows:
+                adaptive_compressed = zlib.compress(adaptive_raw, level=9)
+                if len(adaptive_compressed) < len(best_compressed):
+                    best_compressed = adaptive_compressed
+        except Exception:
+            pass
+
+    rebuilt = bytearray(png_sig)
+    rebuilt.extend(_png_chunk(b"IHDR", ihdr_data))
+    for ctype, cdata in kept_pre_idat:
+        rebuilt.extend(_png_chunk(ctype, cdata))
+    rebuilt.extend(_png_chunk(b"IDAT", best_compressed))
+    rebuilt.extend(_png_chunk(b"IEND", b""))
+    return bytes(rebuilt) if len(rebuilt) < len(png_bytes) else png_bytes
+
+
+def build_icns(
+    master_1024: Path,
+    out_icns: Path,
+    existing_pngs: dict[int, Path] | None = None,
+) -> None:
+    """直拼标准 macOS 多分辨率 .icns（绕开 iconutil 对 1024px 帧的反膨胀重编码，全帧无损 PNG 压缩）。"""
+    # macOS 10.7+（ZQL 最低要求 macOS 13.0）完整标准 PNG-in-ICNS 槽位
+    slots: list[tuple[bytes, int]] = [
+        (b"icp4", 16),    # 16x16 @1x
+        (b"icp5", 32),    # 32x32 @1x
+        (b"ic11", 32),    # 16x16 @2x
+        (b"ic12", 64),    # 32x32 @2x
+        (b"ic07", 128),   # 128x128 @1x
+        (b"ic13", 256),   # 128x128 @2x
+        (b"ic08", 256),   # 256x256 @1x
+        (b"ic14", 512),   # 256x256 @2x
+        (b"ic09", 512),   # 512x512 @1x
+        (b"ic10", 1024),  # 512x512 @2x
+    ]
+
+    optimized_by_size: dict[int, bytes] = {}
+    with tempfile.TemporaryDirectory(prefix="zql-icns-build-") as tmp:
+        tmp_path = Path(tmp)
+        for sz in sorted({s for _, s in slots}):
+            if sz == 1024:
+                raw_bytes = master_1024.read_bytes()
+            elif existing_pngs and sz in existing_pngs and existing_pngs[sz].exists():
+                raw_bytes = existing_pngs[sz].read_bytes()
+            else:
+                resized = tmp_path / f"icon-{sz}.png"
+                resize_png_sips(master_1024, resized, sz)
+                raw_bytes = resized.read_bytes()
+            optimized_by_size[sz] = optimize_png_lossless(raw_bytes)
+
+    chunks: list[tuple[bytes, bytes]] = []
+    for tag, sz in slots:
+        chunks.append((tag, optimized_by_size[sz]))
+
+    # 写入标准 TOC 索引块（便于 CoreServices / LaunchServices 快速定位各尺寸槽位）
+    toc_payload = bytearray()
+    for tag, payload in chunks:
+        toc_payload.extend(tag)
+        toc_payload.extend(struct.pack(">I", 8 + len(payload)))
+    toc_chunk = b"TOC " + struct.pack(">I", 8 + len(toc_payload)) + bytes(toc_payload)
+
+    body = bytearray(toc_chunk)
+    for tag, payload in chunks:
+        body.extend(tag)
+        body.extend(struct.pack(">I", 8 + len(payload)))
+        body.extend(payload)
+
+    total_len = 8 + len(body)
+    out_icns.write_bytes(b"icns" + struct.pack(">I", total_len) + bytes(body))
 
 
 def build_ico(master_1024: Path, out_ico: Path) -> None:
@@ -409,9 +614,31 @@ def build_ico(master_1024: Path, out_ico: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="生成 ZQL 全平台图标资产")
     parser.add_argument("--chrome", default=None, help="指定 Chrome/Chromium 可执行文件路径")
+    parser.add_argument(
+        "--icns-only",
+        action="store_true",
+        help="仅基于已有 assets/icons/zql.png（及同目录多尺寸 PNG）重新无损生成 assets/icons/zql.icns，不改动其他资产",
+    )
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    master_1024 = OUT_DIR / "zql.png"
+
+    if args.icns_only:
+        if not master_1024.exists():
+            raise RuntimeError(f"缺少母版图标文件：{master_1024.relative_to(REPO_ROOT)}")
+        existing = {
+            512: OUT_DIR / "zql-512.png",
+            256: OUT_DIR / "zql-256.png",
+            128: OUT_DIR / "zql-128.png",
+        }
+        out_icns = OUT_DIR / "zql.icns"
+        build_icns(master_1024, out_icns, existing_pngs=existing)
+        print(
+            f"已无损重新生成 {out_icns.relative_to(REPO_ROOT)} ({out_icns.stat().st_size:,} bytes)"
+        )
+        return
+
     app_svg = OUT_DIR / "zql.svg"
     mark_svg = OUT_DIR / "zql-mark.svg"
     tray_svg = OUT_DIR / "zql-tray.svg"
@@ -421,7 +648,6 @@ def main() -> None:
     tray_svg.write_text(build_tray_svg(viewbox=32), encoding="utf-8")
 
     chrome = find_chrome(args.chrome)
-    master_1024 = OUT_DIR / "zql.png"
     render_svg_to_png(chrome, app_svg, master_1024, 1024)
 
     for sz in (512, 256, 128):
@@ -432,8 +658,12 @@ def main() -> None:
         render_svg_to_png(chrome, mark_svg, mark_1024, 1024)
         resize_png_sips(mark_1024, OUT_DIR / "zql-mark-128.png", 128)
 
-    if shutil.which("iconutil"):
-        build_icns(master_1024, OUT_DIR / "zql.icns")
+    existing = {
+        512: OUT_DIR / "zql-512.png",
+        256: OUT_DIR / "zql-256.png",
+        128: OUT_DIR / "zql-128.png",
+    }
+    build_icns(master_1024, OUT_DIR / "zql.icns", existing_pngs=existing)
     build_ico(master_1024, OUT_DIR / "zql.ico")
 
     print("已生成 ZQL 方案 1 产品图标资产至:", OUT_DIR.relative_to(REPO_ROOT))

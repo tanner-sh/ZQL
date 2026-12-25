@@ -270,15 +270,21 @@ pub(super) async fn download_scheduled_query(
         .and_then(|ext| ext.to_str())
         .and_then(|ext| ext.parse::<ExportFormat>().ok())
         .map_or("application/octet-stream", |f| f.content_type());
-    let bytes = tokio::fs::read(path).await.map_err(|_| missing())?;
-    Ok(build_export_response(zql_engine::ExportArtifact {
-        file_name,
-        content_type: content_type.into(),
-        bytes,
-        row_count: 0,
-        row_limit: None,
-        truncated: false,
-    }))
+    let file = tokio::fs::File::open(&path).await.map_err(|_| missing())?;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let mut resp = axum::body::Body::from_stream(stream).into_response();
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cd) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        file_name.replace('"', "_")
+    )) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    resp.headers_mut()
+        .insert("x-export-truncated", HeaderValue::from_static("false"));
+    Ok(resp)
 }
 
 fn exports_for(

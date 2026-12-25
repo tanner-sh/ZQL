@@ -27,6 +27,25 @@ pub fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// Return whether `url` targets plain HTTP on the local loopback interface
+/// (`127.0.0.0/8`, `localhost`, or `[::1]`).
+pub fn is_loopback_http_url(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host_str() {
+        Some(host) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "[::1]"
+                || host == "::1"
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestOptions {
     pub method: Method,
@@ -91,8 +110,6 @@ impl ApiClient {
         env: HashMap<String, String>,
         locale: Locale,
     ) -> CliResult<Self> {
-        ensure_rustls_provider();
-
         let base_url = Url::parse(&instance.url).map_err(|_| {
             CliError::usage(
                 "INVALID_SERVER_URL",
@@ -101,6 +118,12 @@ impl ApiClient {
         })?;
         let expected_origin = base_url.origin();
         let expected_scheme = base_url.scheme().to_string();
+        let has_custom_tls = instance.ca_file.is_some()
+            || instance.cert_file.is_some()
+            || instance.key_file.is_some();
+        let skip_tls_setup = is_loopback_http_url(&base_url) && !has_custom_tls;
+
+        ensure_rustls_provider();
 
         let redirect_policy = redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 3 {
@@ -116,6 +139,12 @@ impl ApiClient {
         let mut builder = Client::builder()
             .timeout(timeout)
             .redirect(redirect_policy);
+
+        if skip_tls_setup {
+            // Plain loopback HTTP (with same-origin/same-scheme redirect policy) skips OS proxy
+            // probing and OS trust-store/keychain certificate loading.
+            builder = builder.no_proxy().tls_certs_only(std::iter::empty());
+        }
 
         if let Some(ca_path) = instance.ca_file.as_deref() {
             let pem = fs::read(ca_path).map_err(|err| {
@@ -211,6 +240,29 @@ impl ApiClient {
         self
     }
 
+    /// Pre-populate cached `/api/system/info` metadata (e.g. reused after an explicit probe).
+    pub fn seed_system_info(&self, info: SystemInfoDto) {
+        if let Ok(mut guard) = self.system_info.write() {
+            *guard = Some(info);
+        }
+    }
+
+    /// Whether a business request must probe `/api/system/info` beforehand.
+    ///
+    /// Local Desktop instances discovered from `cli-endpoint.json` run without a PAT on loopback
+    /// (`authMode = DISABLED`), so single-shot commands can skip the extra upfront RTT and only
+    /// fall back to probing when the target returns an unexpected error or malformed response.
+    fn should_probe_before_request(&self) -> bool {
+        !(self.instance.source == InstanceSource::Desktop && self.instance.token.is_none())
+    }
+
+    fn has_probed_system_info(&self) -> bool {
+        self.system_info
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
+
     /// Probe `GET /api/system/info` without sending PAT to verify target identity and API version.
     pub async fn probe_system_info(&self, force: bool) -> CliResult<SystemInfoDto> {
         if !force
@@ -294,23 +346,36 @@ impl ApiClient {
         Ok(info)
     }
 
-    /// Execute an authenticated JSON request after probing `/api/system/info`.
+    /// Execute an authenticated JSON request, probing `/api/system/info` upfront when required
+    /// (e.g. remote/profile/PAT targets) or lazily on unexpected errors for local Desktop targets.
     pub async fn request_json<T: DeserializeOwned>(
         &self,
         api_path: &str,
         options: &RequestOptions,
     ) -> CliResult<T> {
-        self.probe_system_info(false).await?;
+        let probed_upfront = self.should_probe_before_request();
+        if probed_upfront {
+            self.probe_system_info(false).await?;
+        }
         let resp = self.send_raw(api_path, options).await?;
         if !resp.status.is_success() {
+            if !probed_upfront && !self.has_probed_system_info() {
+                self.probe_system_info(true).await?;
+            }
             return Err(map_error_response_for(resp.status, &resp.body, self.locale));
         }
-        serde_json::from_slice(&resp.body).map_err(|err| {
-            CliError::execution(
-                "INVALID_JSON",
-                i18n::format_invalid_server_json(resp.status.as_u16(), err, self.locale),
-            )
-        })
+        match serde_json::from_slice(&resp.body) {
+            Ok(parsed) => Ok(parsed),
+            Err(err) => {
+                if !probed_upfront && !self.has_probed_system_info() {
+                    self.probe_system_info(true).await?;
+                }
+                Err(CliError::execution(
+                    "INVALID_JSON",
+                    i18n::format_invalid_server_json(resp.status.as_u16(), err, self.locale),
+                ))
+            }
+        }
     }
 
     /// Execute an authenticated request and return raw response bytes + headers.
@@ -319,9 +384,15 @@ impl ApiClient {
         api_path: &str,
         options: &RequestOptions,
     ) -> CliResult<RawHttpResponse> {
-        self.probe_system_info(false).await?;
+        let probed_upfront = self.should_probe_before_request();
+        if probed_upfront {
+            self.probe_system_info(false).await?;
+        }
         let resp = self.send_raw(api_path, options).await?;
         if !resp.status.is_success() {
+            if !probed_upfront && !self.has_probed_system_info() {
+                self.probe_system_info(true).await?;
+            }
             return Err(map_error_response_for(resp.status, &resp.body, self.locale));
         }
         Ok(resp)
@@ -333,11 +404,17 @@ impl ApiClient {
         api_path: &str,
         options: &RequestOptions,
     ) -> CliResult<Response> {
-        self.probe_system_info(false).await?;
+        let probed_upfront = self.should_probe_before_request();
+        if probed_upfront {
+            self.probe_system_info(false).await?;
+        }
         let resp = self.dispatch(api_path, options).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.bytes().await.unwrap_or_default();
+            if !probed_upfront && !self.has_probed_system_info() {
+                self.probe_system_info(true).await?;
+            }
             return Err(map_error_response_for(status, &body, self.locale));
         }
         Ok(resp)
@@ -391,7 +468,7 @@ impl ApiClient {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|i| i.auth_mode == "DISABLED"))
-            .unwrap_or(false);
+            .unwrap_or(self.instance.source == InstanceSource::Desktop && self.instance.token.is_none());
 
         let will_send_pat = !auth_disabled && options.include_auth && self.instance.token.is_some();
         if self.instance.basic_auth.is_some() && will_send_pat {

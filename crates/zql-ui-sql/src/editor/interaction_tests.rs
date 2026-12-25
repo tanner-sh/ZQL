@@ -30,7 +30,7 @@ impl EditorWindow {
                 let mut state = AppState::new(None);
                 state
                     .catalogs
-                    .insert(1, sample_catalog("main", &["example_a", "example_b"]));
+                    .insert(1, Arc::new(sample_catalog("main", &["example_a", "example_b"])));
                 state
             });
             let editor = cx.new(|cx| SqlEditorView::new(1, None, engine, state, None, window, cx));

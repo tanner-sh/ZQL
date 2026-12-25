@@ -288,15 +288,23 @@ pub fn spawn_web_scheduler(
                 _ = interval.tick() => {
                     tick_count = tick_count.wrapping_add(1);
                     sweep_due_schedules(&services, &mut sweep, Utc::now()).await;
-                    if tick_count.is_multiple_of(STAGING_CLEANUP_EVERY_TICKS)
-                        && let Ok(report) = services.cleanup_expired_staging_and_uploads()
-                        && report.total_removed > 0
-                    {
-                        tracing::info!(
-                            target: "zql_web",
-                            removed = report.total_removed,
-                            "Periodic cleanup of expired staging and upload files completed"
-                        );
+                    if tick_count.is_multiple_of(STAGING_CLEANUP_EVERY_TICKS) {
+                        let svc = services.clone();
+                        let locale = zql_core::i18n::current_locale();
+                        if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
+                            zql_core::i18n::with_locale(locale, || {
+                                svc.cleanup_expired_staging_and_uploads()
+                            })
+                        })
+                        .await
+                            && report.total_removed > 0
+                        {
+                            tracing::info!(
+                                target: "zql_web",
+                                removed = report.total_removed,
+                                "Periodic cleanup of expired staging and upload files completed"
+                            );
+                        }
                     }
                 }
             }

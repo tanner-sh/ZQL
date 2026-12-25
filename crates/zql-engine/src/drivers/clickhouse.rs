@@ -13,9 +13,35 @@ use zql_core::{
     ResultColumn,
 };
 use serde::Deserialize;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+static CLICKHOUSE_HTTP_VERIFIED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static CLICKHOUSE_HTTP_INSECURE: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn cached_clickhouse_http_client(danger_accept_invalid_certs: bool) -> ZqlResult<reqwest::Client> {
+    let slot = if danger_accept_invalid_certs {
+        &CLICKHOUSE_HTTP_INSECURE
+    } else {
+        &CLICKHOUSE_HTTP_VERIFIED
+    };
+    let built = slot.get_or_init(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .pool_idle_timeout(std::time::Duration::from_secs(90));
+        if danger_accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder.build().map_err(|e| e.to_string())
+    });
+    match built {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(ZqlError::internal(format_init_http_client_failed(msg))),
+    }
+}
 
 pub struct ClickHouseSession {
     http: reqwest::Client,
@@ -40,17 +66,12 @@ struct ChMeta {
 
 impl ClickHouseSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
             ZqlError::bad_request(format_clickhouse_parse_url_failed(&params.jdbc_url))
         })?;
         let proto = if ep.scheme == "https" || ep.port == 8443 { "https" } else { "http" };
         let base_url = format!("{proto}://{}:{}", ep.host, ep.port);
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(1)))
-            .build()
-            .map_err(|e| ZqlError::internal(format_init_http_client_failed(e)))?;
+        let http = cached_clickhouse_http_client(false)?;
 
         let db = if ep.database.is_empty() { "default".into() } else { ep.database };
         let session = Self {
@@ -60,7 +81,10 @@ impl ClickHouseSession {
             password: params.password.clone(),
             database: Mutex::new(db),
         };
-        session.ping().await?;
+        let connect_timeout = params.connect_timeout_secs.max(1);
+        session
+            .post_sql("SELECT 1", connect_timeout, CancellationToken::new())
+            .await?;
         Ok(session)
     }
 

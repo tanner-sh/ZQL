@@ -624,7 +624,7 @@ impl RoutineInvokeModal {
             connection_id: self.connection_id,
             execution_schema: self.schema_name.clone(),
             dirty: false,
-            initial_sql: Some(call_sql),
+            initial_sql: Some(std::sync::Arc::from(call_sql)),
         };
         self.app_state.update(cx, |s, cx| {
             s.open_or_activate_tab(tab, cx);

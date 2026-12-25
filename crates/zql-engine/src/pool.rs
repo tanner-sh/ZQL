@@ -61,6 +61,7 @@ pub struct ConnectionPoolOverview {
 
 struct PoolEntry {
     profile: ConnectionProfile,
+    config_version: AtomicU64,
     connection_id: i64,
     connection_name: String,
     db_type: DbType,
@@ -346,7 +347,7 @@ impl PoolRegistry {
             }
         };
 
-        self.ensure_current(&entry.profile)?;
+        self.ensure_entry_current(&entry)?;
         let existing = {
             let mut guard = entry.idle.lock().await;
             let mut healthy = None;
@@ -366,7 +367,7 @@ impl PoolRegistry {
             None => open_session(&entry.connect_params).await?,
         };
 
-        self.ensure_current(&entry.profile)?;
+        self.ensure_entry_current(&entry)?;
         entry.active_count.fetch_add(1, Ordering::Relaxed);
         entry
             .last_used_epoch_ms
@@ -411,21 +412,57 @@ impl PoolRegistry {
         Ok(())
     }
 
+    /// O(1) fast-path version check against `Store::connections_version()`; falls back to
+    /// `ensure_current` only when any connection row was mutated since `captured_version`.
+    pub fn ensure_current_since(
+        &self,
+        expected: &ConnectionProfile,
+        captured_version: u64,
+    ) -> ZqlResult<()> {
+        if self.store.connections_version() == captured_version {
+            return Ok(());
+        }
+        self.ensure_current(expected)
+    }
+
+    fn ensure_entry_current(&self, entry: &PoolEntry) -> ZqlResult<()> {
+        let current_ver = self.store.connections_version();
+        if entry.config_version.load(Ordering::Acquire) == current_ver {
+            return Ok(());
+        }
+        self.ensure_current(&entry.profile)?;
+        entry.config_version.store(current_ver, Ordering::Release);
+        Ok(())
+    }
+
     async fn get_or_create_entry(&self, connection_id: i64) -> ZqlResult<Arc<PoolEntry>> {
-        let profile = self.store.get_connection(connection_id)?;
+        let current_ver = self.store.connections_version();
         let cached = self.pools.read().await.get(&connection_id).cloned();
-        if let Some(existing) = cached {
-            if existing.profile == profile && !existing.has_dead_ssh_tunnel() {
+        let (profile, profile_ver) = if let Some(existing) = cached {
+            if existing.config_version.load(Ordering::Acquire) == current_ver
+                && !existing.has_dead_ssh_tunnel()
+            {
                 return Ok(existing);
             }
-            // SSH tunnel dropped: evict stale entry and transparently rebuild
+            let ver = self.store.connections_version();
+            let profile = self.store.get_connection(connection_id)?;
+            if existing.profile == profile && !existing.has_dead_ssh_tunnel() {
+                existing.config_version.store(ver, Ordering::Release);
+                return Ok(existing);
+            }
+            // Config changed or SSH tunnel dropped: evict stale entry and transparently rebuild
             let mut guard = self.pools.write().await;
             if let Some(cur) = guard.get(&connection_id)
                 && Arc::ptr_eq(cur, &existing)
             {
                 guard.remove(&connection_id);
             }
-        }
+            (profile, ver)
+        } else {
+            let ver = self.store.connections_version();
+            let profile = self.store.get_connection(connection_id)?;
+            (profile, ver)
+        };
 
         // Build outside write lock so SSH/network handshakes never stall other connections
         let secrets = self.store.get_connection_secrets(connection_id)?;
@@ -435,6 +472,7 @@ impl PoolRegistry {
 
         let new_entry = Arc::new(PoolEntry {
             profile: profile.clone(),
+            config_version: AtomicU64::new(profile_ver),
             connection_id: profile.id,
             connection_name: profile.name.clone(),
             db_type: profile.db_type,
@@ -451,7 +489,7 @@ impl PoolRegistry {
         });
 
         let mut guard = self.pools.write().await;
-        self.ensure_current(&profile)?;
+        self.ensure_current_since(&profile, profile_ver)?;
         if let Some(existing) = guard.get(&connection_id).cloned()
             && existing.profile == profile && !existing.has_dead_ssh_tunnel()
         {

@@ -529,10 +529,9 @@ impl WorkbenchRootView {
             s.sync_management_sidebar();
         });
 
-        // Instantiate any restored, default, or startup-opened tabs
-        let startup_tabs = app_state.read(cx).tabs.clone();
-        for tab in &startup_tabs {
-            view.ensure_tab_view(tab, window, cx);
+        // 冷启动仅实例化当前激活标签页，其余恢复标签保持轻量 DocumentTab 元数据、切换时由 ensure_tab_view 懒创建。
+        if let Some(active_tab) = app_state.read(cx).active_tab().cloned() {
+            view.ensure_tab_view(&active_tab, window, cx);
         }
         view.prev_explorer_collapsed = app_state.read(cx).explorer_collapsed;
         view.prev_active_tab_id = app_state.read(cx).active_tab_id.clone();
@@ -602,6 +601,11 @@ impl WorkbenchRootView {
             reasons.push(i18n::format_quit_guard_active_ops(active_ops, locale));
         }
         reasons
+    }
+
+    #[allow(dead_code)]
+    pub fn tray_available(&self) -> bool {
+        self.tray_available
     }
 
     #[allow(dead_code)]
@@ -769,7 +773,7 @@ impl WorkbenchRootView {
         ) {
             let effective_sc = cached.active_schema.clone().or(requested_schema);
             self.app_state.update(cx, |s, cx| {
-                s.catalogs.insert(connection_id, (*cached).clone());
+                s.catalogs.insert(connection_id, Arc::clone(&cached));
                 if s.active_connection_id == Some(connection_id) && s.explorer_schema.is_none() {
                     s.explorer_schema = effective_sc.clone();
                 }
@@ -787,7 +791,7 @@ impl WorkbenchRootView {
             // 用干净的加载占位槽替代旧 Schema 快照，防止 S1 的表在切换至 S2 加载期间串入 S2 查询。
             s.catalogs.insert(
                 connection_id,
-                SchemaCatalog {
+                Arc::new(SchemaCatalog {
                     active_schema: requested_schema.clone(),
                     schemas: existing_schemas,
                     objects_loaded: false,
@@ -796,7 +800,7 @@ impl WorkbenchRootView {
                     loading_more: false,
                     error: None,
                     ..Default::default()
-                },
+                }),
             );
             if should_mark_ns_loading {
                 s.set_connection_namespaces_loading(connection_id, cx);
@@ -893,8 +897,9 @@ impl WorkbenchRootView {
                             && existing.loading
                             && existing.active_schema.is_none()
                         {
-                            existing.loading = false;
-                            existing.active_schema = effective_schema.clone();
+                            let inner = Arc::make_mut(existing);
+                            inner.loading = false;
+                            inner.active_schema = effective_schema.clone();
                         }
 
                         state.set_schema_catalog(
@@ -920,7 +925,7 @@ impl WorkbenchRootView {
                         let existing_schemas = state.connection_schema_names(connection_id).to_vec();
                         state.catalogs.insert(
                             connection_id,
-                            SchemaCatalog {
+                            Arc::new(SchemaCatalog {
                                 active_schema: active_schema.or(requested_schema_for_err),
                                 schemas: existing_schemas,
                                 objects_loaded: false,
@@ -929,7 +934,7 @@ impl WorkbenchRootView {
                                 loading_more: false,
                                 error: Some(err.message.clone()),
                                 ..Default::default()
-                            },
+                            }),
                         );
                         state.push_error(
                             AppMsg::ErrSourceMetadataLoad.get(locale),
@@ -953,7 +958,7 @@ impl WorkbenchRootView {
                         let existing_schemas = state.connection_schema_names(connection_id).to_vec();
                         state.catalogs.insert(
                             connection_id,
-                            SchemaCatalog {
+                            Arc::new(SchemaCatalog {
                                 active_schema: requested_schema_for_err,
                                 schemas: existing_schemas,
                                 objects_loaded: false,
@@ -962,7 +967,7 @@ impl WorkbenchRootView {
                                 loading_more: false,
                                 error: Some(msg),
                                 ..Default::default()
-                            },
+                            }),
                         );
                         cx.notify();
                     }
@@ -1091,7 +1096,7 @@ impl WorkbenchRootView {
                 let tid = tab.id.clone();
                 let cid = tab.connection_id;
                 let schema = tab.execution_schema.clone();
-                let init_sql = tab.initial_sql.clone();
+                let init_sql = tab.initial_sql.as_deref().map(ToOwned::to_owned);
                 let ops_for_file = self.services.ops.clone();
                 let view = cx.new(|cx| {
                     SqlWorkspaceView::new(
@@ -1139,7 +1144,7 @@ impl WorkbenchRootView {
                 let tid = tab.id.clone();
                 let cid = tab.connection_id;
                 let schema = tab.execution_schema.clone();
-                let init_sql = tab.initial_sql.clone();
+                let init_sql = tab.initial_sql.as_deref().map(ToOwned::to_owned);
                 let view = cx.new(|cx| {
                     CommandConsoleView::new(tid, cid, schema, init_sql, engine, app_state, window, cx)
                 });
@@ -1693,7 +1698,7 @@ impl WorkbenchRootView {
                 self.tab_views.remove(id);
                 self.app_state.update(cx, |s, cx| {
                     if s.active_tab_id.is_none() {
-                        s.header_dock = HeaderDockState::default();
+                        s.set_header_dock(HeaderDockState::default(), cx);
                     }
                     if s.sync_management_sidebar() {
                         cx.notify();
@@ -1791,7 +1796,7 @@ impl WorkbenchRootView {
                 if let Some(tab) = src {
                     let sql_text = match self.tab_views.get(src_id) {
                         Some(TabView::Sql(sv)) => Some(sv.read(cx).current_sql(cx)),
-                        _ => tab.initial_sql.clone(),
+                        _ => tab.initial_sql.as_deref().map(ToOwned::to_owned),
                     };
                     let title = i18n::format_duplicate_tab_title(&tab.title, locale);
                     self.app_state.update(cx, |s, cx| {
@@ -2736,14 +2741,6 @@ impl Render for WorkbenchRootView {
             body_row = body_row.child(sidebar_panel).child(gutter_resizer);
         }
 
-        let has_dock_items = {
-            let hd = &self.app_state.read(cx).header_dock;
-            !hd.actions.is_empty() || hd.badge_text.is_some()
-        };
-        let is_wide_viewport: f32 = window.viewport_size().width.into();
-        let show_dock_divider =
-            has_tabs && has_dock_items && is_wide_viewport >= zql_ui_shell::WIDE_DOCK_BREAKPOINT;
-
         let main_top_row = div()
             .w_full()
             .h(px(TAB_STRIP_HEIGHT))
@@ -2763,9 +2760,6 @@ impl Render for WorkbenchRootView {
                     .overflow_hidden()
                     .child(self.tab_strip.clone()),
             )
-            .when(show_dock_divider, |d| {
-                d.child(zql_ui_shell::hairline_v(16.0, &tokens))
-            })
             .children(has_tabs.then(|| self.header_dock.clone()));
 
         let mut main_pane = div()
@@ -2848,7 +2842,7 @@ impl Render for WorkbenchRootView {
                     let x: f32 = ev.position.x.into();
                     let dock_w = x - SHELL_INSET;
                     this.app_state
-                        .update(cx, |s, cx| s.set_explorer_width(dock_w, cx));
+                        .update(cx, |s, cx| s.set_explorer_width_transient(dock_w, cx));
                 }
             }))
             .on_mouse_up(
@@ -2856,6 +2850,7 @@ impl Render for WorkbenchRootView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     if this.resizing_explorer {
                         this.resizing_explorer = false;
+                        this.app_state.read(cx).commit_explorer_width();
                         cx.notify();
                     }
                 }),

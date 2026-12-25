@@ -14,11 +14,200 @@ use zql_core::{
 };
 use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
+    UserPreferences,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+/// 偏好文件后台防抖写入时间窗：将连续状态更新（切标签、改设置、松手持久化等）合并为一次原子写盘。
+const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+struct PrefsSaverState {
+    pending: Option<UserPreferences>,
+    deadline: Option<Instant>,
+    scheduled_gen: u64,
+    flushed_gen: u64,
+    flush_requested: bool,
+    shutdown: bool,
+    write_count: u64,
+}
+
+struct PrefsSaverShared {
+    state: Mutex<PrefsSaverState>,
+    wake_worker: Condvar,
+    flushed: Condvar,
+}
+
+/// 单通道后台防抖偏好写入器：UI 主线程仅投递内存快照，后台低频线程按 250ms 合并后原子落盘，
+/// 并在 `flush_sync` 与 `Drop` 时保证待写快照同步落盘不丢失。
+struct PrefsSaver {
+    store: PreferencesStore,
+    shared: Arc<PrefsSaverShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PrefsSaver {
+    fn new(store: PreferencesStore) -> Self {
+        Self {
+            store,
+            shared: Arc::new(PrefsSaverShared {
+                state: Mutex::new(PrefsSaverState {
+                    pending: None,
+                    deadline: None,
+                    scheduled_gen: 0,
+                    flushed_gen: 0,
+                    flush_requested: false,
+                    shutdown: false,
+                    write_count: 0,
+                }),
+                wake_worker: Condvar::new(),
+                flushed: Condvar::new(),
+            }),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let store = self.store.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("zql-prefs-saver".to_string())
+            .spawn(move || Self::worker_loop(shared, store))
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    fn worker_loop(shared: Arc<PrefsSaverShared>, store: PreferencesStore) {
+        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while guard.pending.is_none() && !guard.shutdown {
+                guard = shared
+                    .wake_worker
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.pending.is_some()
+                && !guard.flush_requested
+                && !guard.shutdown
+                && let Some(deadline) = guard.deadline
+            {
+                let now = Instant::now();
+                if deadline > now {
+                    let (next_guard, _) = shared
+                        .wake_worker
+                        .wait_timeout(guard, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    continue;
+                }
+            }
+            if let Some(snapshot) = guard.pending.take() {
+                let target_gen = guard.scheduled_gen;
+                guard.deadline = None;
+                guard.flush_requested = false;
+                drop(guard);
+
+                let _ = store.save(&snapshot);
+
+                guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.flushed_gen = guard.flushed_gen.max(target_gen);
+                guard.write_count = guard.write_count.saturating_add(1);
+                shared.flushed.notify_all();
+                continue;
+            }
+            if guard.shutdown {
+                break;
+            }
+        }
+    }
+
+    fn schedule(&self, prefs: UserPreferences) {
+        self.ensure_worker_started();
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(prefs);
+        guard.deadline = Some(Instant::now() + PREFS_SAVE_DEBOUNCE);
+        guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
+        self.shared.wake_worker.notify_one();
+    }
+
+    fn has_pending(&self) -> bool {
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.is_some() || guard.flushed_gen < guard.scheduled_gen
+    }
+
+    fn flush_sync(&self, latest: Option<UserPreferences>) {
+        let has_worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_worker {
+            if let Some(snapshot) = latest
+                && self.store.save(&snapshot).is_ok()
+            {
+                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
+                guard.flushed_gen = guard.scheduled_gen;
+                guard.write_count = guard.write_count.saturating_add(1);
+            }
+            return;
+        }
+
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = latest {
+            guard.pending = Some(snapshot);
+            guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
+        }
+        let target_gen = guard.scheduled_gen;
+        if guard.flushed_gen >= target_gen && guard.pending.is_none() {
+            return;
+        }
+        guard.flush_requested = true;
+        guard.deadline = None;
+        self.shared.wake_worker.notify_one();
+        while guard.flushed_gen < target_gen && !guard.shutdown {
+            guard = self
+                .shared
+                .flushed
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn write_count(&self) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_count
+    }
+}
+
+impl Drop for PrefsSaver {
+    fn drop(&mut self) {
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            {
+                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.shutdown = true;
+                guard.flush_requested = true;
+                guard.deadline = None;
+                self.shared.wake_worker.notify_one();
+            }
+            let _ = handle.join();
+        }
+    }
+}
 
 /// System catalogs rendered dimmed / grouped last and skipped when inferring a default schema.
 pub fn is_system_schema(name: &str) -> bool {
@@ -345,7 +534,7 @@ pub struct DocumentTab {
     pub connection_id: i64,
     pub execution_schema: Option<String>,
     pub dirty: bool,
-    pub initial_sql: Option<String>,
+    pub initial_sql: Option<Arc<str>>,
 }
 
 /// Contextual toolbar item rendered inside the wide-screen `HeaderDock` (viewport >= 1200px).
@@ -412,6 +601,16 @@ pub enum DockBadgeTone {
 pub struct HeaderDockState {
     pub actions: Vec<HeaderDockAction>,
     pub badge_text: Option<String>,
+}
+
+/// Dedicated lightweight entity isolating high-frequency wide-screen `HeaderDock` updates
+/// (such as SQL running elapsed timers) so only `HeaderDockView` repaints without broadcasting
+/// `AppState::notify()` to the entire workbench.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderDockModel {
+    pub dock: HeaderDockState,
+    pub badge_tone: DockBadgeTone,
+    pub menus: HashMap<String, Vec<HeaderDockMenuItem>>,
 }
 
 /// Summary of a running background operation (backup, restore, SQL file, migration, export).
@@ -993,7 +1192,7 @@ pub struct AppState {
     pub explorer_schema: Option<String>,
     /// 侧栏对象树是否显示表/视图注释（默认 `false`，首屏仅展示对象名、开启后按需异步回填注释）。
     pub explorer_show_comments: bool,
-    pub catalogs: HashMap<i64, SchemaCatalog>,
+    pub catalogs: HashMap<i64, Arc<SchemaCatalog>>,
     /// Shared per-`(connection_id, normalized_schema)` read-only object catalog cache reused by
     /// Resource Explorer, SQL completion, and `ObjectSearchModal` (`⌘P`).
     pub schema_catalogs: HashMap<(i64, String), Arc<SchemaCatalog>>,
@@ -1017,6 +1216,8 @@ pub struct AppState {
     pub header_dock_badge_tone: DockBadgeTone,
     /// Optional dropdown menu definitions for [`HeaderDockAction`] entries keyed by `action.id`.
     pub header_dock_menus: HashMap<String, Vec<HeaderDockMenuItem>>,
+    pub header_dock_revision: u64,
+    header_dock_entity: Option<gpui_kit::Entity<HeaderDockModel>>,
     /// Currently active SQL statement delimiter key (`"auto"` | `"semicolon"` | `"go"` | `"slash"`)
     /// surfaced as `.checked(...)` inside `HeaderDockView`'s split run menu.
     pub active_sql_delimiter: String,
@@ -1030,6 +1231,7 @@ pub struct AppState {
     pub explorer_columns_revision: u64,
     pub favorites_revision: u64,
     pub connections_revision: u64,
+    pub custom_shortcuts_revision: u64,
     pub error_logs: Vec<ErrorLogEntry>,
     pub notifications: Vec<NotificationEntry>,
     pub notification_tab: NotificationTab,
@@ -1062,6 +1264,9 @@ pub struct AppState {
     pub pending_data_search_target: Option<(i64, Option<String>)>,
 
     prefs_store: Option<PreferencesStore>,
+    prefs_load_ok: bool,
+    prefs_cache: RefCell<UserPreferences>,
+    prefs_saver: Option<PrefsSaver>,
     session_save_pending: std::cell::Cell<bool>,
     session_save_task: Option<gpui_kit::Task<()>>,
 }
@@ -1070,10 +1275,27 @@ impl EventEmitter<WorkbenchEvent> for AppState {}
 
 impl AppState {
     pub fn new(prefs_store: Option<PreferencesStore>) -> Self {
-        let prefs = prefs_store
-            .as_ref()
-            .and_then(|s| s.load().ok())
-            .unwrap_or_default();
+        Self::new_with_preloaded_prefs(prefs_store, None)
+    }
+
+    /// 使用可选的启动期已预读取 [`UserPreferences`] 构建 [`AppState`]，避免冷启动阶段重复读取
+    /// `preferences.json`。当 `preloaded` 为 `None` 时自动从 `prefs_store` 加载一次并缓存于内存。
+    pub fn new_with_preloaded_prefs(
+        prefs_store: Option<PreferencesStore>,
+        preloaded: Option<UserPreferences>,
+    ) -> Self {
+        let (prefs, prefs_load_ok) = match preloaded {
+            Some(p) => (p, true),
+            None => match prefs_store.as_ref() {
+                Some(s) => match s.load() {
+                    Ok(p) => (p, true),
+                    Err(_) => (UserPreferences::default(), false),
+                },
+                None => (UserPreferences::default(), false),
+            },
+        };
+        let cached_prefs = prefs.clone();
+        let prefs_saver = prefs_store.as_ref().map(|s| PrefsSaver::new(s.clone()));
 
         let theme_mode = ThemeMode::from_pref(&prefs.theme);
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
@@ -1099,7 +1321,7 @@ impl AppState {
                     connection_id: cid,
                     execution_schema: st.schema_name.clone(),
                     dirty: false,
-                    initial_sql: Some(st.sql.clone()),
+                    initial_sql: Some(Arc::from(st.sql.as_str())),
                 });
             }
         }
@@ -1120,7 +1342,7 @@ impl AppState {
                     connection_id: cid,
                     execution_schema: st.schema_name.clone(),
                     dirty: false,
-                    initial_sql: (!st.sql.is_empty()).then(|| st.sql.clone()),
+                    initial_sql: (!st.sql.is_empty()).then(|| Arc::from(st.sql.as_str())),
                 })
             })
             .collect();
@@ -1151,6 +1373,8 @@ impl AppState {
             header_dock: HeaderDockState::default(),
             header_dock_badge_tone: DockBadgeTone::Default,
             header_dock_menus: HashMap::new(),
+            header_dock_revision: 0,
+            header_dock_entity: None,
             active_sql_delimiter: "auto".to_string(),
             active_operations: ActiveOperations::default(),
             status: WorkspaceStatus {
@@ -1166,6 +1390,7 @@ impl AppState {
             explorer_columns_revision: 0,
             favorites_revision: 0,
             connections_revision: 0,
+            custom_shortcuts_revision: 0,
             error_logs: Vec::new(),
             notifications: Vec::new(),
             notification_tab: NotificationTab::All,
@@ -1204,6 +1429,9 @@ impl AppState {
             pending_confirmation: None,
             pending_data_search_target: None,
             prefs_store,
+            prefs_load_ok,
+            prefs_cache: RefCell::new(cached_prefs),
+            prefs_saver,
             session_save_pending: std::cell::Cell::new(false),
             session_save_task: None,
         }
@@ -1268,7 +1496,7 @@ impl AppState {
 
     pub fn active_catalog(&self) -> Option<&SchemaCatalog> {
         self.active_connection_id
-            .and_then(|cid| self.catalogs.get(&cid))
+            .and_then(|cid| self.catalogs.get(&cid).map(Arc::as_ref))
     }
 
     fn next_catalog_revision(&mut self) -> u64 {
@@ -1362,7 +1590,7 @@ impl AppState {
         );
         self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
         if let Some(existing) = self.catalogs.get_mut(&connection_id) {
-            existing.schemas = schemas.clone();
+            Arc::make_mut(existing).schemas = schemas.clone();
         }
         self.reconcile_schemas_for_connection(connection_id, &schemas, None)
     }
@@ -1430,6 +1658,7 @@ impl AppState {
         self.catalogs
             .get(&connection_id)
             .filter(|c| (c.objects_loaded || c.loaded_count() > 0) && c.matches_schema(schema))
+            .map(Arc::as_ref)
     }
 
     /// Zero-copy borrowed lookup for the active sidebar connection's [`SchemaCatalog`].
@@ -1439,10 +1668,10 @@ impl AppState {
             && (cat.loading || cat.error.is_some())
             && cat.matches_schema(self.explorer_schema.as_deref())
         {
-            return Some(cat);
+            return Some(cat.as_ref());
         }
         self.schema_catalog_ref(cid, self.explorer_schema.as_deref())
-            .or_else(|| self.catalogs.get(&cid))
+            .or_else(|| self.catalogs.get(&cid).map(Arc::as_ref))
     }
 
     /// Look up the shared read-only [`Arc<SchemaCatalog>`] for `(connection_id, schema)`.
@@ -1471,7 +1700,7 @@ impl AppState {
         self.catalogs
             .get(&connection_id)
             .filter(|c| (c.objects_loaded || c.loaded_count() > 0) && c.matches_schema(schema))
-            .map(|c| Arc::new(c.clone()))
+            .map(Arc::clone)
     }
 
     /// Return the active sidebar connection's [`Arc<SchemaCatalog>`], preferring the shared
@@ -1482,10 +1711,10 @@ impl AppState {
             && (cat.loading || cat.error.is_some())
             && cat.matches_schema(self.explorer_schema.as_deref())
         {
-            return Some(Arc::new(cat.clone()));
+            return Some(Arc::clone(cat));
         }
         self.schema_catalog(cid, self.explorer_schema.as_deref())
-            .or_else(|| self.catalogs.get(&cid).map(|c| Arc::new(c.clone())))
+            .or_else(|| self.catalogs.get(&cid).map(Arc::clone))
     }
 
     /// Pure shared catalog publication keyed by `(connection_id, normalized_schema)`.
@@ -1559,7 +1788,7 @@ impl AppState {
                 .get(&connection_id)
                 .is_some_and(|existing| existing.matches_schema(effective_schema.as_deref()));
         if should_sync_active {
-            self.catalogs.insert(connection_id, (*catalog).clone());
+            self.catalogs.insert(connection_id, Arc::clone(&catalog));
         }
 
         events
@@ -1588,6 +1817,7 @@ impl AppState {
     ) -> bool {
         let key = normalize_schema_key(schema);
         let mut comments_changed = false;
+        let mut updated_shared: Option<Arc<SchemaCatalog>> = None;
         if let Some(arc) = self.schema_catalogs.get_mut(&(connection_id, key.clone())) {
             let inner = Arc::make_mut(arc);
             if inner.apply_object_remarks(remarks) {
@@ -1598,17 +1828,32 @@ impl AppState {
             let rev = self.next_catalog_revision();
             if let Some(arc) = self.schema_catalogs.get_mut(&(connection_id, key)) {
                 Arc::make_mut(arc).revision = rev;
+                updated_shared = Some(Arc::clone(arc));
             }
             if let Some(cat) = self.catalogs.get_mut(&connection_id)
                 && cat.matches_schema(schema)
             {
-                cat.apply_object_remarks(remarks);
-                cat.revision = rev;
+                if let Some(shared_arc) = updated_shared {
+                    *cat = shared_arc;
+                } else {
+                    let inner = Arc::make_mut(cat);
+                    inner.apply_object_remarks(remarks);
+                    inner.revision = rev;
+                }
             }
-        } else if let Some(cat) = self.catalogs.get_mut(&connection_id)
-            && cat.matches_schema(schema)
-        {
-            cat.remarks_loaded = true;
+        } else {
+            if let Some(arc) = self.schema_catalogs.get(&(connection_id, key)) {
+                updated_shared = Some(Arc::clone(arc));
+            }
+            if let Some(cat) = self.catalogs.get_mut(&connection_id)
+                && cat.matches_schema(schema)
+            {
+                if let Some(shared_arc) = updated_shared {
+                    *cat = shared_arc;
+                } else {
+                    Arc::make_mut(cat).remarks_loaded = true;
+                }
+            }
         }
         comments_changed
     }
@@ -1848,12 +2093,13 @@ impl AppState {
         if !catalog.loading && catalog.error.is_none() && catalog.loaded_count() > 0 {
             catalog.objects_loaded = true;
         }
-        if catalog.objects_loaded && !catalog.loading && catalog.error.is_none() {
-            let key = normalize_schema_key(catalog.active_schema.as_deref());
+        let shared_arc = Arc::new(catalog);
+        if shared_arc.objects_loaded && !shared_arc.loading && shared_arc.error.is_none() {
+            let key = normalize_schema_key(shared_arc.active_schema.as_deref());
             self.schema_catalogs
-                .insert((connection_id, key), Arc::new(catalog.clone()));
+                .insert((connection_id, key), Arc::clone(&shared_arc));
         }
-        self.catalogs.insert(connection_id, catalog);
+        self.catalogs.insert(connection_id, shared_arc);
         events
     }
 
@@ -1915,8 +2161,28 @@ impl AppState {
         }
     }
 
+    /// 侧栏拖拽期间调用：仅在宽度变化 `>= 0.5px` 时更新内存宽度并刷新布局，绝不触发磁盘写入。
+    /// 拖拽松手时调用 [`Self::commit_explorer_width`] 完成一次偏好持久化。
+    pub fn set_explorer_width_transient(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = width.clamp(200.0, 560.0);
+        if (clamped - self.explorer_width).abs() < 0.5 {
+            return;
+        }
+        self.explorer_width = clamped;
+        cx.notify();
+    }
+
+    /// 侧栏拖拽结束（`on_mouse_up`）时持久化最终宽度。
+    pub fn commit_explorer_width(&self) {
+        self.persist_preferences();
+    }
+
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        self.explorer_width = width.clamp(200.0, 560.0);
+        let clamped = width.clamp(200.0, 560.0);
+        if (clamped - self.explorer_width).abs() < 0.5 {
+            return;
+        }
+        self.explorer_width = clamped;
         self.persist_preferences();
         cx.notify();
     }
@@ -2112,6 +2378,7 @@ impl AppState {
             self.custom_shortcuts.insert(id.to_string(), norm);
         }
         register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+        self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
         self.persist_preferences();
         cx.emit(WorkbenchEvent::KeybindingsChanged);
         cx.notify();
@@ -2120,6 +2387,7 @@ impl AppState {
     pub fn reset_custom_shortcut(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.custom_shortcuts.remove(id).is_some() {
             register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::KeybindingsChanged);
             cx.notify();
@@ -2130,6 +2398,7 @@ impl AppState {
         if !self.custom_shortcuts.is_empty() {
             self.custom_shortcuts.clear();
             register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::KeybindingsChanged);
             cx.notify();
@@ -2144,8 +2413,13 @@ impl AppState {
         } else {
             let id = tab.id.clone();
             if matches!(id, DocumentTabId::Sql(_)) {
-                self.saved_sql_baselines
-                    .insert(id.clone(), tab.initial_sql.clone().unwrap_or_default());
+                self.saved_sql_baselines.insert(
+                    id.clone(),
+                    tab.initial_sql
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
             }
             self.tabs.push(tab.clone());
             self.active_tab_id = Some(id);
@@ -2185,7 +2459,7 @@ impl AppState {
             connection_id,
             execution_schema: resolved_schema,
             dirty: false,
-            initial_sql,
+            initial_sql: initial_sql.map(Arc::from),
         };
         self.open_or_activate_tab(tab, cx);
         id
@@ -2471,13 +2745,13 @@ impl AppState {
     ) {
         let (changed, dirty_flipped) = self.record_sql_buffer_with_dirty(id, sql);
         if changed {
-            // 替换任务会取消上一个计时器，所有编辑器共享同一次会话写入。
+            // 替换任务会取消上一个计时器，所有编辑器共享同一次后台防抖会话写入（不阻塞 UI 主线程）。
             if self.prefs_store.is_some() {
                 self.session_save_task = Some(cx.spawn(async move |state, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(350))
                         .await;
-                    let _ = state.update(cx, |state, _| state.flush_sql_session());
+                    let _ = state.update(cx, |state, _| state.persist_sql_session_async());
                 }));
             }
             if dirty_flipped {
@@ -2491,7 +2765,7 @@ impl AppState {
         let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
             return false;
         };
-        let saved_sql = tab.initial_sql.clone().unwrap_or_default();
+        let saved_sql = tab.initial_sql.as_deref().unwrap_or_default().to_string();
         self.saved_sql_baselines.insert(id.clone(), saved_sql);
         tab.dirty = false;
         self.persist_preferences();
@@ -2528,15 +2802,32 @@ impl AppState {
             .unwrap_or("");
         let was_dirty = tab.dirty;
         let is_dirty = !sql.is_empty() && sql.as_str() != baseline;
-        tab.initial_sql = if sql.is_empty() { None } else { Some(sql) };
+        tab.initial_sql = if sql.is_empty() {
+            None
+        } else {
+            Some(Arc::from(sql))
+        };
         tab.dirty = is_dirty;
         self.session_save_pending.set(true);
         (true, was_dirty != is_dirty)
     }
 
-    pub fn flush_sql_session(&self) {
+    /// 非阻塞触发 SQL 草稿会话后台写入（供编辑防抖定时器调用）。
+    fn persist_sql_session_async(&self) {
         if self.session_save_pending.get() {
             self.persist_preferences();
+        }
+    }
+
+    /// 同步刷盘 SQL 会话及任何待落盘的后台偏好快照（供窗口隐藏/关闭/退出与 `Drop` 使用）。
+    pub fn flush_sql_session(&self) {
+        if self.session_save_pending.get()
+            || self
+                .prefs_saver
+                .as_ref()
+                .is_some_and(PrefsSaver::has_pending)
+        {
+            self.flush_preferences_sync();
         }
     }
 
@@ -2827,17 +3118,68 @@ impl AppState {
         }
     }
 
+    pub fn ensure_header_dock_entity(
+        &mut self,
+        cx: &mut gpui_kit::App,
+    ) -> gpui_kit::Entity<HeaderDockModel> {
+        use gpui_kit::AppContext as _;
+        if let Some(ref existing) = self.header_dock_entity {
+            return existing.clone();
+        }
+        let initial = HeaderDockModel {
+            dock: self.header_dock.clone(),
+            badge_tone: self.header_dock_badge_tone,
+            menus: self.header_dock_menus.clone(),
+        };
+        let ent = cx.new(|_| initial);
+        self.header_dock_entity = Some(ent.clone());
+        ent
+    }
+
+    fn notify_header_dock_updated(&mut self, cx: &mut Context<Self>) {
+        self.header_dock_revision = self.header_dock_revision.wrapping_add(1);
+        if let Some(ent) = self.header_dock_entity.clone() {
+            let next = HeaderDockModel {
+                dock: self.header_dock.clone(),
+                badge_tone: self.header_dock_badge_tone,
+                menus: self.header_dock_menus.clone(),
+            };
+            ent.update(cx, |m, cx| {
+                if *m != next {
+                    *m = next;
+                    cx.notify();
+                }
+            });
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn clear_header_dock(&mut self) {
+        if self.header_dock.actions.is_empty()
+            && self.header_dock.badge_text.is_none()
+            && self.header_dock_badge_tone == DockBadgeTone::Default
+            && self.header_dock_menus.is_empty()
+        {
+            return;
+        }
         self.header_dock = HeaderDockState::default();
         self.header_dock_badge_tone = DockBadgeTone::Default;
         self.header_dock_menus.clear();
+        self.header_dock_revision = self.header_dock_revision.wrapping_add(1);
     }
 
     pub fn set_header_dock(&mut self, dock: HeaderDockState, cx: &mut Context<Self>) {
+        if self.header_dock == dock
+            && self.header_dock_badge_tone == DockBadgeTone::Default
+            && self.header_dock_menus.is_empty()
+        {
+            return;
+        }
         self.header_dock = dock;
         self.header_dock_badge_tone = DockBadgeTone::Default;
         self.header_dock_menus.clear();
-        cx.notify();
+        self.notify_header_dock_updated(cx);
     }
 
     pub fn set_header_dock_with_tone(
@@ -2846,10 +3188,16 @@ impl AppState {
         badge_tone: DockBadgeTone,
         cx: &mut Context<Self>,
     ) {
+        if self.header_dock == dock
+            && self.header_dock_badge_tone == badge_tone
+            && self.header_dock_menus.is_empty()
+        {
+            return;
+        }
         self.header_dock = dock;
         self.header_dock_badge_tone = badge_tone;
         self.header_dock_menus.clear();
-        cx.notify();
+        self.notify_header_dock_updated(cx);
     }
 
     /// Attach or update dropdown menu items for a single [`HeaderDockAction`] id.
@@ -2861,12 +3209,17 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let id = action_id.into();
-        if items.is_empty() {
-            self.header_dock_menus.remove(&id);
+        let changed = if items.is_empty() {
+            self.header_dock_menus.remove(&id).is_some()
+        } else if self.header_dock_menus.get(&id) == Some(&items) {
+            false
         } else {
             self.header_dock_menus.insert(id, items);
+            true
+        };
+        if changed {
+            self.notify_header_dock_updated(cx);
         }
-        cx.notify();
     }
 
     /// Atomically set [`HeaderDockState`], [`DockBadgeTone`], and per-action dropdown menus.
@@ -2877,10 +3230,16 @@ impl AppState {
         menus: HashMap<String, Vec<HeaderDockMenuItem>>,
         cx: &mut Context<Self>,
     ) {
+        if self.header_dock == dock
+            && self.header_dock_badge_tone == badge_tone
+            && self.header_dock_menus == menus
+        {
+            return;
+        }
         self.header_dock = dock;
         self.header_dock_badge_tone = badge_tone;
         self.header_dock_menus = menus;
-        cx.notify();
+        self.notify_header_dock_updated(cx);
     }
 
     pub fn set_active_sql_delimiter(&mut self, delim: impl Into<String>, cx: &mut Context<Self>) {
@@ -3045,12 +3404,13 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn persist_preferences(&self) {
-        let Some(ref store) = self.prefs_store else {
-            return;
-        };
-        // 读取失败时保留上次偏好文件，避免用全局默认值覆盖其他设置。
-        let Ok(mut prefs) = store.load() else { return };
+    /// 将当前 `AppState` 字段同步更新到内存偏好快照并返回待写入副本。
+    /// 若初始加载偏好文件失败（例如磁盘 JSON 损坏），返回 `None` 以免默认值覆盖原文件。
+    fn build_preferences_snapshot(&self) -> Option<UserPreferences> {
+        if !self.prefs_load_ok || self.prefs_store.is_none() {
+            return None;
+        }
+        let mut prefs = self.prefs_cache.borrow_mut();
         prefs.theme = self.theme_mode.as_str().to_string();
         prefs.explorer_collapsed = self.preferred_explorer_collapsed();
         prefs.explorer_width = self.explorer_width;
@@ -3079,7 +3439,7 @@ impl AppState {
                     title: t.title.clone(),
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
-                    sql: t.initial_sql.clone().unwrap_or_default(),
+                    sql: t.initial_sql.as_deref().unwrap_or_default().to_string(),
                     pinned: self.pinned_tab_ids.contains(&t.id),
                 }),
                 _ => None,
@@ -3098,16 +3458,44 @@ impl AppState {
                     title: t.title.clone(),
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
-                    sql: t.initial_sql.clone().unwrap_or_default(),
+                    sql: t.initial_sql.as_deref().unwrap_or_default().to_string(),
                     pinned: false,
                 }),
                 _ => None,
             })
             .take(zql_store::preferences::MAX_RECENTLY_CLOSED_TABS)
             .collect();
-        if store.save(&prefs).is_ok() {
-            self.session_save_pending.set(false);
-        }
+        Some(prefs.clone())
+    }
+
+    /// 非阻塞调度偏好持久化：仅更新内存快照并投递给 250ms 后台防抖写入线程，不在 UI 主线程同步读写磁盘。
+    pub fn persist_preferences(&self) {
+        let Some(ref saver) = self.prefs_saver else {
+            return;
+        };
+        let Some(snapshot) = self.build_preferences_snapshot() else {
+            return;
+        };
+        saver.schedule(snapshot);
+        self.session_save_pending.set(false);
+    }
+
+    /// 同步原子落盘最新偏好快照（阻塞至后台写入线程完成），用于应用退出、窗口关闭/隐藏与确定性测试。
+    pub fn flush_preferences_sync(&self) {
+        let Some(ref saver) = self.prefs_saver else {
+            return;
+        };
+        let snapshot = self.build_preferences_snapshot();
+        saver.flush_sync(snapshot);
+        self.session_save_pending.set(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefs_write_count(&self) -> u64 {
+        self.prefs_saver
+            .as_ref()
+            .map(PrefsSaver::write_count)
+            .unwrap_or(0)
     }
 }
 
@@ -3169,6 +3557,7 @@ mod session_tests {
         state.sql_page_size = 200;
         state.result_copy_format = "insert".into();
         state.persist_preferences();
+        state.flush_preferences_sync();
 
         state.record_notification_internal(
             NotificationKind::Success,
@@ -3184,5 +3573,41 @@ mod session_tests {
         assert_eq!(reloaded.sql_page_size, 200);
         assert_eq!(reloaded.result_copy_format, "insert");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rapid_persist_preferences_coalesces_into_single_background_write_and_flushes_cleanly() {
+        let dir = std::env::temp_dir().join(format!("zql-prefs-coalesce-{}", uuid::Uuid::new_v4()));
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(store.clone()));
+
+        for w in 220..270 {
+            state.explorer_width = w as f32;
+            state.persist_preferences();
+        }
+        // 在 250ms 防抖窗口内连续投递 50 次，合并刷盘后只需极少数（1 次）磁盘写
+        state.flush_preferences_sync();
+        assert_eq!(state.prefs_write_count(), 1);
+        assert_eq!(store.load().unwrap().explorer_width, 269.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_catalog_arc_is_shared_between_schema_catalogs_and_active_catalogs() {
+        let mut state = AppState::new(None);
+        state.active_connection_id = Some(1);
+        let cat = SchemaCatalog {
+            active_schema: Some("public".into()),
+            objects_loaded: true,
+            ..Default::default()
+        };
+        let _ = state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
+
+        let shared = state.schema_catalog(1, Some("public")).unwrap();
+        let active = state.catalogs.get(&1).unwrap();
+        assert!(
+            Arc::ptr_eq(&shared, active),
+            "AppState::catalogs must share Arc<SchemaCatalog> with schema_catalogs without deep clone"
+        );
     }
 }

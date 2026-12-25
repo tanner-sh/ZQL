@@ -4,7 +4,7 @@ use crate::{
     state::{AppState, DocumentTabId, WorkbenchEvent, WorkspaceToolKind},
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
-        TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeTokens,
+        TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeMode, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -21,8 +21,64 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     point, px,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
 use zql_core::Environment;
+use zql_core::i18n::Locale;
+
+/// 轻量标签栏观察指纹：仅包含影响标签条渲染的元数据与哈希（绝不包含/哈希 `initial_sql`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabStripWatchFingerprint {
+    theme_mode: ThemeMode,
+    locale: Locale,
+    active_tab_id: Option<DocumentTabId>,
+    active_connection_id: Option<i64>,
+    explorer_collapsed: bool,
+    connections_revision: u64,
+    custom_shortcuts_revision: u64,
+    tabs_meta_hash: u64,
+    closed_tabs_len: usize,
+}
+
+impl TabStripWatchFingerprint {
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        let mut h = DefaultHasher::new();
+        state.tabs.len().hash(&mut h);
+        for t in &state.tabs {
+            t.id.hash(&mut h);
+            t.title.hash(&mut h);
+            t.connection_id.hash(&mut h);
+            t.execution_schema.hash(&mut h);
+            t.dirty.hash(&mut h);
+            state.pinned_tab_ids.contains(&t.id).hash(&mut h);
+        }
+        Self {
+            theme_mode: state.theme_mode,
+            locale: state.locale(),
+            active_tab_id: state.active_tab_id.clone(),
+            active_connection_id: state.active_connection_id,
+            explorer_collapsed: state.explorer_collapsed,
+            connections_revision: state.connections_revision,
+            custom_shortcuts_revision: state.custom_shortcuts_revision,
+            tabs_meta_hash: h.finish(),
+            closed_tabs_len: state.closed_tabs.len(),
+        }
+    }
+}
+
+/// 渲染单个标签所需的极简视图项（不包含 `initial_sql`，避免每帧深拷贝多标签 SQL 草稿）。
+struct TabStripItem {
+    id: DocumentTabId,
+    title: String,
+    connection_id: i64,
+    execution_schema: Option<String>,
+    dirty: bool,
+    is_pinned: bool,
+}
 
 /// Every unpinned workbench tab can be closed (including the last remaining tab,
 /// which returns the main panel to the welcome empty state). Pinned tabs hide their
@@ -46,12 +102,20 @@ pub struct DocumentTabStripView {
     scroll_retry_frames: u8,
     drag_armed: Rc<Cell<bool>>,
     leading_drag_armed: Rc<Cell<bool>>,
+    last_watch: Option<TabStripWatchFingerprint>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl DocumentTabStripView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_watch = TabStripWatchFingerprint::from_state(app_state.read(cx));
+        let obs = cx.observe(&app_state, |this, state, cx| {
+            let next = TabStripWatchFingerprint::from_state(state.read(cx));
+            if this.last_watch.as_ref() != Some(&next) {
+                this.last_watch = Some(next);
+                cx.notify();
+            }
+        });
         Self {
             app_state,
             scroll_handle: ScrollHandle::new(),
@@ -61,6 +125,7 @@ impl DocumentTabStripView {
             scroll_retry_frames: 0,
             drag_armed: Rc::new(Cell::new(false)),
             leading_drag_armed: Rc::new(Cell::new(false)),
+            last_watch: Some(initial_watch),
             _subscriptions: vec![obs],
         }
     }
@@ -131,9 +196,8 @@ impl Render for DocumentTabStripView {
             locale,
             tabs,
             active_id,
-            pinned_ids,
             multi_conn,
-            closed_tabs,
+            has_closed_tabs,
             active_conn_id,
             conn_map,
             explorer_collapsed,
@@ -146,14 +210,25 @@ impl Render for DocumentTabStripView {
                 .iter()
                 .map(|c| (c.id, (c.name.clone(), c.environment)))
                 .collect::<std::collections::HashMap<_, _>>();
+            let tab_items: Vec<TabStripItem> = state
+                .tabs
+                .iter()
+                .map(|t| TabStripItem {
+                    id: t.id.clone(),
+                    title: t.title.clone(),
+                    connection_id: t.connection_id,
+                    execution_schema: t.execution_schema.clone(),
+                    dirty: t.dirty,
+                    is_pinned: state.pinned_tab_ids.contains(&t.id),
+                })
+                .collect();
             (
                 state.tokens(),
                 state.locale(),
-                state.tabs.clone(),
+                tab_items,
                 state.active_tab_id.clone(),
-                state.pinned_tab_ids.clone(),
                 state.has_multiple_tab_connections(),
-                state.closed_tabs.clone(),
+                !state.closed_tabs.is_empty(),
                 state.active_connection_id,
                 conn_map,
                 state.explorer_collapsed,
@@ -188,16 +263,14 @@ impl Render for DocumentTabStripView {
 
         let total_tabs = tabs.len();
         let has_any_tabs = total_tabs > 0;
-        let has_menu_entries = has_any_tabs || !closed_tabs.is_empty();
+        let has_menu_entries = has_any_tabs || has_closed_tabs;
         let show_overflow_arrows = f32::from(self.scroll_handle.max_offset().x) > 1.0;
 
-        let tabs_for_menu = tabs.clone();
-        let closed_for_menu = closed_tabs.clone();
         let state_for_menu = self.app_state.clone();
 
         let tab_elements = tabs.into_iter().enumerate().map(|(ix, tab)| {
             let is_active = active_id.as_ref() == Some(&tab.id);
-            let is_pinned = pinned_ids.contains(&tab.id);
+            let is_pinned = tab.is_pinned;
             let is_sql = matches!(tab.id, DocumentTabId::Sql(_));
             let tid_activate = tab.id.clone();
             let tid_middle = tab.id.clone();
@@ -588,43 +661,63 @@ impl Render for DocumentTabStripView {
         .children(has_menu_entries.then(|| {
             zql_icon_button("tab-list-menu", IconName::ChevronDown)
                 .tooltip(ShellMsg::TabListMenuTooltip.get(locale))
-                .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                .dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
+                    // 仅在点击展开标签下拉菜单时按需读取标签元信息，绝不在每帧 render 预拷贝 tabs / closed_tabs。
+                    let (menu_locale, menu_active_id, open_entries, closed_titles) = {
+                        let s = state_for_menu.read(cx);
+                        let loc = s.locale();
+                        let open: Vec<(DocumentTabId, String)> = s
+                            .tabs
+                            .iter()
+                            .map(|t| {
+                                let title = match &t.id {
+                                    DocumentTabId::Management => {
+                                        ShellMsg::SettingsTitle.get(loc).to_string()
+                                    }
+                                    DocumentTabId::Tool(kind) => kind.label_for(loc).to_string(),
+                                    _ => t.title.clone(),
+                                };
+                                (t.id.clone(), title)
+                            })
+                            .collect();
+                        let closed: Vec<String> = s
+                            .closed_tabs
+                            .iter()
+                            .take(10)
+                            .map(|ct| ct.title.clone())
+                            .collect();
+                        (loc, s.active_tab_id.clone(), open, closed)
+                    };
                     menu = menu.min_w(px(248.0)).max_h(px(360.0)).scrollable(true);
-                    if tabs_for_menu.is_empty() {
+                    if open_entries.is_empty() {
                         menu = menu.item(
-                            PopupMenuItem::new(ShellMsg::TabNoneOpen.get(locale)).disabled(true),
+                            PopupMenuItem::new(ShellMsg::TabNoneOpen.get(menu_locale))
+                                .disabled(true),
                         );
                     } else {
-                        menu = menu.label(ShellMsg::TabOpenSection.get(locale));
-                        for t in &tabs_for_menu {
-                            let tid = t.id.clone();
-                            let ic = Self::tab_icon(&t.id);
+                        menu = menu.label(ShellMsg::TabOpenSection.get(menu_locale));
+                        for (tid, menu_title) in open_entries {
+                            let ic = Self::tab_icon(&tid);
+                            let is_sel = menu_active_id.as_ref() == Some(&tid);
                             let st = state_for_menu.clone();
-                            let menu_title = match &t.id {
-                                DocumentTabId::Management => {
-                                    ShellMsg::SettingsTitle.get(locale).to_string()
-                                }
-                                DocumentTabId::Tool(kind) => kind.label_for(locale).to_string(),
-                                _ => t.title.clone(),
-                            };
                             menu = menu.item(
                                 PopupMenuItem::new(menu_title)
                                     .icon(ic)
-                                    .checked(active_id.as_ref() == Some(&t.id))
+                                    .checked(is_sel)
                                     .on_click(move |_, _, cx| {
                                         st.update(cx, |s, cx| s.activate_tab(&tid, cx));
                                     }),
                             );
                         }
                     }
-                    if !closed_for_menu.is_empty() {
+                    if !closed_titles.is_empty() {
                         menu = menu
                             .separator()
-                            .label(ShellMsg::TabRecentlyClosedSection.get(locale));
-                        for (idx, ct) in closed_for_menu.iter().take(10).enumerate() {
+                            .label(ShellMsg::TabRecentlyClosedSection.get(menu_locale));
+                        for (idx, ct_title) in closed_titles.into_iter().enumerate() {
                             let st = state_for_menu.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(ct.title.clone())
+                                PopupMenuItem::new(ct_title)
                                     .icon(IconName::Clock)
                                     .on_click(move |_, _, cx| {
                                         st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));

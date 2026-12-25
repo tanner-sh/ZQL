@@ -8,10 +8,13 @@ use crate::{
     },
     layout::control_well_bg,
     primitives::{
-        connection_avatar, connection_env_badge, inline_kbd_chip, is_staging_tags,
+        connection_avatar, connection_env_badge, hairline_v, inline_kbd_chip, is_staging_tags,
         readonly_short_badge, zql_icon_button,
     },
-    state::{AppState, HeaderDockAction, HeaderDockMenuItem, WorkbenchEvent, default_sql_delimiter_label},
+    state::{
+        AppState, HeaderDockAction, HeaderDockMenuItem, HeaderDockModel, WorkbenchEvent,
+        default_sql_delimiter_label,
+    },
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SPACE_2XS, SPACE_MD,
         SPACE_SM, SPACE_XS, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
@@ -34,7 +37,7 @@ use gpui_kit::{
     px,
 };
 use zql_core::i18n::{Locale, current_locale};
-use zql_core::{Environment, ManagementSection};
+use zql_core::{DbType, Environment, ManagementSection};
 
 /// Resolve the semantic accent color for `HeaderDockState::badge_text` using [`DockBadgeTone`].
 /// Falls back to checking the spinner glyph `'⟳'` when tone is [`DockBadgeTone::Default`] so
@@ -58,20 +61,56 @@ pub fn resolve_dock_badge_accent(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderDockWatchFingerprint {
+    theme_mode: ThemeMode,
+    locale: Locale,
+    active_sql_delimiter: String,
+    exec_db_type: Option<DbType>,
+    custom_shortcuts_revision: u64,
+    header_dock_revision: u64,
+}
+
+impl HeaderDockWatchFingerprint {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            theme_mode: state.theme_mode,
+            locale: state.locale(),
+            active_sql_delimiter: state.active_sql_delimiter.clone(),
+            exec_db_type: state.execution_connection().map(|c| c.db_type),
+            custom_shortcuts_revision: state.custom_shortcuts_revision,
+            header_dock_revision: state.header_dock_revision,
+        }
+    }
+}
+
 /// Wide-screen contextual `HeaderDock` rendered at the right end of the main panel's tab row
 /// (`>= 1200px`, zero duplicate toolbars). The Winc shell has no standalone title bar: the
 /// connection switcher lives in the sidebar head and global indicators live in the status bar.
 pub struct HeaderDockView {
     app_state: Entity<AppState>,
+    _dock_model: Entity<HeaderDockModel>,
+    last_watch: Option<HeaderDockWatchFingerprint>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl HeaderDockView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let dock_model = app_state.update(cx, |s, cx| s.ensure_header_dock_entity(cx));
+        let initial_watch = HeaderDockWatchFingerprint::from_state(app_state.read(cx));
+        let obs = cx.observe(&app_state, |this, state, cx| {
+            let next = HeaderDockWatchFingerprint::from_state(state.read(cx));
+            if this.last_watch.as_ref() != Some(&next) {
+                this.last_watch = Some(next);
+                cx.notify();
+            }
+        });
+        let dock_obs = cx.observe(&dock_model, |_, _, cx| cx.notify());
         Self {
             app_state,
-            _subscriptions: vec![obs],
+            _dock_model: dock_model,
+            last_watch: Some(initial_watch),
+            _subscriptions: vec![obs, dock_obs],
         }
     }
 }
@@ -244,7 +283,10 @@ impl Render for HeaderDockView {
             .flex_shrink_0();
 
         if is_wide && (!header_dock.actions.is_empty() || header_dock.badge_text.is_some()) {
-            dock = dock.pl(px(SPACE_SM)).pr(px(SPACE_MD));
+            dock = dock
+                .child(hairline_v(16.0, &tokens))
+                .pl(px(SPACE_SM))
+                .pr(px(SPACE_MD));
             if let Some(badge) = header_dock.badge_text {
                 let accent = resolve_dock_badge_accent(badge_tone, &badge, &tokens);
                 let (fg, bg, border) = tokens.badge_tint(accent);
@@ -913,18 +955,9 @@ pub fn connection_switcher(
     tokens: &ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let (locale, active_conn, sorted_conns, fav_conns) = {
+    let (locale, active_conn) = {
         let state = app_state.read(cx);
-        (
-            state.locale(),
-            state.active_connection().cloned(),
-            state
-                .sorted_connections()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            state.favorite_connection_ids.clone(),
-        )
+        (state.locale(), state.active_connection().cloned())
     };
     let app_state_for_conn = app_state;
     let active_conn_id = active_conn.as_ref().map(|c| c.id);
@@ -1001,7 +1034,20 @@ pub fn connection_switcher(
         .dropdown_caret(true)
         .tooltip(conn_tooltip)
         .child(trigger)
-        .dropdown_menu(move |menu: PopupMenu, _window, _cx| {
+        .dropdown_menu(move |menu: PopupMenu, _window, cx| {
+            // 仅在点击展开连接下拉菜单时按需读取连接与收藏集合，避免每次侧栏渲染全量克隆 ConnectionProfile。
+            let (sorted_conns, fav_conns, menu_locale) = {
+                let state = app_state_for_conn.read(cx);
+                (
+                    state
+                        .sorted_connections()
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    state.favorite_connection_ids.clone(),
+                    state.locale(),
+                )
+            };
             let st_sel = app_state_for_conn.clone();
             let on_select: ConnectionSelectCallback =
                 std::rc::Rc::new(move |cid, _, cx| {
@@ -1014,7 +1060,7 @@ pub fn connection_switcher(
                 active_conn_id,
                 on_select,
                 Some(app_state_for_conn.clone()),
-                locale,
+                menu_locale,
             )
         })
 }
@@ -1027,20 +1073,17 @@ pub fn favorite_connections_button(
     tokens: &ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let (locale, active_conn, fav_list, fav_ids) = {
+    let (locale, active_is_fav, fav_count) = {
         let state = app_state.read(cx);
-        let favs = state.favorite_connection_ids.clone();
-        let list: Vec<zql_core::ConnectionProfile> = state
-            .sorted_connections()
-            .into_iter()
-            .filter(|c| favs.contains(&c.id))
-            .cloned()
-            .collect();
-        (state.locale(), state.active_connection().cloned(), list, favs)
+        let active_id = state.active_connection_id;
+        let is_fav = active_id.is_some_and(|cid| state.favorite_connection_ids.contains(&cid));
+        let count = state
+            .connections
+            .iter()
+            .filter(|c| state.favorite_connection_ids.contains(&c.id))
+            .count();
+        (state.locale(), is_fav, count)
     };
-    let active_conn_id = active_conn.as_ref().map(|c| c.id);
-    let active_is_fav = active_conn_id.is_some_and(|cid| fav_ids.contains(&cid));
-    let fav_count = fav_list.len();
     let tip = format_fav_conns_tooltip(fav_count, locale);
     let icon_color = if active_is_fav {
         tokens.warning
@@ -1053,7 +1096,21 @@ pub fn favorite_connections_button(
     zql_icon_button(id, IconName::Star)
         .text_color(ThemeTokens::color(icon_color))
         .tooltip(tip)
-        .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+        .dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
+            let (menu_locale, active_conn, active_conn_id, is_fav, fav_list) = {
+                let state = app_state.read(cx);
+                let active = state.active_connection().cloned();
+                let active_id = active.as_ref().map(|c| c.id);
+                let is_fav =
+                    active_id.is_some_and(|cid| state.favorite_connection_ids.contains(&cid));
+                let list: Vec<zql_core::ConnectionProfile> = state
+                    .sorted_connections()
+                    .into_iter()
+                    .filter(|c| state.favorite_connection_ids.contains(&c.id))
+                    .cloned()
+                    .collect();
+                (state.locale(), active, active_id, is_fav, list)
+            };
             menu = menu
                 .min_w(px(296.0))
                 .max_h(px(360.0))
@@ -1062,34 +1119,38 @@ pub fn favorite_connections_button(
             if let Some(ref cur) = active_conn {
                 let cur_id = cur.id;
                 let st_toggle = app_state.clone();
-                let toggle_label = format_toggle_fav_conn(&cur.name, active_is_fav, locale);
+                let toggle_label = format_toggle_fav_conn(&cur.name, is_fav, menu_locale);
                 menu = menu
                     .item(
-                        aligned_icon_menu_item(IconName::Star, active_is_fav, toggle_label)
-                            .on_click(move |_, _, cx| {
+                        aligned_icon_menu_item(IconName::Star, is_fav, toggle_label).on_click(
+                            move |_, _, cx| {
                                 st_toggle.update(cx, |s, cx| {
                                     s.toggle_favorite_connection(cur_id, cx);
                                 });
-                            }),
+                            },
+                        ),
                     )
                     .separator();
             }
 
-            menu = menu.label(format_fav_conns_heading(fav_count, locale));
+            menu = menu.label(format_fav_conns_heading(fav_list.len(), menu_locale));
             if fav_list.is_empty() {
                 menu = menu.item(
-                    PopupMenuItem::new(ShellMsg::HeaderFavEmptyItem.get(locale)).disabled(true),
+                    PopupMenuItem::new(ShellMsg::HeaderFavEmptyItem.get(menu_locale))
+                        .disabled(true),
                 );
             } else {
                 for c in &fav_list {
                     let cid = c.id;
                     let selected = active_conn_id == Some(cid);
                     let st_sel = app_state.clone();
-                    menu = menu.item(connection_menu_item_for(c, true, selected, locale).on_click(
-                        move |_, _, cx| {
-                            st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
-                        },
-                    ));
+                    menu = menu.item(
+                        connection_menu_item_for(c, true, selected, menu_locale).on_click(
+                            move |_, _, cx| {
+                                st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
+                            },
+                        ),
+                    );
                 }
             }
 
@@ -1098,7 +1159,7 @@ pub fn favorite_connections_button(
                 aligned_icon_menu_item(
                     IconName::Settings,
                     false,
-                    ShellMsg::HeaderManageConnections.get(locale),
+                    ShellMsg::HeaderManageConnections.get(menu_locale),
                 )
                 .on_click(move |_, _, cx| {
                     st_mgmt.update(cx, |s, cx| {

@@ -12,10 +12,11 @@ path = "src/main.rs"
 [dependencies]
 zql-core.workspace = true
 sys-locale.workspace = true
-tokio.workspace = true
+# 独立声明最小运行时与 HTTP 特性，配合 scripts/package_macos.sh 独立编译避免拉入 http2/charset/rt-multi-thread
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "signal"] }
 futures.workspace = true
 bytes.workspace = true
-reqwest.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +25,9 @@ clap.workspace = true
 rustyline.workspace = true
 uuid.workspace = true
 base64.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
 
 [lints]
 workspace = true

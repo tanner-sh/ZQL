@@ -16,13 +16,13 @@ use crate::{
         status_dot, tinted_badge, window_overlay, zql_icon_button,
     },
     state::{
-        AppState, DocumentTabId, EditorCursorModel, NotificationKind, NotificationTab,
-        WorkbenchEvent,
+        ActiveOperations, ActiveTxStatus, AppState, DocumentTabId, EditorCursorModel,
+        NotificationKind, NotificationTab, WorkbenchEvent,
     },
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET,
-        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeTokens,
-        active_mono_font,
+        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeMode,
+        ThemeTokens, active_mono_font,
     },
 };
 use gpui_kit::{
@@ -43,7 +43,54 @@ use gpui_kit::{
 };
 use std::{path::Path, rc::Rc};
 use zql_core::i18n::Locale;
-use zql_core::{Environment, ManagementSection, StatusKind};
+use zql_core::{Environment, ManagementSection, StatusKind, WorkspaceStatus};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusBarWatchFingerprint {
+    theme_mode: ThemeMode,
+    locale: Locale,
+    exec_conn_id: Option<i64>,
+    connections_revision: u64,
+    active_tab_id: Option<DocumentTabId>,
+    active_schema: Option<String>,
+    status: WorkspaceStatus,
+    active_operations: ActiveOperations,
+    error_count: usize,
+    unread_notifications: usize,
+    bg_tasks_open: bool,
+    active_tx_badge: Option<ActiveTxStatus>,
+    has_trailing_status: bool,
+    custom_shortcuts_revision: u64,
+}
+
+impl StatusBarWatchFingerprint {
+    fn from_state(state: &AppState) -> Self {
+        let connection = state.execution_connection();
+        let active_schema = match state.active_tab().filter(|t| t.id.is_connection_scoped()) {
+            Some(tab) => tab
+                .execution_schema
+                .clone()
+                .or_else(|| connection.and_then(|c| c.default_schema.clone())),
+            None => state.explorer_schema.clone(),
+        };
+        Self {
+            theme_mode: state.theme_mode,
+            locale: state.locale(),
+            exec_conn_id: connection.map(|c| c.id),
+            connections_revision: state.connections_revision,
+            active_tab_id: state.active_tab_id.clone(),
+            active_schema,
+            status: state.status.clone(),
+            active_operations: state.active_operations.clone(),
+            error_count: state.error_logs.len(),
+            unread_notifications: state.unread_notifications,
+            bg_tasks_open: state.bg_tasks_open,
+            active_tx_badge: state.active_tx_badge.clone(),
+            has_trailing_status: state.trailing_status.is_some(),
+            custom_shortcuts_revision: state.custom_shortcuts_revision,
+        }
+    }
+}
 
 /// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
 /// - Left: 5-tier zero-collision `PROD`/`STAGING`/`TEST`/`DEV` + `RO` anchor pills, cursor position,
@@ -53,17 +100,26 @@ use zql_core::{Environment, ManagementSection, StatusKind};
 pub struct WorkspaceStatusBarView {
     app_state: Entity<AppState>,
     cursor_model: Entity<EditorCursorModel>,
+    last_watch: Option<StatusBarWatchFingerprint>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceStatusBarView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let cursor_model = app_state.update(cx, |s, cx| s.ensure_editor_cursor_entity(cx));
-        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_watch = StatusBarWatchFingerprint::from_state(app_state.read(cx));
+        let obs = cx.observe(&app_state, |this, state, cx| {
+            let next = StatusBarWatchFingerprint::from_state(state.read(cx));
+            if this.last_watch.as_ref() != Some(&next) {
+                this.last_watch = Some(next);
+                cx.notify();
+            }
+        });
         let cursor_obs = cx.observe(&cursor_model, |_, _, cx| cx.notify());
         Self {
             app_state,
             cursor_model,
+            last_watch: Some(initial_watch),
             _subscriptions: vec![obs, cursor_obs],
         }
     }

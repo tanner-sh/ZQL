@@ -163,6 +163,62 @@ impl MenuRow {
     }
 }
 
+/// 按列预计算的网格展示元数据，消除 `render_td` 热路径上每格每帧的 `to_ascii_uppercase()` 与外键线性查找克隆。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditableColumnSemantic {
+    #[default]
+    Plain,
+    Numeric,
+    Temporal,
+    Json,
+    Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditableColMeta {
+    pub semantic: EditableColumnSemantic,
+    pub fk_index: Option<usize>,
+}
+
+fn precompute_editable_col_meta(
+    columns: &[ColumnInfo],
+    foreign_keys: &[ForeignKeyInfo],
+) -> Vec<EditableColMeta> {
+    columns
+        .iter()
+        .map(|col| {
+            let ty_up = col.type_name.trim().to_ascii_uppercase();
+            let base_ty = ty_up.split('(').next().unwrap_or(&ty_up).trim();
+            let semantic = if is_integer_column_type(base_ty) || is_float_column_type(base_ty) {
+                EditableColumnSemantic::Numeric
+            } else if is_date_column_type(base_ty)
+                || is_datetime_column_type(base_ty)
+                || base_ty.contains("TIME")
+                || base_ty.contains("INTERVAL")
+            {
+                EditableColumnSemantic::Temporal
+            } else if is_json_column_type(base_ty)
+                || base_ty.contains("XML")
+                || ty_up.ends_with("[]")
+            {
+                EditableColumnSemantic::Json
+            } else if base_ty.contains("UUID")
+                || base_ty == "BYTEA"
+                || base_ty.contains("BLOB")
+                || base_ty == "RAW"
+            {
+                EditableColumnSemantic::Uuid
+            } else {
+                EditableColumnSemantic::Plain
+            };
+            let fk_index = foreign_keys
+                .iter()
+                .position(|fk| fk.column.eq_ignore_ascii_case(&col.name));
+            EditableColMeta { semantic, fk_index }
+        })
+        .collect()
+}
+
 /// Pure, unit-testable state store for editable table staging, Undo/Redo, multi-row selection,
 /// batch edits, conflict rebasing, and clipboard/SQL formatting.
 #[derive(Clone, Debug)]
@@ -171,6 +227,7 @@ pub struct StagedEditStore {
     pub schema_name: Option<String>,
     pub table_name: String,
     pub columns: Vec<ColumnInfo>,
+    pub col_meta: Vec<EditableColMeta>,
     pub rows: Vec<Vec<CellValue>>,
     pub row_locators: Vec<Option<String>>,
     pub primary_keys: Vec<String>,
@@ -198,6 +255,7 @@ impl Default for StagedEditStore {
             schema_name: None,
             table_name: String::new(),
             columns: Vec::new(),
+            col_meta: Vec::new(),
             rows: Vec::new(),
             row_locators: Vec::new(),
             primary_keys: Vec::new(),
@@ -228,6 +286,7 @@ impl StagedEditStore {
         self.db_type = db_type;
         self.schema_name = page.schema_name;
         self.table_name = page.table_name;
+        self.col_meta = precompute_editable_col_meta(&page.columns, &foreign_keys);
         self.columns = page.columns;
         self.rows = page.rows;
         self.row_locators = page.row_locators;
@@ -461,26 +520,24 @@ impl StagedEditStore {
         });
     }
 
-    pub fn cell_value(&self, visual_row: usize, col_idx: usize) -> CellValue {
-        let Some(col) = self.columns.get(col_idx) else {
-            return CellValue::Null;
-        };
+    /// 零拷贝借用视觉行 `(visual_row, col_idx)` 当前生效的单元格引用（优先新增行/暂存修改，其次原页切片）。
+    #[inline]
+    pub fn cell_value_ref(&self, visual_row: usize, col_idx: usize) -> Option<&CellValue> {
+        let col = self.columns.get(col_idx)?;
         if visual_row < self.inserts.len() {
-            return self.inserts[visual_row]
-                .values
-                .get(&col.name)
-                .cloned()
-                .unwrap_or(CellValue::Null);
+            return self.inserts[visual_row].values.get(&col.name);
         }
         let existing_idx = visual_row - self.inserts.len();
         if let Some(row_upd) = self.updates.get(&existing_idx)
             && let Some(val) = row_upd.get(&col.name)
         {
-            return val.clone();
+            return Some(val);
         }
-        self.rows
-            .get(existing_idx)
-            .and_then(|r| r.get(col_idx))
+        self.rows.get(existing_idx).and_then(|r| r.get(col_idx))
+    }
+
+    pub fn cell_value(&self, visual_row: usize, col_idx: usize) -> CellValue {
+        self.cell_value_ref(visual_row, col_idx)
             .cloned()
             .unwrap_or(CellValue::Null)
     }
@@ -1574,36 +1631,25 @@ fn is_uuid_like_str(s: &str) -> bool {
             .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
-/// Classify non-null, non-bool, non-empty cell foreground color, monospace flag, and right-alignment.
-fn classify_cell_semantic_style(
+/// 使用预计算的列语义大类与展示切片分类单元格着色、等宽字体与右对齐，消除热路径 `to_ascii_uppercase()` 分配。
+fn classify_cell_semantic_style_with_hint(
     val: &CellValue,
-    col_type: Option<&str>,
+    display_str: &str,
+    hint: EditableColumnSemantic,
     tokens: &ThemeTokens,
 ) -> (u32, bool, bool) {
     if matches!(val, CellValue::Int(_) | CellValue::Float(_)) {
         return (tokens.code_number, true, true);
     }
-    let ty_up = col_type.unwrap_or("").trim().to_ascii_uppercase();
-    let base_ty = ty_up.split('(').next().unwrap_or(&ty_up).trim();
-    if is_integer_column_type(base_ty) || is_float_column_type(base_ty) {
-        return (tokens.code_number, true, true);
+    match hint {
+        EditableColumnSemantic::Numeric => return (tokens.code_number, true, true),
+        EditableColumnSemantic::Temporal => return (tokens.data_temporal, true, false),
+        EditableColumnSemantic::Json => return (tokens.data_json, true, false),
+        EditableColumnSemantic::Uuid => return (tokens.data_uuid, true, false),
+        EditableColumnSemantic::Plain => {}
     }
-    if is_date_column_type(base_ty)
-        || is_datetime_column_type(base_ty)
-        || base_ty.contains("TIME")
-        || base_ty.contains("INTERVAL")
-    {
-        return (tokens.data_temporal, true, false);
-    }
-    if is_json_column_type(base_ty) || base_ty.contains("XML") || ty_up.ends_with("[]") {
-        return (tokens.data_json, true, false);
-    }
-    if base_ty.contains("UUID") || base_ty == "BYTEA" || base_ty.contains("BLOB") || base_ty == "RAW"
-    {
-        return (tokens.data_uuid, true, false);
-    }
-    if let CellValue::String(s) = val {
-        let t = s.trim();
+    if matches!(val, CellValue::String(_)) {
+        let t = display_str.trim();
         if is_uuid_like_str(t) {
             return (tokens.data_uuid, true, false);
         }
@@ -1814,7 +1860,12 @@ impl TableDelegate for EditableTableDelegate {
         let Some(col) = self.store.columns.get(data_idx) else {
             return Column::new("?", "?").p_0();
         };
-        let is_fk = find_foreign_key_for_column(&self.store.foreign_keys, &col.name).is_some();
+        let is_fk = self
+            .store
+            .col_meta
+            .get(data_idx)
+            .and_then(|m| m.fk_index)
+            .is_some();
         let init_w = estimate_grid_column_width(col, is_fk);
         Column::new(col.name.clone(), col.name.clone())
             .width(px(init_w))
@@ -1949,7 +2000,12 @@ impl TableDelegate for EditableTableDelegate {
         let Some(col) = self.store.columns.get(data_idx) else {
             return div().into_any_element();
         };
-        let fk_info = find_foreign_key_for_column(&self.store.foreign_keys, &col.name);
+        let fk_info = self
+            .store
+            .col_meta
+            .get(data_idx)
+            .and_then(|m| m.fk_index)
+            .and_then(|idx| self.store.foreign_keys.get(idx));
         let is_fk = fk_info.is_some();
         let tip_text = format_column_header_tooltip(col, fk_info);
 
@@ -2199,14 +2255,21 @@ impl TableDelegate for EditableTableDelegate {
                 .into_any_element();
         }
 
-        let val = self.store.cell_value(row_ix, data_idx);
+        let val = self
+            .store
+            .cell_value_ref(row_ix, data_idx)
+            .unwrap_or(&CellValue::Null);
         let dirty = self.store.is_cell_dirty(row_ix, data_idx);
         let invalid_err = self.store.validation_errors.get(&(row_ix, data_idx)).cloned();
         let editable = self.store.editable && !is_deleted;
         let oracle_hint = self.store.is_oracle_empty_string_hint();
         let col_info = self.store.columns.get(data_idx);
-        let fk_info = col_info
-            .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
+        let col_meta = self
+            .store
+            .col_meta
+            .get(data_idx)
+            .copied()
+            .unwrap_or_default();
 
         // Row-level insert/delete tints are painted seamlessly on `render_tr`; cell-level tints
         // emphasize validation errors or individually updated cells on existing rows.
@@ -2220,8 +2283,7 @@ impl TableDelegate for EditableTableDelegate {
             None
         };
 
-        let col_type_str = col_info.map(|c| c.type_name.as_str());
-        let value_node = match &val {
+        let value_node = match val {
             CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
             CellValue::String(s) if s.is_empty() => div()
                 .px(px(SPACE_XS))
@@ -2267,9 +2329,14 @@ impl TableDelegate for EditableTableDelegate {
                     .into_any_element()
             }
             other => {
-                let (sem_fg, use_mono, align_right) =
-                    classify_cell_semantic_style(other, col_type_str, &tokens);
-                let text = other.as_display_string();
+                // 单行网格缩略展示：安全按 UTF-8 字符上限截断并折叠换行/制表，完整原文保留供行内编辑、双击查看与复制。
+                let display_cow = zql_ui_shell::format_cell_value_for_grid(other);
+                let (sem_fg, use_mono, align_right) = classify_cell_semantic_style_with_hint(
+                    other,
+                    display_cow.as_ref(),
+                    col_meta.semantic,
+                    &tokens,
+                );
                 let mut el = div()
                     .w_full()
                     .truncate()
@@ -2288,7 +2355,7 @@ impl TableDelegate for EditableTableDelegate {
                 if is_deleted {
                     el = el.line_through();
                 }
-                el.child(text).into_any_element()
+                el.child(display_cow.into_owned()).into_any_element()
             }
         };
 
@@ -2357,11 +2424,9 @@ impl TableDelegate for EditableTableDelegate {
             );
         }
 
-        if let Some(ref fk) = fk_info
+        if let Some(fk_idx) = col_meta.fk_index
             && !val.is_null()
         {
-            let fk_clone = fk.clone();
-            let val_fk = val.clone();
             let parent_fk = self.parent.clone();
             let fk_hover_bg = ThemeTokens::color_alpha(tokens.primary, 0.24);
             cell = cell.child(
@@ -2381,14 +2446,30 @@ impl TableDelegate for EditableTableDelegate {
                     .hover(move |s| s.bg(fk_hover_bg))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
-                        let query = build_fk_navigation_query(&fk_clone, &val_fk);
-                        let _ = parent_fk.update(cx, |_, cx| {
-                            cx.emit(EditableTableEvent::NavigateForeignKey {
-                                schema: fk_clone.referenced_schema.clone(),
-                                table: fk_clone.referenced_table.clone(),
-                                query,
-                            });
+                        // 仅在点击外键跳转图标时按需读取外键元数据与完整单元格值，避免渲染热路径每格克隆 ForeignKeyInfo。
+                        let nav = parent_fk.upgrade().and_then(|view| {
+                            view.read(cx).with_store(cx, |store| {
+                                let fk = store.foreign_keys.get(fk_idx)?;
+                                let cell_val = store.cell_value_ref(row_ix, data_idx)?;
+                                if cell_val.is_null() {
+                                    return None;
+                                }
+                                Some((
+                                    fk.referenced_schema.clone(),
+                                    fk.referenced_table.clone(),
+                                    build_fk_navigation_query(fk, cell_val),
+                                ))
+                            })
                         });
+                        if let Some((schema, table, query)) = nav {
+                            let _ = parent_fk.update(cx, |_, cx| {
+                                cx.emit(EditableTableEvent::NavigateForeignKey {
+                                    schema,
+                                    table,
+                                    query,
+                                });
+                            });
+                        }
                     })
                     .child(
                         Icon::new(IconName::ExternalLink)
@@ -2541,7 +2622,12 @@ impl TableDelegate for EditableTableDelegate {
                         }),
                 );
 
-            if let Some(ref fk) = fk_info {
+            let fk_for_menu = col_meta.fk_index.and_then(|idx| {
+                parent_menu
+                    .upgrade()
+                    .and_then(|view| view.read(cx).with_store(cx, |s| s.foreign_keys.get(idx).cloned()))
+            });
+            if let Some(ref fk) = fk_for_menu {
                 let fk_c = fk.clone();
                 let val_fk = val_for_menu.clone();
                 let p_fk = parent_menu.clone();
@@ -2688,11 +2774,20 @@ impl EditableTableView {
                 }
             });
 
-        let sub_app_state = cx.observe(&app_state, |this, _, cx| {
-            let (tokens, locale) = {
+        let mut last_observed = {
+            let state = app_state.read(cx);
+            (state.theme_mode, state.locale())
+        };
+        let sub_app_state = cx.observe(&app_state, move |this, _, cx| {
+            let (theme_mode, tokens, locale) = {
                 let state = this.app_state.read(cx);
-                (state.tokens(), state.locale())
+                (state.theme_mode, state.tokens(), state.locale())
             };
+            let next_obs = (theme_mode, locale);
+            if next_obs == last_observed {
+                return;
+            }
+            last_observed = next_obs;
             this.table_state.update(cx, |state, cx| {
                 state.delegate_mut().tokens = tokens;
                 state.delegate_mut().locale = locale;
@@ -4177,5 +4272,99 @@ mod tests {
         assert!(tip.contains("INTEGER"));
         assert!(tip.contains("FK → customers.id"));
         assert!(tip.contains("NOT NULL"));
+    }
+
+    #[test]
+    fn staged_edit_store_precomputes_col_meta_and_borrows_cells_zero_copy() {
+        let mut store = StagedEditStore::default();
+        let long_text = format!("line1\nline2\t{}", "汉".repeat(500));
+        let page = TablePage {
+            schema_name: Some("public".into()),
+            table_name: "orders".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "BIGINT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: true,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "customer_id".into(),
+                    type_name: "INTEGER".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "payload".into(),
+                    type_name: "JSONB".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Int(1),
+                CellValue::Int(99),
+                CellValue::String(long_text.clone()),
+            ]],
+            row_locators: vec![Some("loc-1".into())],
+            primary_keys: vec!["id".into()],
+            editable: true,
+            edit_disabled_reason: None,
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+            elapsed_ms: 2,
+        };
+        let fks = vec![ForeignKeyInfo {
+            name: Some("fk_orders_customer".into()),
+            column: "customer_id".into(),
+            referenced_schema: Some("public".into()),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        }];
+        store.load_page(DbType::PostgreSql, page, fks);
+        assert_eq!(store.col_meta.len(), 3);
+        assert_eq!(store.col_meta[0].semantic, EditableColumnSemantic::Numeric);
+        assert_eq!(store.col_meta[0].fk_index, None);
+        assert_eq!(store.col_meta[1].semantic, EditableColumnSemantic::Numeric);
+        assert_eq!(store.col_meta[1].fk_index, Some(0));
+        assert_eq!(store.col_meta[2].semantic, EditableColumnSemantic::Json);
+        assert_eq!(store.col_meta[2].fk_index, None);
+
+        // 零拷贝借用返回完整原始文本，网格缩略展示截断并折叠换行
+        let borrowed = store.cell_value_ref(0, 2).expect("borrowed payload");
+        assert_eq!(borrowed.as_display_string(), long_text);
+        let display = zql_ui_shell::format_cell_value_for_grid(borrowed);
+        assert!(!display.contains('\n') && !display.contains('\t'));
+        assert!(display.ends_with('…'));
+
+        // 暂存修改后 cell_value_ref 优先返回修改值
+        store
+            .updates
+            .entry(0)
+            .or_default()
+            .insert("payload".into(), CellValue::String("{\"updated\":true}".into()));
+        assert_eq!(
+            store.cell_value_ref(0, 2),
+            Some(&CellValue::String("{\"updated\":true}".into()))
+        );
     }
 }

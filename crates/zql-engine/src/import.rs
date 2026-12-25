@@ -78,43 +78,59 @@ impl DataImportService {
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
 
         if req.format == ImportFormat::Sql {
-            let text = String::from_utf8(req.payload.clone())
-                .map_err(|_| ZqlError::bad_request(OpsMsg::SqlImportNotUtf8.text()))?;
-            let spans = SqlSplitter::split(&text, profile.db_type, None);
-            let stmts: Vec<String> = spans.into_iter().map(|s| s.sql).collect();
+            let payload = req.payload.clone();
+            let db_type = profile.db_type;
+            let locale = zql_core::i18n::current_locale();
+            let stmts = tokio::task::spawn_blocking(move || -> ZqlResult<Vec<String>> {
+                zql_core::i18n::with_locale(locale, || {
+                    let text = String::from_utf8(payload)
+                        .map_err(|_| ZqlError::bad_request(OpsMsg::SqlImportNotUtf8.text()))?;
+                    let spans = SqlSplitter::split(&text, db_type, None);
+                    Ok(spans.into_iter().map(|s| s.sql).collect())
+                })
+            })
+            .await
+            .map_err(|e| ZqlError::internal(format!("Import SQL split task failed: {e}")))??;
             let count = stmts.len();
             return Ok((stmts, count));
         }
 
-        let (headers, rows) = match req.format {
-            ImportFormat::Csv => parse_csv_rows(&req.payload)?,
-            ImportFormat::Json => parse_json_rows(&req.payload)?,
-            ImportFormat::Xlsx => {
-                let tbl = read_xlsx(&req.payload)?;
-                let headers: Vec<String> = tbl
-                    .headers
-                    .into_iter()
-                    .map(|h| h.trim().to_string())
-                    .collect();
-                let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
-                for (row_idx, r) in tbl.rows.into_iter().enumerate() {
-                    if r.len() != headers.len() {
-                        return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
-                            row_idx + 1,
-                            r.len(),
-                            headers.len(),
-                        )));
+        let payload = req.payload.clone();
+        let format = req.format;
+        let locale = zql_core::i18n::current_locale();
+        let (headers, rows) = tokio::task::spawn_blocking(move || -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
+            zql_core::i18n::with_locale(locale, || match format {
+                ImportFormat::Csv => parse_csv_rows(&payload),
+                ImportFormat::Json => parse_json_rows(&payload),
+                ImportFormat::Xlsx => {
+                    let tbl = read_xlsx(&payload)?;
+                    let headers: Vec<String> = tbl
+                        .headers
+                        .into_iter()
+                        .map(|h| h.trim().to_string())
+                        .collect();
+                    let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
+                    for (row_idx, r) in tbl.rows.into_iter().enumerate() {
+                        if r.len() != headers.len() {
+                            return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
+                                row_idx + 1,
+                                r.len(),
+                                headers.len(),
+                            )));
+                        }
+                        rows.push(
+                            r.into_iter()
+                                .map(|opt| opt.map(CellValue::String).unwrap_or(CellValue::Null))
+                                .collect(),
+                        );
                     }
-                    rows.push(
-                        r.into_iter()
-                            .map(|opt| opt.map(CellValue::String).unwrap_or(CellValue::Null))
-                            .collect(),
-                    );
+                    Ok((headers, rows))
                 }
-                (headers, rows)
-            }
-            ImportFormat::Sql => unreachable!(),
-        };
+                ImportFormat::Sql => unreachable!(),
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Import parse task failed: {e}")))??;
 
         if headers.is_empty() || rows.is_empty() {
             return Ok((vec![], 0));
@@ -368,6 +384,7 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
         .as_array()
         .ok_or_else(|| ZqlError::bad_request(OpsMsg::JsonImportMustBeObjectArray.text()))?;
     let mut headers = Vec::new();
+    let mut seen_headers = std::collections::HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             return Err(ZqlError::bad_request(format_json_element_not_object(
@@ -375,7 +392,7 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
             )));
         };
         for k in obj.keys() {
-            if !headers.contains(k) {
+            if seen_headers.insert(k.as_str()) {
                 headers.push(k.clone());
             }
         }

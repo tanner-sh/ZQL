@@ -56,6 +56,18 @@ pub(crate) fn parse_pg_ssl_mode(raw: Option<&str>) -> PgSslMode {
     }
 }
 
+static PG_TLS_CONFIG: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+
+fn fallback_empty_pg_tls_config() -> rustls::ClientConfig {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("safe default TLS versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth()
+}
+
 fn build_pg_tls_config() -> ZqlResult<rustls::ClientConfig> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -73,6 +85,24 @@ fn build_pg_tls_config() -> ZqlResult<rustls::ClientConfig> {
         .pipe_ok()
 }
 
+async fn cached_pg_tls_config() -> rustls::ClientConfig {
+    if let Some(cfg) = PG_TLS_CONFIG.get() {
+        return cfg.clone();
+    }
+    let locale = zql_core::i18n::current_locale();
+    tokio::task::spawn_blocking(move || {
+        zql_core::i18n::with_locale(locale, || {
+            PG_TLS_CONFIG
+                .get_or_init(|| {
+                    build_pg_tls_config().unwrap_or_else(|_| fallback_empty_pg_tls_config())
+                })
+                .clone()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| fallback_empty_pg_tls_config())
+}
+
 trait PipeOk: Sized {
     fn pipe_ok(self) -> ZqlResult<Self> {
         Ok(self)
@@ -84,18 +114,7 @@ async fn connect_pg_tls(
     cfg: &Config,
     notices: Arc<Mutex<Vec<String>>>,
 ) -> Result<(Client, rustls::ClientConfig), (tokio_postgres::Error, bool)> {
-    let tls_cfg = match build_pg_tls_config() {
-        Ok(c) => c,
-        Err(_) => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("safe default TLS versions")
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth()
-        }
-    };
+    let tls_cfg = cached_pg_tls_config().await;
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
     match cfg.connect(tls).await {
         Ok((client, mut conn)) => {
@@ -709,14 +728,48 @@ impl<'a> FromSql<'a> for PgInterval {
     }
 }
 
+/// Zero-DOM `JSON` / `JSONB` decoder that reads the raw UTF-8 wire slice directly
+/// instead of parsing into `serde_json::Value` and re-serializing back to `String`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgRawJson(String);
+
+impl<'a> FromSql<'a> for PgRawJson {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        let slice = if *ty == Type::JSONB {
+            match raw.first() {
+                Some(&1) => &raw[1..],
+                Some(&v) => return Err(format!("unsupported PostgreSQL jsonb version: {v}").into()),
+                None => return Err("empty PostgreSQL jsonb payload".into()),
+            }
+        } else {
+            raw
+        };
+        let text = std::str::from_utf8(slice)?;
+        Ok(Self(text.to_owned()))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB)
+    }
+}
+
 /// Decodes PostgreSQL `MACADDR` / `MACADDR8` and `MONEY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PgMacAddr(String);
 
 impl<'a> FromSql<'a> for PgMacAddr {
     fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
-        let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Self(hex.join(":")))
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let cap = raw.len().saturating_mul(3).saturating_sub(1);
+        let mut out = String::with_capacity(cap);
+        for (i, &b) in raw.iter().enumerate() {
+            if i > 0 {
+                out.push(':');
+            }
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Ok(Self(out))
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -875,12 +928,7 @@ fn decode_single_wire_value(ty: &Type, raw: &[u8]) -> String {
 }
 
 fn format_pg_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(2 + bytes.len() * 2);
-    hex.push_str("\\x");
-    for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
+    super::encode_hex_prefixed("\\x", bytes)
 }
 
 // ── Type-aware Parameter Binding (BUG-06) ────────────────────────────────────
@@ -1246,10 +1294,10 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
             .map(|v| CellValue::String(v.0))
             .unwrap_or(CellValue::Null),
         Type::JSON | Type::JSONB => row
-            .try_get::<_, Option<serde_json::Value>>(idx)
+            .try_get::<_, Option<PgRawJson>>(idx)
             .ok()
             .flatten()
-            .map(|v| CellValue::String(v.to_string()))
+            .map(|v| CellValue::String(v.0))
             .unwrap_or(CellValue::Null),
         Type::BYTEA => row
             .try_get::<_, Option<Vec<u8>>>(idx)
@@ -1990,5 +2038,28 @@ mod tests {
         assert!(PG_LIST_OBJECTS_SQL.contains("pg_class"));
         assert!(PG_LIST_OBJECTS_SQL.contains("MATERIALIZED_VIEW"));
         assert!(PG_LIST_OBJECT_REMARKS_SQL.contains("pg_description"));
+    }
+
+    #[test]
+    fn pg_raw_json_and_macaddr_decode_without_dom_or_per_byte_alloc() {
+        assert!(PgRawJson::accepts(&Type::JSON));
+        assert!(PgRawJson::accepts(&Type::JSONB));
+        assert!(!PgRawJson::accepts(&Type::TEXT));
+
+        let json_payload = br#"{"k":1,"empty":"","nil":null,"uni":"ok"}"#;
+        let decoded_json = PgRawJson::from_sql(&Type::JSON, json_payload).unwrap();
+        assert_eq!(decoded_json.0, r#"{"k":1,"empty":"","nil":null,"uni":"ok"}"#);
+
+        let mut jsonb_payload = vec![1u8];
+        jsonb_payload.extend_from_slice(json_payload);
+        let decoded_jsonb = PgRawJson::from_sql(&Type::JSONB, &jsonb_payload).unwrap();
+        assert_eq!(decoded_jsonb.0, decoded_json.0);
+
+        assert!(PgRawJson::from_sql(&Type::JSONB, &[]).is_err());
+        assert!(PgRawJson::from_sql(&Type::JSONB, &[2u8, b'{', b'}']).is_err());
+
+        let mac = PgMacAddr::from_sql(&Type::MACADDR, &[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap();
+        assert_eq!(mac.0, "08:00:2b:01:02:03");
+        assert_eq!(format_pg_hex(&[0xde, 0xad, 0x00, 0x0f]), "\\xdead000f");
     }
 }

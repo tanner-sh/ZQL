@@ -360,7 +360,8 @@ impl MigrationEngine {
                 self.load_source_from_connection(conn_id, req.source_schema.as_deref(), &req.tables)
                     .await?
             } else if let Some(artifact_id) = req.source_artifact_id {
-                self.load_source_from_artifact(artifact_id, &req.tables)?
+                self.load_source_from_artifact(artifact_id, &req.tables)
+                    .await?
             } else {
                 return Err(ZqlError::bad_request(
                     MigrationMsg::AssessSourceRequired.text(),
@@ -1064,8 +1065,17 @@ impl MigrationEngine {
         enforce_target_write_policy(&target_conn, &req.options)?;
 
         // Verify package integrity before touching target database
-        let mut reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
-        reader.verify_checksums()?;
+        let artifact_path = PathBuf::from(&artifact.file_path);
+        let locale = zql_core::i18n::current_locale();
+        let reader = tokio::task::spawn_blocking(move || -> ZqlResult<ZqlPackageReader> {
+            zql_core::i18n::with_locale(locale, || {
+                let mut reader = ZqlPackageReader::open(&artifact_path)?;
+                reader.verify_checksums()?;
+                Ok(reader)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Migration package verify task failed: {e}")))??;
 
         let assessment = self
             .assess(&MigrationAssessRequest {
@@ -1352,7 +1362,7 @@ impl MigrationEngine {
             let id = job
                 .source_artifact_id
                 .ok_or_else(|| ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text()))?;
-            self.load_source_from_artifact(id, &[])?;
+            self.load_source_from_artifact(id, &[]).await?;
             None
         } else {
             let id = job
@@ -1853,32 +1863,40 @@ impl MigrationEngine {
         ))
     }
 
-    fn load_source_from_artifact(
+    async fn load_source_from_artifact(
         &self,
         artifact_id: i64,
         filter_tables: &[String],
     ) -> ZqlResult<LoadedMigrationSource> {
         let artifact = self.get_artifact(artifact_id)?;
-        artifacts::check_digest(&artifact)?;
-        let mut reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
-        reader.verify_checksums()?;
-        let tables: Vec<ObjectDetail> = reader
-            .schema
-            .tables
-            .into_iter()
-            .filter(|t| {
-                filter_tables.is_empty()
-                    || filter_tables
-                        .iter()
-                        .any(|f| f.eq_ignore_ascii_case(&t.name))
+        let filter_owned: Vec<String> = filter_tables.to_vec();
+        let locale = zql_core::i18n::current_locale();
+        tokio::task::spawn_blocking(move || -> ZqlResult<LoadedMigrationSource> {
+            zql_core::i18n::with_locale(locale, || {
+                artifacts::check_digest(&artifact)?;
+                let mut reader = ZqlPackageReader::open(Path::new(&artifact.file_path))?;
+                reader.verify_checksums()?;
+                let tables: Vec<ObjectDetail> = reader
+                    .schema
+                    .tables
+                    .into_iter()
+                    .filter(|t| {
+                        filter_owned.is_empty()
+                            || filter_owned
+                                .iter()
+                                .any(|f| f.eq_ignore_ascii_case(&t.name))
+                    })
+                    .collect();
+                Ok((
+                    reader.schema.source_db_type,
+                    reader.schema.source_schema,
+                    tables,
+                    Vec::new(),
+                ))
             })
-            .collect();
-        Ok((
-            reader.schema.source_db_type,
-            reader.schema.source_schema,
-            tables,
-            Vec::new(),
-        ))
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Migration artifact load task failed: {e}")))?
     }
 
     async fn prepare_target_table(

@@ -224,7 +224,15 @@ impl RestoreRequest {
             )
             .into());
         }
-        let (checksum, _) = zql_ops::sql_file::compute_file_checksum_and_charset(&path)?;
+        let path_for_hash = path.clone();
+        let locale = zql_core::i18n::current_locale();
+        let (checksum, _) = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                zql_ops::sql_file::compute_file_checksum_and_charset(&path_for_hash)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Restore checksum task failed: {e}")))??;
         if expected.is_some_and(|e| !e.eq_ignore_ascii_case(&checksum)) {
             return Err(ZqlError::bad_request(ApiMsg::RestoreFileChecksumFailed.text()).into());
         }

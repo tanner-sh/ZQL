@@ -595,8 +595,18 @@ impl AppServices {
         passphrase: &str,
         options: &ConfigArchiveImportOptions,
     ) -> ZqlResult<ConfigArchiveImportSummary> {
-        let (summary, overwritten) = self.store
-            .import_config_archive_tracking_overwrites(archive, passphrase, options)?;
+        let store = self.store.clone();
+        let archive = archive.clone();
+        let passphrase = passphrase.to_string();
+        let options = options.clone();
+        let locale = zql_core::i18n::current_locale();
+        let (summary, overwritten) = tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                store.import_config_archive_tracking_overwrites(&archive, &passphrase, &options)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Config archive import task failed: {e}")))??;
         for id in overwritten {
             self.engine.pools.evict(id).await;
             self.engine.metadata.invalidate_connection(id).await;

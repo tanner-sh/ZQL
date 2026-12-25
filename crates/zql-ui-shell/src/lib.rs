@@ -7,6 +7,7 @@
 pub mod brand;
 pub mod db_icons;
 pub mod explorer;
+pub mod grid_display;
 pub mod header;
 pub mod i18n;
 pub mod layout;
@@ -28,6 +29,10 @@ pub use brand::{
 pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
+pub use grid_display::{
+    ColumnSemanticHint, MAX_GRID_CELL_DISPLAY_CHARS, classify_column_type_hint,
+    format_cell_value_for_grid, format_grid_str_display, format_grid_str_display_with_limit,
+};
 pub use header::{
     ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, DockBadgeTone,
     HeaderDockView, connection_menu_item, connection_menu_item_for, connection_select_trigger,
@@ -86,7 +91,8 @@ pub use state::{
     ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
     CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
     EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockMenuItem,
-    HeaderDockState, NamespaceListState, NotificationEntry, NotificationKind, NotificationTab,
+    HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry, NotificationKind,
+    NotificationTab,
     PendingConfirmation, SchemaCatalog, SettingsSection, TableColumnCacheKey, TableColumnsEntry,
     WorkbenchEvent, WorkspaceToolKind, default_sql_delimiter_label, is_settings_section,
     is_system_schema, management_tab_title, management_tab_title_for, normalize_schema_key,
@@ -257,6 +263,7 @@ mod tests {
         state.explorer_width = 320.0;
         state.active_connection_id = Some(9);
         state.persist_preferences();
+        state.flush_preferences_sync();
 
         let reloaded = AppState::new(Some(prefs_store));
         assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
@@ -679,6 +686,7 @@ mod tests {
         assert!(state.explorer_collapsed);
         assert!(!state.preferred_explorer_collapsed());
         state.persist_preferences();
+        state.flush_preferences_sync();
         assert!(!AppState::new(Some(prefs_store.clone())).explorer_collapsed);
 
         // Manual ⌘B on the management page is honoured while staying there.
@@ -720,6 +728,7 @@ mod tests {
         state.active_tab_id = Some(sql_id.clone());
 
         let _ = state.apply_close_tab(&sql_id);
+        state.flush_preferences_sync();
         assert_eq!(state.closed_tabs.len(), 1);
 
         let reloaded = AppState::new(Some(prefs_store));
@@ -855,6 +864,7 @@ mod tests {
         });
         state.pinned_tab_ids.insert(t1.clone());
         state.persist_preferences();
+        state.flush_preferences_sync();
 
         let mut reloaded = AppState::new(Some(prefs_store));
         assert!(reloaded.is_tab_pinned(&t1));
@@ -1140,6 +1150,7 @@ mod tests {
         let mut state = AppState::new(Some(prefs_store.clone()));
         state.last_export_dir = Some(export_dir.clone());
         state.persist_preferences();
+        state.flush_preferences_sync();
 
         let reloaded = AppState::new(Some(prefs_store));
         assert_eq!(reloaded.default_export_dir(), export_dir);
@@ -1584,6 +1595,7 @@ mod tests {
         assert_eq!(state.status.text, "就緒");
         assert_eq!(state.tabs[0].title, "系統設定");
         assert_eq!(state.tabs[1].title, "連線管理");
+        state.flush_preferences_sync();
         assert_eq!(prefs_store.load().unwrap().language, "zh-TW");
 
         // Switch to en

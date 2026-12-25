@@ -185,36 +185,51 @@ impl Store {
         error_message: Option<&str>,
         actor: &str,
     ) -> ZqlResult<SqlHistoryRecord> {
-        let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO sql_history (connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, &now],
-        )
-        .map_err(sqlite_err)?;
-        let id = conn.last_insert_rowid();
-        if id > DEFAULT_MAX_SQL_HISTORY_ROWS as i64 && id % 256 == 0 {
-            let _ = conn.execute(
-                "DELETE FROM sql_history
-                 WHERE id <= COALESCE(
-                     (SELECT id FROM sql_history ORDER BY id DESC LIMIT 1 OFFSET ?1),
-                     0
-                 )",
-                params![DEFAULT_MAX_SQL_HISTORY_ROWS as i64],
-            );
-        }
-        Ok(SqlHistoryRecord {
-            id,
+        insert_sql_history_on_conn(
+            &conn,
             connection_id,
-            sql_text: sql_text.to_string(),
-            sql_type: sql_type.to_string(),
-            status: status.to_string(),
+            sql_text,
+            sql_type,
+            status,
             elapsed_ms,
-            error_message: error_message.map(ToString::to_string),
-            actor: actor.to_string(),
-            created_at: now,
-        })
+            error_message,
+            actor,
+        )
+    }
+
+    /// Atomically persist both a `sql_history` entry and a chained `audit_log` event in a single
+    /// SQLite transaction, cutting write commits in half while preserving the 11-field SHA-256
+    /// audit hash chain byte-for-byte.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sql_history_and_audit(
+        &self,
+        connection_id: i64,
+        sql_text: &str,
+        sql_type: &str,
+        status: &str,
+        elapsed_ms: i64,
+        error_message: Option<&str>,
+        actor: &str,
+        audit_event: &crate::audit::NewAuditEvent,
+    ) -> ZqlResult<(SqlHistoryRecord, zql_core::AuditLogEntry)> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let history = insert_sql_history_on_conn(
+            &tx,
+            connection_id,
+            sql_text,
+            sql_type,
+            status,
+            elapsed_ms,
+            error_message,
+            actor,
+        )?;
+        let audit_entry = crate::audit::append_audit_log_in_tx(&tx, audit_event)?;
+        tx.commit().map_err(sqlite_err)?;
+        drop(conn);
+        self.dispatch_audit_alert(&audit_entry);
+        Ok((history, audit_entry))
     }
 
     /// Prune older `sql_history` rows beyond `max_history_rows` and `sql_command_log` rows
@@ -1170,4 +1185,46 @@ impl Store {
             busiest: groups("actor", "")?,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_sql_history_on_conn(
+    conn: &rusqlite::Connection,
+    connection_id: i64,
+    sql_text: &str,
+    sql_type: &str,
+    status: &str,
+    elapsed_ms: i64,
+    error_message: Option<&str>,
+    actor: &str,
+) -> ZqlResult<SqlHistoryRecord> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO sql_history (connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![connection_id, sql_text, sql_type, status, elapsed_ms, error_message, actor, &now],
+    )
+    .map_err(sqlite_err)?;
+    let id = conn.last_insert_rowid();
+    if id > DEFAULT_MAX_SQL_HISTORY_ROWS as i64 && id % 256 == 0 {
+        let _ = conn.execute(
+            "DELETE FROM sql_history
+             WHERE id <= COALESCE(
+                 (SELECT id FROM sql_history ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                 0
+             )",
+            params![DEFAULT_MAX_SQL_HISTORY_ROWS as i64],
+        );
+    }
+    Ok(SqlHistoryRecord {
+        id,
+        connection_id,
+        sql_text: sql_text.to_string(),
+        sql_type: sql_type.to_string(),
+        status: status.to_string(),
+        elapsed_ms,
+        error_message: error_message.map(ToString::to_string),
+        actor: actor.to_string(),
+        created_at: now,
+    })
 }

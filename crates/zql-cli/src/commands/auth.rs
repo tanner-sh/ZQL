@@ -106,6 +106,7 @@ pub async fn handle_login(
     };
     let authed_client =
         ApiClient::new_with_locale(authed_instance, timeout, quiet, env.clone(), locale)?;
+    authed_client.seed_system_info(info.clone());
     let whoami: WhoAmIDto = authed_client
         .request_json("/api/auth/whoami", &RequestOptions::get())
         .await?;

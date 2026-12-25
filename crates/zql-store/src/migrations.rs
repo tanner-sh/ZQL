@@ -24,6 +24,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "connection_driver_mode",
         sql: CONNECTION_DRIVER_MODE_SQL,
     },
+    Migration {
+        version: 4,
+        name: "auth_hash_indexes",
+        sql: AUTH_HASH_INDEXES_SQL,
+    },
 ];
 
 /// Run all pending deterministic SQLite schema migrations and seed singleton settings rows.
@@ -648,4 +653,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor);
 
 const CONNECTION_DRIVER_MODE_SQL: &str = r#"
 ALTER TABLE db_connection ADD COLUMN driver_mode TEXT NOT NULL DEFAULT 'auto';
+"#;
+
+const AUTH_HASH_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_access_token_secret_hash ON app_access_token(secret_hash);
+CREATE INDEX IF NOT EXISTS idx_mcp_agent_key_hash ON mcp_agent(key_hash);
 "#;

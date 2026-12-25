@@ -155,7 +155,7 @@ fn perf_sql_keystroke(cx: &mut TestAppContext) {
             let mut state = AppState::new(None);
             state.catalogs.insert(
                 1,
-                SchemaCatalog {
+                std::sync::Arc::new(SchemaCatalog {
                     active_schema: Some("main".into()),
                     schemas: vec!["main".into()],
                     tables: vec![CatalogObjectItem {
@@ -169,7 +169,7 @@ fn perf_sql_keystroke(cx: &mut TestAppContext) {
                     total_count: 1,
                     objects_loaded: true,
                     ..Default::default()
-                },
+                }),
             );
             state
         });

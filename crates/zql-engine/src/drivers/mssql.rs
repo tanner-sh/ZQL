@@ -411,14 +411,7 @@ fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
         ColumnData::Numeric(Some(n)) => CellValue::String(n.to_string()),
         ColumnData::Guid(Some(g)) => CellValue::String(g.to_string()),
         ColumnData::Xml(Some(x)) => CellValue::String(x.to_string()),
-        ColumnData::Binary(Some(b)) => {
-            let mut hex = String::with_capacity(2 + b.len() * 2);
-            hex.push_str("0x");
-            for byte in b.iter() {
-                hex.push_str(&format!("{byte:02x}"));
-            }
-            CellValue::String(hex)
-        }
+        ColumnData::Binary(Some(b)) => CellValue::String(super::encode_hex_prefixed("0x", b)),
         ColumnData::Date(Some(d)) => {
             let owned = ColumnData::Date(Some(*d));
             chrono::NaiveDate::from_sql(&owned)

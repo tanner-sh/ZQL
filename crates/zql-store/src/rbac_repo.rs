@@ -14,9 +14,12 @@ use rand::RngCore;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::{Duration as StdDuration, Instant};
 
 pub const DEFAULT_LOCKOUT_THRESHOLD: i32 = 5;
 pub const DEFAULT_LOCKOUT_MINUTES: i64 = 15;
+const PAT_LAST_USED_DEBOUNCE: StdDuration = StdDuration::from_secs(60);
+const PAT_LAST_USED_CACHE_PRUNE_THRESHOLD: usize = 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -673,28 +676,67 @@ impl Store {
             return Ok(None);
         }
 
-        let now = Utc::now().to_rfc3339();
-        {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3",
-                params![&now, remote_ip, &token.id],
-            )
-            .map_err(sqlite_err)?;
+        let should_persist_last_used = {
+            let mut cache = self
+                .pat_last_used_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now_inst = Instant::now();
+            let needs_write = if token.last_used_at.is_none() {
+                true
+            } else {
+                match cache.get(&token.id) {
+                    Some((last_written, last_ip)) => {
+                        last_ip.as_deref() != remote_ip
+                            || now_inst.saturating_duration_since(*last_written)
+                                >= PAT_LAST_USED_DEBOUNCE
+                    }
+                    None => true,
+                }
+            };
+            if needs_write {
+                if cache.len() >= PAT_LAST_USED_CACHE_PRUNE_THRESHOLD {
+                    cache.retain(|_, (ts, _)| {
+                        now_inst.saturating_duration_since(*ts) < PAT_LAST_USED_DEBOUNCE
+                    });
+                }
+                cache.insert(
+                    token.id.clone(),
+                    (now_inst, remote_ip.map(ToString::to_string)),
+                );
+            }
+            needs_write
+        };
+
+        if should_persist_last_used {
+            let now = Utc::now().to_rfc3339();
+            {
+                let conn = self.lock_conn()?;
+                conn.execute(
+                    "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3",
+                    params![&now, remote_ip, &token.id],
+                )
+                .map_err(sqlite_err)?;
+            }
+            token.last_used_at = Some(now);
+            token.last_used_ip = remote_ip.map(ToString::to_string);
         }
-        token.last_used_at = Some(now);
-        token.last_used_ip = remote_ip.map(ToString::to_string);
         Ok(Some(VerifiedAccessToken { user, token }))
     }
 
     pub fn revoke_access_token(&self, token_id: &str) -> ZqlResult<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE app_access_token SET revoked_at = ?1 WHERE id = ?2",
-            params![&now, token_id],
-        )
-        .map_err(sqlite_err)?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "UPDATE app_access_token SET revoked_at = ?1 WHERE id = ?2",
+                params![&now, token_id],
+            )
+            .map_err(sqlite_err)?;
+        }
+        if let Ok(mut cache) = self.pat_last_used_cache().lock() {
+            cache.remove(token_id);
+        }
         Ok(())
     }
 
@@ -823,5 +865,162 @@ fn str_to_perm(s: &str) -> Option<ConnectionPermission> {
         "BACKUP_RESTORE" => Some(ConnectionPermission::BackupRestore),
         "CONNECTION_ADMIN" => Some(ConnectionPermission::ConnectionAdmin),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod perf_phase1_tests {
+    use super::*;
+    use crate::audit::NewAuditEvent;
+    use zql_core::{ConnectionRequest, DbType, Environment};
+
+    #[test]
+    fn pat_last_used_debounces_same_ip_and_flushes_on_ip_change() {
+        let store = Store::open_in_memory("test-master-key").unwrap();
+        let user = store
+            .create_local_user("alice", "Alice", "CorrectHorseBattery1!", "ADMIN")
+            .unwrap();
+        let created = store
+            .create_access_token(user.id, "cli", "ALL", &[], None)
+            .unwrap();
+
+        let first = store
+            .verify_access_token(&created.plaintext, Some("127.0.0.1"))
+            .unwrap()
+            .expect("first verify succeeds");
+        let first_ts = first
+            .token
+            .last_used_at
+            .clone()
+            .expect("first verify writes last_used_at");
+        assert_eq!(first.token.last_used_ip.as_deref(), Some("127.0.0.1"));
+
+        // Second verify within 60s from same IP must skip SQLite UPDATE (timestamp stays identical).
+        std::thread::sleep(StdDuration::from_millis(5));
+        let second = store
+            .verify_access_token(&created.plaintext, Some("127.0.0.1"))
+            .unwrap()
+            .expect("second verify succeeds");
+        assert_eq!(second.token.last_used_at.as_deref(), Some(first_ts.as_str()));
+
+        // Verify from a different IP must immediately persist the updated IP and timestamp.
+        let third = store
+            .verify_access_token(&created.plaintext, Some("10.0.0.2"))
+            .unwrap()
+            .expect("ip-change verify succeeds");
+        assert_eq!(third.token.last_used_ip.as_deref(), Some("10.0.0.2"));
+        assert_ne!(third.token.last_used_at.as_deref(), Some(first_ts.as_str()));
+
+        // Simulate >60s elapsed in cache -> next same-IP verify flushes to SQLite.
+        {
+            let mut cache = store.pat_last_used_cache().lock().unwrap();
+            if let Some(entry) = cache.get_mut(&created.token.id) {
+                entry.0 = Instant::now() - StdDuration::from_secs(61);
+            }
+        }
+        std::thread::sleep(StdDuration::from_millis(5));
+        let fourth = store
+            .verify_access_token(&created.plaintext, Some("10.0.0.2"))
+            .unwrap()
+            .expect("post-window verify succeeds");
+        assert_ne!(fourth.token.last_used_at, third.token.last_used_at);
+    }
+
+    #[test]
+    fn auth_hash_indexes_exist_and_connections_version_tracks_mutations() {
+        let store = Store::open_in_memory("test-master-key").unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let pat_idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_app_access_token_secret_hash'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mcp_idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_mcp_agent_key_hash'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pat_idx, 1);
+            assert_eq!(mcp_idx, 1);
+        }
+
+        let v0 = store.connections_version();
+        let created = store
+            .create_connection(&ConnectionRequest {
+                name: "demo".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: Default::default(),
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let v1 = store.connections_version();
+        assert!(v1 > v0);
+
+        let _ = store
+            .update_connection(
+                created.id,
+                &ConnectionRequest {
+                    name: "demo-renamed".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: "jdbc:sqlite::memory:".into(),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Dev,
+                    readonly: true,
+                    driver_mode: Default::default(),
+                    group_name: None,
+                    tags: None,
+                    default_schema: None,
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                },
+            )
+            .unwrap();
+        let v2 = store.connections_version();
+        assert!(v2 > v1);
+
+        let (hist, audit) = store
+            .record_sql_history_and_audit(
+                created.id,
+                "SELECT 1",
+                "Query",
+                "SUCCESS",
+                2,
+                None,
+                "alice",
+                &NewAuditEvent {
+                    actor: "alice".into(),
+                    action: "SQL_QUERY".into(),
+                    connection_id: Some(created.id),
+                    target: Some(format!("connection:{}", created.id)),
+                    detail: Some("SELECT 1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hist.sql_text, "SELECT 1");
+        assert!(audit.event_hash.is_some());
+        let verified = store.verify_audit_chain().unwrap();
+        assert_eq!(verified.status, crate::audit::AuditChainStatus::Valid);
+        assert_eq!(verified.checked_count, 1);
+
+        store.delete_connection(created.id, true).unwrap();
+        assert!(store.connections_version() > v2);
     }
 }

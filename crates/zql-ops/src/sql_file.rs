@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -156,23 +156,33 @@ impl DecodedLineReader {
                             self.utf16_buf.extend_from_slice(&tmp[..n]);
                         }
                     }
-                    if self.utf16_buf.len() < 2 {
+                    let pair_bytes = self.utf16_buf.len() & !1;
+                    if pair_bytes == 0 {
                         break;
                     }
                     saw_any = true;
-                    let b0 = self.utf16_buf[0];
-                    let b1 = self.utf16_buf[1];
-                    self.utf16_buf.drain(..2);
-                    let unit = match self.encoding {
-                        FileEncoding::Utf16Le => u16::from_le_bytes([b0, b1]),
-                        FileEncoding::Utf16Be => u16::from_be_bytes([b0, b1]),
-                        FileEncoding::Utf8 => unreachable!(),
-                    };
-                    if unit == b'\n' as u16 {
-                        break;
+                    let mut pos = 0usize;
+                    let mut found_lf = false;
+                    while pos < pair_bytes {
+                        let b0 = self.utf16_buf[pos];
+                        let b1 = self.utf16_buf[pos + 1];
+                        pos += 2;
+                        let unit = match self.encoding {
+                            FileEncoding::Utf16Le => u16::from_le_bytes([b0, b1]),
+                            FileEncoding::Utf16Be => u16::from_be_bytes([b0, b1]),
+                            FileEncoding::Utf8 => unreachable!(),
+                        };
+                        if unit == b'\n' as u16 {
+                            found_lf = true;
+                            break;
+                        }
+                        if unit != b'\r' as u16 {
+                            units.push(unit);
+                        }
                     }
-                    if unit != b'\r' as u16 {
-                        units.push(unit);
+                    self.utf16_buf.drain(..pos);
+                    if found_lf {
+                        break;
                     }
                 }
                 if !saw_any {
@@ -495,14 +505,13 @@ impl StreamingSqlFileReader {
         if self.is_oracle_family() || self.delimiter == ";" {
             if word_buf.eq_ignore_ascii_case("BEGIN") {
                 // Only treat standalone `BEGIN` inside CREATE PROCEDURE/FUNCTION/TRIGGER/PACKAGE or Oracle anonymous blocks as PL/SQL
-                let upper = self.buf.to_ascii_uppercase();
-                let is_tx_begin = upper.trim().is_empty() && !self.is_oracle_family();
+                let is_tx_begin = self.buf.trim().is_empty() && !self.is_oracle_family();
                 if !is_tx_begin
                     && (self.is_oracle_family()
-                        || upper.contains("PROCEDURE")
-                        || upper.contains("FUNCTION")
-                        || upper.contains("TRIGGER")
-                        || upper.contains("DECLARE"))
+                        || contains_ascii_ignore_case(&self.buf, b"PROCEDURE")
+                        || contains_ascii_ignore_case(&self.buf, b"FUNCTION")
+                        || contains_ascii_ignore_case(&self.buf, b"TRIGGER")
+                        || contains_ascii_ignore_case(&self.buf, b"DECLARE"))
                 {
                     self.plsql_depth += 1;
                     if self.is_oracle_family() {
@@ -615,15 +624,28 @@ impl SqlFileExecutionService {
             &[],
             true,
         )?;
-        let path = Path::new(&rec.file_path);
-        let meta = std::fs::metadata(path).map_err(|e| {
+        let path_owned = PathBuf::from(&rec.file_path);
+        let meta = tokio::fs::metadata(&path_owned).await.map_err(|e| {
             ZqlError::bad_request(i18n::format_sql_file_access_failed(&rec.file_path, e))
         })?;
         let file_size = meta.len() as i64;
         let tx_mode = parse_tx_mode(&rec.transaction_mode);
-        self.preflight_file(
-            path, profile.db_type, rec.statement_delimiter.as_deref(), tx_mode, unscoped_mutation_confirmed,
-        )?;
+        let db_type = profile.db_type;
+        let delim = rec.statement_delimiter.clone();
+        let locale = zql_core::i18n::current_locale();
+        tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                preflight_file_blocking(
+                    &path_owned,
+                    db_type,
+                    delim.as_deref(),
+                    tx_mode,
+                    unscoped_mutation_confirmed,
+                )
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("SQL file preflight task failed: {e}")))??;
         let eof_action = parse_eof_action(&rec.end_of_file_action);
         rec.started_at = Some(Utc::now().to_rfc3339());
         rec.status = "RUNNING".into();
@@ -643,34 +665,6 @@ impl SqlFileExecutionService {
         .await
     }
 
-    fn preflight_file(
-        &self,
-        path: &Path,
-        db_type: DbType,
-        delimiter: Option<&str>,
-        mode: ScriptTransactionMode,
-        unscoped_confirmed: bool,
-    ) -> ZqlResult<()> {
-        if unscoped_confirmed && mode != ScriptTransactionMode::Script {
-            return Ok(());
-        }
-        let (mut preflight_reader, _) = StreamingSqlFileReader::open(path, db_type, delimiter)?;
-        let mut unscoped = Vec::new();
-        while let Some(stmt) = preflight_reader.next_statement()? {
-            if mode == ScriptTransactionMode::Script {
-                zql_engine::validate_managed_statement(&stmt.sql, db_type)?;
-            }
-            if !unscoped_confirmed && has_unscoped_mutation_in_stmt(&stmt.sql, db_type) {
-                if unscoped.len() < 20 {
-                    unscoped.push(stmt.sql.chars().take(500).collect());
-                } else {
-                    break;
-                }
-            }
-        }
-        ExecutionGuard::check_unscoped_mutations(&unscoped, false)
-    }
-
     /// Execute a large SQL file from disk via streaming chunk reader without holding the entire file in memory.
     pub async fn execute_file(&self, req: &SqlFileSubmitRequest) -> ZqlResult<SqlFileExecutionRecord> {
         let profile = self.store.get_connection(req.connection_id)?;
@@ -682,18 +676,33 @@ impl SqlFileExecutionService {
             true,
         )?;
 
-        let path = Path::new(&req.file_path);
-        let meta = std::fs::metadata(path).map_err(|e| {
+        let path_owned = PathBuf::from(&req.file_path);
+        let meta = tokio::fs::metadata(&path_owned).await.map_err(|e| {
             ZqlError::bad_request(i18n::format_sql_file_access_failed(&req.file_path, e))
         })?;
         let file_size = meta.len() as i64;
-        let (checksum, charset) = compute_file_checksum_and_charset(path)?;
-
-        // Streaming pre-flight scan for unscoped UPDATE/DELETE BEFORE opening a DB session or
-        // executing any statement (prevents partial AUTOCOMMIT execution and returns HTTP 409).
-        self.preflight_file(
-            path, profile.db_type, req.delimiter.as_deref(), req.transaction_mode, req.unscoped_mutation_confirmed,
-        )?;
+        let db_type = profile.db_type;
+        let delim = req.delimiter.clone();
+        let tx_mode = req.transaction_mode;
+        let unscoped_confirmed = req.unscoped_mutation_confirmed;
+        let locale = zql_core::i18n::current_locale();
+        let (checksum, charset) = tokio::task::spawn_blocking(move || -> ZqlResult<(String, String)> {
+            zql_core::i18n::with_locale(locale, || {
+                let pair = compute_file_checksum_and_charset(&path_owned)?;
+                // Streaming pre-flight scan for unscoped UPDATE/DELETE BEFORE opening a DB session or
+                // executing any statement (prevents partial AUTOCOMMIT execution and returns HTTP 409).
+                preflight_file_blocking(
+                    &path_owned,
+                    db_type,
+                    delim.as_deref(),
+                    tx_mode,
+                    unscoped_confirmed,
+                )?;
+                Ok(pair)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("SQL file preflight task failed: {e}")))??;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
@@ -861,8 +870,8 @@ impl SqlFileExecutionService {
             processed_bytes = stmt.processed_bytes;
 
             // Defense-in-depth check in case file was modified on disk after preflight scan
-            if has_unscoped_mutation_in_stmt(&stmt.sql, profile.db_type)
-                && !unscoped_mutation_confirmed
+            if !unscoped_mutation_confirmed
+                && has_unscoped_mutation_in_stmt(&stmt.sql, profile.db_type)
             {
                 failed = true;
                 rec.failed_start_line = Some(stmt.start_line);
@@ -1462,6 +1471,43 @@ pub fn compute_file_checksum_and_charset(path: &Path) -> ZqlResult<(String, Stri
     Ok((format!("{:x}", hasher.finalize()), charset))
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_upper.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_upper))
+}
+
+fn preflight_file_blocking(
+    path: &Path,
+    db_type: DbType,
+    delimiter: Option<&str>,
+    mode: ScriptTransactionMode,
+    unscoped_confirmed: bool,
+) -> ZqlResult<()> {
+    if unscoped_confirmed && mode != ScriptTransactionMode::Script {
+        return Ok(());
+    }
+    let (mut preflight_reader, _) = StreamingSqlFileReader::open(path, db_type, delimiter)?;
+    let mut unscoped = Vec::new();
+    while let Some(stmt) = preflight_reader.next_statement()? {
+        if mode == ScriptTransactionMode::Script {
+            zql_engine::validate_managed_statement(&stmt.sql, db_type)?;
+        }
+        if !unscoped_confirmed && has_unscoped_mutation_in_stmt(&stmt.sql, db_type) {
+            if unscoped.len() < 20 {
+                unscoped.push(stmt.sql.chars().take(500).collect());
+            } else {
+                break;
+            }
+        }
+    }
+    ExecutionGuard::check_unscoped_mutations(&unscoped, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,5 +1562,41 @@ mod tests {
         assert!(is_rollback_to_savepoint("ROLLBACK TO sp1"));
         assert!(is_rollback_to_savepoint("ROLLBACK WORK TO SAVEPOINT sp1"));
         assert!(!is_rollback_to_savepoint("ROLLBACK"));
+    }
+
+    #[test]
+    fn utf16_cursor_reader_handles_large_multi_chunk_le_and_be_files() {
+        let mut sql = String::new();
+        for i in 0..600 {
+            sql.push_str(&format!("SELECT {i} AS val;\r\n"));
+        }
+        // Test both UTF-16LE and UTF-16BE across multiple 8 KiB read boundaries
+        for (bom, le) in [(&[0xFFu8, 0xFE][..], true), (&[0xFEu8, 0xFF][..], false)] {
+            let mut bytes = Vec::with_capacity(2 + sql.len() * 2);
+            bytes.extend_from_slice(bom);
+            for u in sql.encode_utf16() {
+                bytes.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            assert!(bytes.len() > 20_000, "fixture must span multiple 8 KiB chunks");
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), &bytes).unwrap();
+            let (mut reader, charset) =
+                StreamingSqlFileReader::open(tmp.path(), DbType::PostgreSql, None).unwrap();
+            assert_eq!(charset, if le { "UTF-16LE" } else { "UTF-16BE" });
+            let mut count = 0usize;
+            while let Some(stmt) = reader.next_statement().unwrap() {
+                assert_eq!(stmt.sql, format!("SELECT {count} AS val"));
+                count += 1;
+            }
+            assert_eq!(count, 600);
+        }
+    }
+
+    #[test]
+    fn contains_ascii_ignore_case_matches_without_allocating() {
+        assert!(contains_ascii_ignore_case("create or replace procedure p", b"PROCEDURE"));
+        assert!(contains_ascii_ignore_case("DECLARE x INT;", b"DECLARE"));
+        assert!(!contains_ascii_ignore_case("SELECT 1", b"TRIGGER"));
+        assert!(!contains_ascii_ignore_case("PRO", b"PROCEDURE"));
     }
 }

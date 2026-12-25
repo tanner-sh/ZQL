@@ -6,6 +6,7 @@ use zql_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +15,7 @@ pub const DEFAULT_BACKUP_WORKERS: usize = 2;
 pub const DEFAULT_SQL_FILE_WORKERS: usize = 4;
 pub const DEFAULT_MIGRATION_WORKERS: usize = 4;
 pub const MAX_MIGRATION_WORKERS: usize = 8;
+const PROGRESS_BROADCAST_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -77,6 +79,7 @@ pub enum BackendEvent {
 struct TrackedOp {
     item: ActiveOperationItem,
     cancel: CancellationToken,
+    last_broadcast_at: Instant,
 }
 
 /// RAII guard for a registered background operation. Automatically releases both the active
@@ -350,6 +353,7 @@ impl BackgroundTaskCoordinator {
                     started_at: Utc::now().to_rfc3339(),
                 },
                 cancel: cancel.clone(),
+                last_broadcast_at: Instant::now(),
             },
         );
         let snap = build_snapshot(&guard, None);
@@ -370,16 +374,28 @@ impl BackgroundTaskCoordinator {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(op) = guard.get_mut(id) {
-            if let Some(p) = phase {
+            let phase_changed = phase.is_some_and(|p| op.item.phase.as_deref() != Some(p));
+            if let Some(p) = phase
+                && phase_changed
+            {
                 op.item.phase = Some(p.to_string());
             }
             op.item.progress_current = current;
             if let Some(t) = total {
                 op.item.progress_total = t;
             }
-            let snap = build_snapshot(&guard, None);
-            drop(guard);
-            let _ = self.events.send(BackendEvent::OperationsChanged(snap));
+            let now = Instant::now();
+            let reached_total = op.item.progress_total > 0 && current >= op.item.progress_total;
+            let should_broadcast = phase_changed
+                || reached_total
+                || now.saturating_duration_since(op.last_broadcast_at)
+                    >= PROGRESS_BROADCAST_INTERVAL;
+            if should_broadcast {
+                op.last_broadcast_at = now;
+                let snap = build_snapshot(&guard, None);
+                drop(guard);
+                let _ = self.events.send(BackendEvent::OperationsChanged(snap));
+            }
         }
     }
 
@@ -725,5 +741,49 @@ mod tests {
             .await
             .unwrap();
         g2.finish();
+    }
+
+    #[tokio::test]
+    async fn update_progress_throttles_same_phase_and_flushes_on_phase_or_interval() {
+        let store = Arc::new(Store::open_in_memory("test-master-key").unwrap());
+        let (tx, mut rx) = broadcast::channel(64);
+        let coord = Arc::new(BackgroundTaskCoordinator::with_worker_limits(
+            store, tx, 2, 4, 2,
+        ));
+        let guard = coord
+            .register_guarded("op-throttle", OperationKind::SqlFile, Some(1), "big.sql", 1000)
+            .await
+            .unwrap();
+
+        // Drain initial registration broadcast
+        assert!(rx.try_recv().is_ok());
+
+        // Phase change from PREPARING -> STREAMING broadcasts immediately
+        guard.update_progress(Some("STREAMING"), 1, Some(1000)).await;
+        assert!(rx.try_recv().is_ok());
+
+        // Rapid same-phase updates within 150ms update in-memory state without broadcasting
+        for i in 2..=50 {
+            guard.update_progress(Some("STREAMING"), i, Some(1000)).await;
+        }
+        assert!(rx.try_recv().is_err(), "same-phase updates <150ms must be throttled");
+        let snap = coord.snapshot(None).await;
+        assert_eq!(snap.items[0].progress_current, 50);
+
+        // After 150ms window, next update broadcasts immediately
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        guard.update_progress(Some("STREAMING"), 51, Some(1000)).await;
+        assert!(rx.try_recv().is_ok());
+
+        // Phase change broadcasts immediately even right after a broadcast
+        guard.update_progress(Some("COMMITTING"), 51, Some(1000)).await;
+        assert!(rx.try_recv().is_ok());
+
+        // Reaching progress_total broadcasts immediately
+        guard.update_progress(Some("COMMITTING"), 1000, Some(1000)).await;
+        assert!(rx.try_recv().is_ok());
+
+        guard.finish();
+        assert!(rx.try_recv().is_ok());
     }
 }

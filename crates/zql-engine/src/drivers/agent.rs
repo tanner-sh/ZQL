@@ -840,6 +840,26 @@ impl AgentSession {
         Self::probe_with_spec(&spec).await
     }
 
+    async fn jdbc_spec_async(
+        java_bin: &Path,
+        agent_jar: &Path,
+        jdbc_dir: &Path,
+        extra_jars: &[PathBuf],
+    ) -> ZqlResult<AgentLaunchSpec> {
+        let java_bin = java_bin.to_path_buf();
+        let agent_jar = agent_jar.to_path_buf();
+        let jdbc_dir = jdbc_dir.to_path_buf();
+        let extra_jars = extra_jars.to_vec();
+        let locale = zql_core::i18n::current_locale();
+        tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || {
+                Self::jdbc_spec(&java_bin, &agent_jar, &jdbc_dir, &extra_jars)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("JDBC agent fingerprint task failed: {e}")))
+    }
+
     /// Sessionless capability probe via `session.ping` (no `sessionId`) against the Tier 3 JDBC agent.
     pub async fn probe_jdbc(
         java_bin: &Path,
@@ -847,7 +867,7 @@ impl AgentSession {
         jdbc_dir: &Path,
         extra_jars: &[PathBuf],
     ) -> ZqlResult<AgentProbeInfo> {
-        let spec = Self::jdbc_spec(java_bin, agent_jar, jdbc_dir, extra_jars);
+        let spec = Self::jdbc_spec_async(java_bin, agent_jar, jdbc_dir, extra_jars).await?;
         Self::probe_with_spec(&spec).await
     }
 
@@ -886,7 +906,7 @@ impl AgentSession {
         extra_jars: &[PathBuf],
         params: &ConnectParams,
     ) -> ZqlResult<Self> {
-        let spec = Self::jdbc_spec(java_bin, agent_jar, jdbc_dir, extra_jars);
+        let spec = Self::jdbc_spec_async(java_bin, agent_jar, jdbc_dir, extra_jars).await?;
         Self::connect_with_spec(&spec, params).await
     }
 

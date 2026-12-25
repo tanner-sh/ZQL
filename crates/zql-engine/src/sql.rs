@@ -575,6 +575,7 @@ impl SqlService {
         readonly_only: bool,
         lazy_locators: bool,
     ) -> ZqlResult<MultiSqlResult> {
+        let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
@@ -638,7 +639,7 @@ impl SqlService {
         // dead token alive indefinitely and the caller receives no useful
         // cancellation target.
         let mut pooled = self.pools.borrow(profile.id).await?;
-        self.pools.ensure_current(&profile)?;
+        self.pools.ensure_current_since(&profile, conn_ver)?;
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         pooled.session().clear_session_warnings().await;
 
@@ -686,7 +687,8 @@ impl SqlService {
 
         match res {
             Ok(mut raw) => {
-                let _ = self.store.insert_sql_history(
+                let action = if readonly_only { "SQL_QUERY" } else { "SQL_EXECUTE" };
+                let _ = self.store.record_sql_history_and_audit(
                     profile.id,
                     sql_trimmed,
                     &sql_type_label,
@@ -694,16 +696,15 @@ impl SqlService {
                     elapsed_ms as i64,
                     None,
                     actor,
+                    &NewAuditEvent {
+                        actor: actor.into(),
+                        action: action.into(),
+                        connection_id: Some(profile.id),
+                        target: Some(format!("connection:{}", profile.id)),
+                        detail: Some(sql_trimmed.chars().take(500).collect()),
+                        ..Default::default()
+                    },
                 );
-                let action = if readonly_only { "SQL_QUERY" } else { "SQL_EXECUTE" };
-                let _ = self.store.append_audit_log(&NewAuditEvent {
-                    actor: actor.into(),
-                    action: action.into(),
-                    connection_id: Some(profile.id),
-                    target: Some(format!("connection:{}", profile.id)),
-                    detail: Some(sql_trimmed.chars().take(500).collect()),
-                    ..Default::default()
-                });
 
                 if classified.detailed_kind == DetailedStatementKind::Ddl {
                     self.metadata.invalidate_connection(profile.id).await;
@@ -1035,6 +1036,7 @@ impl SqlService {
         if req.offset > 1_000_000 {
             return Err(ZqlError::bad_request(SqlMsg::PageOffsetExceeded.text()));
         }
+        let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');
@@ -1079,7 +1081,7 @@ impl SqlService {
         let started = Instant::now();
 
         let mut pooled = self.pools.borrow(profile.id).await?;
-        self.pools.ensure_current(&profile)?;
+        self.pools.ensure_current_since(&profile, conn_ver)?;
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         let raw_res = pooled
             .session()
@@ -1176,6 +1178,7 @@ impl SqlService {
 
     /// Run dialect-specific `EXPLAIN` and synthesize static `ExplainInsight` warnings.
     pub async fn explain(&self, req: &SqlExecuteRequest) -> ZqlResult<ExplainResponse> {
+        let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
@@ -1222,7 +1225,7 @@ impl SqlService {
 
         let started = Instant::now();
         let mut pooled = self.pools.borrow(profile.id).await?;
-        self.pools.ensure_current(&profile)?;
+        self.pools.ensure_current_since(&profile, conn_ver)?;
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
 
         let raw_res = if let Some((prepare_sql, fetch_sql)) = two_step_plan {

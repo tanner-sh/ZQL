@@ -93,22 +93,42 @@ pub async fn resolve_connection(client: &ApiClient, conn_ref: &str) -> CliResult
     }
 
     let explicit_name = trimmed.strip_prefix("name:");
+    if explicit_name.is_none()
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+        && let Ok(id) = trimmed.parse::<i64>()
+    {
+        return match client
+            .request_json::<ConnectionDto>(
+                &format!("/api/connections/{id}"),
+                &RequestOptions::get(),
+            )
+            .await
+        {
+            Ok(conn) => Ok(conn),
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "CONNECTION_NOT_FOUND" | "NOT_FOUND" | "HTTP_404"
+                ) =>
+            {
+                Err(CliError::execution(
+                    "CONNECTION_NOT_FOUND",
+                    i18n::format_connection_not_found(trimmed, locale),
+                ))
+            }
+            Err(err) => Err(err),
+        };
+    }
+
     let connections: Vec<ConnectionDto> = client
         .request_json("/api/connections", &RequestOptions::get())
         .await?;
 
-    let matches: Vec<ConnectionDto> = if let Some(name) = explicit_name {
-        connections.into_iter().filter(|c| c.name == name).collect()
-    } else if let Ok(id) = trimmed.parse::<i64>()
-        && trimmed.chars().all(|c| c.is_ascii_digit())
-    {
-        connections.into_iter().filter(|c| c.id == id).collect()
-    } else {
-        connections
-            .into_iter()
-            .filter(|c| c.name == trimmed)
-            .collect()
-    };
+    let target_name = explicit_name.unwrap_or(trimmed);
+    let matches: Vec<ConnectionDto> = connections
+        .into_iter()
+        .filter(|c| c.name == target_name)
+        .collect();
 
     match matches.len() {
         1 => Ok(matches.into_iter().next().unwrap()),

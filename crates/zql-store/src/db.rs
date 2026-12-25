@@ -1,8 +1,12 @@
 use crate::{crypto::CryptoService, home::AppHome, migrations};
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+pub(crate) type PatLastUsedCache = HashMap<String, (Instant, Option<String>)>;
 
 /// Thread-safe SQLite metadata store + crypto service + desktop paths facade.
 #[derive(Clone)]
@@ -11,6 +15,8 @@ pub struct Store {
     crypto: Arc<CryptoService>,
     home: AppHome,
     schedule_revision: Arc<AtomicU64>,
+    connections_version: Arc<AtomicU64>,
+    pat_last_used_cache: Arc<Mutex<PatLastUsedCache>>,
     pub(crate) alerts: Arc<std::sync::OnceLock<crate::audit::AlertSettings>>,
 }
 
@@ -40,6 +46,8 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             alerts: Arc::default(),
             schedule_revision: Arc::new(AtomicU64::new(1)),
+            connections_version: Arc::new(AtomicU64::new(1)),
+            pat_last_used_cache: Arc::new(Mutex::new(HashMap::new())),
             crypto,
             home,
         })
@@ -64,6 +72,8 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             alerts: Arc::default(),
             schedule_revision: Arc::new(AtomicU64::new(1)),
+            connections_version: Arc::new(AtomicU64::new(1)),
+            pat_last_used_cache: Arc::new(Mutex::new(HashMap::new())),
             crypto,
             home: temp_home,
         })
@@ -93,6 +103,7 @@ impl Store {
         let mut guard = self.lock_conn()?;
         let out = f(&mut guard);
         self.bump_schedule_revision();
+        self.bump_connections_version();
         out
     }
 
@@ -104,6 +115,20 @@ impl Store {
 
     pub fn bump_schedule_revision(&self) {
         self.schedule_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Monotonic counter incremented whenever `db_connection` rows may have been created,
+    /// updated, deleted, or overwritten via archive import.
+    pub fn connections_version(&self) -> u64 {
+        self.connections_version.load(Ordering::Acquire)
+    }
+
+    pub fn bump_connections_version(&self) {
+        self.connections_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn pat_last_used_cache(&self) -> &Mutex<PatLastUsedCache> {
+        &self.pat_last_used_cache
     }
 
     /// Fast index-backed existence check across all 3 scheduled task tables so idle desktop Cron

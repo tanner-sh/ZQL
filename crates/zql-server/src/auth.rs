@@ -5,8 +5,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
@@ -168,9 +169,17 @@ pub struct McpSession {
     pub last_used_at: DateTime<Utc>,
 }
 
+struct McpSessionEntry {
+    agent_id: String,
+    last_used_ms: AtomicI64,
+}
+
+const MCP_SESSION_SWEEP_INTERVAL_MS: i64 = 30_000;
+
 #[derive(Default)]
 pub struct McpSessionStore {
-    sessions: RwLock<HashMap<String, McpSession>>,
+    sessions: RwLock<HashMap<String, McpSessionEntry>>,
+    last_cleanup_ms: AtomicI64,
 }
 
 impl McpSessionStore {
@@ -181,40 +190,86 @@ impl McpSessionStore {
 
     pub fn create(&self, agent_id: &str) -> McpSession {
         let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let id = Uuid::new_v4().to_string();
         let sess = McpSession {
-            id: Uuid::new_v4().to_string(),
+            id: id.clone(),
             agent_id: agent_id.to_string(),
             created_at: now,
             last_used_at: now,
         };
         if let Ok(mut guard) = self.sessions.write() {
-            guard.insert(sess.id.clone(), sess.clone());
+            guard.insert(
+                id,
+                McpSessionEntry {
+                    agent_id: agent_id.to_string(),
+                    last_used_ms: AtomicI64::new(now_ms),
+                },
+            );
         }
         sess
     }
 
     pub fn touch(&self, session_id: &str, agent_id: &str, ttl_minutes: i32) -> ZqlResult<()> {
-        let ttl = Duration::minutes(i64::from(ttl_minutes.max(1)));
-        let now = Utc::now();
-        let mut guard = self
-            .sessions
-            .write()
-            .map_err(|_| ZqlError::internal("MCP session store lock poisoned"))?;
-        guard.retain(|_, s| now - s.last_used_at <= ttl);
-        let Some(sess) = guard.get_mut(session_id) else {
+        let ttl_ms = i64::from(ttl_minutes.max(1)).saturating_mul(60_000);
+        let now_ms = Utc::now().timestamp_millis();
+
+        // Hot path: acquire read lock only and update per-session atomic timestamp.
+        let expired = {
+            let guard = self
+                .sessions
+                .read()
+                .map_err(|_| ZqlError::internal("MCP session store lock poisoned"))?;
+            let Some(entry) = guard.get(session_id) else {
+                return Err(ZqlError::new(
+                    404,
+                    ErrorCode::SessionRequired,
+                    AuthMsg::McpSessionMissingOrExpired.text(),
+                ));
+            };
+            let last_ms = entry.last_used_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last_ms) > ttl_ms {
+                true
+            } else {
+                if entry.agent_id != agent_id {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        AuthMsg::McpSessionOwnerMismatch.text(),
+                    ));
+                }
+                entry.last_used_ms.store(now_ms, Ordering::Release);
+                false
+            }
+        };
+
+        if expired {
+            if let Ok(mut guard) = self.sessions.write()
+                && let Some(entry) = guard.get(session_id)
+                && now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Acquire)) > ttl_ms
+            {
+                guard.remove(session_id);
+            }
             return Err(ZqlError::new(
                 404,
                 ErrorCode::SessionRequired,
                 AuthMsg::McpSessionMissingOrExpired.text(),
             ));
-        };
-        if sess.agent_id != agent_id {
-            return Err(ZqlError::forbidden(
-                ErrorCode::AccessDenied,
-                AuthMsg::McpSessionOwnerMismatch.text(),
-            ));
         }
-        sess.last_used_at = now;
+
+        // Low-frequency opportunistic sweep under write lock (at most once per 30s).
+        let prev_cleanup = self.last_cleanup_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_cleanup) >= MCP_SESSION_SWEEP_INTERVAL_MS
+            && self
+                .last_cleanup_ms
+                .compare_exchange(prev_cleanup, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            && let Ok(mut guard) = self.sessions.write()
+        {
+            guard.retain(|_, s| {
+                now_ms.saturating_sub(s.last_used_ms.load(Ordering::Acquire)) <= ttl_ms
+            });
+        }
+
         Ok(())
     }
 
@@ -285,10 +340,16 @@ pub struct ServerState {
     pub(crate) finalizing_sql_files: Arc<StdMutex<HashSet<i64>>>,
     /// Optional explicit server-level default locale (e.g. from `zql-web --lang`).
     pub default_locale: Option<zql_core::i18n::Locale>,
+    /// Bounded concurrency limiter for CPU/memory-heavy crypto operations (Argon2id, PBKDF2).
+    pub crypto_semaphore: Arc<Semaphore>,
 }
 
 impl ServerState {
     pub fn new(services: Arc<AppServices>, mode: ServerMode, auth_mode: AuthMode) -> Self {
+        let crypto_permits = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
         Self {
             services,
             mode,
@@ -310,7 +371,41 @@ impl ServerState {
             claiming_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             finalizing_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             default_locale: None,
+            crypto_semaphore: Arc::new(Semaphore::new(crypto_permits)),
         }
+    }
+
+    /// Execute a heavy synchronous cryptographic workload (Argon2id / PBKDF2) on Tokio's blocking
+    /// thread pool while bounding concurrency to prevent memory and CPU exhaustion, propagating
+    /// the caller's scoped request `Locale` across threads.
+    pub async fn run_crypto_blocking<T, F>(&self, f: F) -> ZqlResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> ZqlResult<T> + Send + 'static,
+    {
+        let locale = zql_core::i18n::current_locale();
+        let _permit = self
+            .crypto_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ZqlError::internal("Crypto concurrency semaphore closed"))?;
+        tokio::task::spawn_blocking(move || zql_core::i18n::with_locale(locale, f))
+            .await
+            .map_err(|e| ZqlError::internal(format!("Blocking crypto task failed: {e}")))?
+    }
+
+    /// Execute a heavy synchronous CPU or disk workload off Tokio's async worker threads while
+    /// propagating the caller's scoped request `Locale`.
+    pub async fn run_blocking<T, F>(&self, f: F) -> ZqlResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> ZqlResult<T> + Send + 'static,
+    {
+        let locale = zql_core::i18n::current_locale();
+        tokio::task::spawn_blocking(move || zql_core::i18n::with_locale(locale, f))
+            .await
+            .map_err(|e| ZqlError::internal(format!("Blocking task failed: {e}")))?
     }
 
     /// Register an in-flight SQL execution's owning connection and actor until the returned guard drops.
@@ -961,5 +1056,69 @@ mod cancellation_scope_tests {
         assert!(store.get(&s1.session_id).is_none());
         assert!(store.get(&s2.session_id).is_some());
         assert!(store.get(&s3.session_id).is_some());
+    }
+
+    #[test]
+    fn mcp_session_store_read_lock_touch_enforces_owner_and_ttl() {
+        let store = McpSessionStore::default();
+        let sess = store.create("agent-1");
+        assert!(store.touch(&sess.id, "agent-1", 5).is_ok());
+
+        let wrong_owner = store.touch(&sess.id, "agent-2", 5).unwrap_err();
+        assert_eq!(wrong_owner.status, 403);
+
+        // Force timestamp beyond TTL -> must expire and return 404
+        {
+            let guard = store.sessions.read().unwrap();
+            let entry = guard.get(&sess.id).unwrap();
+            entry
+                .last_used_ms
+                .store(Utc::now().timestamp_millis() - 120_000, Ordering::Release);
+        }
+        let expired = store.touch(&sess.id, "agent-1", 1).unwrap_err();
+        assert_eq!(expired.status, 404);
+        assert!(store.sessions.read().unwrap().get(&sess.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_helpers_preserve_scoped_locale_across_worker_threads() {
+        use crate::i18n::with_locale_async;
+        use zql_core::i18n::Locale;
+
+        let store = Arc::new(Store::open_in_memory("test-master-key").unwrap());
+        let services = AppServices::from_store(store);
+        let state = ServerState::new(services, ServerMode::Web, AuthMode::Local);
+
+        // Even if the global default locale is ZhCn, an En / ZhTw request scope must survive
+        // `run_blocking` and `run_crypto_blocking` onto Tokio's blocking pool threads.
+        let (en_loc, en_msg) = with_locale_async(Locale::En, async {
+            state
+                .run_blocking(|| {
+                    Ok((
+                        zql_core::i18n::current_locale(),
+                        AuthMsg::McpSessionMissingOrExpired.text().to_string(),
+                    ))
+                })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(en_loc, Locale::En);
+        assert_eq!(en_msg, AuthMsg::McpSessionMissingOrExpired.get(Locale::En));
+
+        let (tw_loc, tw_msg) = with_locale_async(Locale::ZhTw, async {
+            state
+                .run_crypto_blocking(|| {
+                    Ok((
+                        zql_core::i18n::current_locale(),
+                        AuthMsg::McpSessionMissingOrExpired.text().to_string(),
+                    ))
+                })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(tw_loc, Locale::ZhTw);
+        assert_eq!(tw_msg, AuthMsg::McpSessionMissingOrExpired.get(Locale::ZhTw));
     }
 }

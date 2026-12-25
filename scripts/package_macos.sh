@@ -4,13 +4,15 @@
 #   ./scripts/package_macos.sh [选项]
 # 选项：
 #   --target <triple>       指定 Rust 目标三元组（默认当前宿主机架构）
+#   --profile <name>        指定 Cargo 构建配置（默认读取 ZQL_RELEASE_PROFILE，缺省 dist）
 #   --out-dir <dir>         输出目录（默认 dist/macos）
 #   --dmg-format <fmt>      DMG 压缩格式：ULMO（默认，LZMA，macOS 10.15+）或 UDZO（zlib）
 #   --without-cli           仅打包桌面端 zql-app，不附带 zql CLI
 #   --zip                   同时生成 ditto ZIP 归档
-#   --skip-build            复用已有 target/release 二进制，跳过 cargo build
+#   --skip-build            复用已有 target/<profile> 二进制，跳过 cargo build
 #   --no-export-trim        禁用 macOS 链接期符号导出表裁剪（排障用）
 # 环境变量：
+#   ZQL_RELEASE_PROFILE     Cargo 发行配置名（默认 dist，可覆盖为 release 等）
 #   ZQL_JDBC_AGENT_JAR      已构建的通用 JDBC Agent，默认由 agents/jdbc-agent/build.sh 预先生成
 #   ZQL_CODESIGN_IDENTITY   代码签名证书名；未设置时执行 ad-hoc 签名（`-`）
 
@@ -25,6 +27,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 RUST_TARGET=""
+ZQL_RELEASE_PROFILE="${ZQL_RELEASE_PROFILE:-dist}"
 OUT_DIR="dist/macos"
 DMG_FORMAT="ULMO"
 INCLUDE_CLI=1
@@ -36,6 +39,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
       RUST_TARGET="$2"
+      shift 2
+      ;;
+    --profile)
+      ZQL_RELEASE_PROFILE="$2"
       shift 2
       ;;
     --out-dir)
@@ -90,8 +97,15 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
+# Cargo 自定义 profile 输出至 target[/<triple>]/<profile>；内置 dev 输出至 debug
+if [[ "$ZQL_RELEASE_PROFILE" == "dev" ]]; then
+  PROFILE_OUT_DIR="debug"
+else
+  PROFILE_OUT_DIR="$ZQL_RELEASE_PROFILE"
+fi
+
 if [[ -n "$RUST_TARGET" ]]; then
-  BIN_DIR="target/${RUST_TARGET}/release"
+  BIN_DIR="target/${RUST_TARGET}/${PROFILE_OUT_DIR}"
   case "$RUST_TARGET" in
     aarch64-*) ARCH_LABEL="arm64" ;;
     x86_64-*)  ARCH_LABEL="x64" ;;
@@ -99,7 +113,7 @@ if [[ -n "$RUST_TARGET" ]]; then
   esac
   TARGET_ARGS=(--target "$RUST_TARGET")
 else
-  BIN_DIR="target/release"
+  BIN_DIR="target/${PROFILE_OUT_DIR}"
   case "$(uname -m)" in
     arm64)  ARCH_LABEL="arm64" ;;
     x86_64) ARCH_LABEL="x64" ;;
@@ -133,7 +147,7 @@ if ! unzip -tq "$JDBC_AGENT_JAR" >/dev/null ||
   exit 1
 fi
 
-echo "==> ZQL macOS 打包开始：版本 ${VERSION}，架构 ${ARCH_LABEL}，DMG 格式 ${DMG_FORMAT}"
+echo "==> ZQL macOS 打包开始：版本 ${VERSION}，架构 ${ARCH_LABEL}，构建配置 ${ZQL_RELEASE_PROFILE}，DMG 格式 ${DMG_FORMAT}"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   RUSTC_EXTRA_ARGS=()
@@ -143,13 +157,39 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     RUSTC_EXTRA_ARGS=(-- -C link-arg=-Wl,-exported_symbol,_main -C link-arg=-Wl,-dead_strip)
   fi
 
-  echo "==> 编译 zql-app（release）..."
-  cargo rustc --release -p zql-app --bin zql-app ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
+  # 动态重映射本机 HOME、CARGO_HOME 及工作区根路径，同时收敛 panic/tracing 路径字面量体积并避免泄露本机路径
+  CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+  REMAP_FLAGS=()
+  [[ -n "${HOME:-}" ]] && REMAP_FLAGS+=("--remap-path-prefix=${HOME}=~")
+  [[ -n "${CARGO_HOME_DIR}" ]] && REMAP_FLAGS+=("--remap-path-prefix=${CARGO_HOME_DIR}=/cargo")
+  [[ -n "${CARGO_HOME_DIR}" ]] && REMAP_FLAGS+=("--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo/src")
+  REMAP_FLAGS+=("--remap-path-prefix=${ROOT_DIR}=.")
+
+  ENCODED_SEP=$'\x1f'
+  ENCODED_FLAGS=""
+  if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    ENCODED_FLAGS="${CARGO_ENCODED_RUSTFLAGS}"
+  elif [[ -n "${RUSTFLAGS:-}" ]]; then
+    # 兼容调用方已传入的空白分隔 RUSTFLAGS
+    # shellcheck disable=SC2206
+    EXISTING_FLAGS=(${RUSTFLAGS})
+    for flag in "${EXISTING_FLAGS[@]}"; do
+      ENCODED_FLAGS="${ENCODED_FLAGS:+${ENCODED_FLAGS}${ENCODED_SEP}}${flag}"
+    done
+  fi
+  for flag in "${REMAP_FLAGS[@]}"; do
+    ENCODED_FLAGS="${ENCODED_FLAGS:+${ENCODED_FLAGS}${ENCODED_SEP}}${flag}"
+  done
+
+  echo "==> 编译 zql-app（profile=${ZQL_RELEASE_PROFILE}）..."
+  CARGO_ENCODED_RUSTFLAGS="${ENCODED_FLAGS}" \
+    cargo rustc --profile "${ZQL_RELEASE_PROFILE}" -p zql-app --bin zql-app ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
 
   if [[ "$INCLUDE_CLI" -eq 1 ]]; then
-    # 独立编译 zql-cli，避免工作区联合编译触发 tiberius -> tokio-rustls/aws_lc_rs 特性统一
-    echo "==> 独立编译 zql CLI（release，避免跨 crate TLS 特性污染）..."
-    cargo rustc --release -p zql-cli --bin zql ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
+    # 独立编译 zql-cli，避免工作区联合编译触发 tiberius -> tokio-rustls/aws_lc_rs 或宽特性污染
+    echo "==> 独立编译 zql CLI（profile=${ZQL_RELEASE_PROFILE}，避免跨 crate 特性污染）..."
+    CARGO_ENCODED_RUSTFLAGS="${ENCODED_FLAGS}" \
+      cargo rustc --profile "${ZQL_RELEASE_PROFILE}" -p zql-cli --bin zql ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
   fi
 fi
 

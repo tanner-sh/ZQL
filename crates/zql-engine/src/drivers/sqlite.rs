@@ -159,14 +159,7 @@ fn from_value_ref(v: ValueRef<'_>) -> CellValue {
         ValueRef::Integer(n) => CellValue::Int(n),
         ValueRef::Real(f) => CellValue::Float(f),
         ValueRef::Text(bytes) => CellValue::String(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => {
-            let mut hex = String::with_capacity(2 + bytes.len() * 2);
-            hex.push_str("0x");
-            for b in bytes {
-                hex.push_str(&format!("{b:02x}"));
-            }
-            CellValue::String(hex)
-        }
+        ValueRef::Blob(bytes) => CellValue::String(super::encode_hex_prefixed("0x", bytes)),
     }
 }
 

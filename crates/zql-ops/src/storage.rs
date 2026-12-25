@@ -612,6 +612,32 @@ pub(crate) struct FtpsCertVerifier {
     webpki: Option<Arc<dyn ServerCertVerifier>>,
 }
 
+static FTPS_WEBPKI_VERIFIER: std::sync::OnceLock<
+    Result<Arc<dyn ServerCertVerifier>, String>,
+> = std::sync::OnceLock::new();
+
+fn cached_ftps_webpki_verifier(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> ZqlResult<Arc<dyn ServerCertVerifier>> {
+    let entry = FTPS_WEBPKI_VERIFIER.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .map(|v| v as Arc<dyn ServerCertVerifier>)
+        .map_err(|e| e.to_string())
+    });
+    match entry {
+        Ok(verifier) => Ok(verifier.clone()),
+        Err(msg) => Err(ZqlError::internal(i18n::format_ftps_cert_verifier_failed(
+            msg,
+        ))),
+    }
+}
+
 impl FtpsCertVerifier {
     pub(crate) fn new(
         skip_verification: bool,
@@ -623,15 +649,7 @@ impl FtpsCertVerifier {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let webpki = if !skip_verification && expected_fingerprint.is_none() {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider.clone(),
-            )
-            .build()
-            .map_err(|e| ZqlError::internal(i18n::format_ftps_cert_verifier_failed(e)))?;
-            Some(verifier as Arc<dyn ServerCertVerifier>)
+            Some(cached_ftps_webpki_verifier(&provider)?)
         } else {
             None
         };

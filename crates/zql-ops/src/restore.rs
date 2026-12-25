@@ -493,15 +493,15 @@ impl RestoreService {
             true,
         )?;
 
-        let path = Path::new(&req.source_file_path);
-        let file_size = std::fs::metadata(path)
+        let path_owned = PathBuf::from(&req.source_file_path);
+        let file_size = tokio::fs::metadata(&path_owned)
+            .await
             .map_err(|e| ZqlError::bad_request(i18n::format_restore_file_access_failed(e)))?
             .len();
-        let file_format = detect_restore_file_format(path, native.file_format.as_deref());
+        let file_format = detect_restore_file_format(&path_owned, native.file_format.as_deref());
         let is_binary_native = matches!(file_format.as_str(), "PG_DUMP" | "ORACLE_DMP");
         let use_native = is_binary_native || native.use_native_tool || file_format == "MYSQL";
 
-        let (checksum, _) = compute_file_checksum_and_charset(path)?;
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
 
         if use_native && profile.db_type.is_mysql_compatible()
@@ -509,16 +509,29 @@ impl RestoreService {
         {
             return Err(mysql_append_error());
         }
-        if !is_binary_native && !unscoped_confirmed {
-            let (mut reader, _) = StreamingSqlFileReader::open(path, profile.db_type, None)?;
-            while let Some(stmt) = reader.next_statement()? {
-                let sql = apply_namespace_mapping(&stmt.sql, &ns_map);
-                if zql_dialects::SqlClassifier::classify(&sql, profile.db_type).is_unscoped_mutation
-                {
-                    ExecutionGuard::check_unscoped_mutations(&[sql], false)?;
+        let scan_db_type = profile.db_type;
+        let scan_ns_map = ns_map.clone();
+        let locale = zql_core::i18n::current_locale();
+        let checksum = tokio::task::spawn_blocking(move || -> ZqlResult<String> {
+            zql_core::i18n::with_locale(locale, || {
+                let (checksum, _) = compute_file_checksum_and_charset(&path_owned)?;
+                if !is_binary_native && !unscoped_confirmed {
+                    let (mut reader, _) =
+                        StreamingSqlFileReader::open(&path_owned, scan_db_type, None)?;
+                    while let Some(stmt) = reader.next_statement()? {
+                        let sql = apply_namespace_mapping(&stmt.sql, &scan_ns_map);
+                        if zql_dialects::SqlClassifier::classify(&sql, scan_db_type)
+                            .is_unscoped_mutation
+                        {
+                            ExecutionGuard::check_unscoped_mutations(&[sql], false)?;
+                        }
+                    }
                 }
-            }
-        }
+                Ok(checksum)
+            })
+        })
+        .await
+        .map_err(|e| ZqlError::internal(format!("Restore preflight task failed: {e}")))??;
 
         // Validate extra_args early if native tool will be invoked
         if use_native {

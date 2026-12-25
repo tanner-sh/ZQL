@@ -19,10 +19,12 @@ use zql_engine::{
     QueryExportRequest, SqlExecuteRequest, SqlPageRequest, TableDataRequest, TestConnectionRequest,
 };
 use zql_store::{McpAgentRecord, McpSettings, NewAuditEvent, SqlFileExecutionRecord};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -72,6 +74,64 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
         "id": id,
         "result": result,
     })
+}
+
+#[derive(Serialize)]
+struct JsonRpcOkRef<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct McpTextContentRef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpToolCallSuccessRef<'a> {
+    content: [McpTextContentRef<'a>; 1],
+    structured_content: &'a RawValue,
+    is_error: bool,
+}
+
+static MCP_TOOLS_LIST_RESULT_CACHE: OnceLock<Box<RawValue>> = OnceLock::new();
+
+fn cached_mcp_tools_list_result() -> &'static RawValue {
+    MCP_TOOLS_LIST_RESULT_CACHE
+        .get_or_init(|| {
+            let payload = serde_json::to_string(&json!({ "tools": mcp_tool_definitions() }))
+                .expect("MCP tool definitions must serialize cleanly");
+            RawValue::from_string(payload).expect("serialized MCP tools list must be valid JSON")
+        })
+        .as_ref()
+}
+
+fn serialize_mcp_tool_success(rpc_id: &Value, structured: &Value) -> Response {
+    let raw_json = serde_json::to_string(structured).unwrap_or_else(|_| "{}".into());
+    let raw_value = RawValue::from_string(raw_json).unwrap_or_else(|_| {
+        RawValue::from_string("{}".into()).expect("empty JSON object is valid")
+    });
+    let payload = McpToolCallSuccessRef {
+        content: [McpTextContentRef {
+            kind: "text",
+            text: raw_value.get(),
+        }],
+        structured_content: raw_value.as_ref(),
+        is_error: false,
+    };
+    (
+        StatusCode::OK,
+        Json(JsonRpcOkRef {
+            jsonrpc: "2.0",
+            id: rpc_id,
+            result: payload,
+        }),
+    )
+        .into_response()
 }
 
 fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
@@ -338,10 +398,13 @@ async fn handle_mcp_post(
             if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
                 return mcp_http_error(err);
             }
-            let tools = mcp_tool_definitions();
             (
                 StatusCode::OK,
-                Json(jsonrpc_ok(rpc_id, json!({ "tools": tools }))),
+                Json(JsonRpcOkRef {
+                    jsonrpc: "2.0",
+                    id: &rpc_id,
+                    result: cached_mcp_tools_list_result(),
+                }),
             )
                 .into_response()
         }
@@ -411,24 +474,16 @@ async fn handle_mcp_post(
                 },
             );
 
-            let tool_result = match outcome {
-                Ok(structured) => {
-                    // Strict null-preserving JSON serialization
-                    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": structured,
-                        "isError": false,
-                    })
-                }
+            match outcome {
+                Ok(structured) => serialize_mcp_tool_success(&rpc_id, &structured),
                 Err(err) => {
-                    json!({
+                    let tool_result = json!({
                         "content": [{ "type": "text", "text": err.to_mcp_message() }],
                         "isError": true,
-                    })
+                    });
+                    (StatusCode::OK, Json(jsonrpc_ok(rpc_id, tool_result))).into_response()
                 }
-            };
-            (StatusCode::OK, Json(jsonrpc_ok(rpc_id, tool_result))).into_response()
+            }
         }
         other => {
             if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
@@ -2347,5 +2402,47 @@ mod tests {
             inflight_key("agent-a", Some("session-1"), &request_id),
             inflight_key("agent-a", Some("session-2"), &request_id)
         );
+    }
+
+    #[test]
+    fn mcp_raw_value_success_preserves_explicit_nulls_without_double_serialization() {
+        let structured = json!({
+            "connectionId": 7,
+            "remarks": null,
+            "rows": [[1, null, ""]],
+            "truncated": false
+        });
+        let raw_json = serde_json::to_string(&structured).unwrap();
+        let raw_value = super::RawValue::from_string(raw_json).unwrap();
+        let rpc_id = json!(42);
+        let wire = serde_json::to_string(&super::JsonRpcOkRef {
+            jsonrpc: "2.0",
+            id: &rpc_id,
+            result: super::McpToolCallSuccessRef {
+                content: [super::McpTextContentRef {
+                    kind: "text",
+                    text: raw_value.get(),
+                }],
+                structured_content: raw_value.as_ref(),
+                is_error: false,
+            },
+        })
+        .unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["result"]["isError"], false);
+        assert_eq!(parsed["result"]["structuredContent"], structured);
+        assert!(parsed["result"]["structuredContent"].as_object().unwrap().contains_key("remarks"));
+        assert!(parsed["result"]["structuredContent"]["remarks"].is_null());
+        let text_parsed: serde_json::Value =
+            serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text_parsed, structured);
+
+        // Verify cached tools/list returns all 20 tools identically
+        let cached: serde_json::Value =
+            serde_json::from_str(super::cached_mcp_tools_list_result().get()).unwrap();
+        assert_eq!(cached["tools"].as_array().unwrap().len(), 20);
     }
 }

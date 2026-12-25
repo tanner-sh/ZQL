@@ -97,7 +97,7 @@ pub(super) async fn query_page(
     state: State<ServerState>,
     headers: HeaderMap,
     Json(mut req): Json<HttpSqlRequest>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     use zql_core::{FilterOperator as Op, SortDirection, TableFilterRule, TableSortRule};
     let mut query = req.query.take().unwrap_or_default();
     if let Some(column) = req.sort_column.take().filter(|s| !s.is_empty()) {

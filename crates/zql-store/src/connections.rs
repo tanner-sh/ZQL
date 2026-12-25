@@ -264,7 +264,8 @@ impl Store {
     }
 
     pub fn create_connection(&self, req: &ConnectionRequest) -> ZqlResult<ConnectionProfile> {
-        let id = self.insert_connection(&*self.lock_conn()?,req)?;
+        let id = self.insert_connection(&*self.lock_conn()?, req)?;
+        self.bump_connections_version();
         self.get_connection(id)
     }
 
@@ -442,6 +443,7 @@ impl Store {
             .map_err(|e| map_unique_conn_err(e, name))?;
         }
 
+        self.bump_connections_version();
         self.get_connection(id)
     }
 
@@ -515,6 +517,7 @@ impl Store {
                 format!("Connection {id} not found"),
             ));
         }
+        self.bump_connections_version();
         Ok(())
     }
 
@@ -1209,6 +1212,9 @@ impl Store {
             tx.commit().map_err(sqlite_err)?;
         }
 
+        if summary.imported > 0 || summary.updated > 0 || summary.renamed > 0 {
+            self.bump_connections_version();
+        }
         for entry in &emitted_audits {
             self.dispatch_audit_alert(entry);
         }

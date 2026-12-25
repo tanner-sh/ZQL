@@ -462,23 +462,18 @@ fn looks_like_json_str(s: &str) -> bool {
         && ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
 }
 
-/// Determine the semantic foreground color for a string cell value using column metadata and value shape.
-pub(crate) fn classify_string_cell_accent(
+/// Determine the semantic foreground color for a string cell value using a precomputed column hint
+/// (eliminating per-cell `to_ascii_uppercase()` allocations on the `render_td` hot path).
+pub(crate) fn classify_string_cell_accent_with_hint(
     s: &str,
-    col_type: Option<&str>,
+    hint: zql_ui_shell::ColumnSemanticHint,
     tokens: &ThemeTokens,
 ) -> u32 {
-    if let Some(raw_t) = col_type {
-        let up = raw_t.to_ascii_uppercase();
-        if up.contains("JSON") || up.contains("XML") || up.ends_with("[]") {
-            return tokens.data_json;
-        }
-        if up.contains("UUID") || up.contains("BYTEA") || up.contains("BLOB") || up == "RAW" {
-            return tokens.data_uuid;
-        }
-        if up.contains("TIME") || up.contains("DATE") || up.contains("INTERVAL") {
-            return tokens.data_temporal;
-        }
+    match hint {
+        zql_ui_shell::ColumnSemanticHint::Json => return tokens.data_json,
+        zql_ui_shell::ColumnSemanticHint::Uuid => return tokens.data_uuid,
+        zql_ui_shell::ColumnSemanticHint::Temporal => return tokens.data_temporal,
+        zql_ui_shell::ColumnSemanticHint::Plain => {}
     }
     let trimmed = s.trim();
     if looks_like_json_str(trimmed) {
@@ -490,6 +485,20 @@ pub(crate) fn classify_string_cell_accent(
     } else {
         tokens.text
     }
+}
+
+/// Determine the semantic foreground color for a string cell value using column metadata and value shape.
+#[cfg(test)]
+pub(crate) fn classify_string_cell_accent(
+    s: &str,
+    col_type: Option<&str>,
+    tokens: &ThemeTokens,
+) -> u32 {
+    classify_string_cell_accent_with_hint(
+        s,
+        zql_ui_shell::classify_column_type_hint(col_type),
+        tokens,
+    )
 }
 
 fn render_bool_pill(val: bool, edited: bool, mono_font: SharedString, tokens: &ThemeTokens) -> gpui_kit::Div {
@@ -666,6 +675,7 @@ pub struct ScriptLogEntry {
 pub struct SqlResultTableDelegate {
     pub columns: Vec<ResultColumn>,
     pub col_initial_widths: Vec<f32>,
+    pub col_semantic_hints: Vec<zql_ui_shell::ColumnSemanticHint>,
     pub backing: Option<Arc<SqlResult>>,
     pub visible_indices: Vec<usize>,
     pub edit_table: Option<String>,
@@ -719,6 +729,7 @@ impl SqlResultTableDelegate {
         Self {
             columns: Vec::new(),
             col_initial_widths: Vec::new(),
+            col_semantic_hints: Vec::new(),
             backing: None,
             visible_indices: Vec::new(),
             edit_table: None,
@@ -799,6 +810,11 @@ impl SqlResultTableDelegate {
                 let show_lock = self.editable && !col.editable;
                 estimate_result_column_width(col, &result.rows, idx, show_lock)
             })
+            .collect();
+        self.col_semantic_hints = self
+            .columns
+            .iter()
+            .map(|col| zql_ui_shell::classify_column_type_hint(col.type_name.as_deref()))
             .collect();
         let row_len = result.rows.len();
         self.backing = Some(result);
@@ -1117,13 +1133,17 @@ impl SqlResultTableDelegate {
         }
     }
 
-    pub fn effective_cell(&self, raw_row: usize, col_ix: usize) -> CellValue {
+    /// 零拷贝借用指定单元格（优先返回已暂存的行内编辑值，否则借用底层 `Arc<SqlResult>` 行切片）。
+    #[inline]
+    pub fn effective_cell_ref(&self, raw_row: usize, col_ix: usize) -> Option<&CellValue> {
         if let Some(edited) = self.pending_edits.get(&(raw_row, col_ix)) {
-            return edited.clone();
+            return Some(edited);
         }
-        self.rows()
-            .get(raw_row)
-            .and_then(|r| r.get(col_ix))
+        self.rows().get(raw_row).and_then(|r| r.get(col_ix))
+    }
+
+    pub fn effective_cell(&self, raw_row: usize, col_ix: usize) -> CellValue {
+        self.effective_cell_ref(raw_row, col_ix)
             .cloned()
             .unwrap_or(CellValue::Null)
     }
@@ -1585,11 +1605,14 @@ impl TableDelegate for SqlResultTableDelegate {
         }
 
         let is_edited = self.pending_edits.contains_key(&(raw_row, data_col));
-        let val = self.effective_cell(raw_row, data_col);
-        let col_type = self
-            .columns
+        let val = self
+            .effective_cell_ref(raw_row, data_col)
+            .unwrap_or(&CellValue::Null);
+        let col_hint = self
+            .col_semantic_hints
             .get(data_col)
-            .and_then(|c| c.type_name.as_deref());
+            .copied()
+            .unwrap_or_default();
         let range_edges = self.cell_range.and_then(|range| {
             let ((r0, r1), (c0, c1)) = range.normalized();
             (row_ix >= r0 && row_ix <= r1 && data_col >= c0 && data_col <= c1).then_some((
@@ -1697,12 +1720,11 @@ impl TableDelegate for SqlResultTableDelegate {
 
         let cell_content = if val.is_null() {
             cell_wrap.child(null_pill(is_edited, &self.tokens))
-        } else if let CellValue::Bool(b) = val {
+        } else if let CellValue::Bool(b) = *val {
             cell_wrap.child(render_bool_pill(b, is_edited, mono_font, &self.tokens))
         } else {
             let is_numeric = matches!(val, CellValue::Int(_) | CellValue::Float(_));
-            let text = val.as_display_string();
-            if !is_numeric && text.is_empty() {
+            if !is_numeric && matches!(val, CellValue::String(s) if s.is_empty()) {
                 cell_wrap.child(
                     div()
                         .h(px(BADGE_HEIGHT - SPACE_2XS))
@@ -1723,10 +1745,16 @@ impl TableDelegate for SqlResultTableDelegate {
                         .child("\"\""),
                 )
             } else {
+                // 单行网格缩略展示：安全按 UTF-8 字符上限截断并折叠换行/制表，完整原文保留供双击查看器与复制导出。
+                let display_cow = zql_ui_shell::format_cell_value_for_grid(val);
                 let semantic_color = if is_numeric {
                     self.tokens.code_number
                 } else {
-                    classify_string_cell_accent(&text, col_type, &self.tokens)
+                    classify_string_cell_accent_with_hint(
+                        display_cow.as_ref(),
+                        col_hint,
+                        &self.tokens,
+                    )
                 };
                 let use_mono = is_numeric || semantic_color != self.tokens.text;
                 let text_color = if is_edited {
@@ -1745,7 +1773,7 @@ impl TableDelegate for SqlResultTableDelegate {
                 if is_numeric {
                     el = el.text_right();
                 }
-                cell_wrap.child(el.child(text))
+                cell_wrap.child(el.child(display_cow.into_owned()))
             }
         };
 
@@ -2546,18 +2574,31 @@ impl ResultGridView {
                 }
             },
         );
-        let app_obs = cx.observe(&app_state, |this, state, cx| {
-            let (tokens, locale, pref_psz) = {
+        let mut last_observed = {
+            let s = app_state.read(cx);
+            (s.theme_mode, s.locale(), s.sql_page_size)
+        };
+        let app_obs = cx.observe(&app_state, move |this, state, cx| {
+            let (theme_mode, tokens, locale, pref_psz) = {
                 let s = state.read(cx);
-                (s.tokens(), s.locale(), s.sql_page_size)
+                (s.theme_mode, s.tokens(), s.locale(), s.sql_page_size)
             };
+            let next_obs = (theme_mode, locale, pref_psz);
+            if next_obs == last_observed {
+                return;
+            }
+            let appearance_changed =
+                theme_mode != last_observed.0 || locale != last_observed.1;
+            last_observed = next_obs;
             this.configured_page_size = pref_psz;
-            this.table_state.update(cx, |st, cx| {
-                let del = st.delegate_mut();
-                del.tokens = tokens;
-                del.locale = locale;
-                cx.notify();
-            });
+            if appearance_changed {
+                this.table_state.update(cx, |st, cx| {
+                    let del = st.delegate_mut();
+                    del.tokens = tokens;
+                    del.locale = locale;
+                    cx.notify();
+                });
+            }
             cx.notify();
         });
 
@@ -6011,5 +6052,86 @@ mod multi_result_tests {
             &single_rows,
         );
         assert_eq!(single_md, "| customer_name |\n| --- |\n| 王五 |");
+    }
+
+    #[test]
+    fn result_delegate_precomputes_semantic_hints_and_borrows_cells_zero_copy() {
+        let long_json = format!("{{\"payload\":\"{}\"}}", "x".repeat(4096));
+        let res = SqlResult {
+            columns: vec![
+                ResultColumn {
+                    key: "id".into(),
+                    label: "id".into(),
+                    type_name: Some("BIGINT".into()),
+                    nullable: false,
+                    source_table: None,
+                    source_column: None,
+                    editable: false,
+                    remarks: None,
+                },
+                ResultColumn {
+                    key: "doc".into(),
+                    label: "doc".into(),
+                    type_name: Some("jsonb".into()),
+                    nullable: true,
+                    source_table: None,
+                    source_column: None,
+                    editable: true,
+                    remarks: None,
+                },
+                ResultColumn {
+                    key: "created_at".into(),
+                    label: "created_at".into(),
+                    type_name: Some("timestamptz".into()),
+                    nullable: true,
+                    source_table: None,
+                    source_column: None,
+                    editable: false,
+                    remarks: None,
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Int(42),
+                CellValue::String(long_json.clone()),
+                CellValue::String("2026-12-25 10:00:00".into()),
+            ]],
+            row_locators: Vec::new(),
+            edit_pk_columns: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 1,
+            has_more: false,
+            offset: 0,
+            page_size: 200,
+            pageable: false,
+            editable: false,
+            edit_schema: None,
+            edit_table: None,
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        };
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
+        del.load(&res, ThemeTokens::light());
+        assert_eq!(
+            del.col_semantic_hints,
+            vec![
+                zql_ui_shell::ColumnSemanticHint::Plain,
+                zql_ui_shell::ColumnSemanticHint::Json,
+                zql_ui_shell::ColumnSemanticHint::Temporal,
+            ]
+        );
+        // 零拷贝引用必须返回完整未截断值，供双击查看器与复制导出使用
+        let cell_ref = del.effective_cell_ref(0, 1).expect("borrowed cell");
+        assert_eq!(cell_ref.as_display_string().len(), long_json.len());
+        // 单行网格展示值受安全上限截断
+        let grid_display = zql_ui_shell::format_cell_value_for_grid(cell_ref);
+        assert!(grid_display.chars().count() <= zql_ui_shell::MAX_GRID_CELL_DISPLAY_CHARS + 1);
+        assert!(grid_display.ends_with('…'));
+        // 暂存编辑优先生效
+        del.pending_edits
+            .insert((0, 1), CellValue::String("{\"ok\":1}".into()));
+        assert_eq!(
+            del.effective_cell_ref(0, 1),
+            Some(&CellValue::String("{\"ok\":1}".into()))
+        );
     }
 }

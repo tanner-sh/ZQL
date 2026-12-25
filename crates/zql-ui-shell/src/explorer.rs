@@ -137,8 +137,7 @@ pub(crate) struct ExplorerWatchFingerprint {
     pub(crate) columns_revision: u64,
     pub(crate) favorites_revision: u64,
     pub(crate) active_object_tab: Option<(i64, Option<String>, String)>,
-    pub(crate) obj_search_shortcut: String,
-    pub(crate) toggle_explorer_shortcut: String,
+    pub(crate) custom_shortcuts_revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,11 +291,11 @@ fn resolve_explorer_catalog_ref<'a>(
         && (cat.loading || cat.error.is_some())
         && cat.matches_schema(explorer_schema)
     {
-        return Some(cat);
+        return Some(cat.as_ref());
     }
     state
         .schema_catalog_ref(connection_id, explorer_schema)
-        .or_else(|| state.catalogs.get(&connection_id))
+        .or_else(|| state.catalogs.get(&connection_id).map(Arc::as_ref))
 }
 
 fn resolve_explorer_catalog(
@@ -308,11 +307,11 @@ fn resolve_explorer_catalog(
         && (cat.loading || cat.error.is_some())
         && cat.matches_schema(explorer_schema)
     {
-        return Some(Arc::new(cat.clone()));
+        return Some(Arc::clone(cat));
     }
     state
         .schema_catalog(connection_id, explorer_schema)
-        .or_else(|| state.catalogs.get(&connection_id).map(|c| Arc::new(c.clone())))
+        .or_else(|| state.catalogs.get(&connection_id).map(Arc::clone))
 }
 
 impl ResourceExplorerView {
@@ -342,8 +341,7 @@ impl ResourceExplorerView {
             columns_revision: state.explorer_columns_revision,
             favorites_revision: state.favorites_revision,
             active_object_tab: active_object_tab_key(state.active_tab_id.as_ref()),
-            obj_search_shortcut: state.effective_shortcut_display("view.object_search"),
-            toggle_explorer_shortcut: state.effective_shortcut_display("view.toggle_explorer"),
+            custom_shortcuts_revision: state.custom_shortcuts_revision,
         }
     }
 
@@ -1776,7 +1774,7 @@ impl ResourceExplorerView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
                                 if let Some(c) = s.catalogs.get_mut(&connection_id) {
-                                    c.loading_more = true;
+                                    Arc::make_mut(c).loading_more = true;
                                 }
                                 cx.emit(WorkbenchEvent::LoadMoreExplorerObjects {
                                     connection_id,

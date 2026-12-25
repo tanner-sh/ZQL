@@ -360,7 +360,7 @@ impl SqlWorkspaceView {
                                 connection_id: cid,
                                 execution_schema: sc,
                                 dirty: false,
-                                initial_sql: (!sql.trim().is_empty()).then_some(sql),
+                                initial_sql: (!sql.trim().is_empty()).then(|| Arc::from(sql)),
                             };
                             this.app_state
                                 .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));

@@ -86,7 +86,7 @@ keyring = { version = "3.6", features = ["apple-native"] }
 
 # Serialization, archives, XML/CSV, time, cron
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
@@ -108,13 +108,21 @@ rand = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# 分层发行配置：全局优先压缩包体与冷启动耗时，核心热路径保持 opt-level = 3 峰值吞吐
+# 分层发行配置：
+# - 全局默认 opt-level = "z" 优先收敛二进制体量与冷启动耗时（含 I/O 主导的 zql-server Axum 路由层，避免 -O3 泛型内联膨胀）
+# - 含大量控制流与编排逻辑的 sqlparser / zql-engine / zql-ops 采用 opt-level = "s" 兼顾体积与执行效率
+# - 11 个核心计算、加密、压缩、SQLite 与 JSON 序列化热点包维持 opt-level = 3 保障峰值吞吐
 [profile.release]
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# 正式打包发行配置：继承 release 分层优化并启用全程序 fat LTO，进一步去重跨 crate 泛型与死代码
+[profile.dist]
+inherits = "release"
+lto = "fat"
 
 [profile.release.package.zql-core]
 opt-level = 3
@@ -126,13 +134,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.zql-engine]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.zql-ops]
-opt-level = 3
-
-[profile.release.package.zql-server]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.sha2]
 opt-level = 3
@@ -159,4 +164,4 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.sqlparser]
-opt-level = 3
+opt-level = "s"

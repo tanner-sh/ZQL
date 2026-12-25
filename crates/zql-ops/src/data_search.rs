@@ -175,23 +175,36 @@ impl DataSearchService {
             }
 
             let effective_schema = table.schema_name.as_deref().or(req.schema_name.as_deref());
-            let detail = match self
+            // Use cache-only metadata lookup or the already-borrowed session directly so
+            // `maximum_pool_size == 1` never deadlocks trying to borrow a second connection.
+            let columns = if let Some(cached) = self
                 .engine
                 .metadata
-                .object_detail(profile.id, effective_schema, &table.name)
+                .try_cached_object_detail(profile.id, effective_schema, &table.name)
                 .await
             {
-                Ok(d) => d,
-                Err(e) => {
-                    failed_tables += 1;
-                    complete = false;
-                    warnings.push(i18n::format_search_table_skipped(&table.name, &e.message));
-                    continue;
+                cached.columns.clone()
+            } else {
+                let clean_schema = effective_schema
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match pooled
+                    .session()
+                    .inspect_columns(clean_schema, &table.name)
+                    .await
+                {
+                    Ok(cols) => cols,
+                    Err(e) => {
+                        failed_tables += 1;
+                        complete = false;
+                        warnings.push(i18n::format_search_table_skipped(&table.name, &e.message));
+                        continue;
+                    }
                 }
             };
 
             let mut searchable_cols = Vec::new();
-            for col in &detail.columns {
+            for col in &columns {
                 if is_binary_or_lob(&col.type_name) {
                     warnings.push(i18n::format_search_binary_col_skipped(
                         &table.name,
@@ -419,5 +432,70 @@ mod tests {
             let (exact_pat, _) = build_search_like_pattern_mode(db, "50%_!x", true);
             assert_eq!(exact_pat, "50!%!_!!x");
         }
+    }
+
+    #[tokio::test]
+    async fn search_succeeds_without_deadlock_when_max_pool_size_is_one() {
+        let store = Arc::new(Store::open_in_memory("test-master-key").unwrap());
+        store.update_remote_pool_settings(1).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("search_pool1.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT, payload BLOB);
+                 INSERT INTO items (id, title, payload) VALUES (1, 'needle-alpha', X'0102');
+                 INSERT INTO items (id, title, payload) VALUES (2, 'other-beta', X'0304');",
+            )
+            .unwrap();
+        }
+
+        let profile = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: "pool1-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
+                username: String::new(),
+                password: None,
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                driver_mode: Default::default(),
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let dialects = Arc::new(DialectRegistry::default());
+        let engine = Arc::new(EngineHub::new(store.clone(), dialects.clone()));
+        let svc = DataSearchService::new(store, engine, dialects);
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            svc.search(&DataSearchRequest {
+                connection_id: profile.id,
+                schema_name: None,
+                keyword: "needle-alpha".into(),
+                max_tables: None,
+                max_rows_per_table: Some(10),
+                time_budget_secs: Some(5),
+                production_confirmation: None,
+                actor: Some("test".into()),
+            }),
+        )
+        .await
+        .expect("data search with max_pool_size=1 must not deadlock")
+        .expect("data search must succeed");
+
+        assert!(resp.complete);
+        assert_eq!(resp.scanned_tables, 1);
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].table_name, "items");
+        assert_eq!(resp.hits[0].sample_rows.len(), 1);
+        assert_eq!(resp.hits[0].matched_columns, vec!["title".to_string()]);
     }
 }

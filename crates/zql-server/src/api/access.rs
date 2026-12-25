@@ -41,10 +41,11 @@ pub(super) async fn create_user(
     Json(req): Json<UserInput>,
 ) -> ApiResult<Json<Value>> {
     let ctx = admin(&state, &headers, true)?;
+    let store = state.services.store.clone();
+    let actor_uid = user_id(&ctx);
     let user = state
-        .services
-        .store
-        .save_local_user(None, user_id(&ctx), &req)?;
+        .run_crypto_blocking(move || store.save_local_user(None, actor_uid, &req))
+        .await?;
     audit(&state, ctx, "USER_CREATE", user.id);
     Ok(Json(json!(user)))
 }
@@ -56,10 +57,11 @@ pub(super) async fn update_user(
 ) -> ApiResult<Json<Value>> {
     let ctx = admin(&state, &headers, true)?;
     let previous = state.services.store.get_user(id)?;
+    let store = state.services.store.clone();
+    let actor_uid = user_id(&ctx);
     let user = state
-        .services
-        .store
-        .save_local_user(Some(id), user_id(&ctx), &req)?;
+        .run_crypto_blocking(move || store.save_local_user(Some(id), actor_uid, &req))
+        .await?;
     if user.role != previous.role {
         audit(&state, ctx.clone(), "USER_ROLE_CHANGE", id);
     }
