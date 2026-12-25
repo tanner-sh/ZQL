@@ -17,6 +17,24 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+/// Fast-path Dameng object listing SQL: covers both `ALL_TABLES` and `ALL_VIEWS`
+/// with normalized uppercase owner matching and no 5,000-row cap (`max_rows = 0`).
+#[cfg_attr(not(feature = "dpi"), allow(dead_code))]
+pub(crate) const DM_LIST_OBJECTS_SQL: &str =
+    "SELECT OWNER, TABLE_NAME, 'TABLE' FROM ALL_TABLES WHERE OWNER = ? \
+     UNION ALL \
+     SELECT OWNER, VIEW_NAME, 'VIEW' FROM ALL_VIEWS WHERE OWNER = ? \
+     ORDER BY 3, 2";
+
+#[cfg_attr(not(feature = "dpi"), allow(dead_code))]
+pub(crate) fn normalize_dm_owner(namespace: Option<&str>, fallback_username: &str) -> String {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_username.trim())
+        .to_ascii_uppercase()
+}
+
 #[derive(Default)]
 pub struct DmAgentBackend;
 
@@ -666,13 +684,11 @@ mod dm_dpi {
         async fn list_objects(&self, namespace: Option<&str>) -> RpcResult<Vec<RawObjectSummary>> {
             let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            let owner = namespace
-                .map(ToString::to_string)
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
+            let owner = super::normalize_dm_owner(namespace, &self.username);
             let res = guard.execute_sql(
-                "SELECT OWNER, TABLE_NAME, 'TABLE', NULL FROM ALL_TABLES WHERE OWNER = ? ORDER BY TABLE_NAME",
-                &[CellValue::String(owner)],
-                5000,
+                super::DM_LIST_OBJECTS_SQL,
+                &[CellValue::String(owner.clone()), CellValue::String(owner)],
+                0,
                 locale,
             )?;
             Ok(res
@@ -682,7 +698,10 @@ mod dm_dpi {
                     Some(RawObjectSummary {
                         schema_name: r.first().and_then(CellValue::as_text),
                         name: r.get(1)?.as_text()?,
-                        object_type: "TABLE".into(),
+                        object_type: r
+                            .get(2)
+                            .and_then(CellValue::as_text)
+                            .unwrap_or_else(|| "TABLE".into()),
                         remarks: None,
                     })
                 })
@@ -696,9 +715,7 @@ mod dm_dpi {
         ) -> RpcResult<Vec<ColumnInfo>> {
             let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            let owner = namespace
-                .map(ToString::to_string)
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
+            let owner = super::normalize_dm_owner(namespace, &self.username);
             let res = guard.execute_sql(
                 "SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_SCALE, NULLABLE, DATA_DEFAULT FROM ALL_TAB_COLUMNS WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID",
                 &[CellValue::String(owner), CellValue::String(table.to_string())],
@@ -735,9 +752,7 @@ mod dm_dpi {
         ) -> RpcResult<Vec<IndexInfo>> {
             let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            let owner = namespace
-                .map(ToString::to_string)
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
+            let owner = super::normalize_dm_owner(namespace, &self.username);
             let res = guard.execute_sql(
                 "SELECT i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.OWNER = ic.INDEX_OWNER AND i.INDEX_NAME = ic.INDEX_NAME WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
                 &[CellValue::String(owner), CellValue::String(table.to_string())],
@@ -783,9 +798,7 @@ mod dm_dpi {
         ) -> RpcResult<Option<String>> {
             let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            let owner = namespace
-                .map(ToString::to_string)
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
+            let owner = super::normalize_dm_owner(namespace, &self.username);
             let obj_type = object_type.unwrap_or("TABLE").to_ascii_uppercase();
             let res = guard.execute_sql(
                 "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL",
@@ -894,5 +907,26 @@ mod dm_dpi {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_list_objects_includes_views_and_has_no_rownum_cap() {
+        assert!(DM_LIST_OBJECTS_SQL.contains("ALL_TABLES"));
+        assert!(DM_LIST_OBJECTS_SQL.contains("ALL_VIEWS"));
+        assert!(!DM_LIST_OBJECTS_SQL.to_ascii_uppercase().contains("ROWNUM"));
+        assert_eq!(DM_LIST_OBJECTS_SQL.matches('?').count(), 2);
+    }
+
+    #[test]
+    fn normalize_dm_owner_unifies_case_and_blank_fallback() {
+        assert_eq!(normalize_dm_owner(Some("sysdba"), "dmuser"), "SYSDBA");
+        assert_eq!(normalize_dm_owner(Some("  app_hr  "), "dmuser"), "APP_HR");
+        assert_eq!(normalize_dm_owner(Some(""), "dmuser"), "DMUSER");
+        assert_eq!(normalize_dm_owner(None, "dmuser"), "DMUSER");
     }
 }

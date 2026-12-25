@@ -550,15 +550,17 @@ public final class JdbcSessionManager {
     private Map<String, Object> listObjects(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
+        boolean includeRemarks = Boolean.TRUE.equals(params.get("includeRemarks"));
         synchronized (holder.lock) {
             DatabaseMetaData md = holder.conn.getMetaData();
             String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
             String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+            String schemaPattern = escapeMetadataPattern(md, schema);
 
             List<Map<String, Object>> objects = new ArrayList<>();
             String[] types = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "BASE TABLE"};
             boolean missingAnyRemarks = false;
-            try (ResultSet rs = md.getTables(catalog, schema, "%", types)) {
+            try (ResultSet rs = md.getTables(catalog, schemaPattern, "%", types)) {
                 while (rs.next()) {
                     String tableName = rs.getString("TABLE_NAME");
                     if (tableName == null || tableName.isBlank()) {
@@ -585,8 +587,9 @@ public final class JdbcSessionManager {
                 }
             }
 
-            // Best-effort Oracle/DM table comments fallback when JDBC driver omitted REMARKS
-            if (missingAnyRemarks && isOracleOrDameng(holder.dbType) && !objects.isEmpty()) {
+            // Skip secondary full-schema ALL_TAB_COMMENTS query by default so initial object
+            // listing stays lightweight on large Oracle/DM schemas; only run when explicitly requested.
+            if (includeRemarks && missingAnyRemarks && isOracleOrDameng(holder.dbType) && !objects.isEmpty()) {
                 Map<String, String> tabComments = fetchOracleTableComments(holder.conn, schema);
                 if (!tabComments.isEmpty()) {
                     for (Map<String, Object> obj : objects) {
@@ -618,6 +621,7 @@ public final class JdbcSessionManager {
             DatabaseMetaData md = holder.conn.getMetaData();
             String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
             String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+            String schemaPattern = escapeMetadataPattern(md, schema);
             String resolvedTable = resolveTableName(md, catalog, schema, table);
 
             Set<String> pkCols = new HashSet<>();
@@ -633,7 +637,7 @@ public final class JdbcSessionManager {
 
             List<Map<String, Object>> columns = new ArrayList<>();
             boolean missingAnyRemarks = false;
-            try (ResultSet rs = md.getColumns(catalog, schema, resolvedTable, "%")) {
+            try (ResultSet rs = md.getColumns(catalog, schemaPattern, escapeMetadataPattern(md, resolvedTable), "%")) {
                 while (rs.next()) {
                     String colName = rs.getString("COLUMN_NAME");
                     if (colName == null) {
@@ -1980,11 +1984,50 @@ public final class JdbcSessionManager {
         return detectCurrentNamespace(conn, dbType);
     }
 
+    /**
+     * Escape JDBC LIKE wildcards ({@code %}, {@code _}) and the driver's search-string escape
+     * character so literal schema / table names containing underscores never match sibling schemas.
+     */
+    static String escapeMetadataPattern(String literal, String escape) {
+        if (literal == null || literal.isEmpty() || escape == null || escape.isEmpty()) {
+            return literal;
+        }
+        StringBuilder sb = new StringBuilder(literal.length() + 4);
+        int escLen = escape.length();
+        for (int i = 0; i < literal.length(); ) {
+            if (literal.startsWith(escape, i)) {
+                sb.append(escape).append(escape);
+                i += escLen;
+                continue;
+            }
+            char c = literal.charAt(i);
+            if (c == '%' || c == '_') {
+                sb.append(escape).append(c);
+            } else {
+                sb.append(c);
+            }
+            i++;
+        }
+        return sb.toString();
+    }
+
+    private static String escapeMetadataPattern(DatabaseMetaData md, String literal) {
+        if (literal == null || literal.isEmpty()) {
+            return literal;
+        }
+        try {
+            return escapeMetadataPattern(literal, md.getSearchStringEscape());
+        } catch (Throwable ignored) {
+            return literal;
+        }
+    }
+
     private static String resolveTableName(DatabaseMetaData md, String catalog, String schema, String table) {
         if (table == null || table.isBlank()) {
             return table;
         }
-        try (ResultSet rs = md.getTables(catalog, schema, table, null)) {
+        String schemaPattern = escapeMetadataPattern(md, schema);
+        try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, table), null)) {
             if (rs.next()) {
                 return rs.getString("TABLE_NAME");
             }
@@ -1993,7 +2036,7 @@ public final class JdbcSessionManager {
         // Fallback for case-folding dialects (Oracle / Dameng / H2 uppercase identifiers)
         String upper = table.toUpperCase(Locale.ROOT);
         if (!upper.equals(table)) {
-            try (ResultSet rs = md.getTables(catalog, schema, upper, null)) {
+            try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, upper), null)) {
                 if (rs.next()) {
                     return rs.getString("TABLE_NAME");
                 }

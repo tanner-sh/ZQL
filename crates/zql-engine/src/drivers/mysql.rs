@@ -459,6 +459,19 @@ fn build_mysql_columns(cols: &[Column]) -> Vec<ResultColumn> {
     columns
 }
 
+/// Lightweight MySQL / MariaDB / OceanBase-MySQL object listing SQL:
+/// avoids selecting `TABLE_COMMENT` / dynamic statistics columns so MySQL can stay on its
+/// fast metadata path without opening table definitions or InnoDB stats for large schemas.
+pub(crate) const MYSQL_LIST_OBJECTS_SQL: &str =
+    "SELECT TABLE_SCHEMA, TABLE_NAME, CASE TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END \
+     FROM information_schema.TABLES WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) ORDER BY TABLE_TYPE, TABLE_NAME";
+
+/// On-demand batch table/view remarks query for MySQL-compatible dialects.
+pub(crate) const MYSQL_LIST_OBJECT_REMARKS_SQL: &str =
+    "SELECT TABLE_NAME, TABLE_COMMENT \
+     FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''";
+
 #[async_trait]
 impl DbSession for MySqlSession {
     async fn ping(&self) -> ZqlResult<()> {
@@ -715,22 +728,33 @@ impl DbSession for MySqlSession {
 
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
         let mut conn = self.conn.lock().await;
-        let rows: Vec<(String, String, String, Option<String>)> = conn
-            .exec(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, CASE TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END, TABLE_COMMENT \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) ORDER BY TABLE_TYPE, TABLE_NAME",
-                (namespace,),
-            )
+        let rows: Vec<(String, String, String)> = conn
+            .exec(MYSQL_LIST_OBJECTS_SQL, (namespace,))
             .await
             .map_err(mysql_err)?;
         Ok(rows
             .into_iter()
-            .map(|(s, n, t, r)| RawObjectSummary {
+            .map(|(s, n, t)| RawObjectSummary {
                 schema_name: Some(s),
                 name: n,
                 object_type: t,
-                remarks: r.filter(|x| !x.is_empty()),
+                remarks: None,
             })
+            .collect())
+    }
+
+    async fn list_object_remarks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<std::collections::HashMap<String, String>> {
+        let mut conn = self.conn.lock().await;
+        let rows: Vec<(String, Option<String>)> = conn
+            .exec(MYSQL_LIST_OBJECT_REMARKS_SQL, (namespace,))
+            .await
+            .map_err(mysql_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(name, comment)| comment.filter(|c| !c.is_empty()).map(|c| (name, c)))
             .collect())
     }
 
@@ -937,5 +961,14 @@ mod tests {
             .as_deref(),
             Some("enum")
         );
+    }
+
+    #[test]
+    fn mysql_list_objects_fast_path_omits_table_comment_and_stats() {
+        assert!(!MYSQL_LIST_OBJECTS_SQL.contains("TABLE_COMMENT"));
+        assert!(!MYSQL_LIST_OBJECTS_SQL.contains("TABLE_ROWS"));
+        assert!(MYSQL_LIST_OBJECTS_SQL.contains("TABLE_NAME"));
+        assert!(MYSQL_LIST_OBJECTS_SQL.contains("TABLE_TYPE"));
+        assert!(MYSQL_LIST_OBJECT_REMARKS_SQL.contains("TABLE_COMMENT"));
     }
 }

@@ -37,10 +37,10 @@ enum SqliteCmd {
     },
     ListNamespaces(oneshot::Sender<ZqlResult<Vec<String>>>),
     ListObjects(Option<String>, oneshot::Sender<ZqlResult<Vec<RawObjectSummary>>>),
-    InspectColumns(String, oneshot::Sender<ZqlResult<Vec<ColumnInfo>>>),
-    InspectIndexes(String, oneshot::Sender<ZqlResult<Vec<IndexInfo>>>),
-    InspectForeignKeys(String, oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>),
-    InspectDdl(String, oneshot::Sender<ZqlResult<Option<String>>>),
+    InspectColumns(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ColumnInfo>>>),
+    InspectIndexes(Option<String>, String, oneshot::Sender<ZqlResult<Vec<IndexInfo>>>),
+    InspectForeignKeys(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>),
+    InspectDdl(Option<String>, String, oneshot::Sender<ZqlResult<Option<String>>>),
 }
 
 struct ScopedSqliteCmd {
@@ -179,6 +179,17 @@ fn map_sqlite_error(err: rusqlite::Error) -> ZqlError {
     ZqlError::bad_request(format_sqlite_exec_failed(err))
 }
 
+pub(crate) fn sqlite_pragma_sql(namespace: Option<&str>, pragma: &str, target: &str) -> String {
+    let escaped_target = target.replace('"', "\"\"");
+    match namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!(
+            "PRAGMA \"{}\".{pragma}(\"{escaped_target}\")",
+            sc.replace('"', "\"\"")
+        ),
+        None => format!("PRAGMA {pragma}(\"{escaped_target}\")"),
+    }
+}
+
 fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
     match cmd {
         SqliteCmd::Ping(reply) => {
@@ -232,7 +243,12 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let _ = reply.send(res);
         }
         SqliteCmd::ListObjects(ns, reply) => {
-            let schema = ns.unwrap_or_else(|| "main".into());
+            let schema = ns
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
             let res = (|| {
                 let sql = format!(
                     "SELECT name, type FROM \"{}\".sqlite_master \
@@ -260,9 +276,9 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             })();
             let _ = reply.send(res);
         }
-        SqliteCmd::InspectColumns(table, reply) => {
+        SqliteCmd::InspectColumns(ns, table, reply) => {
             let res = (|| {
-                let sql = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+                let sql = sqlite_pragma_sql(ns.as_deref(), "table_info", &table);
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
                 let rows = stmt
                     .query_map([], |r| {
@@ -293,9 +309,9 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             })();
             let _ = reply.send(res);
         }
-        SqliteCmd::InspectIndexes(table, reply) => {
+        SqliteCmd::InspectIndexes(ns, table, reply) => {
             let res = (|| {
-                let sql = format!("PRAGMA index_list(\"{}\")", table.replace('"', "\"\""));
+                let sql = sqlite_pragma_sql(ns.as_deref(), "index_list", &table);
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
                 let list: Vec<(String, bool, String)> = stmt
                     .query_map([], |r| {
@@ -311,7 +327,7 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
 
                 let mut out = Vec::new();
                 for (name, unique, origin) in list {
-                    let info_sql = format!("PRAGMA index_info(\"{}\")", name.replace('"', "\"\""));
+                    let info_sql = sqlite_pragma_sql(ns.as_deref(), "index_info", &name);
                     let mut is = conn.prepare(&info_sql).map_err(map_sqlite_error)?;
                     let cols: Vec<String> = is
                         .query_map([], |r| r.get::<_, Option<String>>(2))
@@ -330,9 +346,15 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             })();
             let _ = reply.send(res);
         }
-        SqliteCmd::InspectForeignKeys(table, reply) => {
+        SqliteCmd::InspectForeignKeys(ns, table, reply) => {
+            let ref_schema = ns
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
             let res = (|| {
-                let sql = format!("PRAGMA foreign_key_list(\"{}\")", table.replace('"', "\"\""));
+                let sql = sqlite_pragma_sql(ns.as_deref(), "foreign_key_list", &table);
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
                 let rows = stmt
                     .query_map([], |r| {
@@ -343,7 +365,7 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
                         Ok(ForeignKeyInfo {
                             name: Some(format!("fk_{table}_{id}")),
                             column: from_col,
-                            referenced_schema: Some("main".into()),
+                            referenced_schema: Some(ref_schema.clone()),
                             referenced_table: ref_table,
                             referenced_column: to_col,
                         })
@@ -357,13 +379,16 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             })();
             let _ = reply.send(res);
         }
-        SqliteCmd::InspectDdl(object_name, reply) => {
+        SqliteCmd::InspectDdl(ns, object_name, reply) => {
+            let sql = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sc) => format!(
+                    "SELECT sql FROM \"{}\".sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
+                    sc.replace('"', "\"\"")
+                ),
+                None => "SELECT sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1".to_string(),
+            };
             let res = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
-                    [object_name],
-                    |r| r.get::<_, Option<String>>(0),
-                )
+                .query_row(&sql, [object_name], |r| r.get::<_, Option<String>>(0))
                 .map_err(map_sqlite_error)
                 .or(Ok(None));
             let _ = reply.send(res);
@@ -598,30 +623,30 @@ impl DbSession for SqliteSession {
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_columns(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
+    async fn inspect_columns(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectColumns(table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectColumns(ns.map(Into::into), table.to_string(), tx))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_indexes(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
+    async fn inspect_indexes(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectIndexes(table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectIndexes(ns.map(Into::into), table.to_string(), tx))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_foreign_keys(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    async fn inspect_foreign_keys(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectForeignKeys(table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectForeignKeys(ns.map(Into::into), table.to_string(), tx))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_ddl(&self, _ns: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
+    async fn inspect_ddl(&self, ns: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectDdl(object_name.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectDdl(ns.map(Into::into), object_name.to_string(), tx))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
@@ -698,5 +723,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sqlite_pragma_sql_quotes_optional_attached_schema() {
+        assert_eq!(
+            sqlite_pragma_sql(None, "table_info", "orders"),
+            "PRAGMA table_info(\"orders\")"
+        );
+        assert_eq!(
+            sqlite_pragma_sql(Some("  "), "table_info", "orders"),
+            "PRAGMA table_info(\"orders\")"
+        );
+        assert_eq!(
+            sqlite_pragma_sql(Some("aux"), "table_info", "orders"),
+            "PRAGMA \"aux\".table_info(\"orders\")"
+        );
+        assert_eq!(
+            sqlite_pragma_sql(Some("a\"b"), "index_list", "t\"1"),
+            "PRAGMA \"a\"\"b\".index_list(\"t\"\"1\")"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_inspect_metadata_supports_attached_schemas() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        for stmt in [
+            "CREATE TABLE main.shared_tbl (main_id INTEGER PRIMARY KEY, main_label TEXT NOT NULL)",
+            "ATTACH DATABASE ':memory:' AS aux",
+            "CREATE TABLE aux.parent_ref (pid INTEGER PRIMARY KEY)",
+            "CREATE TABLE aux.shared_tbl (\
+                aux_id INTEGER PRIMARY KEY, \
+                parent_id INTEGER REFERENCES parent_ref(pid), \
+                aux_code TEXT NOT NULL\
+            )",
+            "CREATE INDEX aux.idx_shared_code ON shared_tbl(aux_code)",
+            "CREATE VIEW aux.v_aux_shared AS SELECT aux_id, aux_code FROM aux.shared_tbl",
+        ] {
+            sess.execute_update(stmt, &[], 5, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        let namespaces = sess.list_namespaces().await.unwrap();
+        assert!(namespaces.iter().any(|n| n == "main"));
+        assert!(namespaces.iter().any(|n| n == "aux"));
+
+        let aux_objs = sess.list_objects(Some("aux")).await.unwrap();
+        assert!(aux_objs.iter().any(|o| o.name == "shared_tbl" && o.object_type == "TABLE"));
+        assert!(aux_objs.iter().any(|o| o.name == "v_aux_shared" && o.object_type == "VIEW"));
+
+        // Column inspection distinguishes `main.shared_tbl` vs `aux.shared_tbl`
+        let main_cols = sess.inspect_columns(Some("main"), "shared_tbl").await.unwrap();
+        let main_col_names: Vec<&str> = main_cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(main_col_names, vec!["main_id", "main_label"]);
+
+        let aux_cols = sess.inspect_columns(Some("aux"), "shared_tbl").await.unwrap();
+        let aux_col_names: Vec<&str> = aux_cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(aux_col_names, vec!["aux_id", "parent_id", "aux_code"]);
+        assert!(aux_cols[0].primary_key);
+
+        // Index, foreign key, and DDL inspection honor attached schema too
+        let aux_indexes = sess.inspect_indexes(Some("aux"), "shared_tbl").await.unwrap();
+        assert!(
+            aux_indexes
+                .iter()
+                .any(|idx| idx.name == "idx_shared_code" && idx.columns == vec!["aux_code"])
+        );
+
+        let aux_fks = sess.inspect_foreign_keys(Some("aux"), "shared_tbl").await.unwrap();
+        assert_eq!(aux_fks.len(), 1);
+        assert_eq!(aux_fks[0].referenced_schema.as_deref(), Some("aux"));
+        assert_eq!(aux_fks[0].referenced_table, "parent_ref");
+        assert_eq!(aux_fks[0].column, "parent_id");
+
+        let aux_ddl = sess.inspect_ddl(Some("aux"), "shared_tbl").await.unwrap().unwrap();
+        assert!(aux_ddl.contains("aux_code"));
+        assert!(!aux_ddl.contains("main_label"));
     }
 }

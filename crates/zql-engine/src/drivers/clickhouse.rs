@@ -393,6 +393,21 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
     false
 }
 
+pub(crate) fn build_clickhouse_list_objects_sql(database: &str) -> String {
+    let db = escape_clickhouse_string(database);
+    format!(
+        "SELECT database, name, IF(engine='View','VIEW',IF(engine='MaterializedView','MATERIALIZED_VIEW','TABLE')) \
+         FROM system.tables WHERE database = '{db}' ORDER BY name"
+    )
+}
+
+pub(crate) fn build_clickhouse_list_object_remarks_sql(database: &str) -> String {
+    let db = escape_clickhouse_string(database);
+    format!(
+        "SELECT name, comment FROM system.tables WHERE database = '{db}' AND comment <> ''"
+    )
+}
+
 #[async_trait]
 impl DbSession for ClickHouseSession {
     async fn ping(&self) -> ZqlResult<()> {
@@ -498,12 +513,10 @@ impl DbSession for ClickHouseSession {
     }
 
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
-        let db = escape_clickhouse_string(namespace.unwrap_or(&self.current_db()));
-        let sql = format!(
-            "SELECT database, name, IF(engine='View','VIEW',IF(engine='MaterializedView','MATERIALIZED_VIEW','TABLE')), comment \
-             FROM system.tables WHERE database = '{db}' ORDER BY name"
-        );
-        let res = self.execute_query(&sql, &[], 5000, 30, CancellationToken::new()).await?;
+        let sql = build_clickhouse_list_objects_sql(namespace.unwrap_or(&self.current_db()));
+        let res = self
+            .execute_query(&sql, &[], 0, 60, CancellationToken::new())
+            .await?;
         Ok(res
             .rows
             .into_iter()
@@ -512,8 +525,27 @@ impl DbSession for ClickHouseSession {
                     schema_name: Some(r.first()?.as_display_string()),
                     name: r.get(1)?.as_display_string(),
                     object_type: r.get(2)?.as_display_string(),
-                    remarks: r.get(3).map(|v| v.as_display_string()).filter(|s| !s.is_empty()),
+                    remarks: None,
                 })
+            })
+            .collect())
+    }
+
+    async fn list_object_remarks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<std::collections::HashMap<String, String>> {
+        let sql = build_clickhouse_list_object_remarks_sql(namespace.unwrap_or(&self.current_db()));
+        let res = self
+            .execute_query(&sql, &[], 0, 60, CancellationToken::new())
+            .await?;
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| {
+                let name = r.first()?.as_display_string();
+                let comment = r.get(1)?.as_display_string();
+                (!comment.is_empty()).then_some((name, comment))
             })
             .collect())
     }
@@ -678,5 +710,14 @@ mod tests {
             .find(|r| r.contains("KILL QUERY WHERE query_id = 'zql_"))
             .expect("expected KILL QUERY request on cancel");
         assert!(kill_req.contains("KILL QUERY WHERE query_id = 'zql_"));
+    }
+
+    #[test]
+    fn clickhouse_list_objects_fast_path_has_no_limit_and_omits_comment() {
+        let sql = build_clickhouse_list_objects_sql("analytics");
+        assert!(sql.contains("FROM system.tables WHERE database = 'analytics'"));
+        assert!(!sql.to_ascii_uppercase().contains("LIMIT "));
+        assert!(!sql.contains("comment"));
+        assert!(build_clickhouse_list_object_remarks_sql("analytics").contains("comment"));
     }
 }

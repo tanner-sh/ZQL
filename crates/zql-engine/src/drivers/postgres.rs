@@ -1275,6 +1275,24 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
     }
 }
 
+/// Fast-path object listing SQL for PostgreSQL: fetches schema, name, and kind without
+/// invoking per-row `obj_description(c.oid, 'pg_class')` lookups across tens of thousands of tables.
+pub(crate) const PG_LIST_OBJECTS_SQL: &str =
+    "SELECT n.nspname, c.relname, \
+     CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' ELSE 'TABLE' END \
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r','p','v','m') AND n.nspname = COALESCE($1, current_schema()) \
+     ORDER BY c.relkind, c.relname";
+
+/// On-demand batch table/view remarks query for PostgreSQL (joins `pg_description` once).
+pub(crate) const PG_LIST_OBJECT_REMARKS_SQL: &str =
+    "SELECT c.relname, d.description \
+     FROM pg_class c \
+     JOIN pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_description d ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0 \
+     WHERE c.relkind IN ('r','p','v','m') AND n.nspname = COALESCE($1, current_schema()) \
+     AND d.description IS NOT NULL AND d.description <> ''";
+
 #[async_trait]
 impl DbSession for PostgresSession {
     async fn ping(&self) -> ZqlResult<()> {
@@ -1512,15 +1530,7 @@ impl DbSession for PostgresSession {
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
         let rows = self
             .client
-            .query(
-                "SELECT n.nspname, c.relname, \
-                 CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' ELSE 'TABLE' END, \
-                 obj_description(c.oid, 'pg_class') \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind IN ('r','p','v','m') AND n.nspname = COALESCE($1, current_schema()) \
-                 ORDER BY c.relkind, c.relname",
-                &[&namespace],
-            )
+            .query(PG_LIST_OBJECTS_SQL, &[&namespace])
             .await
             .map_err(|e| self.handle_pg_err(e))?;
         Ok(rows
@@ -1529,7 +1539,26 @@ impl DbSession for PostgresSession {
                 schema_name: Some(r.get(0)),
                 name: r.get(1),
                 object_type: r.get(2),
-                remarks: r.get(3),
+                remarks: None,
+            })
+            .collect())
+    }
+
+    async fn list_object_remarks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<std::collections::HashMap<String, String>> {
+        let rows = self
+            .client
+            .query(PG_LIST_OBJECT_REMARKS_SQL, &[&namespace])
+            .await
+            .map_err(|e| self.handle_pg_err(e))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let name: String = r.get(0);
+                let desc: Option<String> = r.get(1);
+                desc.filter(|d| !d.is_empty()).map(|d| (name, d))
             })
             .collect())
     }
@@ -1953,5 +1982,13 @@ mod tests {
         assert!(PgNull::accepts(&Type::INT4));
         assert!(PgNull::accepts(&Type::DATE));
         assert!(PgNull::accepts(&Type::NUMERIC));
+    }
+
+    #[test]
+    fn pg_list_objects_fast_path_skips_per_row_obj_description() {
+        assert!(!PG_LIST_OBJECTS_SQL.contains("obj_description"));
+        assert!(PG_LIST_OBJECTS_SQL.contains("pg_class"));
+        assert!(PG_LIST_OBJECTS_SQL.contains("MATERIALIZED_VIEW"));
+        assert!(PG_LIST_OBJECT_REMARKS_SQL.contains("pg_description"));
     }
 }

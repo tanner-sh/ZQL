@@ -488,6 +488,23 @@ fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
     }
 }
 
+/// Fast-path SQL Server object listing query: skips `sys.extended_properties` join and
+/// executes without a 5,000-row cap (`max_rows = 0`) so large schemas are never silently truncated.
+pub(crate) const MSSQL_LIST_OBJECTS_SQL: &str =
+    "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END \
+     FROM sys.objects o \
+     JOIN sys.schemas s ON s.schema_id = o.schema_id \
+     WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY o.type, o.name";
+
+/// On-demand batch table/view remarks query for SQL Server (`MS_Description`).
+pub(crate) const MSSQL_LIST_OBJECT_REMARKS_SQL: &str =
+    "SELECT o.name, CAST(ep.value AS NVARCHAR(4000)) \
+     FROM sys.objects o \
+     JOIN sys.schemas s ON s.schema_id = o.schema_id \
+     JOIN sys.extended_properties ep \
+       ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = N'MS_Description' \
+     WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) AND ep.value IS NOT NULL";
+
 #[async_trait]
 impl DbSession for MsSqlSession {
     async fn ping(&self) -> ZqlResult<()> {
@@ -816,16 +833,10 @@ impl DbSession for MsSqlSession {
         let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
-                "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END, \
-                 CAST(ep.value AS NVARCHAR(4000)) \
-                 FROM sys.objects o \
-                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
-                 LEFT JOIN sys.extended_properties ep \
-                   ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = N'MS_Description' \
-                 WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY o.type, o.name",
+                MSSQL_LIST_OBJECTS_SQL,
                 &[ns_param],
-                5000,
-                30,
+                0,
+                60,
                 CancellationToken::new(),
             )
             .await?;
@@ -837,12 +848,37 @@ impl DbSession for MsSqlSession {
                     schema_name: Some(r.first()?.as_display_string()),
                     name: r.get(1)?.as_display_string(),
                     object_type: r.get(2)?.as_display_string(),
-                    remarks: r
-                        .get(3)
-                        .filter(|v| !v.is_null())
-                        .map(|v| v.as_display_string())
-                        .filter(|s| !s.is_empty()),
+                    remarks: None,
                 })
+            })
+            .collect())
+    }
+
+    async fn list_object_remarks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<std::collections::HashMap<String, String>> {
+        let ns_param = namespace.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null);
+        let res = self
+            .execute_query(
+                MSSQL_LIST_OBJECT_REMARKS_SQL,
+                &[ns_param],
+                0,
+                60,
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| {
+                let name = r.first()?.as_display_string();
+                let desc = r
+                    .get(1)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string())
+                    .filter(|s| !s.is_empty())?;
+                Some((name, desc))
             })
             .collect())
     }
@@ -1155,5 +1191,13 @@ mod tests {
             format_mssql_column_type("my_udt", Some(100), Some(0), Some(0), true),
             ("my_udt".into(), None, None)
         );
+    }
+
+    #[test]
+    fn mssql_list_objects_fast_path_skips_extended_properties_and_has_no_top_cap() {
+        assert!(!MSSQL_LIST_OBJECTS_SQL.contains("extended_properties"));
+        assert!(!MSSQL_LIST_OBJECTS_SQL.to_ascii_uppercase().contains("TOP "));
+        assert!(MSSQL_LIST_OBJECTS_SQL.contains("sys.objects"));
+        assert!(MSSQL_LIST_OBJECT_REMARKS_SQL.contains("sys.extended_properties"));
     }
 }

@@ -114,7 +114,7 @@ impl SchemaObjectService {
         self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
-            .execute_query(list_sql, &params, 2000, 30, CancellationToken::new())
+            .execute_query(list_sql, &params, 0, 60, CancellationToken::new())
             .await?;
 
         let kw = keyword.unwrap_or("").trim().to_lowercase();
@@ -163,98 +163,49 @@ impl SchemaObjectService {
         Ok(items)
     }
 
+    /// Cached zero-copy variant of [`Self::list_all_supported`], backed by `MetadataCacheService`'s
+    /// `moka` cache with normalized `(connection_id, schema)` keys, single-flight coalescing, and
+    /// view/materialized-view deduplication against `objects_cache`.
+    pub async fn list_all_supported_shared(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<Arc<Vec<SchemaObjectSummary>>> {
+        self.metadata
+            .list_schema_objects_shared(connection_id, schema)
+            .await
+    }
+
     /// List all supported non-table schema objects (`VIEW`, `MATERIALIZED_VIEW`, `SEQUENCE`,
-    /// `TRIGGER`, `PROCEDURE`, `FUNCTION`) for the active connection and schema using a single
-    /// borrowed session. Kinds unsupported by the dialect or failing due to missing privileges are
-    /// skipped so explorer auto-loading never blocks table browsing.
+    /// `TRIGGER`, `PROCEDURE`, `FUNCTION`) for the active connection and schema using the shared
+    /// `moka` metadata cache. Kinds unsupported by the dialect or failing due to missing privileges
+    /// are skipped so explorer auto-loading never blocks table browsing.
     pub async fn list_all_supported(
         &self,
         connection_id: i64,
         schema: Option<&str>,
         keyword: Option<&str>,
     ) -> ZqlResult<Vec<SchemaObjectSummary>> {
-        let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
-        let kinds = [
-            SchemaObjectKind::View,
-            SchemaObjectKind::MaterializedView,
-            SchemaObjectKind::Sequence,
-            SchemaObjectKind::Trigger,
-            SchemaObjectKind::Procedure,
-            SchemaObjectKind::Function,
-        ];
-        let supported: Vec<(SchemaObjectKind, &'static str)> = kinds
-            .into_iter()
-            .filter_map(|k| dialect.schema_objects().list_sql(k).map(|sql| (k, sql)))
-            .collect();
-        if supported.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let pooled = self.pools.borrow(connection_id).await?;
-        self.pools.ensure_current(&profile)?;
+        let all = self.list_all_supported_shared(connection_id, schema).await?;
         let kw = keyword.unwrap_or("").trim().to_lowercase();
-        let mut all = Vec::new();
-        for (kind, list_sql) in supported {
-            let params = if list_sql.contains('?')
-                || list_sql.contains("$1")
-                || list_sql.contains("@P1")
-            {
-                vec![schema.map(|s| CellValue::String(s.to_string())).unwrap_or(CellValue::Null)]
-            } else {
-                vec![]
-            };
-            let raw = match pooled
-                .session()
-                .execute_query(list_sql, &params, 2000, 30, CancellationToken::new())
-                .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    tracing::debug!(
-                        connection_id,
-                        kind = ?kind,
-                        error = %err.message,
-                        "skipping schema object kind during explorer auto-load"
-                    );
-                    continue;
-                }
-            };
-            for row in raw.rows {
-                let s_name = row
-                    .first()
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_display_string());
-                let name = match row.get(1) {
-                    Some(v) if !v.is_null() => v.as_display_string(),
-                    _ => continue,
-                };
-                let status = row
-                    .get(2)
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_display_string())
-                    .unwrap_or_else(|| "VALID".into());
-                let subtype = row
-                    .get(3)
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_display_string().trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if !kw.is_empty() && !name.to_lowercase().contains(&kw) {
-                    continue;
-                }
-                let object_key =
-                    format!("{:?}:{}:{}", kind, s_name.as_deref().unwrap_or(""), name);
-                all.push(SchemaObjectSummary {
-                    kind,
-                    schema_name: s_name,
-                    name,
-                    status,
-                    object_key,
-                    subtype,
-                });
-            }
+        if kw.is_empty() {
+            return Ok(Arc::unwrap_or_clone(all));
         }
-        Ok(all)
+        Ok(all
+            .iter()
+            .filter(|item| item.name.to_lowercase().contains(&kw))
+            .cloned()
+            .collect())
+    }
+
+    /// Forward connection-level cache invalidation to `MetadataCacheService`.
+    pub async fn invalidate_connection(&self, connection_id: i64) {
+        self.metadata.invalidate_connection(connection_id).await;
+    }
+
+    /// Forward schema-level cache invalidation to `MetadataCacheService`.
+    pub async fn invalidate_schema(&self, connection_id: i64, schema: Option<&str>) {
+        self.metadata.invalidate_schema(connection_id, schema).await;
     }
 
     /// Alias of [`Self::detail`] for callers preferring `get_detail`.

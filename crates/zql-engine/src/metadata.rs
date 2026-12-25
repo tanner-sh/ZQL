@@ -1,19 +1,61 @@
-use crate::drivers::RawObjectSummary;
+use crate::drivers::{RawObjectSummary, uses_postgres_wire_protocol};
 use crate::i18n::ops::{OpsMsg, format_oracle_table_storage_not_found};
 use crate::pool::PoolRegistry;
+use crate::schema_objects::SchemaObjectSummary;
 use zql_core::{
-    CellValue, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
-    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, ZqlError, ZqlResult,
+    CellValue, DbType, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
+    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, SchemaObjectKind, ZqlError, ZqlResult,
 };
 use zql_dialects::DialectRegistry;
 use zql_store::Store;
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+/// Normalize an optional schema / namespace name into a canonical lowercase cache key.
+pub fn normalize_schema_key(schema: Option<&str>) -> String {
+    schema
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_default()
+}
+
+fn clean_schema_param(schema: Option<&str>) -> Option<&str> {
+    schema.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Complete `moka`-cached metadata snapshot for a single `(connection_id, schema)`:
+/// exposes zero-copy `Arc` slices shared across Resource Explorer, SQL autocomplete/diagnostics,
+/// and `⌘P` object search without duplicating `VIEW`/`MATERIALIZED_VIEW` queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteSchemaCatalog {
+    pub schema_name: Option<String>,
+    /// All tables/views (and materialized views where natively returned) from `objects_cache`.
+    pub objects: Arc<Vec<RawObjectSummary>>,
+    /// All supported non-table schema objects (`VIEW`, `MATERIALIZED_VIEW`, `SEQUENCE`,
+    /// `TRIGGER`, `PROCEDURE`, `FUNCTION`) from `schema_objects_cache`.
+    pub schema_objects: Arc<Vec<SchemaObjectSummary>>,
+}
+
+impl CompleteSchemaCatalog {
+    /// Iterate over base `TABLE` entries in [`Self::objects`].
+    pub fn tables(&self) -> impl Iterator<Item = &RawObjectSummary> {
+        self.objects
+            .iter()
+            .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.schema_objects.is_empty()
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -123,7 +165,8 @@ impl From<OracleTableStorage> for OracleTableStorageInfo {
     }
 }
 
-const OBJECTS_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const OBJECTS_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const SCHEMA_OBJECTS_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const DETAIL_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 
 fn weigh_object_summaries((_, sc): &(i64, String), objs: &Arc<Vec<RawObjectSummary>>) -> u32 {
@@ -136,6 +179,27 @@ fn weigh_object_summaries((_, sc): &(i64, String), objs: &Arc<Vec<RawObjectSumma
             .saturating_add(o.object_type.capacity())
             .saturating_add(o.schema_name.as_ref().map_or(0, String::capacity))
             .saturating_add(o.remarks.as_ref().map_or(0, String::capacity));
+    }
+    bytes.clamp(1, u32::MAX as usize) as u32
+}
+
+fn weigh_schema_object_summaries(
+    (_, sc): &(i64, String),
+    objs: &Arc<Vec<SchemaObjectSummary>>,
+) -> u32 {
+    let mut bytes = 64usize
+        .saturating_add(sc.capacity())
+        .saturating_add(
+            objs.capacity()
+                .saturating_mul(std::mem::size_of::<SchemaObjectSummary>()),
+        );
+    for o in objs.iter() {
+        bytes = bytes
+            .saturating_add(o.name.capacity())
+            .saturating_add(o.status.capacity())
+            .saturating_add(o.object_key.capacity())
+            .saturating_add(o.schema_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(o.subtype.as_ref().map_or(0, String::capacity));
     }
     bytes.clamp(1, u32::MAX as usize) as u32
 }
@@ -175,14 +239,72 @@ fn weigh_object_detail((_, sc, tbl): &(i64, String, String), d: &Arc<ObjectDetai
     bytes.clamp(1, u32::MAX as usize) as u32
 }
 
-/// Bounded multi-level metadata cache backed by `moka` (byte-weighted + `Arc` zero-copy hits).
+fn list_objects_covers_materialized_views(
+    db_type: DbType,
+    jdbc_url: &str,
+    objects: &[RawObjectSummary],
+) -> bool {
+    matches!(db_type, DbType::PostgreSql | DbType::ClickHouse)
+        || uses_postgres_wire_protocol(db_type, jdbc_url)
+        || objects.iter().any(|o| {
+            o.object_type.eq_ignore_ascii_case("MATERIALIZED_VIEW")
+                || o.object_type.eq_ignore_ascii_case("MATERIALIZED VIEW")
+        })
+}
+
+fn synthesize_schema_objects_from_raw(
+    objects: &[RawObjectSummary],
+    kind: SchemaObjectKind,
+) -> Vec<SchemaObjectSummary> {
+    objects
+        .iter()
+        .filter(|o| match kind {
+            SchemaObjectKind::View => o.object_type.eq_ignore_ascii_case("VIEW"),
+            SchemaObjectKind::MaterializedView => {
+                o.object_type.eq_ignore_ascii_case("MATERIALIZED_VIEW")
+                    || o.object_type.eq_ignore_ascii_case("MATERIALIZED VIEW")
+            }
+            _ => false,
+        })
+        .map(|o| {
+            let object_key = format!(
+                "{:?}:{}:{}",
+                kind,
+                o.schema_name.as_deref().unwrap_or(""),
+                o.name
+            );
+            SchemaObjectSummary {
+                kind,
+                schema_name: o.schema_name.clone(),
+                name: o.name.clone(),
+                status: "VALID".into(),
+                object_key,
+                subtype: None,
+            }
+        })
+        .collect()
+}
+
+/// Bounded multi-level metadata cache backed by `moka` (byte-weighted, per-key async
+/// single-flight coalescing via `try_get_with`, and `Arc` zero-copy hits).
 pub struct MetadataCacheService {
     store: Arc<Store>,
     pools: Arc<PoolRegistry>,
     dialects: Arc<DialectRegistry>,
-    namespaces_cache: Cache<i64, Vec<String>>,
+    namespaces_cache: Cache<i64, Arc<Vec<String>>>,
     objects_cache: Cache<(i64, String), Arc<Vec<RawObjectSummary>>>,
+    schema_objects_cache: Cache<(i64, String), Arc<Vec<SchemaObjectSummary>>>,
     detail_cache: Cache<(i64, String, String), Arc<ObjectDetail>>,
+    #[cfg(test)]
+    namespaces_fetch_count: AtomicUsize,
+    #[cfg(test)]
+    objects_fetch_count: AtomicUsize,
+    #[cfg(test)]
+    schema_objects_fetch_count: AtomicUsize,
+    #[cfg(test)]
+    schema_object_sql_queries: AtomicUsize,
+    #[cfg(test)]
+    test_fetch_delay: std::sync::Mutex<Option<Duration>>,
 }
 
 impl MetadataCacheService {
@@ -205,12 +327,28 @@ impl MetadataCacheService {
                 .time_to_live(Duration::from_secs(180))
                 .support_invalidation_closures()
                 .build(),
+            schema_objects_cache: Cache::builder()
+                .weigher(weigh_schema_object_summaries)
+                .max_capacity(SCHEMA_OBJECTS_CACHE_MAX_BYTES)
+                .time_to_live(Duration::from_secs(180))
+                .support_invalidation_closures()
+                .build(),
             detail_cache: Cache::builder()
                 .weigher(weigh_object_detail)
                 .max_capacity(DETAIL_CACHE_MAX_BYTES)
                 .time_to_live(Duration::from_secs(180))
                 .support_invalidation_closures()
                 .build(),
+            #[cfg(test)]
+            namespaces_fetch_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            objects_fetch_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            schema_objects_fetch_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            schema_object_sql_queries: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_fetch_delay: std::sync::Mutex::new(None),
         }
     }
 
@@ -220,28 +358,107 @@ impl MetadataCacheService {
             .objects_cache
             .invalidate_entries_if(move |(cid, _), _| *cid == connection_id);
         let _ = self
+            .schema_objects_cache
+            .invalidate_entries_if(move |(cid, _), _| *cid == connection_id);
+        let _ = self
             .detail_cache
             .invalidate_entries_if(move |(cid, _, _), _| *cid == connection_id);
         self.objects_cache.run_pending_tasks().await;
+        self.schema_objects_cache.run_pending_tasks().await;
+        self.detail_cache.run_pending_tasks().await;
+    }
+
+    /// Invalidate cached objects, programmable schema objects, and table details for a single
+    /// `(connection_id, schema)` (case-insensitive & trimmed). When `schema` is `None` or blank,
+    /// invalidates all schema-scoped caches for `connection_id` while keeping `namespaces_cache`.
+    pub async fn invalidate_schema(&self, connection_id: i64, schema: Option<&str>) {
+        let norm = normalize_schema_key(schema);
+        if norm.is_empty() {
+            let _ = self
+                .objects_cache
+                .invalidate_entries_if(move |(cid, _), _| *cid == connection_id);
+            let _ = self
+                .schema_objects_cache
+                .invalidate_entries_if(move |(cid, _), _| *cid == connection_id);
+            let _ = self
+                .detail_cache
+                .invalidate_entries_if(move |(cid, _, _), _| *cid == connection_id);
+        } else {
+            self.objects_cache
+                .invalidate(&(connection_id, norm.clone()))
+                .await;
+            self.objects_cache
+                .invalidate(&(connection_id, String::new()))
+                .await;
+            self.schema_objects_cache
+                .invalidate(&(connection_id, norm.clone()))
+                .await;
+            self.schema_objects_cache
+                .invalidate(&(connection_id, String::new()))
+                .await;
+            let norm_for_detail = norm;
+            let _ = self.detail_cache.invalidate_entries_if(move |(cid, sc, _), _| {
+                *cid == connection_id && (sc == &norm_for_detail || sc.is_empty())
+            });
+        }
+        self.objects_cache.run_pending_tasks().await;
+        self.schema_objects_cache.run_pending_tasks().await;
         self.detail_cache.run_pending_tasks().await;
     }
 
     pub async fn invalidate_object(&self, connection_id: i64, schema: Option<&str>, name: &str) {
-        let s = schema.unwrap_or("").to_string();
+        let s = normalize_schema_key(schema);
+        let obj_lower = name.trim().to_lowercase();
         self.detail_cache
-            .invalidate(&(connection_id, s.clone(), name.to_lowercase()))
+            .invalidate(&(connection_id, s.clone(), obj_lower.clone()))
             .await;
-        self.objects_cache.invalidate(&(connection_id, s)).await;
+        self.objects_cache
+            .invalidate(&(connection_id, s.clone()))
+            .await;
+        self.schema_objects_cache
+            .invalidate(&(connection_id, s.clone()))
+            .await;
+        if !s.is_empty() {
+            self.detail_cache
+                .invalidate(&(connection_id, String::new(), obj_lower))
+                .await;
+            self.objects_cache
+                .invalidate(&(connection_id, String::new()))
+                .await;
+            self.schema_objects_cache
+                .invalidate(&(connection_id, String::new()))
+                .await;
+        }
+        self.objects_cache.run_pending_tasks().await;
+        self.schema_objects_cache.run_pending_tasks().await;
+        self.detail_cache.run_pending_tasks().await;
+    }
+
+    pub async fn list_namespaces_shared(&self, connection_id: i64) -> ZqlResult<Arc<Vec<String>>> {
+        self.namespaces_cache
+            .try_get_with(
+                connection_id,
+                Box::pin(async {
+                    #[cfg(test)]
+                    {
+                        self.namespaces_fetch_count.fetch_add(1, Ordering::SeqCst);
+                        let delay = *self.test_fetch_delay.lock().unwrap();
+                        if let Some(d) = delay {
+                            tokio::time::sleep(d).await;
+                        }
+                    }
+                    let pooled = self.pools.borrow(connection_id).await?;
+                    let ns = pooled.session().list_namespaces().await?;
+                    Ok::<Arc<Vec<String>>, ZqlError>(Arc::new(ns))
+                }),
+            )
+            .await
+            .map_err(|e| (*e).clone())
     }
 
     pub async fn list_namespaces(&self, connection_id: i64) -> ZqlResult<Vec<String>> {
-        if let Some(cached) = self.namespaces_cache.get(&connection_id).await {
-            return Ok(cached);
-        }
-        let pooled = self.pools.borrow(connection_id).await?;
-        let ns = pooled.session().list_namespaces().await?;
-        self.namespaces_cache.insert(connection_id, ns.clone()).await;
-        Ok(ns)
+        let shared = self.list_namespaces_shared(connection_id).await?;
+        Ok(Arc::unwrap_or_clone(shared))
     }
 
     pub async fn list_all_objects_shared(
@@ -249,14 +466,27 @@ impl MetadataCacheService {
         connection_id: i64,
         schema: Option<&str>,
     ) -> ZqlResult<Arc<Vec<RawObjectSummary>>> {
-        let key = (connection_id, schema.unwrap_or("").to_string());
-        if let Some(cached) = self.objects_cache.get(&key).await {
-            return Ok(cached);
-        }
-        let pooled = self.pools.borrow(connection_id).await?;
-        let objects = Arc::new(pooled.session().list_objects(schema).await?);
-        self.objects_cache.insert(key, Arc::clone(&objects)).await;
-        Ok(objects)
+        let req_schema = clean_schema_param(schema);
+        let key = (connection_id, normalize_schema_key(req_schema));
+        self.objects_cache
+            .try_get_with(
+                key,
+                Box::pin(async {
+                    #[cfg(test)]
+                    {
+                        self.objects_fetch_count.fetch_add(1, Ordering::SeqCst);
+                        let delay = *self.test_fetch_delay.lock().unwrap();
+                        if let Some(d) = delay {
+                            tokio::time::sleep(d).await;
+                        }
+                    }
+                    let pooled = self.pools.borrow(connection_id).await?;
+                    let objects = pooled.session().list_objects(req_schema).await?;
+                    Ok::<Arc<Vec<RawObjectSummary>>, ZqlError>(Arc::new(objects))
+                }),
+            )
+            .await
+            .map_err(|e| (*e).clone())
     }
 
     pub async fn list_all_objects(
@@ -266,6 +496,203 @@ impl MetadataCacheService {
     ) -> ZqlResult<Vec<RawObjectSummary>> {
         let shared = self.list_all_objects_shared(connection_id, schema).await?;
         Ok(Arc::unwrap_or_clone(shared))
+    }
+
+    /// Fetch and cache all supported non-table schema objects (`VIEW`, `MATERIALIZED_VIEW`,
+    /// `SEQUENCE`, `TRIGGER`, `PROCEDURE`, `FUNCTION`) for `(connection_id, normalized_schema)`
+    /// with single-flight coalescing. Views (and materialized views on dialects whose
+    /// `list_objects` already returns them) are synthesized from `objects_cache` with zero
+    /// duplicate database queries.
+    pub async fn list_schema_objects_shared(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<Arc<Vec<SchemaObjectSummary>>> {
+        self.list_schema_objects_shared_with_objects(connection_id, schema, None)
+            .await
+    }
+
+    async fn list_schema_objects_shared_with_objects(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        prefetched_objects: Option<Arc<Vec<RawObjectSummary>>>,
+    ) -> ZqlResult<Arc<Vec<SchemaObjectSummary>>> {
+        let req_schema = clean_schema_param(schema);
+        let key = (connection_id, normalize_schema_key(req_schema));
+        self.schema_objects_cache
+            .try_get_with(
+                key,
+                Box::pin(async {
+                    #[cfg(test)]
+                    {
+                        self.schema_objects_fetch_count.fetch_add(1, Ordering::SeqCst);
+                        let delay = *self.test_fetch_delay.lock().unwrap();
+                        if let Some(d) = delay {
+                            tokio::time::sleep(d).await;
+                        }
+                    }
+                    let profile = self.store.get_connection(connection_id)?;
+                    let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+                    let kinds = [
+                        SchemaObjectKind::View,
+                        SchemaObjectKind::MaterializedView,
+                        SchemaObjectKind::Sequence,
+                        SchemaObjectKind::Trigger,
+                        SchemaObjectKind::Procedure,
+                        SchemaObjectKind::Function,
+                    ];
+                    let supported: Vec<(SchemaObjectKind, &'static str)> = kinds
+                        .into_iter()
+                        .filter_map(|k| dialect.schema_objects().list_sql(k).map(|sql| (k, sql)))
+                        .collect();
+                    if supported.is_empty() {
+                        return Ok(Arc::new(Vec::new()));
+                    }
+
+                    // Reuse `list_all_objects_shared` so `VIEW` (all 11 dialects) and
+                    // `MATERIALIZED_VIEW` (PG / ClickHouse / H2-PG / JDBC) are never queried twice.
+                    let objects_opt = match prefetched_objects {
+                        Some(objs) => Some(objs),
+                        None => self.list_all_objects_shared(connection_id, req_schema).await.ok(),
+                    };
+
+                    let mut all = Vec::new();
+                    let mut remaining: Vec<(SchemaObjectKind, &'static str)> = Vec::new();
+                    if let Some(ref objs) = objects_opt {
+                        let covers_matviews = list_objects_covers_materialized_views(
+                            profile.db_type,
+                            &profile.jdbc_url,
+                            objs,
+                        );
+                        for (kind, sql) in supported {
+                            match kind {
+                                SchemaObjectKind::View => {
+                                    all.extend(synthesize_schema_objects_from_raw(objs, kind));
+                                }
+                                SchemaObjectKind::MaterializedView if covers_matviews => {
+                                    all.extend(synthesize_schema_objects_from_raw(objs, kind));
+                                }
+                                _ => remaining.push((kind, sql)),
+                            }
+                        }
+                    } else {
+                        remaining = supported;
+                    }
+
+                    if !remaining.is_empty() {
+                        let pooled = self.pools.borrow(connection_id).await?;
+                        self.pools.ensure_current(&profile)?;
+                        for (kind, list_sql) in remaining {
+                            #[cfg(test)]
+                            self.schema_object_sql_queries.fetch_add(1, Ordering::SeqCst);
+
+                            let params = if list_sql.contains('?')
+                                || list_sql.contains("$1")
+                                || list_sql.contains("@P1")
+                            {
+                                vec![
+                                    req_schema
+                                        .map(|s| CellValue::String(s.to_string()))
+                                        .unwrap_or(CellValue::Null),
+                                ]
+                            } else {
+                                vec![]
+                            };
+                            let raw = match pooled
+                                .session()
+                                .execute_query(list_sql, &params, 0, 60, CancellationToken::new())
+                                .await
+                            {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    tracing::debug!(
+                                        connection_id,
+                                        kind = ?kind,
+                                        error = %err.message,
+                                        "skipping schema object kind during explorer auto-load"
+                                    );
+                                    continue;
+                                }
+                            };
+                            for row in raw.rows {
+                                let s_name = row
+                                    .first()
+                                    .filter(|v| !v.is_null())
+                                    .map(|v| v.as_display_string());
+                                let name = match row.get(1) {
+                                    Some(v) if !v.is_null() => v.as_display_string(),
+                                    _ => continue,
+                                };
+                                let status = row
+                                    .get(2)
+                                    .filter(|v| !v.is_null())
+                                    .map(|v| v.as_display_string())
+                                    .unwrap_or_else(|| "VALID".into());
+                                let subtype = row
+                                    .get(3)
+                                    .filter(|v| !v.is_null())
+                                    .map(|v| v.as_display_string().trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let object_key = format!(
+                                    "{:?}:{}:{}",
+                                    kind,
+                                    s_name.as_deref().unwrap_or(""),
+                                    name
+                                );
+                                all.push(SchemaObjectSummary {
+                                    kind,
+                                    schema_name: s_name,
+                                    name,
+                                    status,
+                                    object_key,
+                                    subtype,
+                                });
+                            }
+                        }
+                    }
+
+                    Ok::<Arc<Vec<SchemaObjectSummary>>, ZqlError>(Arc::new(all))
+                }),
+            )
+            .await
+            .map_err(|e| (*e).clone())
+    }
+
+    /// Aggregate read-only catalog loader returning both cached `objects` (`TABLE` / `VIEW` /
+    /// `MATERIALIZED_VIEW`) and cached `schema_objects` (`VIEW` / `MATERIALIZED_VIEW` /
+    /// `SEQUENCE` / `TRIGGER` / `PROCEDURE` / `FUNCTION`) as shared `Arc` slices without
+    /// duplicating view/materialized-view queries.
+    pub async fn list_complete_schema_catalog(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<CompleteSchemaCatalog> {
+        let req_schema = clean_schema_param(schema);
+        let objects = self.list_all_objects_shared(connection_id, req_schema).await?;
+        let schema_objects = self
+            .list_schema_objects_shared_with_objects(
+                connection_id,
+                req_schema,
+                Some(Arc::clone(&objects)),
+            )
+            .await?;
+        Ok(CompleteSchemaCatalog {
+            schema_name: req_schema.map(Into::into),
+            objects,
+            schema_objects,
+        })
+    }
+
+    /// On-demand batch table/view comments loader (keeps default `list_objects` fast on large schemas).
+    pub async fn list_object_remarks(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<HashMap<String, String>> {
+        let req_schema = clean_schema_param(schema);
+        let pooled = self.pools.borrow(connection_id).await?;
+        pooled.session().list_object_remarks(req_schema).await
     }
 
     pub async fn list_objects_page(
@@ -364,48 +791,57 @@ impl MetadataCacheService {
         schema: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Arc<ObjectDetail>> {
+        let req_schema = clean_schema_param(schema);
         let key = (
             connection_id,
-            schema.unwrap_or("").to_string(),
-            object_name.to_lowercase(),
+            normalize_schema_key(req_schema),
+            object_name.trim().to_lowercase(),
         );
-        if let Some(cached) = self.detail_cache.get(&key).await {
-            return Ok(cached);
-        }
+        self.detail_cache
+            .try_get_with(
+                key,
+                Box::pin(async {
+                    let pooled = self.pools.borrow(connection_id).await?;
+                    let columns = pooled
+                        .session()
+                        .inspect_columns(req_schema, object_name)
+                        .await?;
+                    let indexes = pooled
+                        .session()
+                        .inspect_indexes(req_schema, object_name)
+                        .await?;
+                    let foreign_keys = pooled
+                        .session()
+                        .inspect_foreign_keys(req_schema, object_name)
+                        .await?;
 
-        let pooled = self.pools.borrow(connection_id).await?;
-        let columns = pooled.session().inspect_columns(schema, object_name).await?;
-        let indexes = pooled.session().inspect_indexes(schema, object_name).await?;
-        let foreign_keys = pooled
-            .session()
-            .inspect_foreign_keys(schema, object_name)
-            .await?;
+                    let primary_keys: Vec<String> = columns
+                        .iter()
+                        .filter(|c| c.primary_key)
+                        .map(|c| c.name.clone())
+                        .collect();
 
-        let primary_keys: Vec<String> = columns
-            .iter()
-            .filter(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .collect();
+                    // Compute deterministic structure_version fingerprint for optimistic table design concurrency
+                    let version_input = serde_json::to_vec(&(&columns, &indexes, &primary_keys))
+                        .unwrap_or_default();
+                    let structure_version = format!("{:x}", Sha256::digest(&version_input));
 
-        // Compute deterministic structure_version fingerprint for optimistic table design concurrency
-        let version_input = serde_json::to_vec(&(&columns, &indexes, &primary_keys))
-            .unwrap_or_default();
-        let structure_version = format!("{:x}", Sha256::digest(&version_input));
-
-        let detail = Arc::new(ObjectDetail {
-            schema_name: schema.map(Into::into),
-            name: object_name.to_string(),
-            object_type: "TABLE".into(),
-            remarks: None,
-            columns,
-            primary_keys,
-            indexes,
-            foreign_keys,
-            incoming_foreign_keys: Vec::new(),
-            structure_version,
-        });
-        self.detail_cache.insert(key, Arc::clone(&detail)).await;
-        Ok(detail)
+                    Ok::<Arc<ObjectDetail>, ZqlError>(Arc::new(ObjectDetail {
+                        schema_name: req_schema.map(Into::into),
+                        name: object_name.to_string(),
+                        object_type: "TABLE".into(),
+                        remarks: None,
+                        columns,
+                        primary_keys,
+                        indexes,
+                        foreign_keys,
+                        incoming_foreign_keys: Vec::new(),
+                        structure_version,
+                    }))
+                }),
+            )
+            .await
+            .map_err(|e| (*e).clone())
     }
 
     pub async fn object_detail(
@@ -811,5 +1247,285 @@ mod tests {
         assert_eq!(info.table_name, "ORDERS");
         assert!(info.partitioned);
         assert_eq!(info.partition_count, Some(4));
+    }
+
+    #[test]
+    fn normalize_schema_key_trims_and_lowercases_consistently() {
+        assert_eq!(normalize_schema_key(None), "");
+        assert_eq!(normalize_schema_key(Some("")), "");
+        assert_eq!(normalize_schema_key(Some("   ")), "");
+        assert_eq!(normalize_schema_key(Some("PUBLIC")), "public");
+        assert_eq!(normalize_schema_key(Some("  Sales_Prod  ")), "sales_prod");
+        assert_eq!(OBJECTS_CACHE_MAX_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn objects_cache_64mib_accommodates_50k_lightweight_tables() {
+        let objs: Arc<Vec<RawObjectSummary>> = Arc::new(
+            (0..50_000)
+                .map(|i| RawObjectSummary {
+                    schema_name: Some("public".into()),
+                    name: format!("biz_order_detail_{i:05}"),
+                    object_type: "TABLE".into(),
+                    remarks: None,
+                })
+                .collect(),
+        );
+        let weight = u64::from(weigh_object_summaries(&(1, "public".into()), &objs));
+        assert!(
+            weight < OBJECTS_CACHE_MAX_BYTES,
+            "50k lightweight tables weighed {weight} bytes, must fit inside {OBJECTS_CACHE_MAX_BYTES}"
+        );
+    }
+
+    fn make_sqlite_metadata_env(
+        tag: &str,
+        setup_sql: &str,
+    ) -> (
+        Arc<PoolRegistry>,
+        Arc<MetadataCacheService>,
+        Arc<crate::schema_objects::SchemaObjectService>,
+        i64,
+        std::path::PathBuf,
+    ) {
+        let path = std::env::temp_dir().join(format!(
+            "zql-meta-{tag}-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        if !setup_sql.trim().is_empty() {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(setup_sql).unwrap();
+        }
+        let url = format!("jdbc:sqlite:{}", path.display());
+        let store = Arc::new(Store::open_in_memory("meta-test-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let schema_objects = Arc::new(crate::schema_objects::SchemaObjectService::new(
+            store.clone(),
+            pools.clone(),
+            dialects,
+            metadata.clone(),
+        ));
+        let conn = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: format!("sqlite-{tag}"),
+                db_type: DbType::Sqlite,
+                jdbc_url: url,
+                username: String::new(),
+                password: None,
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        (pools, metadata, schema_objects, conn.id, path)
+    }
+
+    #[tokio::test]
+    async fn single_flight_and_case_normalized_schema_cache_coalesce_concurrent_fetches() {
+        let (_pools, metadata, _so, cid, path) = make_sqlite_metadata_env(
+            "singleflight",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\n\
+             CREATE VIEW v_users AS SELECT id FROM users;",
+        );
+        *metadata.test_fetch_delay.lock().unwrap() = Some(Duration::from_millis(40));
+
+        let variants = [
+            Some("main"),
+            Some("MAIN"),
+            Some("  Main  "),
+            Some("main"),
+            Some("MAIN"),
+            Some(" mAiN "),
+            Some("main"),
+            Some("MAIN"),
+        ];
+        let futs = variants
+            .into_iter()
+            .map(|sc| metadata.list_all_objects_shared(cid, sc));
+        let results = futures::future::try_join_all(futs).await.unwrap();
+
+        assert_eq!(
+            metadata.objects_fetch_count.load(Ordering::SeqCst),
+            1,
+            "concurrent normalized-key requests must coalesce into a single DB fetch"
+        );
+        let first = &results[0];
+        assert!(first.iter().any(|o| o.name == "users" && o.object_type == "TABLE"));
+        assert!(first.iter().any(|o| o.name == "v_users" && o.object_type == "VIEW"));
+        for res in &results[1..] {
+            assert!(Arc::ptr_eq(first, res), "all callers must share the exact same Arc");
+        }
+
+        // Subsequent hit with another casing also stays cached
+        let again = metadata.list_all_objects_shared(cid, Some("  mAiN")).await.unwrap();
+        assert!(Arc::ptr_eq(first, &again));
+        assert_eq!(metadata.objects_fetch_count.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn complete_catalog_caches_schema_objects_without_duplicate_view_query_and_invalidates_per_schema() {
+        let aux_path = std::env::temp_dir().join(format!(
+            "zql-meta-aux-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let aux_conn = rusqlite::Connection::open(&aux_path).unwrap();
+            aux_conn
+                .execute_batch(
+                    "CREATE TABLE orders (aux_id INTEGER PRIMARY KEY, aux_note TEXT);\n\
+                     CREATE VIEW v_aux_orders AS SELECT aux_id FROM orders;",
+                )
+                .unwrap();
+        }
+        let main_sql = "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER);\n\
+             CREATE VIEW v_orders AS SELECT id FROM orders;\n\
+             CREATE TRIGGER trg_orders AFTER INSERT ON orders BEGIN SELECT 1; END;";
+        let (pools, metadata, schema_objects, cid, main_path) =
+            make_sqlite_metadata_env("complete_catalog", main_sql);
+
+        // Attach the secondary SQLite database onto the warm pooled session so `aux` schema is live
+        {
+            let aux_escaped = aux_path.display().to_string().replace('\'', "''");
+            let pooled = pools.borrow(cid).await.unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    &format!("ATTACH DATABASE '{aux_escaped}' AS aux"),
+                    &[],
+                    5,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // 1. Load complete catalog for `main`
+        let cat_main = metadata
+            .list_complete_schema_catalog(cid, Some("main"))
+            .await
+            .unwrap();
+        assert_eq!(cat_main.tables().count(), 1);
+        assert!(cat_main.objects.iter().any(|o| o.name == "orders" && o.object_type == "TABLE"));
+        assert!(cat_main.objects.iter().any(|o| o.name == "v_orders" && o.object_type == "VIEW"));
+        assert!(
+            cat_main
+                .schema_objects
+                .iter()
+                .any(|o| o.kind == SchemaObjectKind::View && o.name == "v_orders")
+        );
+        assert!(
+            cat_main
+                .schema_objects
+                .iter()
+                .any(|o| o.kind == SchemaObjectKind::Trigger && o.name == "trg_orders")
+        );
+        // SQLite supports View + Trigger in `SchemaObjectSql`; because View is synthesized from
+        // `objects`, only Trigger (1 SQL query) should have executed against SQLite!
+        assert_eq!(
+            metadata.schema_object_sql_queries.load(Ordering::SeqCst),
+            1,
+            "VIEW must be synthesized from list_objects without running a duplicate SQL query"
+        );
+
+        // 2. SchemaObjectService::list_all_supported hits the exact same `moka` cache
+        let so_shared = schema_objects
+            .list_all_supported_shared(cid, Some("  MAIN "))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cat_main.schema_objects, &so_shared));
+        assert_eq!(metadata.schema_objects_fetch_count.load(Ordering::SeqCst), 1);
+
+        let filtered = schema_objects
+            .list_all_supported(cid, Some("main"), Some("trg"))
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "trg_orders");
+        assert_eq!(metadata.schema_objects_fetch_count.load(Ordering::SeqCst), 1);
+
+        // 3. Load `aux` attached schema & inspect its columns via `object_detail_shared`
+        let cat_aux = metadata
+            .list_complete_schema_catalog(cid, Some("aux"))
+            .await
+            .unwrap();
+        assert!(cat_aux.objects.iter().any(|o| o.name == "orders"));
+        assert!(cat_aux.objects.iter().any(|o| o.name == "v_aux_orders"));
+        let aux_detail = metadata
+            .object_detail_shared(cid, Some("AUX"), "orders")
+            .await
+            .unwrap();
+        let aux_cols: Vec<&str> = aux_detail.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(aux_cols, vec!["aux_id", "aux_note"]);
+
+        let fetches_before_inv = metadata.objects_fetch_count.load(Ordering::SeqCst);
+        let so_fetches_before_inv = metadata.schema_objects_fetch_count.load(Ordering::SeqCst);
+
+        // 4. `invalidate_schema(cid, Some("MAIN"))` evicts `main` ONLY, keeping `aux` hot!
+        metadata.invalidate_schema(cid, Some("MAIN")).await;
+        let cat_aux_still_cached = metadata
+            .list_complete_schema_catalog(cid, Some("aux"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cat_aux.objects, &cat_aux_still_cached.objects));
+        assert!(Arc::ptr_eq(
+            &cat_aux.schema_objects,
+            &cat_aux_still_cached.schema_objects
+        ));
+        assert_eq!(
+            metadata.objects_fetch_count.load(Ordering::SeqCst),
+            fetches_before_inv
+        );
+        assert_eq!(
+            metadata.schema_objects_fetch_count.load(Ordering::SeqCst),
+            so_fetches_before_inv
+        );
+
+        // `main` must refetch after `invalidate_schema`
+        let cat_main_reloaded = metadata
+            .list_complete_schema_catalog(cid, Some("main"))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cat_main.objects, &cat_main_reloaded.objects));
+        assert!(!Arc::ptr_eq(
+            &cat_main.schema_objects,
+            &cat_main_reloaded.schema_objects
+        ));
+        assert_eq!(
+            metadata.objects_fetch_count.load(Ordering::SeqCst),
+            fetches_before_inv + 1
+        );
+        assert_eq!(
+            metadata.schema_objects_fetch_count.load(Ordering::SeqCst),
+            so_fetches_before_inv + 1
+        );
+
+        // 5. `invalidate_connection(cid)` evicts BOTH `main` and `aux`
+        metadata.invalidate_connection(cid).await;
+        let cat_aux_reloaded = metadata
+            .list_complete_schema_catalog(cid, Some("aux"))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cat_aux.objects, &cat_aux_reloaded.objects));
+        assert!(!Arc::ptr_eq(
+            &cat_aux.schema_objects,
+            &cat_aux_reloaded.schema_objects
+        ));
+
+        let _ = std::fs::remove_file(main_path);
+        let _ = std::fs::remove_file(aux_path);
     }
 }

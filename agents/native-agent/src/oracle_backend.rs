@@ -16,6 +16,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Fast-path Oracle object listing SQL: skips expensive `ALL_TAB_COMMENTS` LEFT JOINs
+/// and fetches all tables + views for the target owner without a 5,000-row cap (`max_rows = 0`).
+#[cfg_attr(not(feature = "oci"), allow(dead_code))]
+pub(crate) const ORACLE_LIST_OBJECTS_SQL: &str =
+    "SELECT OWNER, TABLE_NAME, 'TABLE' FROM ALL_TABLES WHERE OWNER = ? \
+     UNION ALL \
+     SELECT OWNER, VIEW_NAME, 'VIEW' FROM ALL_VIEWS WHERE OWNER = ? \
+     ORDER BY 3, 2";
+
+#[cfg_attr(not(feature = "oci"), allow(dead_code))]
+pub(crate) fn normalize_oracle_owner(namespace: Option<&str>, fallback_username: &str) -> String {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_username.trim())
+        .to_ascii_uppercase()
+}
+
 #[derive(Default)]
 pub struct OracleAgentBackend;
 
@@ -1113,14 +1131,11 @@ mod oci_dyn {
         async fn list_objects(&self, namespace: Option<&str>) -> RpcResult<Vec<RawObjectSummary>> {
             let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            let owner = match namespace {
-                Some(ns) => ns.to_ascii_uppercase(),
-                None => self.username.to_ascii_uppercase(),
-            };
+            let owner = super::normalize_oracle_owner(namespace, &self.username);
             let res = guard.execute_sql(
-                "SELECT t.OWNER, t.TABLE_NAME, 'TABLE', c.COMMENTS FROM ALL_TABLES t LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = t.OWNER AND c.TABLE_NAME = t.TABLE_NAME WHERE t.OWNER = ? UNION ALL SELECT v.OWNER, v.VIEW_NAME, 'VIEW', c.COMMENTS FROM ALL_VIEWS v LEFT JOIN ALL_TAB_COMMENTS c ON c.OWNER = v.OWNER AND c.TABLE_NAME = v.VIEW_NAME WHERE v.OWNER = ? ORDER BY 2",
+                super::ORACLE_LIST_OBJECTS_SQL,
                 &[CellValue::String(owner.clone()), CellValue::String(owner)],
-                5000,
+                0,
                 locale,
             )?;
             Ok(res
@@ -1135,7 +1150,7 @@ mod oci_dyn {
                             .get(2)
                             .and_then(CellValue::as_text)
                             .unwrap_or_else(|| "TABLE".into()),
-                        remarks: r.get(3).and_then(CellValue::as_text),
+                        remarks: None,
                     })
                 })
                 .collect())
@@ -1464,5 +1479,26 @@ mod oci_dyn {
             181 => "TIMESTAMP WITH TIME ZONE",
             _ => "OTHER",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oracle_list_objects_fast_path_skips_comments_and_rownum_cap() {
+        assert!(!ORACLE_LIST_OBJECTS_SQL.contains("ALL_TAB_COMMENTS"));
+        assert!(!ORACLE_LIST_OBJECTS_SQL.to_ascii_uppercase().contains("ROWNUM"));
+        assert!(ORACLE_LIST_OBJECTS_SQL.contains("ALL_TABLES"));
+        assert!(ORACLE_LIST_OBJECTS_SQL.contains("ALL_VIEWS"));
+        assert_eq!(ORACLE_LIST_OBJECTS_SQL.matches('?').count(), 2);
+    }
+
+    #[test]
+    fn normalize_oracle_owner_trims_uppercases_and_falls_back() {
+        assert_eq!(normalize_oracle_owner(Some("  hr "), "scott"), "HR");
+        assert_eq!(normalize_oracle_owner(Some("   "), "scott"), "SCOTT");
+        assert_eq!(normalize_oracle_owner(None, "scott"), "SCOTT");
     }
 }

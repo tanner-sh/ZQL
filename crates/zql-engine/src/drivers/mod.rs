@@ -322,6 +322,14 @@ pub trait DbSession: Send + Sync {
         &self,
         namespace: Option<&str>,
     ) -> ZqlResult<Vec<RawObjectSummary>>;
+    /// Optional on-demand batch table/view remarks lookup keyed by object name.
+    /// Keeps default `list_objects` fast on large schemas while allowing lazy comment hydration.
+    async fn list_object_remarks(
+        &self,
+        _namespace: Option<&str>,
+    ) -> ZqlResult<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
     async fn inspect_columns(
         &self,
         namespace: Option<&str>,

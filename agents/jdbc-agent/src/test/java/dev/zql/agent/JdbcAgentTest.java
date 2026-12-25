@@ -862,6 +862,29 @@ public class JdbcAgentTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void listObjectsEscapesSchemaPatternWildcards() throws Exception {
+        assertEquals("APP\\_USER", JdbcSessionManager.escapeMetadataPattern("APP_USER", "\\"));
+        assertEquals("A\\%B\\_C\\\\D", JdbcSessionManager.escapeMetadataPattern("A%B_C\\D", "\\"));
+        assertEquals("PUBLIC", JdbcSessionManager.escapeMetadataPattern("PUBLIC", "\\"));
+
+        String sessionId = openH2Session();
+        manager.dispatch("session.update", Map.of("sessionId", sessionId, "sql", "CREATE SCHEMA APP_A"));
+        manager.dispatch("session.update", Map.of("sessionId", sessionId, "sql", "CREATE SCHEMA APPXA"));
+        manager.dispatch("session.update", Map.of("sessionId", sessionId, "sql", "CREATE TABLE APP_A.ONLY_UNDERSCORE (ID INT)"));
+        manager.dispatch("session.update", Map.of("sessionId", sessionId, "sql", "CREATE TABLE APPXA.ONLY_SIBLING (ID INT)"));
+
+        Map<String, Object> objsRes = (Map<String, Object>) manager.dispatch("session.list_objects", Map.of(
+            "sessionId", sessionId,
+            "namespace", "APP_A"
+        ));
+        List<Map<String, Object>> objs = (List<Map<String, Object>>) objsRes.get("objects");
+        List<String> names = objs.stream().map(o -> String.valueOf(o.get("name"))).toList();
+        assertTrue(names.contains("ONLY_UNDERSCORE"), "expected APP_A table: " + names);
+        assertFalse(names.contains("ONLY_SIBLING"), "unescaped underscore matched sibling schema APPXA: " + names);
+    }
+
     private static boolean containsCjkOrFullwidth(String s) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);

@@ -37,8 +37,8 @@ pub use import::{
     join_import_script, DataImportService, ImportFormat, ImportRequest, ImportResult,
 };
 pub use metadata::{
-    CompletionCatalog, MetadataCacheService, MySqlTableProperties, ObjectPage, ObjectSearchHit,
-    OracleTablePartition, OracleTableStorage,
+    CompleteSchemaCatalog, CompletionCatalog, MetadataCacheService, MySqlTableProperties,
+    ObjectPage, ObjectSearchHit, OracleTablePartition, OracleTableStorage, normalize_schema_key,
 };
 pub use pool::{ConnectionPoolOverview, ConnectionPoolStats, PoolRegistry, PooledSession};
 pub use routines::{
@@ -255,6 +255,18 @@ impl EngineHub {
             ..Default::default()
         });
         Ok(())
+    }
+
+    /// Convenience facade returning the cached full catalog (`objects` + `schema_objects`)
+    /// for `(connection_id, schema)` backed by shared `moka` `Arc` slices.
+    pub async fn list_complete_schema_catalog(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+    ) -> ZqlResult<CompleteSchemaCatalog> {
+        self.metadata
+            .list_complete_schema_catalog(connection_id, schema)
+            .await
     }
 
     /// Inspect runtime readiness of all 11 database drivers under the tiered driver strategy.
