@@ -12,7 +12,7 @@
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
-| `zql-core` | *(无)* | 零 I/O 领域模型、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、6 格式导出 |
+| `zql-core` | *(无)* | 零数据库驱动/零网络/零异步运行时领域模型、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、6 格式导出（`sql_export.rs` 含纯标准库流式原子写盘辅助）与 Cron 评估（`cron_eval.rs` 含可选 OS 时区探测） |
 | `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditAlertDispatcher`、`PreferencesStore`（含三语偏好归一化）、`AppHome` |
 | `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、JOIN 挖掘、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
@@ -26,7 +26,7 @@
 | `zql-app` | 除 `zql-cli` 外全部内部 Crate | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
 
 **依赖边界硬约束**：
-- `zql-core` 绝不引入 I/O、网络或异步运行时。
+- `zql-core` 保持零内部依赖、零数据库驱动、零网络与零异步运行时（仅 `sql_export.rs` 包含基于 `std::fs` 的纯标准库流式原子写盘导出辅助，`cron_eval.rs` 在未显式指定时区时经 `iana-time-zone` 执行可选 OS 时区探测；其余领域模型、安全门禁与 `i18n` 子模块均保持纯内存零 I/O）。
 - `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 之间禁止横向互相依赖，全部通过 `zql-ui-shell` 的 `Entity<AppState>` 与 `WorkbenchEvent` 协作。
 - `zql-cli` 不直接依赖本地引擎或数据库驱动，所有操作均经 HTTP 调用 `zql-server`。
 
@@ -38,7 +38,7 @@
 
 ### 2.1 错误码与核心枚举
 - **错误模型**（`crates/zql-core/src/error.rs`）：共定义 **93** 个稳定 `ErrorCode` 变体，统一封装为 `ZqlError { status, code, message, confirmation_text, statements, details }`。变更或新增错误码不得破坏既有错误码枚举名与 HTTP 状态语义。
-- **核心枚举**（`crates/zql-core/src/enums.rs`）：涵盖 11 种 `DbType`、3 种 `Environment`（`dev`/`test`/`prod`）、`NamespaceKind`、`SchemaObjectKind`（6 类）、`SchemaObjectOperation`、`ExportFormat`（6 种）、`ImportConflictMode`、`ConnectionPermission`、`McpAccessLevel`、`ManagementSection`（18 项）等。
+- **核心枚举**（`crates/zql-core/src/enums.rs`）：涵盖 11 种 `DbType`、3 种 `Environment`（`dev`/`test`/`prod`）、`NamespaceKind`、`SchemaObjectKind`（6 类）、`SchemaObjectOperation`、`ExportFormat`（6 种）、`ImportConflictMode`、`ConnectionPermission`、`McpAccessLevel`、`ManagementSection`（17 项）等。
 
 ### 2.2 统一安全门禁 `ExecutionGuard`
 位于 `crates/zql-core/src/guard.rs`，所有 SQL 执行、行编辑、DDL、导出/导入、恢复与迁移必须按顺序通过三道校验：
@@ -54,7 +54,7 @@
 所有数据库差异（标识符转义、分页改写、`EXPLAIN`、DDL 生成、多行 `VALUES`、导入冲突子句、活跃/阻塞会话查询、Oracle 编译错误与 `DBMS_OUTPUT`、脚本分隔符、跨方言类型映射）统一收敛于 `DatabaseDialect` 与 `SchemaObjectSql` trait，禁止在引擎或 UI 层散落硬编码 `match db_type` 拼接方言 SQL。
 
 ### 2.5 多语言核心与并发作用域
-- **零 I/O 核心原语（`crates/zql-core/src/i18n/mod.rs`）**：保持零内部依赖、零 I/O、零异步运行时与零 OS 探测依赖，定义 3 种受支持语种 `Locale`（`#[repr(u8)]`：`ZhCn = "zh-CN"` / `ZhTw = "zh-TW"` / `En = "en"`，内名 `"简体中文"` / `"繁體中文"` / `"English"`）与持久化偏好 `LanguagePreference`（`System` / `ZhCn` / `ZhTw` / `En`）。
+- **零 I/O 多语言原语（`crates/zql-core/src/i18n/mod.rs`）**：`i18n` 子模块自身保持零内部依赖、零磁盘 I/O、零异步运行时与零系统语种探测（与 `zql-core` 中 `sql_export.rs` 的纯标准库导出写盘辅助及 `cron_eval.rs` 的可选 OS 时区探测边界分离），定义 3 种受支持语种 `Locale`（`#[repr(u8)]`：`ZhCn = "zh-CN"` / `ZhTw = "zh-TW"` / `En = "en"`，内名 `"简体中文"` / `"繁體中文"` / `"English"`）与持久化偏好 `LanguagePreference`（`System` / `ZhCn` / `ZhTw` / `En`）。
 - **BCP-47 归一化与权重解析**：`Locale::from_bcp47_tag` 忽略大小写并剥离 `.UTF-8` / `@variant`，将 `zh-TW`/`zh-HK`/`zh-MO`/`zh-Hant` 归入 `ZhTw`，`zh`/`zh-CN`/`zh-SG`/`zh-Hans` 归入 `ZhCn`，`en`/`en-*` 归入 `En`；系统探测（`resolve_system_tags`）未命中中/英文时统一兜底 `Locale::En`。另提供 RFC 9110 `Accept-Language` `q=` 权重解析（`Locale::from_accept_language`）、英文单复数辅助（`en_plural`）及字典质量校验（`contains_cjk`、`assert_messages_valid`）。
 - **分层分域编译期静态目录**：各 crate 在自身 `src/i18n/`（或 `src/i18n.rs`）使用 `zql_core::define_messages!` 声明强类型枚举词典，编译期穷举 `(zh-CN, zh-TW, en)` 三元组，零运行时磁盘 IO；核心枚举（如 `DbType`、`Environment`、`SchemaObjectKind`、`ManagementSection` 等）与 `audit_action_meta_for` 提供 `*_for(Locale)` 方法，原有 `.label()`/`audit_action_meta()` 委托 `current_locale()` 保持兼容。
 - **并发安全作用域**：进程级默认语种存放于 `AtomicU8`（`default_locale` / `set_default_locale`，测试默认基线 `Locale::ZhCn`），线程级覆盖存放于 `thread_local!`（`scoped_locale` / `current_locale`）；`enter_locale(Locale)` 返回 `!Send` RAII `LocaleGuard`（`Drop` 自动恢复前值，`with_locale` 兼顾 panic 恢复），在编译期阻止跨越 `.await` 泄漏。
@@ -183,7 +183,7 @@
 ### 5.1 本地端点发现（`<home>/runtime/cli-endpoint.json`）
 `zql-server` 绑定 `127.0.0.1:<port>`（默认 `15173`，端口被占时回退临时端口）后以 `0600` 权限原子写入：
 ```json
-{ "pid": 12345, "port": 15173, "version": "1.0.3", "startedAt": "2026-12-20T00:00:00Z" }
+{ "url": "http://127.0.0.1:15173", "port": 15173, "pid": 12345, "startedAt": "2026-12-20T00:00:00Z", "version": "1.0.3" }
 ```
 服务关闭或句柄 `Drop` 时由 `EndpointFileGuard` 清理该文件。
 

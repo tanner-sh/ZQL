@@ -2,7 +2,7 @@
 
 - **状态**：已采纳（Accepted）
 - **日期**：2026-12-20
-- **关联文档**：[产品原则](../../PRODUCT.md)、[架构与契约 §4.1](../architecture.md#41-数据库驱动实现矩阵)、[ADR-0001](0001-pure-rust-gpui-rewrite.md)、[ADR-0003](0003-execution-guard-and-dialect-boundary.md)
+- **关联文档**：[产品原则](../../PRODUCT.md)、[架构与契约 §4.1](../architecture.md#41-数据库驱动实现矩阵按成熟度分级)、[ADR-0001](0001-pure-rust-gpui-rewrite.md)、[ADR-0003](0003-execution-guard-and-dialect-boundary.md)
 
 ## 背景
 
@@ -23,7 +23,7 @@ ZQL 主程序严格遵守纯 Rust、零外部原生编译依赖红线（不引�
 3. **补强内置驱动健壮性**：
    - `MySqlSession` 取消/超时时在后台通过独立短连接发送 `KILL QUERY <connection_id>` 真实终止远端慢查询。
    - `MsSqlSession` TDS 握手失败时提示老旧 TLS/域认证场景可切换 `jdbc-agent` 兼容模式。
-   - `zql-jdbc-agent` 采用容错列解码器（精确 `DECIMAL` 字符串、LOB/二进制 Hex 截断、未知专有类型回退文本），避免单列类型未知导致整表查询失败。
+   - `zql-jdbc-agent` 采用容错且防静默截断的列解码器（精确 `DECIMAL` 字符串、未知专有类型回退文本；完整读取 `BLOB`/`CLOB`/`NCLOB` 与二进制列，单值超过 `16 MiB` 二进制或 `16 × 1024 × 1024` 字符时明确返回超限错误，禁止静默截断或将预览写入备份，详见[架构与契约 §4.1.1](../architecture.md#411-agent-组件准备与导入)）。
 
 ## 后果
 

@@ -14,7 +14,7 @@
 - **保护工作区与本机环境**：保留已有未提交修改；未经明确授权，不做破坏性 Git 操作（`reset --hard`、强推、删除未合并分支等）、不修改用户真实 `ZQL_HOME` 数据目录、不读写生产数据库、不随意升级依赖或打 tag 发布。
 - **安全门禁不可绕过（`ExecutionGuard`）**：任何涉及 SQL 执行、数据编辑、DDL、导入、恢复或迁移的入口（UI / HTTP API / CLI / MCP / 后台任务）均须经由 `zql-core::ExecutionGuard` 复核只读限制、`prod` 连接名精确确认与无顶层 `WHERE` 拦截；禁止仅靠前端按钮状态做防护。
 - **凭据、密钥与业务数据零泄露**：严禁把真实数据库密码、SSH 私钥、PAT（`zql_pat_*`）、MCP 密钥（`zql_mcp_*`）、主密钥材料、内网地址或真实业务数据写入日志、测试 fixture、截图、文档或提交。测试隔离目录必须使用临时路径并通过 `ZQL_HOME` 与 `ZQL_MASTER_KEY` 注入。
-- **纯 Rust 零外部原生依赖红线**：TLS 统一使用 `rustls` + `ring`，SQLite 使用 `rusqlite` `bundled`，禁止引入 OpenSSL、JVM、Node/Electron 或强制要求完整 Xcode 的构建依赖。
+- **纯 Rust 零外部原生依赖红线**：TLS 统一使用 `rustls` + `ring`，SQLite 使用 `rusqlite` `bundled`，禁止引入 OpenSSL、JVM、Node/Electron 或强制要求完整 Xcode 的构建依赖（现行已知上游例外：`tiberius 0.13.0` 间接启用 `tokio-rustls` 默认特性拉入 `aws-lc-rs`/`cmake`，已在 [TODO.md](TODO.md) 以 `BUG-26` 登记，待上游支持纯 `ring` 特性后移除；其余依赖不得新增非 `ring` TLS 或 `CMake` 依赖）。
 - **测试诚信与反自评**：禁止通过删除/跳过失败测试、放宽断言、忽略退出码让检查变绿；Rust 检查保持 `cargo clippy --workspace --all-targets -- -D warnings`。单元测试通过不等于桌面宿主 UI 验收通过，也不可拿模拟/SQLite 测试冒充其他数据库驱动的实库验收。
 - **全中文规范与文档维护**：仓库文档、设计说明与 **Git 提交信息统一使用中文**。涉及架构、接口、CLI/MCP 工具或 UI 规范变化时，同步核对 [docs/README.md](docs/README.md) 与 [TODO.md](TODO.md)。
 
@@ -25,7 +25,7 @@
 | 跨 crate 契约、枚举、错误码、依赖调整 | [架构与契约](docs/architecture.md)、根 `Cargo.toml` | 严守 12-crate 无环依赖；不破坏已有序列化字段名与错误码语义 |
 | SQL 解析、方言、执行与安全门禁 | [ADR-0003](docs/adr/0003-execution-guard-and-dialect-boundary.md)、`crates/zql-core/src/guard.rs`、`crates/zql-dialects/src/traits.rs` | 11 方言优先收敛至 `DatabaseDialect`；只读 / `prod` / 无 `WHERE` 门禁全入口生效 |
 | 存储、加密、审计链、RBAC | [架构与契约 §3](docs/architecture.md#3-本地存储加密与审计哈希链)、`crates/zql-store/src/crypto.rs`、`crates/zql-store/src/audit.rs` | 主密钥加载顺序、AES-256-GCM 密文兼容、SHA-256 审计链 11 字段精确编码 |
-| 驱动、连接池、SSH 隧道、备份与迁移 | [架构与契约 §4](docs/architecture.md#4-驱动矩阵引擎与运维服务)、`crates/zql-engine/src/drivers/mod.rs`、`crates/zql-ops/src/storage.rs` | 区分内置原生驱动与 `501` 诊断驱动；SMB/NFS 为挂载点模式；长任务接入 `BackgroundCoordinator` |
+| 驱动、连接池、SSH 隧道、备份与迁移 | [架构与契约 §4](docs/architecture.md#4-驱动矩阵引擎与运维服务)、`crates/zql-engine/src/drivers/mod.rs`、`crates/zql-ops/src/storage.rs` | 区分内置原生驱动、外置 Agent 与 `501` 诊断驱动；SMB/NFS 支持 `smb2`/`nfs3_client` 直连，留空共享名/导出路径时兼容 `MountBackedStorage` 挂载目录；长任务接入 `BackgroundCoordinator` |
 | HTTP API、MCP Server 与 `zql` CLI | [ADR-0002](docs/adr/0002-in-process-ui-and-loopback-mcp.md)、[架构与契约 §5](docs/architecture.md#5-嵌入式服务端mcp-与-cli-契约)、`crates/zql-server/src/auth.rs` | MCP 返回必须显式保留 `null` 字段；PAT 禁止访问管理员与令牌接口；退出时清理 `cli-endpoint.json` |
 | GPUI 界面、主题、布局与组件 | [GPUI 开发与视觉验收规范](docs/agents/gpui.md)、`crates/zql-ui-shell/src/theme.rs` | 复用 `ThemeTokens` 与 `gpui_kit::actions!`；宽屏 `>=1200px` 停靠不留双工具栏；规避 Taffy `min_w_0` / `overflow_hidden` 陷阱 |
 | 构建、测试、冒烟验证与交付 | [验证矩阵与交付规范](docs/agents/verification.md) | 区分单测、集成测试、GPUI 冒烟与真实外部数据库实测，不互相替代 |

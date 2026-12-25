@@ -7,6 +7,7 @@
 ## 待实现
 
 - [ ] **CI 自动化工作流建设**。建立 `.github/workflows/ci.yml`，覆盖 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 及跨平台构建基线；落地后在 [验证矩阵](docs/agents/verification.md) 补充 CI 排查章节。
+- [ ] **消除 `tiberius` 间接拉入的 `aws-lc-rs`/`cmake` 依赖（`BUG-26`）**。当前 `tiberius 0.13.0` 的 `rustls` / `rustls-webpki-roots` 特性链路间接启用了 `tokio-rustls` 默认特性，经 Cargo 特性统一向全工作区拉入 `aws-lc-rs` / `aws-lc-sys` / `cmake`，与其余依赖锁定的 `rustls + ring` 并存（历史基线见 [2026-12-20 全栈验收报告](docs/reviews/full-qa-report-2026-12-20.md) `BUG-26`）；待上游 `tiberius` 支持纯 `ring` 特性（关闭 `tokio-rustls` 默认特性）或完成替代方案评估后移除 `aws-lc-rs`/`cmake`，使全工作区完全收敛为单一 `rustls + ring` 零 `CMake` 构建链。
 - [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）、原生外置 Agent（`agents/native-agent/`，含 `oci`/`dpi` 条件编译）与嵌入式 H2 端到端测试，以及三语诊断与 `params.locale`/`ZQL_LANG` 透传均已落地；后续需在真实 Oracle（含 Instant Client `libclntsh`）、OceanBase-Oracle、达梦 DM8（含 DPI `libdmdpi`）动态库与真库实例上完成运行态实测，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
 - [ ] **Agent 组件源生产化**。已支持桌面按库下载安装、取消和重试、按驱动类导入 JAR、Maven Central 固定版本与内置 SHA-256 校验、原子安装和 Adoptium Java 17 JRE 自动准备。待接入 ZQL 签名清单、正式组件镜像、许可证确认和 Oracle/达梦厂商授权源，并完成跨平台真实下载回归。
 - [ ] **补齐 `zql-app` 跨平台发行流程**。全平台产品图标资产（`assets/icons/` 含 SVG/PNG/`.icns`/`.ico` 及 `scripts/generate_icons.py`）、分层 `[profile.release]` 优化配置及 macOS 打包脚本（`scripts/package_macos.sh`，已完成 arm64 实测、签名校验及 `CFBundleLocalizations` / `zh-Hans`/`zh-Hant`/`en.lproj` 本地化元数据补齐，详见[体积与性能报告](docs/reviews/2026-12-20-package-size-and-performance.md)）已就绪；待补齐 macOS x64 交叉验证及 Windows、Linux 打包脚本。
@@ -28,4 +29,4 @@
 
 ## 待决策
 
-- [ ] **源码中少量历史文档注释路径更新**。当前 `crates/` 中有 5 处文档注释仍指向旧大写路径（`docs/ARCHITECTURE.md`、`docs/ORIGINAL_SPEC.md`），待主工作区并行改动合入后再统一更新注释，避免合并冲突。
+- [ ] **源码中少量历史文档注释路径更新**。当前 `crates/` 中实测有 3 处文档注释仍指向旧大写路径（`crates/zql-store/src/audit.rs`、`crates/zql-store/src/home.rs` 指向 `docs/ARCHITECTURE.md`，`crates/zql-ui-mgmt/src/governance_panels.rs` 指向 `ORIGINAL_SPEC.md`），待主工作区并行改动合入后再统一更新注释，避免合并冲突。
