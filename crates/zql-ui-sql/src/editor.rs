@@ -469,7 +469,7 @@ fn statement_completions(
                     }
                 }
             }
-            if !emitted_cols {
+            if !emitted_cols && qualified_columns.is_none() {
                 for (tbl, cols) in table_columns {
                     if tbl.eq_ignore_ascii_case(&ref_tbl.table) {
                         for c in cols {
@@ -503,7 +503,7 @@ fn statement_completions(
                     }
                 }
             }
-            if !emitted_cols {
+            if !emitted_cols && qualified_columns.is_none() {
                 for (tbl, cols) in table_columns {
                     if tbl.eq_ignore_ascii_case(&qual) {
                         for c in cols {
@@ -1147,6 +1147,37 @@ pub fn resolve_editor_catalog<'a>(
     }
 }
 
+/// Borrow the shared `SchemaCatalog` for `(connection_id, target_schema)` while strictly
+/// refusing to fall back to the sidebar's arbitrary `catalogs[cid]` when `target_schema` is
+/// `None` on a real connection (`state.connection_by_id(connection_id).is_some()`).
+fn lookup_tab_shared_catalog_ref<'a>(
+    state: &'a AppState,
+    connection_id: i64,
+    target_schema: Option<&str>,
+) -> Option<&'a SchemaCatalog> {
+    if target_schema.is_none() && state.connection_by_id(connection_id).is_some() {
+        return state
+            .schema_catalogs
+            .get(&(connection_id, String::new()))
+            .map(Arc::as_ref);
+    }
+    state.schema_catalog_ref(connection_id, target_schema)
+}
+
+fn lookup_tab_shared_catalog_arc(
+    state: &AppState,
+    connection_id: i64,
+    target_schema: Option<&str>,
+) -> Option<Arc<SchemaCatalog>> {
+    if target_schema.is_none() && state.connection_by_id(connection_id).is_some() {
+        return state
+            .schema_catalogs
+            .get(&(connection_id, String::new()))
+            .cloned();
+    }
+    state.schema_catalog(connection_id, target_schema)
+}
+
 pub(crate) fn complete_catalog(cat: &SchemaCatalog) -> bool {
     cat.objects_loaded
         && !cat.has_more
@@ -1669,13 +1700,7 @@ impl SqlEditorView {
         target_schema: Option<&str>,
         state: &'a AppState,
     ) -> Option<&'a SchemaCatalog> {
-        let shared = if target_schema.is_none() && state.connection_by_id(self.connection_id).is_some() {
-            // When the tab has no resolved schema yet on a real connection, never adopt the
-            // sidebar's arbitrary `catalogs[cid]` schema as the tab's catalog.
-            None
-        } else {
-            state.schema_catalog_ref(self.connection_id, target_schema)
-        };
+        let shared = lookup_tab_shared_catalog_ref(state, self.connection_id, target_schema);
         resolve_editor_catalog(target_schema, shared, self.tab_schema_catalog.as_deref())
     }
 
@@ -1686,9 +1711,9 @@ impl SqlEditorView {
             .map(|c| c.db_type)
             .unwrap_or(DbType::PostgreSql);
         let target_schema = self.resolve_target_schema(state);
-        let catalog = state
-            .schema_catalog_ref(self.connection_id, target_schema.as_deref())
-            .map(|cat| (cat.revision, complete_catalog(cat)));
+        let catalog =
+            lookup_tab_shared_catalog_ref(state, self.connection_id, target_schema.as_deref())
+                .map(|cat| (cat.revision, complete_catalog(cat)));
         AnalysisInputs {
             dialect,
             connection_namespaces_hash: hash_connection_namespaces(state, self.connection_id),
@@ -2070,17 +2095,17 @@ impl SqlEditorView {
             self.metadata_schema = schema;
         }
         if self.tab_schema_catalog.is_none() {
-            let from_app = self
-                .app_state
-                .read(cx)
-                .schema_catalog(self.connection_id, self.metadata_schema.as_deref())
-                .filter(|c| complete_catalog(c));
+            let from_app = lookup_tab_shared_catalog_arc(
+                self.app_state.read(cx),
+                self.connection_id,
+                self.metadata_schema.as_deref(),
+            )
+            .filter(|c| complete_catalog(c));
             if let Some(cached) = from_app {
                 self.tab_schema_catalog = Some(cached);
-            } else if let Some(ref sc) = self.metadata_schema
-                && !sc.trim().is_empty()
-                && let Ok(shared) = SHARED_EDITOR_METADATA.lock()
-                && let Some(cached_cat) = shared.get_catalog(self.connection_id, Some(sc.as_str()))
+            } else if let Ok(shared) = SHARED_EDITOR_METADATA.lock()
+                && let Some(cached_cat) =
+                    shared.get_catalog(self.connection_id, self.metadata_schema.as_deref())
                 && complete_catalog(&cached_cat)
             {
                 self.tab_schema_catalog = Some(cached_cat);
@@ -2259,13 +2284,11 @@ impl SqlEditorView {
 
         {
             let state = self.app_state.read(cx);
-            let shared_cat = if self.metadata_schema.is_none()
-                && state.connection_by_id(self.connection_id).is_some()
-            {
-                None
-            } else {
-                state.schema_catalog_ref(self.connection_id, self.metadata_schema.as_deref())
-            };
+            let shared_cat = lookup_tab_shared_catalog_ref(
+                state,
+                self.connection_id,
+                self.metadata_schema.as_deref(),
+            );
             let effective_cat = resolve_editor_catalog(
                 self.metadata_schema.as_deref(),
                 shared_cat,
@@ -4030,6 +4053,46 @@ mod tests {
         );
         assert!(p_cols.iter().any(|c| c.label == "public_status"));
         assert!(!p_cols.iter().any(|c| c.label == "analytics_revenue"));
+
+        // 3. While `analytics.orders` is still in-flight (absent from `qualified_columns`),
+        //    `a.` must NOT briefly leak `public.orders`'s columns via `table_columns` fallback.
+        let mut partial_qcols: QualifiedColumnsMap = HashMap::new();
+        partial_qcols.insert(
+            ("public".into(), "orders".into()),
+            (
+                "orders".into(),
+                vec![JoinColumn {
+                    name: "public_status".into(),
+                    col_type: Some("TEXT".into()),
+                }],
+            ),
+        );
+        let fallback_table_cols = vec![(
+            "orders".to_string(),
+            vec![JoinColumn {
+                name: "public_status".into(),
+                col_type: Some("TEXT".into()),
+            }],
+        )];
+        let in_flight_a = statement_completions(
+            stmt,
+            stmt,
+            Some(&cat_public),
+            &live_schemas,
+            None,
+            &fallback_table_cols,
+            Some(&partial_qcols),
+            Some("public"),
+            &HashMap::new(),
+            None,
+            DbType::PostgreSql,
+            "",
+            Locale::ZhCn,
+        );
+        assert!(
+            !in_flight_a.iter().any(|c| c.label == "public_status"),
+            "跨 schema 同名表在途加载时绝不能串出另一 schema 的列: {in_flight_a:?}"
+        );
     }
 
     #[test]

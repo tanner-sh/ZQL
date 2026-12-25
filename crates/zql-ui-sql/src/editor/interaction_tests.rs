@@ -788,3 +788,108 @@ fn unset_execution_schema_does_not_drift_to_sidebar_schema(cx: &mut TestAppConte
         );
     });
 }
+
+#[gpui_kit::test]
+fn unset_schema_with_empty_namespaces_never_adopts_sidebar_catalog(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    use zql_core::{ConnectionProfile, DbType, DriverMode, Environment, SshTunnelSummary};
+
+    cx.update(gpui_kit::init);
+    cx.update(zql_ui_shell::register_keybindings);
+
+    let mut view_slot = None;
+    let mut state_slot = None;
+    let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("editor-unset-empty-ns-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+        let state = cx.new(|_| AppState::new(None));
+        state.update(cx, |s, cx| {
+            s.connections = vec![ConnectionProfile {
+                id: 1,
+                name: "pg-dev".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql://localhost:5432/demo".into(),
+                username: "postgres".into(),
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: Vec::new(),
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: SshTunnelSummary::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }];
+            s.active_connection_id = Some(1);
+            s.explorer_schema = Some("analytics".into());
+            // Sidebar already loaded `analytics`, while namespaces for conn 1 have not populated yet
+            let mut analytics = sample_catalog("analytics", &["sidebar_analytics_tbl"]);
+            analytics.schemas.clear();
+            s.set_catalog(1, analytics, cx);
+        });
+        let editor = cx.new(|cx| {
+            SqlEditorView::new(1, None, engine, state.clone(), None, window, cx)
+        });
+        view_slot = Some(editor.clone());
+        state_slot = Some(state);
+        Root::new(editor, window, cx)
+    });
+    let editor = EditorWindow {
+        window,
+        view: view_slot.unwrap(),
+    };
+    let state = state_slot.unwrap();
+    editor.dispatch(cx, |window, _| window.activate_window());
+    editor.dispatch(cx, |window, cx| {
+        window.click(("input", editor.view.read(cx).editor_state.entity_id()), cx);
+    });
+
+    // Must NOT hydrate `tab_schema_catalog` from sidebar's `analytics` catalog
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(view.metadata_schema.is_none());
+        assert!(
+            view.tab_schema_catalog.is_none(),
+            "未解析页签 Schema 且命名空间为空时，绝不能预水合侧栏 analytics 目录"
+        );
+    });
+
+    editor.input(cx, "SELECT * FROM sidebar_an");
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(
+            !view
+                .completions
+                .iter()
+                .any(|c| c.label == "sidebar_analytics_tbl"),
+            "未解析页签 Schema 时绝不能补全侧栏 analytics 的表"
+        );
+    });
+
+    // Switching sidebar to another schema (`billing`) must NOT jitter `AnalysisInputs` or leak
+    let notify_count = Rc::new(Cell::new(0usize));
+    let observed = notify_count.clone();
+    let _sub =
+        cx.update(|cx| cx.observe(&editor.view, move |_, _| observed.set(observed.get() + 1)));
+    editor.dispatch(cx, |_, cx| {
+        state.update(cx, |s, cx| {
+            s.explorer_schema = Some("billing".into());
+            let mut billing = sample_catalog("billing", &["sidebar_billing_tbl"]);
+            billing.schemas.clear();
+            s.set_catalog(1, billing, cx);
+        });
+    });
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "侧栏切换其他 Schema 不应引起 execution_schema == None 的页签 AnalysisInputs 抖动"
+    );
+    cx.update(|cx| {
+        let view = editor.view.read(cx);
+        assert!(view.tab_schema_catalog.is_none());
+    });
+}
