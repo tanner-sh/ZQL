@@ -1,6 +1,6 @@
 use crate::{
     crypto::{CryptoService, hex_encode},
-    db::{Store, sqlite_err},
+    db::{Store, clamp_sqlite_limit, clamp_sqlite_offset, sqlite_err},
     i18n::{self, StoreMsg},
 };
 use chrono::{DateTime, Utc};
@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+const AUDIT_VERIFY_BATCH_SIZE: usize = 500;
 
 /// Tamper-evident SHA-256 audit hash chain with exact byte parity to `AuditChain.java`.
 pub struct AuditChain;
@@ -236,181 +238,259 @@ impl Store {
     /// Verify the audit log SHA-256 hash chain starting from `from_id` (inclusive).
     /// When `from_id` is `Some(id)`, the immediately preceding row (`id < from_id`) seeds the
     /// expected `prev_hash` so incremental verification validates linkage and tail anchor integrity.
+    ///
+    /// Reads `audit_log` in cursor-paginated batches, holding the SQLite connection lock only
+    /// briefly per batch and computing SHA-256 hashes outside the lock so concurrent writers are
+    /// not blocked on large audit tables.
     pub fn verify_audit_chain_from(
         &self,
         from_id: Option<i64>,
     ) -> ZqlResult<AuditChainVerification> {
-        let conn = self.lock_conn()?;
-        let anchor_hash: Option<String> = conn
-            .query_row(
-                "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
+        self.verify_audit_chain_from_with_batch_size(from_id, AUDIT_VERIFY_BATCH_SIZE)
+    }
 
+    pub(crate) fn verify_audit_chain_from_with_batch_size(
+        &self,
+        from_id: Option<i64>,
+        batch_size: usize,
+    ) -> ZqlResult<AuditChainVerification> {
+        type AuditVerifyRow = (
+            i64,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+
+        let batch_limit = batch_size.clamp(1, 5_000) as i64;
         let mut expected_prev: Option<String> = None;
         let mut checked_count = 0usize;
         let mut unchained_count = 0usize;
         let mut seen_chained = false;
 
-        if let Some(start_id) = from_id {
-            let predecessor: Option<Option<String>> = conn
+        // Snapshot anchor, current max id, and optional predecessor under a single brief lock so
+        // concurrent appends (`id > snapshot_max_id`) never race with anchor verification.
+        let (anchor_hash, snapshot_max_id) = {
+            let conn = self.lock_conn()?;
+            let anchor_hash: Option<String> = conn
                 .query_row(
-                    "SELECT event_hash FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT 1",
-                    params![start_id],
+                    "SELECT anchor_hash FROM audit_chain_state WHERE id = 1",
+                    [],
                     |r| r.get(0),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
-            if let Some(prev_event_hash) = predecessor {
-                if let Some(h) = prev_event_hash {
-                    seen_chained = true;
-                    expected_prev = Some(h);
-                } else {
-                    let prior_chained: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(1) FROM audit_log WHERE id < ?1 AND event_hash IS NOT NULL",
-                            params![start_id],
-                            |r| r.get(0),
-                        )
-                        .map_err(sqlite_err)?;
-                    if prior_chained > 0 {
-                        return Ok(AuditChainVerification {
-                            status: AuditChainStatus::Invalid,
-                            checked_count: 0,
-                            unchained_count: 1,
-                            first_invalid_id: Some(start_id),
-                            anchor_hash,
-                            message: i18n::format_audit_preceding_missing_hash(start_id),
-                        });
+
+            let snapshot_max_id: Option<i64> = conn
+                .query_row("SELECT MAX(id) FROM audit_log", [], |r| r.get(0))
+                .map_err(sqlite_err)?;
+
+            if let Some(start_id) = from_id {
+                let predecessor: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT event_hash FROM audit_log WHERE id < ?1 ORDER BY id DESC LIMIT 1",
+                        params![start_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if let Some(prev_event_hash) = predecessor {
+                    if let Some(h) = prev_event_hash {
+                        seen_chained = true;
+                        expected_prev = Some(h);
+                    } else {
+                        let prior_chained: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(1) FROM audit_log WHERE id < ?1 AND event_hash IS NOT NULL",
+                                params![start_id],
+                                |r| r.get(0),
+                            )
+                            .map_err(sqlite_err)?;
+                        if prior_chained > 0 {
+                            return Ok(AuditChainVerification {
+                                status: AuditChainStatus::Invalid,
+                                checked_count: 0,
+                                unchained_count: 1,
+                                first_invalid_id: Some(start_id),
+                                anchor_hash,
+                                message: i18n::format_audit_preceding_missing_hash(start_id),
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, actor, action, connection_id, target, detail,
-                        remote_address, forwarded_for, user_agent, request_id,
-                        prev_hash, event_hash, created_at_ms
-                 FROM audit_log
-                 WHERE (?1 IS NULL OR id >= ?1)
-                 ORDER BY id ASC",
-            )
-            .map_err(sqlite_err)?;
+            (anchor_hash, snapshot_max_id)
+        };
 
-        let rows = stmt
-            .query_map(params![from_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, i64>(12)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
+        if let Some(max_id) = snapshot_max_id {
+            let mut next_min_id: i64 = from_id.unwrap_or(i64::MIN);
+            while next_min_id <= max_id {
+                // Hold the SQLite lock only long enough to copy a single batch into memory.
+                let batch: Vec<AuditVerifyRow> = {
+                    let conn = self.lock_conn()?;
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, actor, action, connection_id, target, detail,
+                                    remote_address, forwarded_for, user_agent, request_id,
+                                    prev_hash, event_hash, created_at_ms
+                             FROM audit_log
+                             WHERE id >= ?1 AND id <= ?2
+                             ORDER BY id ASC
+                             LIMIT ?3",
+                        )
+                        .map_err(sqlite_err)?;
+                    let rows = stmt
+                        .query_map(params![next_min_id, max_id, batch_limit], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<i64>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, Option<String>>(6)?,
+                                r.get::<_, Option<String>>(7)?,
+                                r.get::<_, Option<String>>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                                r.get::<_, Option<String>>(10)?,
+                                r.get::<_, Option<String>>(11)?,
+                                r.get::<_, i64>(12)?,
+                            ))
+                        })
+                        .map_err(sqlite_err)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+                };
 
-        for row in rows {
-            let (
-                id,
-                actor,
-                action,
-                connection_id,
-                target,
-                detail,
-                remote_address,
-                forwarded_for,
-                user_agent,
-                request_id,
-                prev_hash,
-                event_hash,
-                created_at_ms,
-            ) = row.map_err(sqlite_err)?;
-
-            let Some(stored_hash) = event_hash else {
-                if seen_chained {
-                    return Ok(AuditChainVerification {
-                        status: AuditChainStatus::Invalid,
-                        checked_count,
-                        unchained_count: unchained_count + 1,
-                        first_invalid_id: Some(id),
-                        anchor_hash,
-                        message: i18n::format_audit_row_missing_hash(id),
-                    });
+                if batch.is_empty() {
+                    break;
                 }
-                unchained_count += 1;
-                continue;
+                let last_id = batch.last().map(|r| r.0).unwrap_or(max_id);
+
+                // Perform SHA-256 verification outside the SQLite lock.
+                for (
+                    id,
+                    actor,
+                    action,
+                    connection_id,
+                    target,
+                    detail,
+                    remote_address,
+                    forwarded_for,
+                    user_agent,
+                    request_id,
+                    prev_hash,
+                    event_hash,
+                    created_at_ms,
+                ) in batch
+                {
+                    let Some(stored_hash) = event_hash else {
+                        if seen_chained {
+                            return Ok(AuditChainVerification {
+                                status: AuditChainStatus::Invalid,
+                                checked_count,
+                                unchained_count: unchained_count + 1,
+                                first_invalid_id: Some(id),
+                                anchor_hash,
+                                message: i18n::format_audit_row_missing_hash(id),
+                            });
+                        }
+                        unchained_count += 1;
+                        continue;
+                    };
+
+                    if !seen_chained && prev_hash.is_some() {
+                        return Ok(AuditChainVerification {
+                            status: AuditChainStatus::Invalid,
+                            checked_count,
+                            unchained_count,
+                            first_invalid_id: Some(id),
+                            anchor_hash,
+                            message: i18n::format_audit_first_row_non_null_prev(id),
+                        });
+                    }
+
+                    if seen_chained && prev_hash != expected_prev {
+                        return Ok(AuditChainVerification {
+                            status: AuditChainStatus::Invalid,
+                            checked_count,
+                            unchained_count,
+                            first_invalid_id: Some(id),
+                            anchor_hash,
+                            message: i18n::format_audit_prev_hash_mismatch(id),
+                        });
+                    }
+
+                    let recomputed = AuditChain::compute_event_hash(
+                        prev_hash.as_deref(),
+                        &actor,
+                        &action,
+                        connection_id,
+                        target.as_deref(),
+                        detail.as_deref(),
+                        remote_address.as_deref(),
+                        forwarded_for.as_deref(),
+                        user_agent.as_deref(),
+                        request_id.as_deref(),
+                        created_at_ms,
+                    );
+                    if recomputed != stored_hash {
+                        return Ok(AuditChainVerification {
+                            status: AuditChainStatus::Invalid,
+                            checked_count,
+                            unchained_count,
+                            first_invalid_id: Some(id),
+                            anchor_hash,
+                            message: i18n::format_audit_event_hash_mismatch(id),
+                        });
+                    }
+
+                    seen_chained = true;
+                    checked_count += 1;
+                    expected_prev = Some(stored_hash);
+                }
+
+                match last_id.checked_add(1) {
+                    Some(next) if last_id < max_id => next_min_id = next,
+                    _ => break,
+                }
+            }
+
+            // Fail-Closed when `audit_log` is non-empty yet `audit_chain_state` anchor is missing/cleared.
+            let Some(ref anchor) = anchor_hash else {
+                return Ok(AuditChainVerification {
+                    status: AuditChainStatus::Invalid,
+                    checked_count,
+                    unchained_count,
+                    first_invalid_id: None,
+                    anchor_hash: None,
+                    message: StoreMsg::AuditChainAnchorMissing.text().to_string(),
+                });
             };
-
-            if !seen_chained && prev_hash.is_some() {
+            if expected_prev.as_deref() != Some(anchor.as_str()) {
                 return Ok(AuditChainVerification {
                     status: AuditChainStatus::Invalid,
                     checked_count,
                     unchained_count,
-                    first_invalid_id: Some(id),
+                    first_invalid_id: None,
                     anchor_hash,
-                    message: i18n::format_audit_first_row_non_null_prev(id),
+                    message: StoreMsg::AuditChainHeadAnchorMismatch.text().to_string(),
                 });
             }
-
-            if seen_chained && prev_hash != expected_prev {
-                return Ok(AuditChainVerification {
-                    status: AuditChainStatus::Invalid,
-                    checked_count,
-                    unchained_count,
-                    first_invalid_id: Some(id),
-                    anchor_hash,
-                    message: i18n::format_audit_prev_hash_mismatch(id),
-                });
-            }
-
-            let recomputed = AuditChain::compute_event_hash(
-                prev_hash.as_deref(),
-                &actor,
-                &action,
-                connection_id,
-                target.as_deref(),
-                detail.as_deref(),
-                remote_address.as_deref(),
-                forwarded_for.as_deref(),
-                user_agent.as_deref(),
-                request_id.as_deref(),
-                created_at_ms,
-            );
-            if recomputed != stored_hash {
-                return Ok(AuditChainVerification {
-                    status: AuditChainStatus::Invalid,
-                    checked_count,
-                    unchained_count,
-                    first_invalid_id: Some(id),
-                    anchor_hash,
-                    message: i18n::format_audit_event_hash_mismatch(id),
-                });
-            }
-
-            seen_chained = true;
-            checked_count += 1;
-            expected_prev = Some(stored_hash);
-        }
-
-        if let Some(ref anchor) = anchor_hash
-            && expected_prev.as_deref() != Some(anchor.as_str())
-        {
+        } else if anchor_hash.is_some() {
+            // `audit_log` is empty while an anchor still exists -> full table truncation detected.
             return Ok(AuditChainVerification {
                 status: AuditChainStatus::Invalid,
-                checked_count,
-                unchained_count,
+                checked_count: 0,
+                unchained_count: 0,
                 first_invalid_id: None,
                 anchor_hash,
                 message: StoreMsg::AuditChainHeadAnchorMismatch.text().to_string(),
@@ -469,8 +549,8 @@ impl Store {
         max_limit: usize,
     ) -> ZqlResult<Vec<AuditLogEntry>> {
         let conn = self.lock_conn()?;
-        let limit = query.limit.unwrap_or(default_limit).min(max_limit) as i64;
-        let offset = query.offset.unwrap_or(0) as i64;
+        let limit = clamp_sqlite_limit(query.limit.unwrap_or(default_limit), max_limit);
+        let offset = clamp_sqlite_offset(query.offset.unwrap_or(0));
         let kw = query
             .keyword
             .as_deref()
@@ -603,13 +683,28 @@ fn csv_escape(s: &str) -> String {
 
 // ── Async Audit Webhook Service ──────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditWebhookConfig {
     pub url: String,
     pub hmac_secret: Option<String>,
     pub queue_capacity: usize,
     pub cooldown: Duration,
     pub max_per_minute: usize,
+}
+
+impl std::fmt::Debug for AuditWebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditWebhookConfig")
+            .field("url", &self.url)
+            .field(
+                "hmac_secret",
+                &self.hmac_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("queue_capacity", &self.queue_capacity)
+            .field("cooldown", &self.cooldown)
+            .field("max_per_minute", &self.max_per_minute)
+            .finish()
+    }
 }
 
 impl Default for AuditWebhookConfig {
@@ -649,6 +744,47 @@ fn allow_private_webhook_from_env() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn extract_nat64_v4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
+fn extract_ipv4_compat_v4(v6: std::net::Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    // Deprecated IPv4-compatible IPv6 ::/96 excluding :: and ::1
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+        && !(segs[6] == 0 && segs[7] <= 1)
+    {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -657,11 +793,16 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
             v4.is_link_local() || (oct[0] == 100 && oct[1] == 100 && oct[2] == 100 && oct[3] == 200)
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = v6
+                .to_ipv4_mapped()
+                .or_else(|| extract_nat64_v4(v6))
+                .or_else(|| extract_ipv4_compat_v4(v6))
+            {
                 return is_cloud_metadata_ip(IpAddr::V4(v4));
             }
             // fe80::/10 link-local or fd00:ec2::254 (AWS IMDSv2 IPv6)
-            (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
         }
     }
 }
@@ -676,7 +817,10 @@ fn is_forbidden_ssrf_ip(ip: IpAddr, allow_private: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let is_this_network = oct[0] == 0; // 0.0.0.0/8 ("this host / this network")
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19); // 198.18.0.0/15
+            let is_reserved = oct[0] >= 240; // 240.0.0.0/4
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -684,22 +828,85 @@ fn is_forbidden_ssrf_ip(ip: IpAddr, allow_private: bool) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                || is_this_network
                 || is_cgnat
+                || is_benchmark
+                || is_reserved
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_forbidden_ssrf_ip(IpAddr::V4(v4), allow_private);
             }
-            let seg0 = v6.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let segs = v6.segments();
+            // NAT64 well-known 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+            let is_nat64 = (segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
+            if let Some(v4) = extract_ipv4_compat_v4(v6)
+                && is_forbidden_ssrf_ip(IpAddr::V4(v4), allow_private)
+            {
+                return true;
+            }
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_unique_local
                 || is_link_local
+                || is_nat64
+                || is_discard
+                || is_doc
         }
     }
+}
+
+/// Resolve a webhook host once and validate every resolved IP against the SSRF policy.
+/// Fail-Closed: DNS lookup errors, empty address lists, or any forbidden IP reject delivery.
+pub(crate) async fn resolve_and_validate_webhook_addrs(
+    clean_host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_forbidden_ssrf_ip(ip, allow_private) {
+            return Err(format!(
+                "IP literal {clean_host} violates audit webhook SSRF policy"
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if is_forbidden_ssrf_hostname(clean_host, allow_private) {
+        return Err(format!(
+            "hostname {clean_host} violates audit webhook SSRF policy"
+        ));
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| format!("DNS lookup failed for {clean_host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "DNS lookup returned zero addresses for {clean_host}"
+        ));
+    }
+    for addr in &addrs {
+        if is_forbidden_ssrf_ip(addr.ip(), allow_private) {
+            return Err(format!(
+                "resolved IP {} for {clean_host} violates audit webhook SSRF policy",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs)
 }
 
 fn is_forbidden_ssrf_hostname(host: &str, allow_private: bool) -> bool {
@@ -792,32 +999,40 @@ impl AuditWebhookService {
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 enabled = true;
                 handle.spawn(async move {
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(10))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .ok();
                     while let Some(entry) = rx.recv().await {
-                        let Some(ref client) = client else { continue };
                         let Ok(parsed) = reqwest::Url::parse(&trimmed_url) else {
                             continue;
                         };
-                        if let (Some(host), Some(port)) =
+                        let (Some(host), Some(port)) =
                             (parsed.host_str(), parsed.port_or_known_default())
-                        {
-                            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-                            if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await
-                                && addrs
-                                    .into_iter()
-                                    .any(|a| is_forbidden_ssrf_ip(a.ip(), allow_private))
+                        else {
+                            continue;
+                        };
+                        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+                        let validated_addrs =
+                            match resolve_and_validate_webhook_addrs(clean_host, port, allow_private)
+                                .await
                             {
-                                tracing::warn!(
-                                    target: "zql_store::audit",
-                                    "Audit webhook delivery blocked: resolved IP for {clean_host} violates SSRF policy"
-                                );
-                                continue;
-                            }
+                                Ok(addrs) => addrs,
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        target: "zql_store::audit",
+                                        "Audit webhook delivery blocked (Fail-Closed): {reason}"
+                                    );
+                                    continue;
+                                }
+                            };
+                        // Pin the already-validated IP addresses on the client so reqwest does not
+                        // perform a second DNS lookup (prevents DNS Rebinding TOCTOU).
+                        let mut builder = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(10))
+                            .redirect(reqwest::redirect::Policy::none());
+                        if clean_host.parse::<IpAddr>().is_err() {
+                            builder = builder.resolve_to_addrs(clean_host, &validated_addrs);
                         }
+                        let Ok(client) = builder.build() else {
+                            continue;
+                        };
                         let Ok(body) = serde_json::to_vec(&serde_json::json!({
                             "type": "zql.audit",
                             "occurredAt": entry.created_at,

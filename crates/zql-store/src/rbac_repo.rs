@@ -13,10 +13,21 @@ use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 use rand::RngCore;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 pub const DEFAULT_LOCKOUT_THRESHOLD: i32 = 5;
 pub const DEFAULT_LOCKOUT_MINUTES: i64 = 15;
+
+/// Lazily initialized valid Argon2id PHC hash with identical parameters to real user passwords,
+/// used to equalize authentication timing when a username does not exist.
+fn dummy_argon2_hash() -> &'static str {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH.get_or_init(|| {
+        hash_password_argon2("zql-dummy-timing-equalizer-passphrase")
+            .expect("Argon2id dummy hash generation must succeed")
+    })
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -84,12 +95,21 @@ pub struct AppAccessTokenRecord {
     pub created_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedAccessToken {
     pub token: AppAccessTokenRecord,
     /// Full secret `zql_pat_<id>.<secret>` returned once at creation time.
     pub plaintext: String,
+}
+
+impl std::fmt::Debug for CreatedAccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedAccessToken")
+            .field("token", &self.token)
+            .field("plaintext", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,25 +132,53 @@ impl Store {
         if username.is_empty() {
             return Err(ZqlError::bad_request(StoreMsg::RbacUsernameEmpty.text()));
         }
-        if password.len() < 8 {
+        let display_name = display_name.trim();
+        let role_up = role.trim().to_ascii_uppercase();
+        if username.len() > 120
+            || !username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || display_name.is_empty()
+            || display_name.chars().count() > 120
+            || !matches!(role_up.as_str(), "ADMIN" | "OPERATOR" | "VIEWER")
+        {
+            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidUserInput.text()));
+        }
+        if password.trim().is_empty() || !(12..=1000).contains(&password.chars().count()) {
             return Err(ZqlError::bad_request(
-                StoreMsg::RbacPasswordTooShort.text(),
+                StoreMsg::RbacInvalidPasswordLength.text(),
             ));
         }
         let hash = hash_password_argon2(password)?;
         let now = Utc::now().to_rfc3339();
-        let role_up = role.trim().to_ascii_uppercase();
         let id = {
-            let conn = self.lock_conn()?;
-            conn.execute(
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction().map_err(sqlite_err)?;
+            let dup: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_user WHERE LOWER(username) = LOWER(?1))",
+                    params![username],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(sqlite_err)?
+                != 0;
+            if dup {
+                return Err(ZqlError::conflict(
+                    ErrorCode::BadRequest,
+                    StoreMsg::RbacUsernameTaken.text(),
+                ));
+            }
+            tx.execute(
                 "INSERT INTO app_user (
                     provider, subject, username, display_name, password_hash, role,
                     enabled, auth_version, failed_login_attempts, locked_until, created_at, updated_at
                 ) VALUES ('LOCAL', NULL, ?1, ?2, ?3, ?4, 1, 1, 0, NULL, ?5, ?5)",
-                params![username, display_name.trim(), &hash, &role_up, &now],
+                params![username, display_name, &hash, &role_up, &now],
             )
-            .map_err(sqlite_err)?;
-            conn.last_insert_rowid()
+            .map_err(map_unique_username_err)?;
+            let new_id = tx.last_insert_rowid();
+            tx.commit().map_err(sqlite_err)?;
+            new_id
         };
         self.get_user(id)
     }
@@ -177,52 +225,105 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
-    /// Authenticate a local user with Argon2id verification + failed-attempt lockout tracking.
+    /// Authenticate a local user with Argon2id verification, timing-side-channel equalization,
+    /// and transactional failed-attempt lockout tracking (no concurrent TOCTOU or account enumeration).
     pub fn authenticate_local_user(
         &self,
         username: &str,
         password: &str,
     ) -> ZqlResult<AppUserRecord> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        type LocalUserAuthRow = (i64, Option<String>, bool, i32, Option<String>);
-        let row: Option<LocalUserAuthRow> = {
+        type LocalUserLookupRow = (i64, Option<String>);
+        let row: Option<LocalUserLookupRow> = {
             let conn = self.lock_conn()?;
             conn.query_row(
-                "SELECT id, password_hash, enabled, failed_login_attempts, locked_until
+                "SELECT id, password_hash
                  FROM app_user WHERE LOWER(username) = LOWER(?1) AND provider = 'LOCAL'",
                 params![username.trim()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        int_to_bool(r.get(2)?),
-                        r.get(3)?,
-                        r.get(4)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(sqlite_err)?
         };
 
-        let (user_id, pw_hash, enabled, failed_attempts, locked_until) = row.ok_or_else(|| {
-            ZqlError::new(
+        // Always execute an equivalent-cost Argon2id verification outside the DB lock so unknown
+        // usernames cannot be distinguished from existing ones by response latency.
+        let Some((user_id, Some(pw_hash))) = row else {
+            let _ = verify_password_argon2(password, dummy_argon2_hash());
+            return Err(ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
                 StoreMsg::RbacInvalidCredentials.text(),
+            ));
+        };
+
+        let valid = verify_password_argon2(password, &pw_hash);
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        // Re-read current account status and lockout state inside the transaction so concurrent
+        // failed logins cannot bypass `DEFAULT_LOCKOUT_THRESHOLD` via TOCTOU.
+        let state: Option<(bool, i32, Option<String>)> = tx
+            .query_row(
+                "SELECT enabled, failed_login_attempts, locked_until
+                 FROM app_user WHERE id = ?1 AND provider = 'LOCAL'",
+                params![user_id],
+                |r| Ok((int_to_bool(r.get(0)?), r.get(1)?, r.get(2)?)),
             )
-        })?;
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let Some((enabled, failed_attempts, locked_until)) = state else {
+            return Err(ZqlError::new(
+                401,
+                ErrorCode::AuthRequired,
+                StoreMsg::RbacInvalidCredentials.text(),
+            ));
+        };
+
+        let is_locked = locked_until
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| dt.with_timezone(&Utc) > now);
+
+        if !valid {
+            // Never reveal disabled/locked state on wrong password (prevents account enumeration).
+            if enabled && !is_locked {
+                // If an earlier lockout window has expired, reset the counter before counting this failure.
+                let base_attempts = if locked_until.is_some() {
+                    0
+                } else {
+                    failed_attempts.max(0)
+                };
+                let next_attempts = base_attempts.saturating_add(1);
+                let next_lock = if next_attempts >= DEFAULT_LOCKOUT_THRESHOLD {
+                    Some((now + Duration::minutes(DEFAULT_LOCKOUT_MINUTES)).to_rfc3339())
+                } else {
+                    None
+                };
+                tx.execute(
+                    "UPDATE app_user SET failed_login_attempts = ?1, locked_until = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![next_attempts, next_lock.as_deref(), &now_str, user_id],
+                )
+                .map_err(sqlite_err)?;
+                tx.commit().map_err(sqlite_err)?;
+            }
+            return Err(ZqlError::new(
+                401,
+                ErrorCode::AuthRequired,
+                StoreMsg::RbacInvalidCredentials.text(),
+            ));
+        }
+
         if !enabled {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
                 StoreMsg::RbacAccountDisabled.text(),
             ));
         }
-        if let Some(lock_str) = locked_until.as_deref()
-            && let Ok(lock_dt) = DateTime::parse_from_rfc3339(lock_str)
-            && lock_dt.with_timezone(&Utc) > now
-        {
+        if is_locked {
             return Err(ZqlError::new(
                 423,
                 ErrorCode::AccessDenied,
@@ -230,39 +331,22 @@ impl Store {
             ));
         }
 
-        let valid = pw_hash
-            .as_deref()
-            .is_some_and(|h| verify_password_argon2(password, h));
-
-        if !valid {
-            let next_attempts = failed_attempts + 1;
-            let next_lock = if next_attempts >= DEFAULT_LOCKOUT_THRESHOLD {
-                Some((now + Duration::minutes(DEFAULT_LOCKOUT_MINUTES)).to_rfc3339())
-            } else {
-                None
-            };
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "UPDATE app_user SET failed_login_attempts = ?1, locked_until = ?2, updated_at = ?3 WHERE id = ?4",
-                params![next_attempts, next_lock.as_deref(), &now_str, user_id],
+        tx.execute(
+            "UPDATE app_user SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![&now_str, user_id],
+        )
+        .map_err(sqlite_err)?;
+        let user = tx
+            .query_row(
+                "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
+                        failed_login_attempts, locked_until, last_login_at, created_at, updated_at
+                 FROM app_user WHERE id = ?1",
+                params![user_id],
+                map_user_row,
             )
             .map_err(sqlite_err)?;
-            return Err(ZqlError::new(
-                401,
-                ErrorCode::AuthRequired,
-                StoreMsg::RbacInvalidCredentials.text(),
-            ));
-        }
-
-        {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "UPDATE app_user SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?1, updated_at = ?1 WHERE id = ?2",
-                params![&now_str, user_id],
-            )
-            .map_err(sqlite_err)?;
-        }
-        self.get_user(user_id)
+        tx.commit().map_err(sqlite_err)?;
+        Ok(user)
     }
 
     /// Increment `auth_version` (invalidating previously issued sessions & PATs).
@@ -284,19 +368,25 @@ impl Store {
         name: &str,
         description: Option<&str>,
     ) -> ZqlResult<AppUserGroupRecord> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 120 {
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacInvalidUserGroupName.text(),
+            ));
+        }
         let now = Utc::now().to_rfc3339();
         let id = {
             let conn = self.lock_conn()?;
             conn.execute(
                 "INSERT INTO app_user_group (name, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                params![name.trim(), description, &now],
+                params![trimmed, description, &now],
             )
-            .map_err(sqlite_err)?;
+            .map_err(map_unique_group_err)?;
             conn.last_insert_rowid()
         };
         Ok(AppUserGroupRecord {
             id,
-            name: name.trim().to_string(),
+            name: trimmed.to_string(),
             description: description.map(ToString::to_string),
             member_user_ids: Vec::new(),
             created_at: now.clone(),
@@ -367,6 +457,69 @@ impl Store {
 
     // ── Connection Access Policy & Grants ────────────────────────────────────
 
+    pub fn get_connection_access_policy(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<Option<ConnectionAccessPolicyRecord>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT connection_id, access_mode, owner_user_id, created_at, updated_at
+             FROM connection_access_policy WHERE connection_id = ?1",
+            params![connection_id],
+            |r| {
+                Ok(ConnectionAccessPolicyRecord {
+                    connection_id: r.get(0)?,
+                    access_mode: r.get(1)?,
+                    owner_user_id: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    pub fn list_connection_access_grants(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<Vec<ConnectionAccessGrantRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT connection_id, grantee_type, grantee_id, permission, created_at
+                 FROM connection_access_grant
+                 WHERE connection_id = ?1
+                 ORDER BY grantee_type ASC, grantee_id ASC, permission ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![connection_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cid, grantee_type, grantee_id, perm_str, created_at) = row.map_err(sqlite_err)?;
+            if let Some(permission) = str_to_perm(&perm_str) {
+                out.push(ConnectionAccessGrantRecord {
+                    connection_id: cid,
+                    grantee_type,
+                    grantee_id,
+                    permission,
+                    created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_connection_access_policy(
         &self,
         connection_id: i64,
@@ -391,13 +544,21 @@ impl Store {
             params![connection_id, &mode, owner_user_id, &now],
         )
         .map_err(sqlite_err)?;
-        Ok(ConnectionAccessPolicyRecord {
-            connection_id,
-            access_mode: mode,
-            owner_user_id,
-            created_at: now.clone(),
-            updated_at: now,
-        })
+        conn.query_row(
+            "SELECT connection_id, access_mode, owner_user_id, created_at, updated_at
+             FROM connection_access_policy WHERE connection_id = ?1",
+            params![connection_id],
+            |r| {
+                Ok(ConnectionAccessPolicyRecord {
+                    connection_id: r.get(0)?,
+                    access_mode: r.get(1)?,
+                    owner_user_id: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            },
+        )
+        .map_err(sqlite_err)
     }
 
     pub fn grant_connection_permission(
@@ -468,8 +629,13 @@ impl Store {
         if !user.enabled {
             return Ok(HashSet::new());
         }
-        if user.role.eq_ignore_ascii_case("ADMIN") {
+        let role = user.role.trim().to_ascii_uppercase();
+        if role == "ADMIN" {
             return Ok(all_permissions());
+        }
+        // Fail-Closed for any unknown/corrupted role value.
+        if role != "OPERATOR" && role != "VIEWER" {
+            return Ok(HashSet::new());
         }
 
         let conn = self.lock_conn()?;
@@ -484,13 +650,14 @@ impl Store {
 
         let (mode, owner_user_id) = policy.unwrap_or_else(|| ("OPEN".to_string(), None));
         if mode.eq_ignore_ascii_case("OPEN") {
-            if user.role.eq_ignore_ascii_case("VIEWER") {
-                return Ok(HashSet::from([
+            return match role.as_str() {
+                "VIEWER" => Ok(HashSet::from([
                     ConnectionPermission::ViewMetadata,
                     ConnectionPermission::Query,
-                ]));
-            }
-            return Ok(all_permissions());
+                ])),
+                "OPERATOR" => Ok(all_permissions()),
+                _ => Ok(HashSet::new()),
+            };
         }
 
         if owner_user_id == Some(user_id) {
@@ -533,7 +700,10 @@ impl Store {
         connection_ids: &[i64],
         expires_at: Option<&str>,
     ) -> ZqlResult<CreatedAccessToken> {
-        let user = self.get_user(user_id)?;
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.chars().count() > 120 {
+            return Err(ZqlError::bad_request(StoreMsg::RbacTokenNameEmpty.text()));
+        }
         let scope = connection_scope.trim().to_ascii_uppercase();
         if scope != "ALL" && scope != "SELECTED" {
             return Err(ZqlError::bad_request(
@@ -547,7 +717,28 @@ impl Store {
                 StoreMsg::RbacSelectedScopeRequiresConnection.text(),
             ));
         }
+        if scope == "ALL" && !connection_ids.is_empty() {
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacTokenScopeMismatch.text(),
+            ));
+        }
+        let normalized_expires = match expires_at.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                DateTime::parse_from_rfc3339(raw).map_err(|_| {
+                    ZqlError::bad_request(StoreMsg::RbacTokenExpiresAtInvalid.text())
+                })?;
+                Some(raw.to_string())
+            }
+            None => None,
+        };
+        let dedup_conn_ids: Vec<i64> = connection_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
+        let user = self.get_user(user_id)?;
         let token_id = format!("pat_{}", uuid::Uuid::new_v4().simple());
         let mut raw_secret = [0u8; 24];
         rand::rng().fill_bytes(&mut raw_secret);
@@ -567,17 +758,17 @@ impl Store {
                 params![
                     &token_id,
                     user.id,
-                    name.trim(),
+                    trimmed_name,
                     &secret_hash,
                     user.auth_version,
                     &user.provider,
                     &scope,
-                    expires_at,
+                    normalized_expires.as_deref(),
                     &now,
                 ],
             )
             .map_err(sqlite_err)?;
-            for &cid in connection_ids {
+            for &cid in &dedup_conn_ids {
                 tx.execute(
                     "INSERT OR IGNORE INTO app_access_token_connection (token_id, connection_id) VALUES (?1, ?2)",
                     params![&token_id, cid],
@@ -590,12 +781,12 @@ impl Store {
         let token = AppAccessTokenRecord {
             id: token_id,
             user_id: user.id,
-            name: name.trim().to_string(),
+            name: trimmed_name.to_string(),
             issued_auth_version: user.auth_version,
             issued_provider: user.provider,
             connection_scope: scope,
-            connection_ids: connection_ids.to_vec(),
-            expires_at: expires_at.map(ToString::to_string),
+            connection_ids: dedup_conn_ids,
+            expires_at: normalized_expires,
             last_used_at: None,
             last_used_ip: None,
             revoked_at: None,
@@ -614,47 +805,36 @@ impl Store {
             return Ok(None);
         }
         let secret_hash = CryptoService::sha256_hex(trimmed.as_bytes());
-        let token_opt: Option<AppAccessTokenRecord> = {
-            let conn = self.lock_conn()?;
-            let row = conn
-                .query_row(
-                    "SELECT id, user_id, name, issued_auth_version, issued_provider, connection_scope,
-                            expires_at, last_used_at, last_used_ip, revoked_at, created_at
-                     FROM app_access_token WHERE secret_hash = ?1",
-                    params![&secret_hash],
-                    |r| {
-                        Ok(AppAccessTokenRecord {
-                            id: r.get(0)?,
-                            user_id: r.get(1)?,
-                            name: r.get(2)?,
-                            issued_auth_version: r.get(3)?,
-                            issued_provider: r.get(4)?,
-                            connection_scope: r.get(5)?,
-                            connection_ids: Vec::new(),
-                            expires_at: r.get(6)?,
-                            last_used_at: r.get(7)?,
-                            last_used_ip: r.get(8)?,
-                            revoked_at: r.get(9)?,
-                            created_at: r.get(10)?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if let Some(mut tok) = row {
-                let mut cstmt = conn
-                    .prepare("SELECT connection_id FROM app_access_token_connection WHERE token_id = ?1 ORDER BY connection_id ASC")
-                    .map_err(sqlite_err)?;
-                tok.connection_ids = cstmt
-                    .query_map(params![&tok.id], |r| r.get::<_, i64>(0))
-                    .map_err(sqlite_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(sqlite_err)?;
-                Some(tok)
-            } else {
-                None
-            }
-        };
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        let token_opt: Option<AppAccessTokenRecord> = tx
+            .query_row(
+                "SELECT id, user_id, name, issued_auth_version, issued_provider, connection_scope,
+                        expires_at, last_used_at, last_used_ip, revoked_at, created_at
+                 FROM app_access_token WHERE secret_hash = ?1",
+                params![&secret_hash],
+                |r| {
+                    Ok(AppAccessTokenRecord {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        name: r.get(2)?,
+                        issued_auth_version: r.get(3)?,
+                        issued_provider: r.get(4)?,
+                        connection_scope: r.get(5)?,
+                        connection_ids: Vec::new(),
+                        expires_at: r.get(6)?,
+                        last_used_at: r.get(7)?,
+                        last_used_ip: r.get(8)?,
+                        revoked_at: r.get(9)?,
+                        created_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sqlite_err)?;
 
         let Some(mut token) = token_opt else {
             return Ok(None);
@@ -663,25 +843,46 @@ impl Store {
             return Ok(None);
         }
         if let Some(exp) = token.expires_at.as_deref()
-            && DateTime::parse_from_rfc3339(exp).map_or(true, |d| d <= Utc::now())
+            && DateTime::parse_from_rfc3339(exp).map_or(true, |d| d <= now_dt)
         {
             return Ok(None);
         }
 
-        let user = self.get_user(token.user_id)?;
+        let user_opt: Option<AppUserRecord> = tx
+            .query_row(
+                "SELECT id, provider, subject, username, display_name, role, enabled, auth_version,
+                        failed_login_attempts, locked_until, last_login_at, created_at, updated_at
+                 FROM app_user WHERE id = ?1",
+                params![token.user_id],
+                map_user_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(user) = user_opt else {
+            return Ok(None);
+        };
         if !user.enabled || user.auth_version != token.issued_auth_version {
             return Ok(None);
         }
 
-        let now = Utc::now().to_rfc3339();
         {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3",
-                params![&now, remote_ip, &token.id],
-            )
-            .map_err(sqlite_err)?;
+            let mut cstmt = tx
+                .prepare("SELECT connection_id FROM app_access_token_connection WHERE token_id = ?1 ORDER BY connection_id ASC")
+                .map_err(sqlite_err)?;
+            token.connection_ids = cstmt
+                .query_map(params![&token.id], |r| r.get::<_, i64>(0))
+                .map_err(sqlite_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_err)?;
         }
+
+        tx.execute(
+            "UPDATE app_access_token SET last_used_at = ?1, last_used_ip = ?2 WHERE id = ?3 AND revoked_at IS NULL",
+            params![&now, remote_ip, &token.id],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+
         token.last_used_at = Some(now);
         token.last_used_ip = remote_ip.map(ToString::to_string);
         Ok(Some(VerifiedAccessToken { user, token }))
@@ -691,7 +892,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         conn.execute(
-            "UPDATE app_access_token SET revoked_at = ?1 WHERE id = ?2",
+            "UPDATE app_access_token SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
             params![&now, token_id],
         )
         .map_err(sqlite_err)?;
@@ -811,6 +1012,27 @@ fn perm_to_str(p: ConnectionPermission) -> &'static str {
         ConnectionPermission::BackupRestore => "BACKUP_RESTORE",
         ConnectionPermission::ConnectionAdmin => "CONNECTION_ADMIN",
     }
+}
+
+pub(crate) fn map_unique_username_err(err: rusqlite::Error) -> ZqlError {
+    if let rusqlite::Error::SqliteFailure(ref f, _) = err
+        && f.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return ZqlError::conflict(ErrorCode::BadRequest, StoreMsg::RbacUsernameTaken.text());
+    }
+    sqlite_err(err)
+}
+
+pub(crate) fn map_unique_group_err(err: rusqlite::Error) -> ZqlError {
+    if let rusqlite::Error::SqliteFailure(ref f, _) = err
+        && f.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return ZqlError::conflict(
+            ErrorCode::BadRequest,
+            StoreMsg::RbacUserGroupNameTaken.text(),
+        );
+    }
+    sqlite_err(err)
 }
 
 fn str_to_perm(s: &str) -> Option<ConnectionPermission> {

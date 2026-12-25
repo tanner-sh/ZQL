@@ -1,6 +1,6 @@
 use crate::{
     connections::{encrypt_new_secret, resolve_secret_update},
-    db::{Store, bool_to_int, int_to_bool, sqlite_err},
+    db::{Store, bool_to_int, clamp_sqlite_limit, clamp_sqlite_offset, int_to_bool, sqlite_err},
     i18n::StoreMsg,
 };
 use chrono::Utc;
@@ -75,7 +75,7 @@ pub struct StorageProfileRecord {
     pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageProfileRequest {
     pub name: String,
@@ -103,6 +103,39 @@ pub struct StorageProfileRequest {
     pub enabled: bool,
 }
 
+impl std::fmt::Debug for StorageProfileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageProfileRequest")
+            .field("name", &self.name)
+            .field("storage_type", &self.storage_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("base_path", &self.base_path)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("smb_share", &self.smb_share)
+            .field("smb_domain", &self.smb_domain)
+            .field("nfs_export_path", &self.nfs_export_path)
+            .field("nfs_uid", &self.nfs_uid)
+            .field("nfs_gid", &self.nfs_gid)
+            .field("nfs_groups", &self.nfs_groups)
+            .field("ftp_tls_mode", &self.ftp_tls_mode)
+            .field("sftp_auth_mode", &self.sftp_auth_mode)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "private_key_passphrase",
+                &self.private_key_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("server_fingerprint", &self.server_fingerprint)
+            .field("skip_server_verification", &self.skip_server_verification)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
 fn parse_nfs_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -113,11 +146,27 @@ fn parse_nfs_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
     }))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StorageProfileSecrets {
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for StorageProfileSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageProfileSecrets")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "private_key_passphrase",
+                &self.private_key_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 // ── Backup & Restore ─────────────────────────────────────────────────────────
@@ -414,7 +463,7 @@ impl Store {
                     &now,
                 ],
             )
-            .map_err(sqlite_err)?;
+            .map_err(map_unique_storage_profile_err)?;
             conn.last_insert_rowid()
         };
         self.get_storage_profile(id)
@@ -429,68 +478,110 @@ impl Store {
         if name.is_empty() {
             return Err(ZqlError::bad_request("Storage profile name cannot be empty"));
         }
-        let existing = self.get_storage_profile(id)?;
         let req_type = req.storage_type.trim().to_ascii_uppercase();
-        if !req_type.is_empty() && req_type != existing.storage_type {
+        let now = Utc::now().to_rfc3339();
+
+        // Single-transaction atomic read-existing-secrets -> merge/encrypt -> UPDATE -> read-back
+        // prevents concurrent metadata updates and credential rotations from overwriting each other.
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let existing: (String, Option<String>, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT type, encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
+                 FROM storage_profile WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                ZqlError::not_found(ErrorCode::NotFound, format!("Storage profile {id} not found"))
+            })?;
+        if !req_type.is_empty() && req_type != existing.0 {
             return Err(ZqlError::conflict(
                 ErrorCode::StorageProfileTypeImmutable,
                 "Storage profile type cannot be changed after creation",
             ));
         }
-        let existing_enc: (Option<String>, Option<String>, Option<String>) = {
-            let conn = self.lock_conn()?;
-            conn.query_row(
-                "SELECT encrypted_password, encrypted_private_key, encrypted_private_key_passphrase
-                 FROM storage_profile WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(sqlite_err)?
-        };
-        let enc_pw = resolve_secret_update(self.crypto(), req.password.as_deref(), existing_enc.0)?;
-        let enc_pk = resolve_secret_update(self.crypto(), req.private_key.as_deref(), existing_enc.1)?;
+        let enc_pw = resolve_secret_update(self.crypto(), req.password.as_deref(), existing.1)?;
+        let enc_pk = resolve_secret_update(self.crypto(), req.private_key.as_deref(), existing.2)?;
         let enc_pp = resolve_secret_update(
             self.crypto(),
             req.private_key_passphrase.as_deref(),
-            existing_enc.2,
+            existing.3,
         )?;
-        let now = Utc::now().to_rfc3339();
-        {
-            let conn = self.lock_conn()?;
-            conn.execute(
-                "UPDATE storage_profile SET
-                    name = ?1, host = ?2, port = ?3, base_path = ?4, username = ?5,
-                    encrypted_password = ?6, smb_share = ?7, smb_domain = ?8, nfs_export_path = ?9,
-                    nfs_uid = ?10, nfs_gid = ?11, nfs_groups = ?12, ftp_tls_mode = ?13,
-                    sftp_auth_mode = ?14, encrypted_private_key = ?15,
-                    encrypted_private_key_passphrase = ?16, server_fingerprint = ?17,
-                    skip_server_verification = ?18, enabled = ?19, updated_at = ?20
-                 WHERE id = ?21",
-                params![
-                    req.name.trim(),
-                    req.host.trim(),
-                    req.port,
-                    req.base_path.as_deref(),
-                    req.username.as_deref(),
-                    enc_pw,
-                    req.smb_share.as_deref(),
-                    req.smb_domain.as_deref(),
-                    req.nfs_export_path.as_deref(),
-                    req.nfs_uid,
-                    req.nfs_gid,
-                    req.nfs_groups.as_deref(),
-                    req.ftp_tls_mode.as_deref(),
-                    req.sftp_auth_mode.as_deref(),
-                    enc_pk,
-                    enc_pp,
-                    req.server_fingerprint.as_deref(),
-                    bool_to_int(req.skip_server_verification),
-                    bool_to_int(req.enabled),
-                    &now,
-                    id,
-                ],
+        tx.execute(
+            "UPDATE storage_profile SET
+                name = ?1, host = ?2, port = ?3, base_path = ?4, username = ?5,
+                encrypted_password = ?6, smb_share = ?7, smb_domain = ?8, nfs_export_path = ?9,
+                nfs_uid = ?10, nfs_gid = ?11, nfs_groups = ?12, ftp_tls_mode = ?13,
+                sftp_auth_mode = ?14, encrypted_private_key = ?15,
+                encrypted_private_key_passphrase = ?16, server_fingerprint = ?17,
+                skip_server_verification = ?18, enabled = ?19, updated_at = ?20
+             WHERE id = ?21",
+            params![
+                name,
+                req.host.trim(),
+                req.port,
+                req.base_path.as_deref(),
+                req.username.as_deref(),
+                enc_pw,
+                req.smb_share.as_deref(),
+                req.smb_domain.as_deref(),
+                req.nfs_export_path.as_deref(),
+                req.nfs_uid,
+                req.nfs_gid,
+                req.nfs_groups.as_deref(),
+                req.ftp_tls_mode.as_deref(),
+                req.sftp_auth_mode.as_deref(),
+                enc_pk,
+                enc_pp,
+                req.server_fingerprint.as_deref(),
+                bool_to_int(req.skip_server_verification),
+                bool_to_int(req.enabled),
+                &now,
+                id,
+            ],
+        )
+        .map_err(map_unique_storage_profile_err)?;
+        let updated = tx
+            .query_row(
+                "SELECT id, name, type, host, port, base_path, username, encrypted_password,
+                        smb_share, smb_domain, nfs_export_path, nfs_uid, nfs_gid, nfs_groups,
+                        ftp_tls_mode, sftp_auth_mode, encrypted_private_key, encrypted_private_key_passphrase,
+                        server_fingerprint, skip_server_verification, enabled,
+                        last_test_status, last_test_message, last_tested_at, created_at, updated_at
+                 FROM storage_profile WHERE id = ?1",
+                params![id],
+                map_storage_profile_row,
             )
             .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(updated)
+    }
+
+    /// Persist the outcome of testing a storage profile (`last_test_status`, `last_test_message`, `last_tested_at`).
+    pub fn record_storage_profile_test(
+        &self,
+        id: i64,
+        status: &str,
+        message: Option<&str>,
+    ) -> ZqlResult<StorageProfileRecord> {
+        let now = Utc::now().to_rfc3339();
+        let affected = self
+            .lock_conn()?
+            .execute(
+                "UPDATE storage_profile
+                 SET last_test_status = ?1, last_test_message = ?2, last_tested_at = ?3, updated_at = ?3
+                 WHERE id = ?4",
+                params![status.trim(), message, &now, id],
+            )
+            .map_err(sqlite_err)?;
+        if affected == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Storage profile {id} not found"),
+            ));
         }
         self.get_storage_profile(id)
     }
@@ -734,10 +825,10 @@ impl Store {
             let updated = conn.execute(
                 "UPDATE backup_history SET status=?1, message=?2, file_path=?3, remote_path=?4,
                  staging_file_path=?5, upload_status=?6, file_size=?7, checksum_sha256=?8,
-                 cancel_requested=?9, finished_at=?10
+                 cancel_requested=MAX(cancel_requested, ?9), finished_at=?10
                  WHERE id=?11 AND task_id=?12 AND connection_id=?13 AND status='RUNNING'",
                 params![rec.status, rec.message, rec.file_path, rec.remote_path, rec.staging_file_path,
-                    rec.upload_status, rec.file_size, rec.checksum_sha256, rec.cancel_requested, rec.finished_at,
+                    rec.upload_status, rec.file_size, rec.checksum_sha256, bool_to_int(rec.cancel_requested), rec.finished_at,
                     rec.id, rec.task_id, rec.connection_id],
             ).map_err(sqlite_err)?;
             if updated != 1 {
@@ -798,6 +889,32 @@ impl Store {
             .ok_or_else(|| ZqlError::bad_request(StoreMsg::BackupHistoryNotFound.text()))
     }
 
+    /// Persist `cancel_requested = 1` on a running/queued backup history record immediately when
+    /// cancellation is requested (before the worker reaches its terminal write).
+    pub fn request_backup_history_cancel(&self, history_id: i64) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE backup_history SET cancel_requested = 1
+                 WHERE id = ?1 AND UPPER(status) IN ('RUNNING', 'QUEUED')",
+                params![history_id],
+            )
+            .map_err(sqlite_err)?;
+        Ok(affected > 0)
+    }
+
+    /// Persist `cancel_requested = 1` on any active (`RUNNING` / `QUEUED`) backup history records
+    /// for `task_id`, returning the count of updated rows.
+    pub fn request_backup_task_cancel(&self, task_id: i64) -> ZqlResult<usize> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE backup_history SET cancel_requested = 1
+             WHERE task_id = ?1 AND UPPER(status) IN ('RUNNING', 'QUEUED')",
+            params![task_id],
+        )
+        .map_err(sqlite_err)
+    }
+
     pub fn backup_history_rows(
         &self, task_id: Option<i64>, id: Option<i64>, connection: Option<i64>, limit: usize, offset: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
@@ -813,7 +930,15 @@ impl Store {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![task_id, limit as i64, id, connection, offset.min(i64::MAX as usize) as i64], |r| {
+            .query_map(
+                params![
+                    task_id,
+                    clamp_sqlite_limit(limit, 10_001),
+                    id,
+                    connection,
+                    clamp_sqlite_offset(offset)
+                ],
+                |r| {
                 Ok(BackupHistoryRecord {
                     id: r.get(0)?,
                     task_id: r.get(1)?,
@@ -926,21 +1051,130 @@ impl Store {
         Ok(out)
     }
 
-    pub fn update_restore_progress(&self,id:i64,current:i64,total:i64)->ZqlResult<()> {
-        let conn=self.lock_conn()?;
-        conn.execute("UPDATE restore_job SET progress_current=?2,progress_total=?3 WHERE id=?1 AND status='RUNNING'",
-            params![id,current,total]).map_err(sqlite_err)?;
+    pub fn update_restore_progress(&self, id: i64, current: i64, total: i64) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE restore_job SET progress_current=?2, progress_total=?3
+             WHERE id=?1 AND UPPER(status) IN ('RUNNING', 'CANCELLING')",
+            params![id, current, total],
+        )
+        .map_err(sqlite_err)?;
         Ok(())
     }
 
-    pub fn finish_restore_job(&self, job:&RestoreJobRecord)->ZqlResult<()> {
-        let conn=self.lock_conn()?;
-        let changed=conn.execute(
-            "UPDATE restore_job SET status=?1,phase='FINISHED',progress_current=?2,progress_total=?3,
-                message=?4,cancel_requested=?5,finished_at=?6 WHERE id=?7 AND status='RUNNING'",
-            params![job.status,job.progress_current,job.progress_total,job.message,job.cancel_requested,job.finished_at,job.id]
-        ).map_err(sqlite_err)?;
-        if changed!=1 {
+    /// Update the `phase` of an active restore job (`RUNNING` / `CANCELLING`), returning `true` if updated.
+    pub fn update_restore_phase(&self, id: i64, phase: &str) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE restore_job SET phase = ?2
+                 WHERE id = ?1 AND UPPER(status) IN ('RUNNING', 'CANCELLING')",
+                params![id, phase.trim()],
+            )
+            .map_err(sqlite_err)?;
+        Ok(affected == 1)
+    }
+
+    /// Atomically transition a running restore job into the `COMMITTING` phase only if no
+    /// cancellation has been persisted (`cancel_requested = 0`). Returns `false` if cancellation
+    /// won the race so the caller must roll back instead of committing.
+    pub fn mark_restore_job_committing(&self, id: i64) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE restore_job SET phase = 'COMMITTING'
+                 WHERE id = ?1 AND UPPER(status) = 'RUNNING' AND cancel_requested = 0",
+                params![id],
+            )
+            .map_err(sqlite_err)?;
+        Ok(affected == 1)
+    }
+
+    /// Persist a cancellation request on a restore job:
+    /// - `QUEUED` -> immediately finalized as `CANCELLED` with `finished_at`;
+    /// - `RUNNING` outside `COMMITTING` -> transitions to `status = 'CANCELLING', phase = 'CANCELLING'`;
+    /// - `RUNNING` inside `COMMITTING` -> records `cancel_requested = 1` without overriding `COMMITTING`
+    ///   so the commit result determines `SUCCESS` vs `UNKNOWN`.
+    pub fn request_restore_job_cancel(&self, id: i64) -> ZqlResult<RestoreJobRecord> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM restore_job WHERE id = ?1)",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(sqlite_err)?
+            != 0;
+        if !exists {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Restore job {id} not found"),
+            ));
+        }
+        tx.execute(
+            "UPDATE restore_job
+             SET cancel_requested = 1,
+                 phase = CASE
+                     WHEN UPPER(status) = 'QUEUED' THEN 'CANCELLED'
+                     WHEN UPPER(COALESCE(phase, '')) = 'COMMITTING' THEN phase
+                     ELSE 'CANCELLING'
+                 END,
+                 finished_at = CASE
+                     WHEN UPPER(status) = 'QUEUED' THEN COALESCE(finished_at, ?2)
+                     ELSE finished_at
+                 END,
+                 status = CASE
+                     WHEN UPPER(status) = 'QUEUED' THEN 'CANCELLED'
+                     WHEN UPPER(status) = 'RUNNING' AND UPPER(COALESCE(phase, '')) != 'COMMITTING' THEN 'CANCELLING'
+                     ELSE status
+                 END
+             WHERE id = ?1 AND UPPER(status) IN ('RUNNING', 'QUEUED', 'CANCELLING')",
+            params![id, &now],
+        )
+        .map_err(sqlite_err)?;
+        let rec = tx
+            .query_row(
+                "SELECT id, source_kind, source_id, source_name, source_file_path, source_checksum,
+                        file_format, source_db_type, target_connection_id, target_db_type,
+                        conflict_mode, namespace_mapping, status, phase, progress_current,
+                        progress_total, message, cancel_requested, actor, started_at, finished_at, created_at
+                 FROM restore_job WHERE id = ?1",
+                params![id],
+                map_restore_job_row,
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(rec)
+    }
+
+    pub fn finish_restore_job(&self, job: &RestoreJobRecord) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE restore_job
+                 SET status = ?1,
+                     phase = COALESCE(?8, 'FINISHED'),
+                     progress_current = ?2,
+                     progress_total = ?3,
+                     message = ?4,
+                     cancel_requested = MAX(cancel_requested, ?5),
+                     finished_at = ?6
+                 WHERE id = ?7 AND UPPER(status) IN ('RUNNING', 'CANCELLING', 'QUEUED')",
+                params![
+                    &job.status,
+                    job.progress_current,
+                    job.progress_total,
+                    job.message.as_deref(),
+                    bool_to_int(job.cancel_requested),
+                    job.finished_at.as_deref(),
+                    job.id,
+                    job.phase.as_deref(),
+                ],
+            )
+            .map_err(sqlite_err)?;
+        if changed != 1 {
             return Err(ZqlError::conflict(
                 ErrorCode::RestoreAlreadyRunning,
                 StoreMsg::RestoreJobStatusChanged.text(),
@@ -1082,7 +1316,10 @@ impl Store {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![connection_id, schema_name, limit as i64], map_snapshot_row)
+            .query_map(
+                params![connection_id, schema_name, clamp_sqlite_limit(limit, 10_001)],
+                map_snapshot_row,
+            )
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -1728,18 +1965,33 @@ impl Store {
             )
             .map_err(sqlite_err)?;
 
-        // 3. restore_job: mark FAILED
-        report.restore_jobs = tx
+        // 3. restore_job: mark COMMITTING jobs as UNKNOWN (commit outcome uncertain) and other
+        // RUNNING / QUEUED / CANCELLING jobs as FAILED.
+        let unknown_msg = StoreMsg::InterruptedRestoreCommitUnknown.text();
+        let unknown_restores = tx
+            .execute(
+                "UPDATE restore_job
+                 SET status = 'UNKNOWN',
+                     phase = 'UNKNOWN',
+                     message = ?1,
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE UPPER(status) IN ('RUNNING', 'CANCELLING')
+                   AND UPPER(COALESCE(phase, '')) = 'COMMITTING'",
+                params![unknown_msg, &now],
+            )
+            .map_err(sqlite_err)?;
+        let failed_restores = tx
             .execute(
                 "UPDATE restore_job
                  SET status = 'FAILED',
                      phase = 'FAILED',
                      message = ?1,
                      finished_at = COALESCE(finished_at, ?2)
-                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED')",
+                 WHERE UPPER(status) IN ('RUNNING', 'QUEUED', 'CANCELLING')",
                 params![msg, &now],
             )
             .map_err(sqlite_err)?;
+        report.restore_jobs = unknown_restores + failed_restores;
 
         // 4. scheduled_query_run (+ scheduled_query.last_status consistency)
         {
@@ -1895,6 +2147,18 @@ impl Store {
         tx.commit().map_err(sqlite_err)?;
         Ok(report)
     }
+}
+
+fn map_unique_storage_profile_err(err: rusqlite::Error) -> ZqlError {
+    if let rusqlite::Error::SqliteFailure(ref f, _) = err
+        && f.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return ZqlError::conflict(
+            ErrorCode::BadRequest,
+            StoreMsg::StorageProfileNameTaken.text(),
+        );
+    }
+    sqlite_err(err)
 }
 
 fn map_storage_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StorageProfileRecord> {

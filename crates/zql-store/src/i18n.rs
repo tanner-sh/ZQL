@@ -23,6 +23,11 @@ zql_core::define_messages! {
             "稽核鏈末端與 audit_chain_state.anchor_hash 不一致（可能存在尾部截斷）。",
             "Audit chain head does not match audit_chain_state.anchor_hash (possible tail truncation)."
         ),
+        AuditChainAnchorMissing => (
+            "审计链锚点 audit_chain_state 缺失或已被清空。",
+            "稽核鏈錨點 audit_chain_state 缺失或已被清空。",
+            "Audit chain anchor in audit_chain_state is missing or has been cleared."
+        ),
 
         // Crypto & master key errors
         MasterKeyEmpty => (
@@ -46,6 +51,11 @@ zql_core::define_messages! {
             "进程异常重启，任务已中断恢复",
             "程序異常重啟，任務已中斷恢復",
             "Process restarted unexpectedly; interrupted job recovered as failed"
+        ),
+        InterruptedRestoreCommitUnknown => (
+            "进程在恢复提交阶段异常重启，数据库提交结果未知，请先核查目标库后再决定是否重试",
+            "程序在還原提交階段異常重啟，資料庫提交結果未知，請先核查目標庫後再決定是否重試",
+            "Process restarted unexpectedly during restore commit; database outcome is unknown—verify target state before retrying"
         ),
         RemoteUploadCompleted => (
             "远端上传完成",
@@ -205,6 +215,75 @@ zql_core::define_messages! {
             "只能修改本人尚未吊销的令牌。",
             "只能修改本人尚未撤銷的權杖。",
             "You can only modify your own active (unrevoked) access tokens."
+        ),
+        RbacUsernameTaken => (
+            "用户名已存在（不区分大小写）。",
+            "使用者名稱已存在（不區分大小寫）。",
+            "Username already exists (case-insensitive)."
+        ),
+        RbacUserGroupNameTaken => (
+            "用户组名称已存在。",
+            "使用者群組名稱已存在。",
+            "User group name already exists."
+        ),
+        RbacTokenNameEmpty => (
+            "令牌名称不能为空或超过 120 个字符。",
+            "權杖名稱不能為空或超過 120 個字元。",
+            "Access token name must not be empty or exceed 120 characters."
+        ),
+        RbacTokenExpiresAtInvalid => (
+            "令牌过期时间格式无效（需为 RFC 3339 时间戳）。",
+            "權杖過期時間格式無效（需為 RFC 3339 時間戳記）。",
+            "Access token expiration timestamp is invalid (expected RFC 3339)."
+        ),
+
+        // MCP settings & agent validation errors
+        McpSettingsOutOfRange => (
+            "MCP 限制配置数值超出允许的安全范围。",
+            "MCP 限制設定數值超出允許的安全範圍。",
+            "MCP settings limit values are outside the allowed safety bounds."
+        ),
+        McpReadonlyConnectionWriteDenied => (
+            "只读连接禁止授予 MCP 写入或完全权限（仅允许 READ_ONLY）。",
+            "唯讀連線禁止授予 MCP 寫入或完整權限（僅允許 READ_ONLY）。",
+            "Read-only connections cannot be granted MCP write or full access (READ_ONLY only)."
+        ),
+        McpDuplicateConnectionGrant => (
+            "MCP Agent 授权列表中包含重复的连接。",
+            "MCP Agent 授權清單中包含重複的連線。",
+            "MCP agent grants contain a duplicate connection entry."
+        ),
+        McpAgentIdEmpty => (
+            "MCP Agent ID 不能为空。",
+            "MCP Agent ID 不能為空。",
+            "MCP agent ID cannot be empty."
+        ),
+        McpAgentIdTaken => (
+            "MCP Agent ID 已存在。",
+            "MCP Agent ID 已存在。",
+            "MCP agent ID already exists."
+        ),
+
+        // SQL snippet & storage profile validation errors
+        SnippetNameEmpty => (
+            "SQL 片段名称不能为空。",
+            "SQL 片段名稱不能為空。",
+            "SQL snippet name cannot be empty."
+        ),
+        SnippetSqlEmpty => (
+            "SQL 片段内容不能为空。",
+            "SQL 片段內容不能為空。",
+            "SQL snippet SQL text cannot be empty."
+        ),
+        SnippetVisibilityInvalid => (
+            "SQL 片段可见性必须为 PRIVATE 或 SHARED。",
+            "SQL 片段可見性必須為 PRIVATE 或 SHARED。",
+            "SQL snippet visibility must be PRIVATE or SHARED."
+        ),
+        StorageProfileNameTaken => (
+            "存储配置名称已存在。",
+            "儲存設定名稱已存在。",
+            "Storage profile name already exists."
         ),
     }
 }
@@ -519,7 +598,7 @@ mod tests {
                     .create_local_user("short_pw", "Short", "1234567", "VIEWER")
                     .unwrap_err();
                 assert_eq!(short_pw.status, 400);
-                assert_eq!(short_pw.message, StoreMsg::RbacPasswordTooShort.get(loc));
+                assert_eq!(short_pw.message, StoreMsg::RbacInvalidPasswordLength.get(loc));
 
                 // get_user 404 error
                 let missing_user = store.get_user(999_999).unwrap_err();

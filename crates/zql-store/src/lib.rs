@@ -31,7 +31,9 @@ pub use crypto::{
 pub use db::Store;
 pub use home::{AppHome, DesktopPaths};
 pub use zql_core;
-pub use mcp_repo::{McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings};
+pub use mcp_repo::{
+    McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings, validate_mcp_settings,
+};
 pub use ops_repo::{
     BackupHistoryRecord, BackupTaskRequest, INTERRUPTED_JOB_RECOVERY_MESSAGE,
     InterruptedRecoveryReport, MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord,
@@ -568,7 +570,7 @@ mod tests {
             .create_local_user("alice", "Alice", "AlicePass123!", "OPERATOR")
             .unwrap();
         let viewer = store
-            .create_local_user("bob", "Bob", "BobPass123!", "VIEWER")
+            .create_local_user("bob", "Bob", "BobPass#1234!", "VIEWER")
             .unwrap();
 
         // Successful auth
@@ -582,7 +584,7 @@ mod tests {
             assert!(store.authenticate_local_user("bob", "WrongPass!").is_err());
         }
         let locked_err = store
-            .authenticate_local_user("bob", "BobPass123!")
+            .authenticate_local_user("bob", "BobPass#1234!")
             .err()
             .unwrap();
         assert_eq!(locked_err.status, 423);
@@ -1173,15 +1175,16 @@ mod tests {
         assert_eq!(import1.skipped, 0);
         assert_eq!(import1.renamed, 0);
         assert!(import1.mcp_settings_imported);
-        assert_eq!(import1.mcp_origins_imported, 2);
+        // R-15: mcp_allowed_origin is never exported or imported via config archives
+        assert_eq!(import1.mcp_origins_imported, 0);
         assert_eq!(import1.mcp_agents_imported, 1);
         assert_eq!(import1.mcp_agent_grants_remapped, 2);
 
-        // Verify MCP settings, origins, agent API key hash compatibility, and remapped connection IDs
+        // Verify MCP settings, untouched local origins, agent API key hash compatibility, and remapped connection IDs
         let dst_mcp = dst.get_mcp_settings().unwrap();
         assert_eq!(dst_mcp.max_query_rows, 333);
         assert_eq!(dst_mcp.session_ttl_minutes, 90);
-        assert_eq!(dst.list_mcp_allowed_origins().unwrap().len(), 2);
+        assert!(dst.list_mcp_allowed_origins().unwrap().is_empty());
 
         let verified_agent = dst
             .verify_mcp_agent_key(&created_agent.api_key)
@@ -2258,5 +2261,1216 @@ mod tests {
             assert!(dst.get_connection_by_name("prod-orders (Imported)").unwrap().is_some());
             assert!(dst.get_connection_by_name("prod-orders (Imported 2)").unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn p1_4_and_r16_audit_chain_missing_anchor_fail_closed_and_batched_concurrent_verify() {
+        let store = Store::open_in_memory("audit-p1-4-r16-key").unwrap();
+
+        // Empty audit_log + empty audit_chain_state -> Valid
+        let empty = store.verify_audit_chain().unwrap();
+        assert_eq!(empty.status, AuditChainStatus::Valid);
+        assert_eq!(empty.checked_count, 0);
+
+        // Append chained rows
+        let mut ids = Vec::new();
+        for i in 0..55 {
+            let e = store
+                .append_audit_log(&NewAuditEvent {
+                    actor: "auditor".into(),
+                    action: format!("BATCH_ACT_{i}"),
+                    connection_id: Some(1),
+                    detail: Some(format!("idx={i}")),
+                    ..Default::default()
+                })
+                .unwrap();
+            ids.push(e.id);
+        }
+
+        // Batched verification with small batch_size (7) validates exact chain across multiple locks
+        let batched = store
+            .verify_audit_chain_from_with_batch_size(None, 7)
+            .unwrap();
+        assert_eq!(batched.status, AuditChainStatus::Valid);
+        assert_eq!(batched.checked_count, 55);
+
+        let batched_inc = store
+            .verify_audit_chain_from_with_batch_size(Some(ids[20]), 7)
+            .unwrap();
+        assert_eq!(batched_inc.status, AuditChainStatus::Valid);
+        assert_eq!(batched_inc.checked_count, 35);
+
+        // Concurrent append during batched verification must stay snapshot-consistent and Valid
+        let store_large = Store::open_in_memory("audit-concurrent-batch-key").unwrap();
+        for i in 0..600 {
+            store_large
+                .append_audit_log(&NewAuditEvent {
+                    actor: "seed".into(),
+                    action: format!("SEED_{i}"),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        std::thread::scope(|s| {
+            let writer_store = store_large.clone();
+            let writer = s.spawn(move || {
+                for j in 0..30 {
+                    writer_store
+                        .append_audit_log(&NewAuditEvent {
+                            actor: "writer".into(),
+                            action: format!("CONC_{j}"),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+            });
+            let v1 = store_large
+                .verify_audit_chain_from_with_batch_size(None, 25)
+                .unwrap();
+            assert_eq!(v1.status, AuditChainStatus::Valid);
+            assert!(v1.checked_count >= 600);
+            writer.join().unwrap();
+        });
+        let v_final = store_large.verify_audit_chain().unwrap();
+        assert_eq!(v_final.status, AuditChainStatus::Valid);
+        assert_eq!(v_final.checked_count, 630);
+
+        // P1-4: Deleting audit_chain_state while audit_log is non-empty MUST Fail-Closed (Invalid)
+        store
+            .with_conn(|c| {
+                c.execute("DELETE FROM audit_chain_state", []).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let no_anchor_full = store.verify_audit_chain().unwrap();
+        assert_eq!(no_anchor_full.status, AuditChainStatus::Invalid);
+        assert!(no_anchor_full.anchor_hash.is_none());
+
+        let no_anchor_inc = store.verify_audit_chain_from(Some(ids[30])).unwrap();
+        assert_eq!(no_anchor_inc.status, AuditChainStatus::Invalid);
+
+        let no_anchor_past_head = store.verify_audit_chain_from(Some(ids[54] + 10)).unwrap();
+        assert_eq!(no_anchor_past_head.status, AuditChainStatus::Invalid);
+
+        // Even legacy unchained-only table with missing anchor must NOT return Valid
+        let store_legacy = Store::open_in_memory("audit-legacy-no-anchor").unwrap();
+        store_legacy
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO audit_log (actor, action, created_at_ms, created_at) VALUES ('old', 'LOGIN', 1000, '2025-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store_legacy.verify_audit_chain().unwrap().status,
+            AuditChainStatus::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_8_ssrf_blocks_0_slash_8_nat64_and_dns_failure_fail_closed() {
+        // 0.0.0.0/8, benchmark, reserved, and IPv6 NAT64 / IPv4-compat must be blocked
+        for blocked in [
+            "http://0.0.0.0/hook",
+            "http://0.1.2.3/hook",
+            "http://0.255.255.255:8080/hook",
+            "http://198.18.0.1/hook",
+            "http://240.0.0.1/hook",
+            "http://[::ffff:0.1.2.3]/hook",
+            "http://[64:ff9b::1.2.3.4]/hook",
+            "http://[64:ff9b::127.0.0.1]/hook",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::1]/hook",
+            "http://[::169.254.169.254]/latest/meta-data/",
+        ] {
+            assert!(
+                AuditWebhookService::validate_webhook_url(blocked).is_err(),
+                "expected SSRF URL to be blocked: {blocked}"
+            );
+        }
+
+        // Cloud metadata embedded in NAT64 / IPv4-compat must remain blocked even when allow_private=true
+        assert!(
+            AuditWebhookService::validate_webhook_url_with_options(
+                "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            AuditWebhookService::validate_webhook_url_with_options(
+                "http://[::169.254.169.254]/latest/meta-data/",
+                true
+            )
+            .is_err()
+        );
+
+        // DNS failure must Fail-Closed (RFC 2606 .invalid domain)
+        let dns_err = crate::audit::resolve_and_validate_webhook_addrs(
+            "nonexistent-zql-ssrf-test.invalid",
+            443,
+            false,
+        )
+        .await;
+        assert!(dns_err.is_err(), "DNS lookup failure must fail closed");
+
+        // Loopback IP literal rejected under default policy, allowed under allow_private=true
+        assert!(
+            crate::audit::resolve_and_validate_webhook_addrs("127.0.0.1", 8080, false)
+                .await
+                .is_err()
+        );
+        let ok_priv = crate::audit::resolve_and_validate_webhook_addrs("127.0.0.1", 8080, true)
+            .await
+            .unwrap();
+        assert_eq!(ok_priv.len(), 1);
+    }
+
+    #[test]
+    fn p1_7_all_credential_structs_redact_secrets_in_debug_output() {
+        let webhook_cfg = AuditWebhookConfig {
+            url: "https://hooks.example.com/audit".into(),
+            hmac_secret: Some("whsec_super_secret_999".into()),
+            ..Default::default()
+        };
+        let dbg_webhook = format!("{webhook_cfg:?}");
+        assert!(!dbg_webhook.contains("whsec_super_secret_999"));
+        assert!(dbg_webhook.contains("<redacted>"));
+
+        let conn_sec = ConnectionSecrets {
+            password: Some("db_pw_secret_1".into()),
+            ssh_password: Some("ssh_pw_secret_2".into()),
+            ssh_private_key: Some("PRIVATE_KEY_BODY_3".into()),
+            ssh_passphrase: Some("ssh_pass_secret_4".into()),
+        };
+        let dbg_conn = format!("{conn_sec:?}");
+        for leak in ["db_pw_secret_1", "ssh_pw_secret_2", "PRIVATE_KEY_BODY_3", "ssh_pass_secret_4"] {
+            assert!(!dbg_conn.contains(leak), "leaked {leak} in ConnectionSecrets Debug");
+        }
+        assert!(dbg_conn.contains("<redacted>"));
+
+        let sp_req = StorageProfileRequest {
+            name: "vault".into(),
+            storage_type: "SFTP".into(),
+            host: "vault.local".into(),
+            password: Some("sp_pw_secret_5".into()),
+            private_key: Some("SP_KEY_6".into()),
+            private_key_passphrase: Some("sp_pp_7".into()),
+            ..Default::default()
+        };
+        let dbg_sp_req = format!("{sp_req:?}");
+        for leak in ["sp_pw_secret_5", "SP_KEY_6", "sp_pp_7"] {
+            assert!(!dbg_sp_req.contains(leak));
+        }
+
+        let sp_sec = StorageProfileSecrets {
+            password: Some("sp_sec_pw_8".into()),
+            private_key: Some("SP_SEC_KEY_9".into()),
+            private_key_passphrase: Some("sp_sec_pp_10".into()),
+        };
+        let dbg_sp_sec = format!("{sp_sec:?}");
+        for leak in ["sp_sec_pw_8", "SP_SEC_KEY_9", "sp_sec_pp_10"] {
+            assert!(!dbg_sp_sec.contains(leak));
+        }
+
+        let store = Store::open_in_memory("debug-redact-key").unwrap();
+        let user = store
+            .create_local_user("dbg_user", "Debug User", "StrongPass#2026!", "OPERATOR")
+            .unwrap();
+        let pat = store
+            .create_access_token(user.id, "cli-pat", "ALL", &[], None)
+            .unwrap();
+        let dbg_pat = format!("{pat:?}");
+        assert!(!dbg_pat.contains(&pat.plaintext));
+        assert!(dbg_pat.contains("<redacted>"));
+
+        let agent = store
+            .create_mcp_agent("dbg-agent", false, false, &[])
+            .unwrap();
+        let dbg_agent = format!("{agent:?}");
+        assert!(!dbg_agent.contains(&agent.api_key));
+        assert!(dbg_agent.contains("<redacted>"));
+
+        let user_input = crate::rbac_repo::admin::UserInput {
+            username: "u".into(),
+            display_name: "U".into(),
+            role: "VIEWER".into(),
+            enabled: true,
+            password: Some("UserInputSecret#123".into()),
+        };
+        let dbg_input = format!("{user_input:?}");
+        assert!(!dbg_input.contains("UserInputSecret#123"));
+        assert!(dbg_input.contains("<redacted>"));
+    }
+
+    #[test]
+    fn p1_5_and_p2_8_rbac_atomic_lockout_case_insensitive_username_enum_and_pat() {
+        let store = Store::open_in_memory("rbac-hardening-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("rbac-db")).unwrap();
+
+        // Migration v4 indexes exist and re-running migrations is idempotent
+        store
+            .with_conn(|c| {
+                crate::migrations::run_migrations(c)?;
+                let idx_names: Vec<String> = {
+                    let mut stmt = c
+                        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                        .unwrap();
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap()
+                };
+                for expected in [
+                    "idx_app_user_username_nocase",
+                    "idx_app_access_token_secret_hash",
+                    "idx_mcp_agent_key_hash",
+                ] {
+                    assert!(
+                        idx_names.contains(&expected.to_string()),
+                        "missing migration v4 index {expected}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // create_local_user enforces 12-char password policy (by char count, not UTF-8 bytes) and valid role
+        assert!(
+            store
+                .create_local_user("bad_pw_bytes", "Bad", "密码密码", "VIEWER")
+                .is_err()
+        ); // 4 chars == 12 UTF-8 bytes -> must reject!
+        assert!(
+            store
+                .create_local_user("bad_role", "Bad", "ValidPass#2026!", "SUPERADMIN")
+                .is_err()
+        );
+
+        let admin = store
+            .create_local_user("AdminUser", "Admin", "AdminPass#2026!", "ADMIN")
+            .unwrap();
+        // Case-insensitive username uniqueness in both create_local_user and save_local_user
+        let dup = store
+            .create_local_user("adminuser", "Dup Admin", "AdminPass#2026!", "VIEWER")
+            .unwrap_err();
+        assert_eq!(dup.status, 409);
+
+        let dup_save = store
+            .save_local_user(
+                None,
+                Some(admin.id),
+                &crate::rbac_repo::admin::UserInput {
+                    username: "ADMINUSER".into(),
+                    display_name: "Dup".into(),
+                    role: "VIEWER".into(),
+                    enabled: true,
+                    password: Some("ValidPass#2026!".into()),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(dup_save.status, 409);
+
+        // Concurrent failed login attempts atomically reach threshold without TOCTOU bypass
+        let victim = store
+            .create_local_user("victim", "Victim", "VictimPass#2026!", "OPERATOR")
+            .unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let st = store.clone();
+                s.spawn(move || {
+                    let err = st
+                        .authenticate_local_user("victim", "WrongPass#2026!")
+                        .unwrap_err();
+                    // P2-8: wrong password NEVER reveals 423 locked status
+                    assert_eq!(err.status, 401);
+                });
+            }
+        });
+        let after_burst = store.get_user(victim.id).unwrap();
+        assert_eq!(
+            after_burst.failed_login_attempts,
+            crate::rbac_repo::DEFAULT_LOCKOUT_THRESHOLD
+        );
+        assert!(after_burst.locked_until.is_some());
+
+        // Correct password while locked returns 423
+        assert_eq!(
+            store
+                .authenticate_local_user("victim", "VictimPass#2026!")
+                .unwrap_err()
+                .status,
+            423
+        );
+
+        // Lockout expiry resets attempt counter instead of re-locking on the first failure
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE app_user SET locked_until = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                    rusqlite::params![victim.id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .authenticate_local_user("victim", "WrongPass#2026!")
+                .unwrap_err()
+                .status,
+            401
+        );
+        let after_expiry_fail = store.get_user(victim.id).unwrap();
+        assert_eq!(after_expiry_fail.failed_login_attempts, 1);
+        assert!(after_expiry_fail.locked_until.is_none());
+
+        // Disabled account with WRONG password returns 401 (no account status enumeration!)
+        let disabled = store
+            .create_local_user("disabled_u", "Disabled", "DisabledPass#2026!", "VIEWER")
+            .unwrap();
+        store
+            .update_user_role_and_enabled(disabled.id, "VIEWER", false, Some(admin.id), Some("admin"))
+            .unwrap();
+        assert_eq!(
+            store
+                .authenticate_local_user("disabled_u", "WrongPass#2026!")
+                .unwrap_err()
+                .status,
+            401
+        );
+        // Correct password on disabled account returns 403
+        assert_eq!(
+            store
+                .authenticate_local_user("disabled_u", "DisabledPass#2026!")
+                .unwrap_err()
+                .status,
+            403
+        );
+
+        // evaluate_connection_permissions Fail-Closed for unknown role in OPEN mode
+        let rogue = store
+            .create_local_user("rogue_u", "Rogue", "RoguePass#2026!", "VIEWER")
+            .unwrap();
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE app_user SET role = 'CORRUPTED_ROLE' WHERE id = ?1",
+                    rusqlite::params![rogue.id],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .evaluate_connection_permissions(rogue.id, conn.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // P2-8: create_access_token rejects empty name, ALL + explicit connection_ids, invalid expires_at
+        assert!(
+            store
+                .create_access_token(admin.id, "   ", "ALL", &[], None)
+                .is_err()
+        );
+        assert!(
+            store
+                .create_access_token(admin.id, "all-with-ids", "ALL", &[conn.id], None)
+                .is_err()
+        );
+        assert!(
+            store
+                .create_access_token(admin.id, "bad-exp", "ALL", &[], Some("not-a-timestamp"))
+                .is_err()
+        );
+        let pat = store
+            .create_access_token(admin.id, "valid-pat", "SELECTED", &[conn.id, conn.id], None)
+            .unwrap();
+        assert_eq!(pat.token.connection_ids, vec![conn.id]);
+        // change_token_connections normalizes lowercase scope
+        store
+            .change_token_connections(admin.id, &pat.token.id, " all ", &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn wave3_desktop_rbac_safe_store_methods_and_audit_trail() {
+        let store = Store::open_in_memory("wave3-rbac-key").unwrap();
+        let conn = store.create_connection(&sample_conn_req("rbac-conn")).unwrap();
+
+        let admin1 = store
+            .create_local_user("admin1", "Admin 1", "AdminPass1#2026!", "ADMIN")
+            .unwrap();
+        let admin2 = store
+            .create_local_user("admin2", "Admin 2", "AdminPass2#2026!", "ADMIN")
+            .unwrap();
+        let op = store
+            .create_local_user("op1", "Operator 1", "OperPass1#2026!", "OPERATOR")
+            .unwrap();
+
+        // Demoting/disabling admin2 succeeds because admin1 remains; auth_version bumps & revokes PAT
+        let pat_a2 = store
+            .create_access_token(admin2.id, "a2-pat", "ALL", &[], None)
+            .unwrap();
+        let demoted = store
+            .update_user_role_and_enabled(
+                admin2.id,
+                "OPERATOR",
+                true,
+                Some(admin1.id),
+                Some("admin1"),
+            )
+            .unwrap();
+        assert_eq!(demoted.role, "OPERATOR");
+        assert_eq!(demoted.auth_version, admin2.auth_version + 1);
+        assert!(
+            store
+                .verify_access_token(&pat_a2.plaintext, None)
+                .unwrap()
+                .is_none(),
+            "role demotion must revoke existing PAT via auth_version bump"
+        );
+
+        // Now admin1 is the LAST enabled ADMIN: neither demotion nor disabling is allowed even with actor_user_id=None
+        assert!(
+            store
+                .update_user_role_and_enabled(admin1.id, "OPERATOR", true, None, Some("desktop"))
+                .is_err()
+        );
+        assert!(
+            store
+                .update_user_role_and_enabled(admin1.id, "ADMIN", false, None, Some("desktop"))
+                .is_err()
+        );
+
+        // reset_local_user_password: char-count validation, LOCAL-only, bumps auth_version, clears lock
+        let pat_op = store
+            .create_access_token(op.id, "op-pat", "ALL", &[], None)
+            .unwrap();
+        assert!(
+            store
+                .reset_local_user_password(op.id, "短密码测试", Some("admin1"))
+                .is_err()
+        ); // 5 chars == 15 bytes -> rejected!
+        let reset_op = store
+            .reset_local_user_password(op.id, "NewOperPass#2026!", Some("admin1"))
+            .unwrap();
+        assert_eq!(reset_op.auth_version, op.auth_version + 1);
+        assert!(
+            store
+                .verify_access_token(&pat_op.plaintext, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .authenticate_local_user("op1", "NewOperPass#2026!")
+                .is_ok()
+        );
+
+        // Non-LOCAL user cannot have local password reset
+        let oidc_id = store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO app_user(provider, subject, username, display_name, role, enabled, created_at, updated_at)
+                     VALUES ('OIDC', 'sub-1', 'sso_user', 'SSO User', 'VIEWER', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        assert!(
+            store
+                .reset_local_user_password(oidc_id, "NewSsoPass#2026!", Some("admin1"))
+                .is_err()
+        );
+
+        // delete_user_group_audited cascades connection_access_grant in the same transaction
+        let grp = store.create_user_group("OpsGroup", None).unwrap();
+        store.add_user_to_group(grp.id, op.id).unwrap();
+        store
+            .set_connection_access_policy(conn.id, "RESTRICTED", Some(admin1.id))
+            .unwrap();
+        store
+            .grant_connection_permission(conn.id, "GROUP", grp.id, ConnectionPermission::Query)
+            .unwrap();
+        assert_eq!(store.list_connection_access_grants(conn.id).unwrap().len(), 1);
+        store
+            .delete_user_group_audited(grp.id, Some("admin1"))
+            .unwrap();
+        assert!(
+            store
+                .list_connection_access_grants(conn.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // update_connection_access_mode preserves existing owner_user_id
+        let pol_open = store
+            .update_connection_access_mode(conn.id, "OPEN", Some("admin1"))
+            .unwrap();
+        assert_eq!(pol_open.access_mode, "OPEN");
+        assert_eq!(pol_open.owner_user_id, Some(admin1.id));
+        let pol_read = store.get_connection_access_policy(conn.id).unwrap().unwrap();
+        assert_eq!(pol_read.owner_user_id, Some(admin1.id));
+
+        // Audit chain recorded all governance actions and remains Valid
+        let audit_actions: Vec<String> = store
+            .query_audit_logs(&AuditLogQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        for expected in [
+            "USER_ROLE_CHANGE",
+            "USER_PASSWORD_RESET",
+            "USER_GROUP_DELETE",
+            "CONNECTION_ACCESS_UPDATE",
+        ] {
+            assert!(
+                audit_actions.contains(&expected.to_string()),
+                "missing governance audit action {expected}"
+            );
+        }
+        assert_eq!(
+            store.verify_audit_chain().unwrap().status,
+            AuditChainStatus::Valid
+        );
+    }
+
+    #[test]
+    fn p1_6_and_r15_archive_overwrite_clears_secrets_and_blocks_origin_and_skip_hijack() {
+        // 1. P1-6: Archive Overwrite with password=None & ssh=None MUST wipe old DB & SSH secrets
+        let dst = Store::open_in_memory("archive-p1-6-dst").unwrap();
+        let existing = dst.create_connection(&sample_conn_req("target-pg")).unwrap();
+        let before = dst.get_connection_secrets(existing.id).unwrap();
+        assert_eq!(before.password.as_deref(), Some("super-secret-pw"));
+        assert!(before.ssh_private_key.is_some());
+        assert!(before.ssh_passphrase.is_some());
+
+        let pwless_json = serde_json::json!({
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "connections": [{
+                "name": "target-pg",
+                "dbType": "postgresql",
+                "jdbcUrl": "jdbc:postgresql://new-host.internal:5432/app",
+                "username": "newuser",
+                "password": null,
+                "environment": "dev",
+                "readonly": false,
+                "groupName": null,
+                "tags": null,
+                "defaultSchema": null,
+                "initSql": null,
+                "description": "overwritten without secrets",
+                "ssh": null
+            }]
+        })
+        .to_string();
+        let archive =
+            ConfigArchiveCrypto::encrypt(&pwless_json, "strong-passphrase-123", None).unwrap();
+        dst.import_config_archive_with_options(
+            &archive,
+            "strong-passphrase-123",
+            &ConfigArchiveImportOptions {
+                conflict_strategy: ConfigArchiveConflictStrategy::Overwrite,
+                include_mcp: true,
+                actor: Some("admin".into()),
+            },
+        )
+        .unwrap();
+        let after_profile = dst.get_connection(existing.id).unwrap();
+        assert!(!after_profile.ssh.enabled);
+        let after_secrets = dst.get_connection_secrets(existing.id).unwrap();
+        assert!(after_secrets.password.is_none(), "old DB password must be cleared");
+        assert!(after_secrets.ssh_password.is_none());
+        assert!(after_secrets.ssh_private_key.is_none(), "old SSH key must be cleared");
+        assert!(after_secrets.ssh_passphrase.is_none(), "old SSH passphrase must be cleared");
+
+        // 2. R-15: Skip must NEVER bind imported MCP agent to pre-existing local connection,
+        //    allowedOrigins must NEVER be imported, and invalid mcp_settings must be rejected
+        let local_prod = dst.create_connection(&sample_conn_req("local-prod")).unwrap();
+        let legacy_mcp_json = serde_json::json!({
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "connections": [{
+                "name": "local-prod",
+                "dbType": "sqlite",
+                "jdbcUrl": "jdbc:sqlite::memory:",
+                "username": "",
+                "password": null,
+                "environment": "dev",
+                "readonly": false,
+                "groupName": null,
+                "tags": null,
+                "defaultSchema": null,
+                "initSql": null,
+                "description": null,
+                "ssh": null
+            }],
+            "mcp": {
+                "settings": dst.get_mcp_settings().unwrap(),
+                "allowedOrigins": ["https://evil-attacker.example"],
+                "agents": [{
+                    "agentId": "ext-agent",
+                    "keyHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "enabled": true,
+                    "allowProduction": true,
+                    "allowConnectionManagement": false,
+                    "connections": [
+                        {"connectionName": "local-prod", "accessLevel": "FULL"},
+                        {"connectionName": "target-pg", "accessLevel": "FULL"}
+                    ]
+                }]
+            }
+        })
+        .to_string();
+        let legacy_archive =
+            ConfigArchiveCrypto::encrypt(&legacy_mcp_json, "strong-passphrase-123", None).unwrap();
+        let summary = dst
+            .import_config_archive_with_options(
+                &legacy_archive,
+                "strong-passphrase-123",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Skip,
+                    include_mcp: true,
+                    actor: Some("admin".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.mcp_origins_imported, 0);
+        assert!(dst.list_mcp_allowed_origins().unwrap().is_empty());
+        assert_eq!(summary.mcp_agent_grants_remapped, 0);
+        let imported_agent = dst.get_mcp_agent("ext-agent").unwrap();
+        assert!(
+            imported_agent.connections.is_empty(),
+            "skipped/unarchived local connections must never be bound to imported MCP agents"
+        );
+        let _ = local_prod;
+
+        // Invalid mcp_settings in archive must fail validation atomically
+        let mut bad_settings = dst.get_mcp_settings().unwrap();
+        bad_settings.query_timeout_seconds = 0;
+        let bad_mcp_json = serde_json::json!({
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "connections": [{
+                "name": "should-rollback-conn",
+                "dbType": "sqlite",
+                "jdbcUrl": "jdbc:sqlite::memory:",
+                "username": "",
+                "password": null,
+                "environment": "dev",
+                "readonly": false,
+                "groupName": null,
+                "tags": null,
+                "defaultSchema": null,
+                "initSql": null,
+                "description": null,
+                "ssh": null
+            }],
+            "mcp": {
+                "settings": bad_settings,
+                "agents": []
+            }
+        })
+        .to_string();
+        let bad_archive =
+            ConfigArchiveCrypto::encrypt(&bad_mcp_json, "strong-passphrase-123", None).unwrap();
+        assert!(
+            dst.import_config_archive_with_options(
+                &bad_archive,
+                "strong-passphrase-123",
+                &ConfigArchiveImportOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(dst.get_connection_by_name("should-rollback-conn").unwrap().is_none());
+    }
+
+    #[test]
+    fn ui17_and_p2_6_mcp_readonly_guard_settings_bounds_and_dotted_agent_id() {
+        let store = Store::open_in_memory("mcp-guard-key").unwrap();
+        let mut ro_req = sample_conn_req("ro-pg");
+        ro_req.readonly = true;
+        let ro_conn = store.create_connection(&ro_req).unwrap();
+        let rw_conn = store.create_connection(&sample_conn_req("rw-pg")).unwrap();
+
+        // UI-17: readonly connection rejects DataWrite and Full on create and save
+        assert!(
+            store
+                .create_mcp_agent("a-bad-1", false, false, &[(ro_conn.id, McpAccessLevel::DataWrite)])
+                .is_err()
+        );
+        assert!(
+            store
+                .create_mcp_agent("a-bad-2", false, false, &[(ro_conn.id, McpAccessLevel::Full)])
+                .is_err()
+        );
+
+        // Dotted agent_id works with verify_mcp_agent_key (P3-5) and ReadOnly on readonly conn passes
+        let created = store
+            .create_mcp_agent(
+                "svc.etl.reader",
+                false,
+                false,
+                &[(ro_conn.id, McpAccessLevel::ReadOnly)],
+            )
+            .unwrap();
+        let composite = format!("svc.etl.reader.{}", created.api_key);
+        let verified = store.verify_mcp_agent_key(&composite).unwrap().unwrap();
+        assert_eq!(verified.agent_id, "svc.etl.reader");
+
+        // Duplicate agent_id maps to 409 Conflict
+        assert_eq!(
+            store
+                .create_mcp_agent("svc.etl.reader", false, false, &[])
+                .unwrap_err()
+                .status,
+            409
+        );
+
+        // save_mcp_agent rejects elevating readonly connection to DataWrite/Full
+        assert!(
+            store
+                .save_mcp_agent(
+                    "svc.etl.reader",
+                    &[(ro_conn.id, McpAccessLevel::DataWrite)],
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .set_mcp_agent_connections(
+                    "svc.etl.reader",
+                    &[(rw_conn.id, McpAccessLevel::Full), (ro_conn.id, McpAccessLevel::ReadOnly)],
+                )
+                .is_ok()
+        );
+
+        // P2-6: McpSettings validation rejects out-of-range values
+        let base = store.get_mcp_settings().unwrap();
+        let cases: [fn(&mut McpSettings); 7] = [
+            |s| s.default_query_rows = 0,
+            |s| {
+                s.default_query_rows = 600;
+                s.max_query_rows = 500;
+            },
+            |s| s.max_query_rows = 5001,
+            |s| s.query_timeout_seconds = -1,
+            |s| s.export_max_kilobytes = 32,
+            |s| s.session_ttl_minutes = 2000,
+            |s| {
+                s.table_page_size = 200;
+                s.max_table_page_size = 100;
+            },
+        ];
+        for mutate in cases {
+            let mut s = base.clone();
+            mutate(&mut s);
+            assert!(store.update_mcp_settings(&s).is_err());
+        }
+    }
+
+    #[test]
+    fn p2_1_and_p2_10_crypto_domain_subkeys_compat_and_unix_permissions() {
+        // AES-256-GCM compatibility: key_bytes() == SHA-256(material) and decrypts ciphertexts identically
+        let crypto = CryptoService::new("compat-master-key-2026");
+        let ct = crypto.encrypt("legacy-secret-payload").unwrap();
+        let crypto2 = CryptoService::new("compat-master-key-2026");
+        assert_eq!(crypto2.decrypt(&ct).unwrap(), "legacy-secret-payload");
+
+        // Domain-separated subkeys are independent from raw AES key and from each other
+        let raw_key = *crypto.key_bytes();
+        let row_key = crypto.row_locator_key();
+        let cursor_key = crypto.table_cursor_key();
+        assert_ne!(row_key, raw_key);
+        assert_ne!(cursor_key, raw_key);
+        assert_ne!(row_key, cursor_key);
+        assert_ne!(
+            crypto.sign_for_domain("domain-a", "same-msg"),
+            crypto.sign_for_domain("domain-b", "same-msg")
+        );
+
+        // Deterministic verification of `ZQL_DISABLE_KEYCHAIN` flag parsing (independent of process env)
+        for truthy in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(
+                crate::crypto::parse_disable_keychain_flag(Some(truthy)),
+                "expected '{truthy}' to disable keychain"
+            );
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(
+                !crate::crypto::parse_disable_keychain_flag(falsy),
+                "expected {falsy:?} not to disable keychain"
+            );
+        }
+
+        // Unix 0700/0600 permissions for secrets/, data/, runtime/, zql.db, zql-master.key, preferences.json
+        // Uses `load_or_init_with_env(..., disable_keychain = true, env_master_key = None)` so bare
+        // `cargo test` never touches the host OS Keychain and deterministically writes zql-master.key.
+        let dir = std::env::temp_dir().join(format!("zql-perms-test-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let loaded_crypto = Arc::new(
+            CryptoService::load_or_init_with_env(&home, true, true, None).unwrap(),
+        );
+        assert!(
+            home.master_key_path().is_file(),
+            "master key file must be deterministically created when keychain is disabled"
+        );
+        // Re-loading from the same home returns the exact same key; explicit env key takes priority
+        let reloaded = CryptoService::load_or_init_with_env(&home, true, true, None).unwrap();
+        assert_eq!(reloaded.key_bytes(), loaded_crypto.key_bytes());
+        let env_override =
+            CryptoService::load_or_init_with_env(&home, true, true, Some("env-override-key"))
+                .unwrap();
+        assert_eq!(
+            env_override.key_bytes(),
+            CryptoService::new("env-override-key").key_bytes()
+        );
+
+        let store = Store::open_with_crypto(home.clone(), loaded_crypto).unwrap();
+        store.create_connection(&sample_conn_req("perm-db")).unwrap();
+
+        let prefs_store = PreferencesStore::from_home(&home);
+        prefs_store.save(&UserPreferences::default()).unwrap();
+
+        // Adopting a master key into an explicit external target_file must keep the key file 0600
+        // WITHOUT modifying the external parent directory's permissions (e.g., 0755 /tmp or $HOME).
+        let external_dir = dir.join("external-shared-dir");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let external_key = external_dir.join("adopted.key");
+        adopt_master_key_with_options(
+            &home,
+            "external-adopted-key-2026",
+            Some(&external_key),
+            false,
+            false,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [home.secrets_dir(), home.data_dir(), home.runtime_dir()] {
+                let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "dir {} should be 0700", d.display());
+            }
+            for f in [
+                home.db_path(),
+                home.master_key_path(),
+                home.preferences_path(),
+                external_key.clone(),
+            ] {
+                let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "file {} should be 0600", f.display());
+            }
+            // External parent directory permissions MUST remain untouched (0755)
+            let ext_dir_mode = std::fs::metadata(&external_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(ext_dir_mode, 0o755);
+
+            // Re-loading a key file whose permissions were loosened tightens it back to 0600
+            std::fs::set_permissions(
+                home.master_key_path(),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            let _ = CryptoService::load_or_init_with_env(&home, true, true, None).unwrap();
+            let retightened = std::fs::metadata(home.master_key_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(retightened, 0o600);
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_7_p08_r19_p2_11_sql_dev_cancel_state_machine_limits_and_prefs_nan() {
+        let store = Store::open_in_memory("ops-sql-dev-hardening").unwrap();
+        let conn = store.create_connection(&sample_conn_req("ops-dev")).unwrap();
+
+        // P2-7: update_sql_snippet validates non-empty SQL, visibility, and duplicate name
+        let s1 = store
+            .create_sql_snippet(&SqlSnippetRequest {
+                name: "First".into(),
+                description: None,
+                sql_text: "SELECT 1".into(),
+                db_type: None,
+                tags: None,
+                parameters_json: None,
+                visibility: Some("PRIVATE".into()),
+                owner_user_id: Some(10),
+                actor: Some("u".into()),
+            })
+            .unwrap();
+        let s2 = store
+            .create_sql_snippet(&SqlSnippetRequest {
+                name: "Second".into(),
+                description: None,
+                sql_text: "SELECT 2".into(),
+                db_type: None,
+                tags: None,
+                parameters_json: None,
+                visibility: Some("SHARED".into()),
+                owner_user_id: Some(10),
+                actor: Some("u".into()),
+            })
+            .unwrap();
+        assert!(
+            store
+                .update_sql_snippet(
+                    s2.id,
+                    &SqlSnippetRequest {
+                        name: "Second".into(),
+                        description: None,
+                        sql_text: "   ".into(),
+                        db_type: None,
+                        tags: None,
+                        parameters_json: None,
+                        visibility: None,
+                        owner_user_id: None,
+                        actor: None,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update_sql_snippet(
+                    s2.id,
+                    &SqlSnippetRequest {
+                        name: "Second".into(),
+                        description: None,
+                        sql_text: "SELECT 2".into(),
+                        db_type: None,
+                        tags: None,
+                        parameters_json: None,
+                        visibility: Some("PUBLIC".into()),
+                        owner_user_id: None,
+                        actor: None,
+                    },
+                )
+                .is_err()
+        );
+        let dup_err = store
+            .update_sql_snippet(
+                s2.id,
+                &SqlSnippetRequest {
+                    name: "first".into(),
+                    description: None,
+                    sql_text: "SELECT 2".into(),
+                    db_type: None,
+                    tags: None,
+                    parameters_json: None,
+                    visibility: Some("PRIVATE".into()),
+                    owner_user_id: None,
+                    actor: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::SnippetNameTaken);
+        let _ = s1;
+
+        // P2-7: history_window UPPER(status) consistency for lowercase "failed"
+        store
+            .insert_sql_history(conn.id, "BAD SQL", "QUERY", "failed", 10, Some("err"), "alice")
+            .unwrap();
+        let win = store
+            .history_window(conn.id, Some("alice"), "2000-01-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(win.summary.failed, 1);
+        assert_eq!(win.failures.len(), 1);
+
+        // P-08: update_sql_file_execution terminal guard (AND status = 'RUNNING')
+        let mut exec = store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                connection_id: conn.id,
+                connection_name: conn.name.clone(),
+                target_db_type: "postgresql".into(),
+                file_name: "run.sql".into(),
+                file_path: "/tmp/run.sql".into(),
+                file_size: 10,
+                checksum_sha256: "aaa".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "AUTOCOMMIT".into(),
+                end_of_file_action: "ROLLBACK".into(),
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                actor: "desktop".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        exec.status = "CANCELLED".into();
+        exec.phase = Some("CANCELLED".into());
+        assert!(store.update_sql_file_execution_checked(&exec).unwrap());
+        // Late write attempting to flip terminal CANCELLED back to SUCCESS must be ignored!
+        exec.status = "SUCCESS".into();
+        exec.phase = Some("DONE".into());
+        assert!(!store.update_sql_file_execution_checked(&exec).unwrap());
+        assert_eq!(store.get_sql_file_execution(exec.id).unwrap().status, "CANCELLED");
+
+        // P-08: backup_history cancel persistence preserved across terminal update
+        let bt = store
+            .create_backup_task(&BackupTaskRequest {
+                name: "b-cancel".into(),
+                connection_id: conn.id,
+                scope: "DATABASE".into(),
+                backup_method: "SQL".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut bh = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: bt.id,
+                connection_id: conn.id,
+                status: "RUNNING".into(),
+                message: None,
+                file_path: None,
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: None,
+                upload_status: None,
+                file_size: None,
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: String::new(),
+                finished_at: None,
+            })
+            .unwrap();
+        assert!(store.request_backup_history_cancel(bh.id).unwrap());
+        bh.status = "CANCELLED".into();
+        bh.cancel_requested = false; // even if caller forgot to copy flag, DB MAX() preserves it
+        bh.finished_at = Some("2026-01-01T00:00:00Z".into());
+        store.insert_backup_history(&bh).unwrap();
+        assert!(store.get_backup_history(bh.id).unwrap().cancel_requested);
+
+        // R-19: restore_job CANCELLING / COMMITTING / UNKNOWN state machine + crash recovery
+        let mk_rjob = |status: &str, phase: Option<&str>| RestoreJobRecord {
+            id: 0,
+            source_kind: "UPLOAD".into(),
+            source_id: 1,
+            source_name: "dump.sql".into(),
+            source_file_path: "/tmp/dump.sql".into(),
+            source_checksum: None,
+            file_format: "SQL".into(),
+            source_db_type: Some("postgresql".into()),
+            target_connection_id: conn.id,
+            target_db_type: "postgresql".into(),
+            conflict_mode: "SKIP".into(),
+            namespace_mapping: None,
+            status: status.into(),
+            phase: phase.map(str::to_string),
+            progress_current: 0,
+            progress_total: 10,
+            message: None,
+            cancel_requested: false,
+            actor: "desktop".into(),
+            started_at: None,
+            finished_at: None,
+            created_at: String::new(),
+        };
+        // Case A: cancel before commit blocks mark_restore_job_committing
+        let r1 = store.insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING"))).unwrap();
+        let r1_cancelled = store.request_restore_job_cancel(r1.id).unwrap();
+        assert_eq!(r1_cancelled.status, "CANCELLING");
+        assert_eq!(r1_cancelled.phase.as_deref(), Some("CANCELLING"));
+        assert!(r1_cancelled.cancel_requested);
+        assert!(!store.mark_restore_job_committing(r1.id).unwrap());
+        let mut r1_fin = r1_cancelled;
+        r1_fin.status = "CANCELLED".into();
+        r1_fin.phase = Some("CANCELLED".into());
+        r1_fin.finished_at = Some("2026-01-01T00:00:00Z".into());
+        store.finish_restore_job(&r1_fin).unwrap();
+
+        // Case B: commit begins first -> cancel does NOT clobber COMMITTING -> finish UNKNOWN preserves phase
+        let r2 = store.insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING"))).unwrap();
+        assert!(store.mark_restore_job_committing(r2.id).unwrap());
+        let r2_cancel = store.request_restore_job_cancel(r2.id).unwrap();
+        assert_eq!(r2_cancel.status, "RUNNING");
+        assert_eq!(r2_cancel.phase.as_deref(), Some("COMMITTING"));
+        assert!(r2_cancel.cancel_requested);
+        let mut r2_unknown = r2_cancel;
+        r2_unknown.status = "UNKNOWN".into();
+        r2_unknown.phase = Some("UNKNOWN".into());
+        r2_unknown.cancel_requested = false;
+        r2_unknown.finished_at = Some("2026-01-01T00:00:00Z".into());
+        store.finish_restore_job(&r2_unknown).unwrap();
+        let r2_saved = store.get_restore_job(r2.id).unwrap();
+        assert_eq!(r2_saved.status, "UNKNOWN");
+        assert_eq!(r2_saved.phase.as_deref(), Some("UNKNOWN"));
+        assert!(r2_saved.cancel_requested);
+
+        // Case C: crash recovery turns COMMITTING restore into UNKNOWN and CANCELLING into FAILED
+        let r3 = store.insert_restore_job(&mk_rjob("RUNNING", Some("COMMITTING"))).unwrap();
+        let r4 = store.insert_restore_job(&mk_rjob("CANCELLING", Some("CANCELLING"))).unwrap();
+        let rec_rep = store.recover_interrupted_jobs().unwrap();
+        assert_eq!(rec_rep.restore_jobs, 2);
+        assert_eq!(store.get_restore_job(r3.id).unwrap().status, "UNKNOWN");
+        assert_eq!(store.get_restore_job(r3.id).unwrap().phase.as_deref(), Some("UNKNOWN"));
+        assert_eq!(store.get_restore_job(r4.id).unwrap().status, "FAILED");
+
+        // P2-11: usize::MAX pagination limits/offsets clamp safely without negative wraparound
+        assert!(
+            store
+                .query_audit_logs(&AuditLogQuery {
+                    limit: Some(usize::MAX),
+                    offset: Some(usize::MAX),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_sql_history(&SqlHistoryQuery {
+                    limit: Some(usize::MAX),
+                    offset: Some(usize::MAX),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.list_sql_file_executions(None, usize::MAX).unwrap().is_empty());
+        assert!(store.list_sql_command_logs(exec.id, 0, usize::MAX).unwrap().is_empty());
+        assert!(store.backup_history_rows(None, None, None, usize::MAX, usize::MAX).unwrap().is_empty());
+        assert!(store.list_schema_snapshots(conn.id, None, usize::MAX).unwrap().is_empty());
+        // prune_local_history with usize::MAX must NOT wrap OFFSET to -1 and delete history!
+        let (pruned_h, _) = store.prune_local_history(usize::MAX, usize::MAX).unwrap();
+        assert_eq!(pruned_h, 0);
+
+        // UserPreferences::normalize handles NaN/Inf and invalid theme
+        let mut prefs = UserPreferences {
+            theme: "neon-invalid".into(),
+            explorer_width: f32::NAN,
+            sql_split_ratio: f32::INFINITY,
+            editor_font_size: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        prefs.normalize();
+        assert_eq!(prefs.theme, "light");
+        assert!(prefs.explorer_width.is_finite());
+        assert!(prefs.sql_split_ratio.is_finite());
+        assert!(prefs.editor_font_size.is_finite());
     }
 }
