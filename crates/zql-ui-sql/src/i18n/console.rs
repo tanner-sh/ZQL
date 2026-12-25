@@ -23,10 +23,18 @@ zql_core::define_messages! {
         PolicyContinueBadge => ("策略: 继续执行", "策略: 繼續執行", "On Error: Continue"),
         EmptyLogTitle => ("命令窗口日志为空", "命令視窗日誌為空", "No Console Output"),
         EmptyLogHint => (
-            "输入多条 SQL 语句并点击右上角「执行脚本」实时查看逐条输出",
-            "輸入多筆 SQL 陳述式並點擊右上角「執行指令碼」即時檢視逐筆輸出",
-            "Enter SQL statements and click Run to stream statement-by-statement output"
+            "输入多条 SQL 语句并按 ⌘↵ 或点击右上角「执行脚本」（支持仅执行选中语句）",
+            "輸入多筆 SQL 陳述式並按 ⌘↵ 或點擊右上角「執行指令碼」（支援僅執行選取陳述式）",
+            "Enter SQL statements and press ⌘↵ or click Run (runs selection when highlighted)"
         ),
+        CancelledSummary => ("已取消执行", "已取消執行", "Execution cancelled"),
+        ConsoleCancelledStatus => (
+            "命令窗口执行已取消",
+            "命令視窗執行已取消",
+            "Command console execution cancelled"
+        ),
+        SoftWrapOnTooltip => ("关闭自动换行", "關閉自動換行", "Disable Soft Wrap"),
+        SoftWrapOffTooltip => ("开启自动换行", "開啟自動換行", "Enable Soft Wrap"),
     }
 }
 

@@ -40,6 +40,9 @@ zql_core::define_messages! {
         PopupTitle => ("智能补全", "智慧補全", "Autocomplete"),
         PopupKeySelect => ("选择", "選擇", "Select"),
         PopupKeyConfirm => ("确认", "確認", "Accept"),
+        SoftWrapOnTooltip => ("关闭自动换行", "關閉自動換行", "Disable Soft Wrap"),
+        SoftWrapOffTooltip => ("开启自动换行", "開啟自動換行", "Enable Soft Wrap"),
+        CtxToggleSoftWrap => ("自动换行", "自動換行", "Soft Wrap"),
     }
 }
 

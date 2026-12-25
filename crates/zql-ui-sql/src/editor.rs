@@ -52,7 +52,7 @@ use zql_ui_shell::{
     connection_avatar, connection_env_badge, is_staging_tags, normalize_schema_key,
     populate_connection_menu_for, readonly_badge_for, resolve_effective_default_schema,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
-    status_beacon, tinted_badge,
+    status_beacon, tinted_badge, zql_icon_button,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +62,143 @@ pub struct CompletionItem {
     pub kind: &'static str,
     pub detail: Option<String>,
 }
+
+/// Valid statement-starting SQL keywords offered at the beginning of a buffer or right after a
+/// statement delimiter (`;`), preventing mid-query clause keywords (`WHERE`, `ON`, `JOIN`, etc.)
+/// from polluting statement-start autocomplete (`UI-08`).
+const SQL_STATEMENT_START_KEYWORDS: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "INSERT INTO",
+    "UPDATE",
+    "DELETE FROM",
+    "CREATE TABLE",
+    "ALTER TABLE",
+    "DROP TABLE",
+    "CREATE INDEX",
+    "EXPLAIN",
+    "MERGE",
+    "TRUNCATE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+];
+
+const SELECT_CLAUSE_KEYWORDS: &[&str] = &[
+    "DISTINCT",
+    "AS",
+    "FROM",
+    "CASE WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "OVER",
+    "PARTITION BY",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS NULL",
+    "IS NOT NULL",
+    "BETWEEN",
+    "LIKE",
+];
+
+const FROM_CLAUSE_KEYWORDS: &[&str] = &[
+    "WHERE",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "RIGHT JOIN",
+    "FULL JOIN",
+    "CROSS JOIN",
+    "ON",
+    "AS",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "FETCH FIRST",
+    "UNION",
+    "UNION ALL",
+];
+
+const PREDICATE_CLAUSE_KEYWORDS: &[&str] = &[
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "EXISTS",
+    "BETWEEN",
+    "LIKE",
+    "IS NULL",
+    "IS NOT NULL",
+    "CASE WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "FETCH FIRST",
+    "UNION",
+    "UNION ALL",
+];
+
+const ORDER_GROUP_CLAUSE_KEYWORDS: &[&str] = &[
+    "HAVING",
+    "ORDER BY",
+    "LIMIT",
+    "OFFSET",
+    "FETCH FIRST",
+    "UNION",
+    "UNION ALL",
+    "AND",
+    "OR",
+];
+
+const INSERT_CLAUSE_KEYWORDS: &[&str] = &[
+    "INTO",
+    "VALUES",
+    "SELECT",
+    "WITH",
+    "ON",
+];
+
+const UPDATE_CLAUSE_KEYWORDS: &[&str] = &[
+    "SET",
+    "WHERE",
+    "FROM",
+    "AS",
+];
+
+const SET_CLAUSE_KEYWORDS: &[&str] = &[
+    "WHERE",
+    "CASE WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "AND",
+    "OR",
+];
+
+const DELETE_CLAUSE_KEYWORDS: &[&str] = &[
+    "FROM",
+    "WHERE",
+    "AS",
+];
+
+const WITH_CLAUSE_KEYWORDS: &[&str] = &[
+    "RECURSIVE",
+    "AS",
+    "SELECT",
+    "INSERT INTO",
+    "UPDATE",
+    "DELETE FROM",
+];
 
 const SQL_KEYWORDS: &[&str] = &[
     "SELECT",
@@ -323,6 +460,36 @@ pub fn compute_sql_completions_rich(
         prefix,
         current_locale(),
     )
+}
+
+fn contextual_sql_keywords(before: &str, expression: bool) -> &'static [&'static str] {
+    let trimmed = before.trim();
+    if trimmed.is_empty() || trimmed.ends_with(';') {
+        return SQL_STATEMENT_START_KEYWORDS;
+    }
+    let last_token = trailing_identifier(trimmed).to_ascii_uppercase();
+    if expression {
+        return match last_token.as_str() {
+            "SELECT" => &["DISTINCT", "*"],
+            _ => &[],
+        };
+    }
+    let tokens = tokenize_simple(trimmed);
+    for tok in tokens.iter().rev() {
+        match tok.to_ascii_uppercase().as_str() {
+            "WHERE" | "HAVING" | "ON" => return PREDICATE_CLAUSE_KEYWORDS,
+            "GROUP" | "ORDER" => return ORDER_GROUP_CLAUSE_KEYWORDS,
+            "FROM" | "JOIN" => return FROM_CLAUSE_KEYWORDS,
+            "SELECT" => return SELECT_CLAUSE_KEYWORDS,
+            "SET" => return SET_CLAUSE_KEYWORDS,
+            "UPDATE" => return UPDATE_CLAUSE_KEYWORDS,
+            "INSERT" => return INSERT_CLAUSE_KEYWORDS,
+            "DELETE" => return DELETE_CLAUSE_KEYWORDS,
+            "WITH" => return WITH_CLAUSE_KEYWORDS,
+            _ => {}
+        }
+    }
+    SQL_KEYWORDS
 }
 
 fn object_position(before: &str) -> bool {
@@ -602,7 +769,9 @@ fn statement_completions(
     }
 
     // 3. Referenced table columns
-    if !object_context {
+    let before_trim = before.trim();
+    let stmt_start = before_trim.is_empty() || before_trim.ends_with(';');
+    if !object_context && !stmt_start {
         for (tbl, cols) in table_columns {
             for c in cols {
                 if needle.is_empty() || c.name.to_ascii_lowercase().contains(&needle) {
@@ -617,35 +786,33 @@ fn statement_completions(
         }
     }
 
-    // 4. Schema catalog objects & live schema names
-    if let Some(cat) = catalog {
-        suggest_objects(cat, &needle, object_context, &mut push_unique);
-    }
-    let schema_names: &[String] = if !known_schemas.is_empty() {
-        known_schemas
-    } else {
-        catalog.map(|c| c.schemas.as_slice()).unwrap_or(&[])
-    };
-    for sc in schema_names {
-        if needle.is_empty() || sc.to_ascii_lowercase().contains(&needle) {
-            push_unique(CompletionItem {
-                label: sc.clone(),
-                insert_text: sc.clone(),
-                kind: "SCHEMA",
-                detail: Some("Schema".to_string()),
-            });
+    // 4. Schema catalog objects & live schema names (skip at statement start so empty / post-`;`
+    //    positions stay focused on valid statement-starting keywords)
+    if !stmt_start {
+        if let Some(cat) = catalog {
+            suggest_objects(cat, &needle, object_context, &mut push_unique);
+        }
+        let schema_names: &[String] = if !known_schemas.is_empty() {
+            known_schemas
+        } else {
+            catalog.map(|c| c.schemas.as_slice()).unwrap_or(&[])
+        };
+        for sc in schema_names {
+            if needle.is_empty() || sc.to_ascii_lowercase().contains(&needle) {
+                push_unique(CompletionItem {
+                    label: sc.clone(),
+                    insert_text: sc.clone(),
+                    kind: "SCHEMA",
+                    detail: Some("Schema".to_string()),
+                });
+            }
         }
     }
 
-    // 语句起始提供关键字，子句之后优先列名与表达式，避免 SELECT 后再建议 SELECT。
-    let clause = trailing_identifier(before.trim_end()).to_ascii_uppercase();
+    // 5. Grammar-aware SQL keywords (statement start vs clause context vs expression trigger)
     let expression = needle.is_empty() && completion_context_trigger(sql_before_cursor);
     if !object_context {
-        let keywords: &[&str] = match (expression, clause.as_str()) {
-            (true, "SELECT") => &["DISTINCT", "*"],
-            (true, _) => &[],
-            _ => SQL_KEYWORDS,
-        };
+        let keywords = contextual_sql_keywords(before, expression);
         for &kw in keywords {
             if needle.is_empty() || kw.to_ascii_lowercase().starts_with(&needle) {
                 push_unique(CompletionItem {
@@ -659,7 +826,7 @@ fn statement_completions(
     }
 
     // 6. Dialect-specific + Common SQL Functions
-    if !object_context {
+    if !object_context && !stmt_start {
         let fn_detail = i18n_editor::format_dialect_function(db_type.label_for(locale), locale);
         for &func in dialect_sql_functions(db_type)
             .iter()
@@ -860,10 +1027,8 @@ pub fn identifier_at_cursor(sql: &str, cursor_byte: usize) -> String {
     while safe > 0 && !sql.is_char_boundary(safe) {
         safe -= 1;
     }
-    let bytes = sql.as_bytes();
     let mut start = safe;
-    while start > 0 {
-        let ch = sql[..start].chars().next_back().unwrap();
+    while let Some(ch) = sql[..start].chars().next_back() {
         if is_ident_char(ch) {
             start -= ch.len_utf8();
         } else {
@@ -871,8 +1036,7 @@ pub fn identifier_at_cursor(sql: &str, cursor_byte: usize) -> String {
         }
     }
     let mut end = safe;
-    while end < bytes.len() {
-        let ch = sql[end..].chars().next().unwrap();
+    while let Some(ch) = sql[end..].chars().next() {
         if is_ident_char(ch) {
             end += ch.len_utf8();
         } else {
@@ -1101,6 +1265,46 @@ pub fn format_sql_for_selection(
                 replacement: format!("{leading_ws}{formatted_core}{trailing_ws}"),
             };
         }
+    }
+    FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type))
+}
+
+/// Format the selected SQL fragment when non-empty; otherwise locate and format only the single
+/// SQL statement under `cursor` via `SqlSplitter::split`, leaving sibling statements untouched (`P-08`).
+pub fn format_sql_for_selection_or_cursor(
+    full_text: &str,
+    sel_start: usize,
+    sel_end: usize,
+    cursor: usize,
+    db_type: DbType,
+    delimiter: Option<&str>,
+) -> FormatSqlTarget {
+    let lo = full_text.floor_char_boundary(sel_start.min(sel_end).min(full_text.len()));
+    let hi = full_text.floor_char_boundary(sel_start.max(sel_end).min(full_text.len()));
+    if lo < hi && !full_text[lo..hi].trim().is_empty() {
+        return format_sql_for_selection(full_text, lo, hi, db_type);
+    }
+    let spans = SqlSplitter::split(full_text, db_type, delimiter);
+    if spans.is_empty() {
+        return FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type));
+    }
+    let safe_cursor = full_text.floor_char_boundary(cursor.min(full_text.len()));
+    let hit = spans
+        .iter()
+        .find(|s| safe_cursor >= s.start_offset && safe_cursor <= s.end_offset)
+        .or_else(|| spans.iter().rev().find(|s| s.end_offset < safe_cursor))
+        .or_else(|| spans.first());
+    if let Some(span) = hit
+        && span.start_offset <= span.end_offset
+        && span.end_offset <= full_text.len()
+    {
+        let raw_stmt = &full_text[span.start_offset..span.end_offset];
+        let replacement = SqlFormatter::format(raw_stmt, db_type);
+        return FormatSqlTarget::Selection {
+            start: span.start_offset,
+            end: span.end_offset,
+            replacement,
+        };
     }
     FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type))
 }
@@ -1405,6 +1609,7 @@ pub struct SqlEditorView {
     app_state: Entity<AppState>,
     pub editor_state: Entity<EditorState>,
     highlight_handle: zql_ui_shell::SqlHighlightHandle,
+    soft_wrap: bool,
     pub delimiter: Option<String>,
     pub on_save_snippet: Option<SaveSnippetCallback>,
     pub show_completions: bool,
@@ -1432,6 +1637,7 @@ pub struct SqlEditorView {
     cross_schema_failed_at: HashMap<String, Instant>,
     metadata_schema: Option<String>,
     metadata_generation: u64,
+    pending_force_invalidate: bool,
     last_analysis_inputs: Option<AnalysisInputs>,
     catalog_fetch_failed_at: Option<Instant>,
     tab_schema_catalog_loading: bool,
@@ -1554,6 +1760,7 @@ impl SqlEditorView {
                         shared.invalidate(*connection_id, schema.as_deref());
                     }
                     let norm = normalize_schema_key(schema.as_deref());
+                    this.pending_force_invalidate = true;
                     if norm.is_empty() {
                         this.invalidate_metadata();
                         this.recompute_intelligence(false, cx);
@@ -1561,11 +1768,8 @@ impl SqlEditorView {
                     } else {
                         this.cross_schema_catalogs.remove(&norm);
                         this.cross_schema_catalogs.remove("");
-                        this.pending_cross_schemas.remove(&norm);
                         this.cross_schema_failed_at.remove(&norm);
                         this.loaded_column_tables
-                            .retain(|(sc, _)| sc != &norm && !sc.is_empty());
-                        this.pending_column_tables
                             .retain(|(sc, _)| sc != &norm && !sc.is_empty());
                         this.known_columns_map
                             .retain(|(sc, _), _| sc != &norm && !sc.is_empty());
@@ -1575,6 +1779,13 @@ impl SqlEditorView {
                             .is_none_or(|cur| normalize_schema_key(Some(cur)) == norm);
                         if matches_current {
                             this.invalidate_metadata();
+                        } else {
+                            // P1-3: Always bump metadata_generation for non-current schema invalidations
+                            // so in-flight cross-schema catalog/table requests cannot write back stale data.
+                            this.metadata_generation = this.metadata_generation.wrapping_add(1);
+                            this.pending_cross_schemas.clear();
+                            this.pending_column_tables.clear();
+                            this.tab_schema_catalog_loading = false;
                         }
                         this.recompute_intelligence(false, cx);
                         cx.notify();
@@ -1597,6 +1808,7 @@ impl SqlEditorView {
             app_state,
             editor_state,
             highlight_handle,
+            soft_wrap: false,
             delimiter: None,
             on_save_snippet: None,
             show_completions: false,
@@ -1624,6 +1836,7 @@ impl SqlEditorView {
             cross_schema_failed_at: HashMap::new(),
             metadata_schema: None,
             metadata_generation: 0,
+            pending_force_invalidate: false,
             last_analysis_inputs: None,
             catalog_fetch_failed_at: None,
             tab_schema_catalog_loading: false,
@@ -1651,6 +1864,24 @@ impl SqlEditorView {
     pub fn with_tab_id(mut self, tab_id: DocumentTabId) -> Self {
         self.tab_id = Some(tab_id);
         self
+    }
+
+    pub fn soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
+    pub fn set_soft_wrap(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.soft_wrap != enabled {
+            self.soft_wrap = enabled;
+            self.editor_state.update(cx, |st, cx| {
+                st.set_soft_wrap(enabled, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_soft_wrap(!self.soft_wrap, window, cx);
     }
 
     /// Called when the owning SQL tab becomes active again: clears retry cooldowns so transient
@@ -1928,11 +2159,30 @@ impl SqlEditorView {
 
     pub fn format_sql(&mut self, db_type: DbType, window: &mut Window, cx: &mut Context<Self>) {
         let full = self.sql_arc(cx);
-        let sel_range = self.editor_state.read(cx).selected_range();
+        let (sel_range, cursor) = {
+            let st = self.editor_state.read(cx);
+            (st.selected_range(), st.cursor())
+        };
         if full.trim().is_empty() {
             return;
         }
-        match format_sql_for_selection(&full, sel_range.start, sel_range.end, db_type) {
+        let had_non_empty_selection = sel_range.start != sel_range.end
+            && full
+                .get(
+                    full.floor_char_boundary(sel_range.start.min(sel_range.end).min(full.len()))
+                        ..full.floor_char_boundary(
+                            sel_range.start.max(sel_range.end).min(full.len()),
+                        ),
+                )
+                .is_some_and(|s| !s.trim().is_empty());
+        match format_sql_for_selection_or_cursor(
+            &full,
+            sel_range.start,
+            sel_range.end,
+            cursor,
+            db_type,
+            self.delimiter.as_deref(),
+        ) {
             FormatSqlTarget::Selection {
                 start,
                 end,
@@ -1948,7 +2198,11 @@ impl SqlEditorView {
                 self.editor_state.update(cx, |st, cx| {
                     st.set_selected_range(start..end, cx);
                     st.replace(replacement, window, cx);
-                    st.set_selected_range(start..next_end, cx);
+                    if had_non_empty_selection {
+                        st.set_selected_range(start..next_end, cx);
+                    } else {
+                        st.set_selected_range(next_end..next_end, cx);
+                    }
                     st.focus(window, cx);
                 });
                 self.bump_buffer_revision();
@@ -2033,28 +2287,6 @@ impl SqlEditorView {
             }
         }
         self.known_columns = ordered;
-    }
-
-    fn known_schema_objects_for(&mut self, cat: &SchemaCatalog) -> Arc<KnownSchemaObjects> {
-        let schema_name = self.metadata_schema.clone().unwrap_or_default();
-        let key = (cat.revision, schema_name.clone(), cat.loaded_count());
-        if let Some((ref cached_key, ref arc_known)) = self.cached_known_objects
-            && cached_key == &key
-        {
-            return Arc::clone(arc_known);
-        }
-        let built = Arc::new(KnownSchemaObjects {
-            has_more: false,
-            loaded_keyword: String::new(),
-            schema_name,
-            names: cat
-                .all_items()
-                .into_iter()
-                .map(|i| i.name.clone())
-                .collect(),
-        });
-        self.cached_known_objects = Some((key, Arc::clone(&built)));
-        built
     }
 
     fn apply_shared_table_columns(
@@ -2252,15 +2484,39 @@ impl SqlEditorView {
             }
         };
 
-        if !defer_large_diagnostics && complete_known.is_some() {
-            let known_opt = {
-                let state = self.app_state.read(cx);
-                self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
-                    .filter(|c| complete_catalog(c) && !c.truncated)
-                    .cloned()
+        if !defer_large_diagnostics
+            && let Some(key) = complete_known
+        {
+            // P2-3: Zero-copy cache lookup by lightweight `(revision, schema, loaded_count)` key
+            // — never deep-clone `SchemaCatalog` on keystrokes.
+            let known_opt = if let Some((ref cached_key, ref arc_known)) = self.cached_known_objects
+                && cached_key == &key
+            {
+                Some(Arc::clone(arc_known))
+            } else {
+                let built = {
+                    let state = self.app_state.read(cx);
+                    self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
+                        .filter(|c| complete_catalog(c) && !c.truncated)
+                        .map(|cat| {
+                            Arc::new(KnownSchemaObjects {
+                                has_more: false,
+                                loaded_keyword: String::new(),
+                                schema_name: key.1.clone(),
+                                names: cat
+                                    .all_items()
+                                    .into_iter()
+                                    .map(|i| i.name.clone())
+                                    .collect(),
+                            })
+                        })
+                };
+                if let Some(ref arc_built) = built {
+                    self.cached_known_objects = Some((key, Arc::clone(arc_built)));
+                }
+                built
             };
-            if let Some(ref cat_val) = known_opt {
-                let known = self.known_schema_objects_for(cat_val);
+            if let Some(known) = known_opt {
                 self.diagnostics = find_unknown_objects(&sql, &known);
             }
         } else if defer_large_diagnostics {
@@ -2431,12 +2687,18 @@ impl SqlEditorView {
             && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
         {
             self.tab_schema_catalog_loading = true;
+            let force_inv = std::mem::take(&mut self.pending_force_invalidate);
             let conn_id = self.connection_id;
             let eng = self.engine.clone();
             cx.spawn(async move |this, cx| {
                 let req_sc = exec_sc.clone();
                 let outcome = rt_handle
                     .spawn(async move {
+                        if force_inv {
+                            eng.metadata
+                                .invalidate_schema(conn_id, req_sc.as_deref())
+                                .await;
+                        }
                         eng.metadata
                             .list_complete_schema_catalog(conn_id, req_sc.as_deref())
                             .await
@@ -2498,12 +2760,18 @@ impl SqlEditorView {
         {
             let norm_other = normalize_schema_key(Some(&other_sc));
             self.pending_cross_schemas.insert(norm_other.clone());
+            let force_inv = std::mem::take(&mut self.pending_force_invalidate);
             let conn_id = self.connection_id;
             let eng = self.engine.clone();
             cx.spawn(async move |this, cx| {
                 let sc_req = other_sc.clone();
                 let outcome = rt_handle
                     .spawn(async move {
+                        if force_inv {
+                            eng.metadata
+                                .invalidate_schema(conn_id, Some(sc_req.as_str()))
+                                .await;
+                        }
                         eng.metadata
                             .list_complete_schema_catalog(conn_id, Some(sc_req.as_str()))
                             .await
@@ -3299,6 +3567,28 @@ impl Render for SqlEditorView {
                 &tokens,
             ));
         }
+        let wrap_on = self.soft_wrap;
+        crumb_right = crumb_right.child(
+            zql_icon_button("sql-ed-soft-wrap", IconName::TextWrap)
+                .tooltip(if wrap_on {
+                    EditorMsg::SoftWrapOnTooltip.get(locale)
+                } else {
+                    EditorMsg::SoftWrapOffTooltip.get(locale)
+                })
+                .bg(if wrap_on {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::transparent()
+                })
+                .text_color(ThemeTokens::color(if wrap_on {
+                    tokens.primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_soft_wrap(window, cx);
+                })),
+        );
 
         let breadcrumb_bar = div()
             .w_full()
@@ -3422,7 +3712,7 @@ impl Render for SqlEditorView {
                 .inset_0()
             }))
             .context_menu(move |menu: PopupMenu, _, cx| {
-                let (has_selection, target_sql) = {
+                let (has_selection, target_sql, wrap_enabled) = {
                     let ed = editor_entity.read(cx);
                     let sel = ed.editor_state.read(cx).selected_text().to_string();
                     let has_sel = !sel.trim().is_empty();
@@ -3432,13 +3722,14 @@ impl Render for SqlEditorView {
                         let dt = ed.db_type(cx);
                         ed.statement_under_cursor_or_selection(dt, cx)
                     };
-                    (has_sel, sql)
+                    (has_sel, sql, ed.soft_wrap)
                 };
                 let has_sql = !target_sql.trim().is_empty();
                 let st_run = app_state_ctx.clone();
                 let st_fmt = app_state_ctx.clone();
                 let st_exp = app_state_ctx.clone();
                 let cb_snip = save_snippet_cb.clone();
+                let ed_for_wrap = editor_entity.clone();
                 let sql_for_snip = target_sql.clone();
                 let sql_for_copy = target_sql;
 
@@ -3513,6 +3804,17 @@ impl Render for SqlEditorView {
                             ));
                         }),
                     )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxToggleSoftWrap.get(locale))
+                            .icon(IconName::TextWrap)
+                            .checked(wrap_enabled)
+                            .on_click(move |_, window, cx| {
+                                ed_for_wrap.update(cx, |this, cx| {
+                                    this.toggle_soft_wrap(window, cx);
+                                });
+                            }),
+                    )
             });
 
         div()
@@ -3526,9 +3828,15 @@ impl Render for SqlEditorView {
             .flex_col()
             .bg(ThemeTokens::color(tokens.surface))
             .on_action(cx.listener(|this, _: &GoToDefinition, _, cx| {
+                if this.app_state.read(cx).has_blocking_overlay() {
+                    return;
+                }
                 this.goto_definition_under_cursor(cx);
             }))
             .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| {
+                if this.app_state.read(cx).has_blocking_overlay() {
+                    return;
+                }
                 this.trigger_completion_popup(cx);
             }))
             .capture_action(cx.listener(|this, _: &ExecuteSql, _, cx| this.dismiss_completions(cx)))
@@ -4196,5 +4504,253 @@ mod tests {
         store.invalidate(1, None);
         assert!(store.get_catalog(1, Some("analytics")).is_none());
         assert!(store.get_table(1, Some("analytics"), "b").is_none());
+    }
+
+    #[test]
+    fn ui08_contextual_keywords_restrict_statement_start_and_post_semicolon() {
+        let cat = sample_catalog("app", &["users", "orders"]);
+        let known_schemas = vec!["app".to_string(), "billing".to_string()];
+        let table_cols = vec![(
+            "users".to_string(),
+            vec![
+                JoinColumn {
+                    name: "id".into(),
+                    col_type: Some("BIGINT".into()),
+                },
+                JoinColumn {
+                    name: "status".into(),
+                    col_type: Some("TEXT".into()),
+                },
+            ],
+        )];
+
+        // Empty buffer & post-semicolon (with or without partial prefix) must ONLY offer statement-start
+        // keywords — never clause keywords, and never leak COL / TABLE / SCHEMA / FN from prior statement!
+        for (input, prefix) in [
+            ("", ""),
+            ("SELECT * FROM users; ", ""),
+            ("SELECT 1;\n  ", ""),
+            ("SELECT * FROM users; s", "s"),
+        ] {
+            let items = statement_completions(
+                input,
+                input,
+                Some(&cat),
+                &known_schemas,
+                None,
+                &table_cols,
+                None,
+                Some("app"),
+                &HashMap::new(),
+                None,
+                DbType::PostgreSql,
+                prefix,
+                Locale::En,
+            );
+            assert!(
+                items.iter().all(|i| i.kind == "KW"),
+                "statement start / post-semicolon for ({input:?}, {prefix:?}) must only yield KW items, got: {:?}",
+                items.iter().map(|i| (i.kind, &i.label)).collect::<Vec<_>>()
+            );
+            let kws: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert!(
+                kws.contains(&"SELECT"),
+                "statement start must offer SELECT for ({input:?}, {prefix:?}), got {kws:?}"
+            );
+            if prefix.is_empty() {
+                assert!(
+                    kws.contains(&"INSERT INTO") && kws.contains(&"WITH"),
+                    "statement start must offer starter keywords, got {kws:?}"
+                );
+            }
+            for forbidden in ["WHERE", "HAVING", "ORDER BY", "GROUP BY", "LIMIT", "INNER JOIN"] {
+                assert!(
+                    !kws.contains(&forbidden),
+                    "clause keyword {forbidden:?} must not appear at statement start for {input:?}, got {kws:?}"
+                );
+            }
+        }
+
+        // Inside a SELECT ... FROM users clause, WHERE / ORDER BY / LIMIT should be offered
+        let after_from = "SELECT * FROM users ";
+        let items = statement_completions(
+            after_from,
+            after_from,
+            Some(&cat),
+            &known_schemas,
+            None,
+            &table_cols,
+            None,
+            Some("app"),
+            &HashMap::new(),
+            None,
+            DbType::PostgreSql,
+            "WH",
+            Locale::En,
+        );
+        assert!(
+            items.iter().any(|i| i.kind == "KW" && i.label == "WHERE"),
+            "WHERE must be suggested after FROM users"
+        );
+    }
+
+    #[test]
+    fn p08_format_sql_for_selection_or_cursor_formats_only_active_statement() {
+        let doc = "select 1;\nselect a,b from users where id=1;\nselect 2;";
+        let second_start = doc.find("select a,b").unwrap();
+        let cursor_inside_second = second_start + 12;
+
+        let target = format_sql_for_selection_or_cursor(
+            doc,
+            cursor_inside_second,
+            cursor_inside_second,
+            cursor_inside_second,
+            DbType::PostgreSql,
+            None,
+        );
+        match target {
+            FormatSqlTarget::Selection {
+                start,
+                end,
+                replacement,
+            } => {
+                assert_eq!(&doc[start..end], "select a,b from users where id=1");
+                assert!(replacement.contains("SELECT"));
+                assert!(replacement.contains("FROM users"));
+                // Applying the replacement keeps sibling statements completely untouched!
+                let mut patched = doc.to_string();
+                patched.replace_range(start..end, &replacement);
+                assert!(patched.starts_with("select 1;\n"));
+                assert!(patched.ends_with(";\nselect 2;"));
+            }
+            FormatSqlTarget::Whole(_) => {
+                panic!("cursor inside one of multiple statements must format only that statement")
+            }
+        }
+
+        // Explicit non-empty selection still formats only the selected range
+        let sel_start = second_start;
+        let sel_end = second_start + "select a,b from users".len();
+        match format_sql_for_selection_or_cursor(
+            doc,
+            sel_start,
+            sel_end,
+            sel_end,
+            DbType::PostgreSql,
+            None,
+        ) {
+            FormatSqlTarget::Selection { start, end, .. } => {
+                assert_eq!(start..end, sel_start..sel_end);
+            }
+            FormatSqlTarget::Whole(_) => panic!("explicit selection must stay Selection"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn p1_3_p2_3_ui09_metadata_generation_known_objects_cache_and_soft_wrap(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{base::Root, px, size};
+        use zql_dialects::DialectRegistry;
+        use zql_store::Store;
+
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("editor-p1-3-p2-3-ui09-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+
+        let mut view_slot = None;
+        let mut state_slot = None;
+        let window = cx.open_window(size(px(1000.), px(640.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.schema_catalogs.insert(
+                    (1, "app".to_string()),
+                    Arc::new(sample_catalog("app", &["orders", "users"])),
+                );
+                s
+            });
+            let view = cx.new(|cx| {
+                SqlEditorView::new(
+                    1,
+                    Some("app".into()),
+                    engine.clone(),
+                    state.clone(),
+                    Some("SELECT * FROM orders".into()),
+                    window,
+                    cx,
+                )
+            });
+            view_slot = Some(view.clone());
+            state_slot = Some(state);
+            Root::new(view, window, cx)
+        });
+        let view = view_slot.unwrap();
+        let state = state_slot.unwrap();
+        cx.run_until_parked();
+
+        // P2-3: Consecutive recompute_intelligence calls reuse the exact same Arc<KnownSchemaObjects>
+        cx.update(|cx| {
+            view.update(cx, |ed, cx| ed.recompute_intelligence(true, cx));
+            let first_arc = view
+                .read(cx)
+                .cached_known_objects
+                .as_ref()
+                .map(|(_, arc)| Arc::clone(arc))
+                .expect("complete catalog must populate cached_known_objects");
+            view.update(cx, |ed, cx| ed.recompute_intelligence(true, cx));
+            let second_arc = view
+                .read(cx)
+                .cached_known_objects
+                .as_ref()
+                .map(|(_, arc)| Arc::clone(arc))
+                .expect("cached_known_objects must remain populated");
+            assert!(
+                Arc::ptr_eq(&first_arc, &second_arc),
+                "keystrokes with unchanged catalog must reuse cached Arc without cloning"
+            );
+        });
+
+        // P1-3: Non-current schema MetadataInvalidated MUST bump metadata_generation and clear pending cross-schema fetches
+        let gen_before = cx.update(|cx| {
+            view.update(cx, |ed, _| {
+                ed.pending_cross_schemas.insert("billing".into());
+                ed.metadata_generation
+            })
+        });
+        cx.update(|cx| {
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::MetadataInvalidated {
+                    connection_id: 1,
+                    schema: Some("billing".into()),
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let ed = view.read(cx);
+            assert!(
+                ed.metadata_generation > gen_before,
+                "non-current schema invalidation must bump metadata_generation"
+            );
+            assert!(
+                ed.pending_cross_schemas.is_empty(),
+                "non-current schema invalidation must clear pending cross-schema markers"
+            );
+        });
+
+        // UI-09: soft_wrap toggles dynamically
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!view.read(cx).soft_wrap());
+            view.update(cx, |ed, cx| ed.toggle_soft_wrap(window, cx));
+            assert!(view.read(cx).soft_wrap());
+            view.update(cx, |ed, cx| ed.set_soft_wrap(false, window, cx));
+            assert!(!view.read(cx).soft_wrap());
+            window.remove_window();
+        })
+        .unwrap();
     }
 }

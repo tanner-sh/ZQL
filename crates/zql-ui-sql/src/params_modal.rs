@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
@@ -98,10 +98,12 @@ pub type ParamSubmitCallback =
 /// Modal prompting values for `:param` placeholders detected by `SqlParameters::parse`.
 pub struct SqlParameterModal {
     app_state: Entity<AppState>,
+    overlay_key: String,
     focus_handle: FocusHandle,
     open: bool,
     entries: Vec<ParamEntry>,
     on_submit: Option<ParamSubmitCallback>,
+    entry_subs: Vec<Subscription>,
     lang_sub: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -109,12 +111,15 @@ pub struct SqlParameterModal {
 impl SqlParameterModal {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let overlay_key = format!("sql-params:{:?}", cx.entity_id());
         Self {
             app_state,
+            overlay_key,
             focus_handle: cx.focus_handle(),
             open: false,
             entries: Vec::new(),
             on_submit: None,
+            entry_subs: Vec::new(),
             lang_sub: None,
             _subscriptions: vec![obs],
         }
@@ -133,6 +138,7 @@ impl SqlParameterModal {
         cx: &mut Context<Self>,
     ) {
         let locale = self.app_state.read(cx).locale();
+        let mut entry_subs = Vec::with_capacity(names.len());
         self.entries = names
             .iter()
             .map(|name| {
@@ -145,6 +151,15 @@ impl SqlParameterModal {
                     }
                     st
                 });
+                entry_subs.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _, ev: &InputEvent, window, cx| {
+                        if matches!(ev, InputEvent::PressEnter { .. }) {
+                            this.submit(window, cx);
+                        }
+                    },
+                ));
                 ParamEntry {
                     name: name.clone(),
                     input,
@@ -153,6 +168,7 @@ impl SqlParameterModal {
                 }
             })
             .collect();
+        self.entry_subs = entry_subs;
         self.lang_sub = Some(cx.subscribe_in(
             &self.app_state,
             window,
@@ -170,6 +186,10 @@ impl SqlParameterModal {
         ));
         self.on_submit = Some(Rc::new(on_submit));
         self.open = true;
+        let overlay_key = self.overlay_key.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(overlay_key, true);
+        });
         if let Some(first) = self.entries.first() {
             first.input.update(cx, |i, cx| i.focus(window, cx));
         } else {
@@ -181,6 +201,11 @@ impl SqlParameterModal {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
         self.on_submit = None;
+        self.entry_subs.clear();
+        let overlay_key = self.overlay_key.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(overlay_key, false);
+        });
         cx.notify();
     }
 
@@ -192,6 +217,11 @@ impl SqlParameterModal {
         }
         let cb = self.on_submit.take();
         self.open = false;
+        self.entry_subs.clear();
+        let overlay_key = self.overlay_key.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(overlay_key, false);
+        });
         cx.notify();
         if let Some(cb) = cb {
             cb(map, window, cx);
