@@ -1,38 +1,12 @@
-//! Generic plain-text `SearchableListItem` helper for `gpui-kit` `Select` controls in `zql-ui-mgmt`.
+//! Re-export shared `PlainSelectItem` from `zql_ui_shell` for `gpui-kit` `Select` controls in
+//! `zql-ui-mgmt`.
 
-use gpui_kit::{SharedString, component::searchable_list::SearchableListItem};
-
-/// Lightweight plain-text option for standard enum and list `gpui-kit` `Select` dropdowns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PlainSelectItem<T: Clone + PartialEq + 'static> {
-    pub value: T,
-    pub label: SharedString,
-}
-
-impl<T: Clone + PartialEq + 'static> PlainSelectItem<T> {
-    pub fn new(value: T, label: impl Into<SharedString>) -> Self {
-        Self {
-            value,
-            label: label.into(),
-        }
-    }
-}
-
-impl<T: Clone + PartialEq + 'static> SearchableListItem for PlainSelectItem<T> {
-    type Value = T;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
-}
+pub(crate) use zql_ui_shell::PlainSelectItem;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{SharedString, component::searchable_list::SearchableListItem};
 
     #[test]
     fn plain_select_item_exposes_title_value_and_case_insensitive_match() {

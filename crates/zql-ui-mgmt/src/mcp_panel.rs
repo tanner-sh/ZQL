@@ -15,8 +15,7 @@ use crate::runtime::{request_confirmation, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IndexPath, Sizable as _,
@@ -40,13 +39,35 @@ use zql_core::i18n::Locale;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_MD, FONT_MONO, FONT_SM, ICON_SM,
-    MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    SegmentedControl, SegmentedOption, ThemeTokens, WorkbenchEvent, callout_box, centered_content,
-    control_well_bg, flat_row, form_cell, form_row, form_section, group_header,
-    inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
-    section_card, settings_card, status_beacon, tinted_badge, zql_icon_button,
+    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, DropdownOption, DropdownSelect,
+    DropdownTone, FONT_MD, FONT_MONO, FONT_SM, ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens,
+    WorkbenchEvent, callout_box, centered_content, control_well_bg, flat_row, form_cell, form_row,
+    form_section, group_header, inline_feedback_banner, labeled_field, list_row, mono_code_badge,
+    neutral_badge, panel_toolbar, section_card, settings_card, status_beacon, tinted_badge,
+    zql_icon_button,
 };
+
+/// Compute the next per-connection grant list when directly setting `conn_id` to `level`
+/// (`None` revokes access without passing through higher privilege tiers).
+pub(crate) fn apply_agent_connection_grant(
+    existing: &[(i64, McpAccessLevel)],
+    conn_id: i64,
+    level: Option<McpAccessLevel>,
+) -> Vec<(i64, McpAccessLevel)> {
+    let mut grants: Vec<(i64, McpAccessLevel)> = existing.to_vec();
+    if let Some(pos) = grants.iter().position(|(id, _)| *id == conn_id) {
+        match level {
+            Some(lvl) => grants[pos].1 = lvl,
+            None => {
+                grants.remove(pos);
+            }
+        }
+    } else if let Some(lvl) = level {
+        grants.push((conn_id, lvl));
+    }
+    grants
+}
 
 fn build_guide_kind_items(locale: Locale) -> Vec<PlainSelectItem<McpClientGuideKind>> {
     McpClientGuideKind::ALL
@@ -360,32 +381,27 @@ impl McpPanelView {
         }
     }
 
-    fn cycle_agent_connection_grant(
+    fn set_agent_connection_grant(
         &mut self,
         agent: &McpAgentRecord,
         conn_id: i64,
+        level: Option<McpAccessLevel>,
         cx: &mut Context<Self>,
     ) {
-        let mut grants: Vec<(i64, McpAccessLevel)> = agent
+        let current = agent
+            .connections
+            .iter()
+            .find(|g| g.connection_id == conn_id)
+            .map(|g| g.access_level);
+        if current == level {
+            return;
+        }
+        let existing: Vec<(i64, McpAccessLevel)> = agent
             .connections
             .iter()
             .map(|g| (g.connection_id, g.access_level))
             .collect();
-        if let Some(pos) = grants.iter().position(|(id, _)| *id == conn_id) {
-            let next = match grants[pos].1 {
-                McpAccessLevel::ReadOnly => Some(McpAccessLevel::DataWrite),
-                McpAccessLevel::DataWrite => Some(McpAccessLevel::Full),
-                McpAccessLevel::Full => None,
-            };
-            match next {
-                Some(lvl) => grants[pos].1 = lvl,
-                None => {
-                    grants.remove(pos);
-                }
-            }
-        } else {
-            grants.push((conn_id, McpAccessLevel::ReadOnly));
-        }
+        let grants = apply_agent_connection_grant(&existing, conn_id, level);
         match self
             .services
             .store
@@ -1187,7 +1203,7 @@ impl McpPanelView {
                                                         div()
                                                             .flex()
                                                             .items_center()
-                                                            .gap(px(SPACE_XS))
+                                                            .gap(px(SPACE_MD))
                                                             .flex_wrap()
                                                             .child(
                                                                 div()
@@ -1207,87 +1223,95 @@ impl McpPanelView {
                                                                     .iter()
                                                                     .find(|g| g.connection_id == cid)
                                                                     .map(|g| g.access_level);
-                                                                let (lvl_msg, accent_opt) = match lvl {
-                                                                    None => (McpMsg::GrantNone, None),
-                                                                    Some(McpAccessLevel::ReadOnly) => (
+                                                                let ent_grant = entity.clone();
+                                                                let grant_opts = [
+                                                                    (
+                                                                        "none",
+                                                                        None,
+                                                                        McpMsg::GrantNone,
+                                                                        DropdownTone::Normal,
+                                                                    ),
+                                                                    (
+                                                                        "ro",
+                                                                        Some(McpAccessLevel::ReadOnly),
                                                                         McpMsg::GrantReadOnly,
-                                                                        Some(tokens.primary),
-                                                                    ),
-                                                                    Some(McpAccessLevel::DataWrite) => (
-                                                                        McpMsg::GrantDataWrite,
-                                                                        Some(tokens.warning),
-                                                                    ),
-                                                                    Some(McpAccessLevel::Full) => (
-                                                                        McpMsg::GrantFull,
-                                                                        Some(tokens.danger),
-                                                                    ),
-                                                                };
-                                                                let lvl_str = lvl_msg.get(locale);
-                                                                let (fg_c, bg_c, bdr_c, dot_c) =
-                                                                    match accent_opt {
-                                                                        Some(hex) => {
-                                                                            let (fg, bg, bdr) =
-                                                                                tokens.badge_tint(hex);
-                                                                            (fg, bg, bdr, fg)
-                                                                        }
-                                                                        None => (
-                                                                            ThemeTokens::color(
-                                                                                tokens.text_secondary,
-                                                                            ),
-                                                                            control_well_bg(tokens),
-                                                                            ThemeTokens::color(
-                                                                                tokens.border,
-                                                                            ),
-                                                                            ThemeTokens::color(
-                                                                                tokens.text_disabled,
-                                                                            ),
+                                                                        DropdownTone::SemanticDot(
+                                                                            tokens.primary,
                                                                         ),
-                                                                    };
-                                                                let hover_bdr = ThemeTokens::color(
-                                                                    accent_opt
-                                                                        .unwrap_or(tokens.primary),
-                                                                );
-                                                                let ag_c = ag_for_grants.clone();
-                                                                div()
-                                                                    .id(SharedString::from(format!(
-                                                                        "mcp-gr-{ag_id_row}-{cid}"
-                                                                    )))
-                                                                    .h(px(CONTROL_SM))
-                                                                    .px(px(SPACE_SM))
-                                                                    .rounded(ThemeTokens::radius_sm())
-                                                                    .bg(bg_c)
-                                                                    .border_1()
-                                                                    .border_color(bdr_c)
-                                                                    .cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        s.border_color(hover_bdr)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.cycle_agent_connection_grant(
-                                                                                &ag_c, cid, cx,
+                                                                    ),
+                                                                    (
+                                                                        "rw",
+                                                                        Some(McpAccessLevel::DataWrite),
+                                                                        McpMsg::GrantDataWrite,
+                                                                        DropdownTone::SemanticDot(
+                                                                            tokens.warning,
+                                                                        ),
+                                                                    ),
+                                                                    (
+                                                                        "full",
+                                                                        Some(McpAccessLevel::Full),
+                                                                        McpMsg::GrantFull,
+                                                                        DropdownTone::Danger,
+                                                                    ),
+                                                                ]
+                                                                .into_iter()
+                                                                .map(|(key, target_lvl, msg, tone)| {
+                                                                    let ag_c =
+                                                                        ag_for_grants.clone();
+                                                                    let ent = ent_grant.clone();
+                                                                    DropdownOption::new(
+                                                                        SharedString::from(format!(
+                                                                            "mcp-gr-{ag_id_row}-{cid}-{key}"
+                                                                        )),
+                                                                        msg.get(locale),
+                                                                    )
+                                                                    .selected(lvl == target_lvl)
+                                                                    .tone(tone)
+                                                                    .on_select(move |_, cx| {
+                                                                        let ag_ref = ag_c.clone();
+                                                                        ent.update(cx, |this, cx| {
+                                                                            this.set_agent_connection_grant(
+                                                                                &ag_ref,
+                                                                                cid,
+                                                                                target_lvl,
+                                                                                cx,
                                                                             );
-                                                                        },
-                                                                    ))
+                                                                        });
+                                                                    })
+                                                                });
+
+                                                                div()
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(SPACE_XS))
-                                                                    .text_size(px(FONT_SM))
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(fg_c)
                                                                     .child(
                                                                         div()
-                                                                            .size(px(5.5))
-                                                                            .rounded(px(99.0))
-                                                                            .bg(dot_c)
-                                                                            .flex_shrink_0(),
+                                                                            .max_w(px(160.0))
+                                                                            .overflow_hidden()
+                                                                            .truncate()
+                                                                            .text_size(px(FONT_SM))
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                ThemeTokens::color(
+                                                                                    tokens.text,
+                                                                                ),
+                                                                            )
+                                                                            .child(c.name.clone()),
                                                                     )
-                                                                    .child(format!(
-                                                                        "{}: {lvl_str}",
-                                                                        c.name
-                                                                    ))
+                                                                    .child(
+                                                                        DropdownSelect::new(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "mcp-gr-{ag_id_row}-{cid}"
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .sm()
+                                                                        .locale(locale)
+                                                                        .items(grant_opts),
+                                                                    )
                                                             })),
                                                     ),
                                             )
@@ -1861,5 +1885,35 @@ mod tests {
             "k1",
         );
         assert!(http.contains("\"method\": \"initialize\""));
+    }
+
+    #[test]
+    fn direct_agent_connection_grant_revokes_readonly_without_passing_through_write_or_full() {
+        let initial = vec![(10, McpAccessLevel::ReadOnly), (20, McpAccessLevel::DataWrite)];
+
+        // Direct revoke from ReadOnly -> None removes grant in one step (never escalates).
+        let revoked = apply_agent_connection_grant(&initial, 10, None);
+        assert_eq!(revoked, vec![(20, McpAccessLevel::DataWrite)]);
+
+        // Direct jump from None -> Full sets Full without intermediate writes.
+        let granted_full = apply_agent_connection_grant(&revoked, 30, Some(McpAccessLevel::Full));
+        assert_eq!(
+            granted_full,
+            vec![
+                (20, McpAccessLevel::DataWrite),
+                (30, McpAccessLevel::Full),
+            ]
+        );
+
+        // Direct downgrade from Full -> ReadOnly updates in-place.
+        let downgraded =
+            apply_agent_connection_grant(&granted_full, 30, Some(McpAccessLevel::ReadOnly));
+        assert_eq!(
+            downgraded,
+            vec![
+                (20, McpAccessLevel::DataWrite),
+                (30, McpAccessLevel::ReadOnly),
+            ]
+        );
     }
 }

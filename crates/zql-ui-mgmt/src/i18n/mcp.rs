@@ -163,9 +163,9 @@ zql_core::define_messages! {
         CopyKeyButton => ("复制密钥", "複製金鑰", "Copy Key"),
         DismissButton => ("收起", "收合", "Dismiss"),
         AgentsListSubtitle => (
-            "按连接切换：未授权 → 只读 → 读写 → 完全访问",
-            "按連線切換：未授權 → 唯讀 → 讀寫 → 完全存取",
-            "Click per connection to cycle: None → Read-Only → Read/Write → Full"
+            "按连接下拉直选权限级别：未授权 / 只读 / 读写 / 完全访问",
+            "依連線下拉直選權限層級：未授權 / 唯讀 / 讀寫 / 完全存取",
+            "Select per-connection access level: None / Read-Only / Read/Write / Full"
         ),
         EmptyAgentsTitle => (
             "尚未签发任何 MCP Agent 密钥",
@@ -178,9 +178,9 @@ zql_core::define_messages! {
             "Enter an Agent ID above and click \"Create Agent & Issue Key\" to configure per-connection access"
         ),
         ConnectionGrantsLabel => (
-            "连接授权（点击切换）：",
-            "連線授權（點擊切換）：",
-            "Connection grants (click to cycle):"
+            "连接授权：",
+            "連線授權：",
+            "Connection grants:"
         ),
         GrantNone => ("未授权", "未授權", "None"),
         GrantReadOnly => ("只读", "唯讀", "Read-Only"),

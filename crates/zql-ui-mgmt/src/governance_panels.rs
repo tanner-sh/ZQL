@@ -21,14 +21,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::SearchableVec,
-        select::{Select, SelectEvent, SelectState},
+        select::{SelectEvent, SelectState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -52,14 +52,71 @@ use zql_ui_shell::{
     AppState, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD, FONT_MONO, FONT_SM,
     ICON_SM, MODAL_FORM_WIDTH, ModalShell, OVERLAY_WORKSPACE_PRIORITY, OverlayCloseCallback,
     PanelEmpty, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, callout_box,
-    centered_content, connection_select_trigger, control_well_bg, field_label, flat_row, form_cell,
-    form_row, form_section, group_header, inline_feedback_banner, labeled_field, list_row,
-    mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for, section_card, settings_card,
-    subtle_card, tinted_badge,
+    SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, callout_box, centered_content,
+    connection_select_trigger, control_well_bg, field_label, flat_row, form_cell, form_row,
+    form_section, group_header, inline_feedback_banner, labeled_field, list_row, mono_code_badge,
+    neutral_badge, panel_toolbar, readonly_badge_for, section_card, settings_card,
+    styled_form_select, subtle_card, tinted_badge,
 };
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
+
+fn build_user_role_items() -> Vec<ToneSelectItem<String>> {
+    ALL_USER_ROLES
+        .iter()
+        .copied()
+        .map(|role| {
+            ToneSelectItem::new(role.to_string(), role).tone(if role == "ADMIN" {
+                SelectTone::Danger
+            } else {
+                SelectTone::Normal
+            })
+        })
+        .collect()
+}
+
+fn build_pat_scope_items(locale: Locale) -> Vec<PlainSelectItem<bool>> {
+    vec![
+        PlainSelectItem::new(false, GovernanceMsg::PatScopeAllOption.get(locale)),
+        PlainSelectItem::new(true, GovernanceMsg::PatScopeSelectedOption.get(locale)),
+    ]
+}
+
+fn build_access_mode_items(locale: Locale) -> Vec<ToneSelectItem<String>> {
+    vec![
+        ToneSelectItem::new("OPEN".to_string(), GovernanceMsg::AccessModeOpen.get(locale)),
+        ToneSelectItem::new(
+            "RESTRICTED".to_string(),
+            GovernanceMsg::AccessModeRestricted.get(locale),
+        )
+        .tone(SelectTone::Danger),
+    ]
+}
+
+fn build_grantee_type_items(locale: Locale) -> Vec<PlainSelectItem<bool>> {
+    vec![
+        PlainSelectItem::new(false, GovernanceMsg::AccessGrantByUser.get(locale)),
+        PlainSelectItem::new(true, GovernanceMsg::AccessGrantByGroup.get(locale)),
+    ]
+}
+
+fn build_grantee_target_items(
+    is_group: bool,
+    users: &[AppUserRecord],
+    groups: &[AppUserGroupRecord],
+) -> Vec<PlainSelectItem<i64>> {
+    if is_group {
+        groups
+            .iter()
+            .map(|g| PlainSelectItem::new(g.id, g.name.clone()))
+            .collect()
+    } else {
+        users
+            .iter()
+            .map(|u| PlainSelectItem::new(u.id, format!("{} ({})", u.display_name, u.username)))
+            .collect()
+    }
+}
 
 pub const ALL_CONNECTION_PERMISSIONS: &[(ConnectionPermission, &str)] = &[
     (
@@ -1348,10 +1405,10 @@ pub struct UserManagementPanelView {
     display_name_input: Entity<InputState>,
     password_input: Entity<InputState>,
     new_role: String, // ADMIN | OPERATOR | VIEWER
+    new_role_select: Entity<SelectState<SearchableVec<ToneSelectItem<String>>>>,
     reset_pass_input: Entity<InputState>,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
-    _lang_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl UserManagementPanelView {
@@ -1362,8 +1419,8 @@ impl UserManagementPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let locale = app_state.read(cx).locale();
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
-        let _lang_sub = cx.subscribe_in(
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
             &app_state,
             window,
             |this, _, ev: &WorkbenchEvent, window, cx| {
@@ -1401,6 +1458,27 @@ impl UserManagementPanelView {
                 }
             },
         );
+        let new_role_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_user_role_items()),
+                Some(IndexPath::new(1)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let role_sub = cx.subscribe_in(
+            &new_role_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ToneSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(role)) = ev
+                    && this.new_role != *role
+                {
+                    this.new_role = role.clone();
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
@@ -1419,14 +1497,14 @@ impl UserManagementPanelView {
                     .masked(true)
             }),
             new_role: "OPERATOR".into(),
+            new_role_select,
             reset_pass_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(GovernanceMsg::UserResetPasswordPlaceholder.get(locale))
                     .masked(true)
             }),
             status_msg: None,
-            _app_state_sub,
-            _lang_sub,
+            _subs: vec![app_state_sub, lang_sub, role_sub],
         };
         view.reload(cx);
         view
@@ -1533,31 +1611,13 @@ impl Render for UserManagementPanelView {
                                 ))
                                 .child(labeled_field(
                                     GovernanceMsg::UserSystemRoleLabel.get(locale),
-                                    {
-                                        let ent_role = cx.entity();
-                                        SegmentedControl::new("usr-role-ctrl")
-                                            .md()
-                                            .full_width()
-                                            .items(ALL_USER_ROLES.iter().copied().enumerate().map(
-                                                |(i, r)| {
-                                                    let ent = ent_role.clone();
-                                                    SegmentedOption::new(("usr-role", i), r)
-                                                        .selected(self.new_role == r)
-                                                        .tone(if r == "ADMIN" {
-                                                            SegmentedTone::Danger
-                                                        } else {
-                                                            SegmentedTone::Normal
-                                                        })
-                                                        .on_select(move |_, cx| {
-                                                            ent.update(cx, |this, cx| {
-                                                                this.new_role = r.into();
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                },
-                                            ))
-                                            .into_any_element()
-                                    },
+                                    styled_form_select(
+                                        &self.new_role_select,
+                                        &tokens,
+                                        self.new_role == "ADMIN",
+                                    )
+                                    .id("usr-role-select")
+                                    .into_any_element(),
                                     None,
                                     &tokens,
                                 )),
@@ -1776,6 +1836,7 @@ pub struct AccessTokenModal {
     token_name_input: Entity<InputState>,
     expiry_days_input: Entity<InputState>,
     scope_selected: bool,
+    scope_select: Entity<SelectState<SearchableVec<PlainSelectItem<bool>>>>,
     scoped_conn_ids: HashSet<i64>,
     revealed_token: Option<String>,
     status_msg: Option<(bool, String)>,
@@ -1811,6 +1872,15 @@ impl AccessTokenModal {
                             cx,
                         );
                     });
+                    let cur_scope = this.scope_selected;
+                    this.scope_select.update(cx, |s, cx| {
+                        s.set_items(
+                            SearchableVec::new(build_pat_scope_items(locale)),
+                            window,
+                            cx,
+                        );
+                        s.set_selected_value(&cur_scope, window, cx);
+                    });
                     cx.notify();
                 }
             },
@@ -1823,6 +1893,27 @@ impl AccessTokenModal {
             |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<i64>>>, _, cx| {
                 if let SelectEvent::Confirm(Some(uid)) = ev {
                     this.selected_user_id = Some(*uid);
+                    cx.notify();
+                }
+            },
+        );
+        let scope_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_pat_scope_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let scope_sub = cx.subscribe_in(
+            &scope_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<bool>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(sel)) = ev
+                    && this.scope_selected != *sel
+                {
+                    this.scope_selected = *sel;
                     cx.notify();
                 }
             },
@@ -1848,10 +1939,11 @@ impl AccessTokenModal {
                     .default_value("90")
             }),
             scope_selected: false,
+            scope_select,
             scoped_conn_ids: HashSet::new(),
             revealed_token: None,
             status_msg: None,
-            _subs: vec![app_state_sub, lang_sub, user_sub],
+            _subs: vec![app_state_sub, lang_sub, user_sub, scope_sub],
         }
     }
 
@@ -1971,7 +2063,6 @@ impl Render for AccessTokenModal {
         let mono_font = cx.theme().mono_font_family.clone();
         let revealed = self.revealed_token.clone();
         let entity = cx.entity().clone();
-        let ent_scope = entity.clone();
         let ent_close = entity.clone();
         let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
             ent_close.update(cx, |this, cx| this.close(cx));
@@ -1992,7 +2083,7 @@ impl Render for AccessTokenModal {
                         form_row()
                             .child(labeled_field(
                                 GovernanceMsg::PatOwnerLabel.get(locale),
-                                Select::new(&self.user_select)
+                                styled_form_select(&self.user_select, &tokens, false)
                                     .id("pat-user-select")
                                     .placeholder(if self.users.is_empty() {
                                         GovernanceMsg::PatNoUsersOption.get(locale)
@@ -2000,7 +2091,6 @@ impl Render for AccessTokenModal {
                                         GovernanceMsg::PatSelectOwnerPlaceholder.get(locale)
                                     })
                                     .disabled(self.users.is_empty())
-                                    .menu_width(px(260.0))
                                     .into_any_element(),
                                 None,
                                 &tokens,
@@ -2022,38 +2112,8 @@ impl Render for AccessTokenModal {
                             ))
                             .child(labeled_field(
                                 GovernanceMsg::PatScopeLabel.get(locale),
-                                SegmentedControl::new("pat-scope-ctrl")
-                                    .md()
-                                    .full_width()
-                                    .item(
-                                        SegmentedOption::new(
-                                            "pat-scope-all",
-                                            GovernanceMsg::PatScopeAllOption.get(locale),
-                                        )
-                                        .selected(!self.scope_selected)
-                                        .on_select({
-                                            let ent = ent_scope.clone();
-                                            move |_, cx| {
-                                                ent.update(cx, |this, cx| {
-                                                    this.scope_selected = false;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .item(
-                                        SegmentedOption::new(
-                                            "pat-scope-sel",
-                                            GovernanceMsg::PatScopeSelectedOption.get(locale),
-                                        )
-                                        .selected(self.scope_selected)
-                                        .on_select(move |_, cx| {
-                                            ent_scope.update(cx, |this, cx| {
-                                                this.scope_selected = true;
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
+                                styled_form_select(&self.scope_select, &tokens, false)
+                                    .id("pat-scope-select")
                                     .into_any_element(),
                                 None,
                                 &tokens,
@@ -2293,12 +2353,15 @@ pub struct AccessManagementPanelView {
     selected_conn_id: Option<i64>,
     selected_grantee_is_group: bool,
     selected_grantee_id: Option<i64>,
+    access_mode_select: Entity<SelectState<SearchableVec<ToneSelectItem<String>>>>,
+    grantee_type_select: Entity<SelectState<SearchableVec<PlainSelectItem<bool>>>>,
+    grantee_select: Entity<SelectState<SearchableVec<PlainSelectItem<i64>>>>,
+    selects_dirty: bool,
     policy: Option<ConnectionAccessPolicyRecord>,
     grants: Vec<ConnectionAccessGrantRecord>,
     pat_modal: Entity<AccessTokenModal>,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
-    _lang_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl AccessManagementPanelView {
@@ -2312,8 +2375,8 @@ impl AccessManagementPanelView {
         let active_cid = app_state.read(cx).active_connection_id;
         let pat_modal =
             cx.new(|cx| AccessTokenModal::new(services.clone(), app_state.clone(), window, cx));
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
-        let _lang_sub = cx.subscribe_in(
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
             &app_state,
             window,
             |this, _, ev: &WorkbenchEvent, window, cx| {
@@ -2333,6 +2396,106 @@ impl AccessManagementPanelView {
                             cx,
                         );
                     });
+                    let cur_mode = this
+                        .policy
+                        .as_ref()
+                        .map(|p| p.access_mode.clone())
+                        .unwrap_or_else(|| "OPEN".to_string());
+                    this.access_mode_select.update(cx, |s, cx| {
+                        s.set_items(
+                            SearchableVec::new(build_access_mode_items(locale)),
+                            window,
+                            cx,
+                        );
+                        s.set_selected_value(&cur_mode, window, cx);
+                    });
+                    let cur_is_group = this.selected_grantee_is_group;
+                    this.grantee_type_select.update(cx, |s, cx| {
+                        s.set_items(
+                            SearchableVec::new(build_grantee_type_items(locale)),
+                            window,
+                            cx,
+                        );
+                        s.set_selected_value(&cur_is_group, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
+        let access_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_access_mode_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let access_mode_sub = cx.subscribe_in(
+            &access_mode_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ToneSelectItem<String>>>, _, cx| {
+                let SelectEvent::Confirm(Some(next_mode)) = ev else {
+                    return;
+                };
+                let Some(cid) = this.selected_conn_id else {
+                    return;
+                };
+                let current_mode = this
+                    .policy
+                    .as_ref()
+                    .map(|p| p.access_mode.as_str())
+                    .unwrap_or("OPEN");
+                if current_mode == next_mode.as_str() {
+                    return;
+                }
+                let _ = this
+                    .services
+                    .store
+                    .set_connection_access_policy(cid, next_mode, None);
+                this.reload(cx);
+            },
+        );
+        let grantee_type_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_grantee_type_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let grantee_type_sub = cx.subscribe_in(
+            &grantee_type_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<bool>>>, window, cx| {
+                let SelectEvent::Confirm(Some(is_group)) = ev else {
+                    return;
+                };
+                if this.selected_grantee_is_group == *is_group {
+                    return;
+                }
+                this.selected_grantee_is_group = *is_group;
+                this.selected_grantee_id = if *is_group {
+                    this.groups.first().map(|g| g.id)
+                } else {
+                    this.users.first().map(|u| u.id)
+                };
+                this.sync_grantee_select(window, cx);
+                cx.notify();
+            },
+        );
+        let grantee_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+        });
+        let grantee_sub = cx.subscribe_in(
+            &grantee_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<i64>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(gid)) = ev
+                    && this.selected_grantee_id != Some(*gid)
+                {
+                    this.selected_grantee_id = Some(*gid);
                     cx.notify();
                 }
             },
@@ -2353,12 +2516,21 @@ impl AccessManagementPanelView {
             selected_conn_id: active_cid,
             selected_grantee_is_group: false,
             selected_grantee_id: None,
+            access_mode_select,
+            grantee_type_select,
+            grantee_select,
+            selects_dirty: true,
             policy: None,
             grants: Vec::new(),
             pat_modal,
             status_msg: None,
-            _app_state_sub,
-            _lang_sub,
+            _subs: vec![
+                app_state_sub,
+                lang_sub,
+                access_mode_sub,
+                grantee_type_sub,
+                grantee_sub,
+            ],
         };
         view.reload(cx);
         view
@@ -2375,7 +2547,14 @@ impl AccessManagementPanelView {
                 .first()
                 .map(|c| c.id);
         }
-        if self.selected_grantee_id.is_none() {
+        let valid_grantee = self.selected_grantee_id.is_some_and(|gid| {
+            if self.selected_grantee_is_group {
+                self.groups.iter().any(|g| g.id == gid)
+            } else {
+                self.users.iter().any(|u| u.id == gid)
+            }
+        });
+        if !valid_grantee {
             self.selected_grantee_id = if self.selected_grantee_is_group {
                 self.groups.first().map(|g| g.id)
             } else {
@@ -2389,7 +2568,40 @@ impl AccessManagementPanelView {
             self.grants =
                 list_connection_access_grants(&self.services.store, cid).unwrap_or_default();
         }
+        self.selects_dirty = true;
         cx.notify();
+    }
+
+    fn sync_grantee_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items =
+            build_grantee_target_items(self.selected_grantee_is_group, &self.users, &self.groups);
+        let selected = self.selected_grantee_id;
+        self.grantee_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            if let Some(gid) = selected {
+                s.set_selected_value(&gid, window, cx);
+            } else {
+                s.set_selected_index(None, window, cx);
+            }
+        });
+    }
+
+    fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selects_dirty {
+            return;
+        }
+        self.selects_dirty = false;
+        let access_mode = self
+            .policy
+            .as_ref()
+            .map(|p| p.access_mode.clone())
+            .unwrap_or_else(|| "OPEN".to_string());
+        self.access_mode_select
+            .update(cx, |s, cx| s.set_selected_value(&access_mode, window, cx));
+        let is_group = self.selected_grantee_is_group;
+        self.grantee_type_select
+            .update(cx, |s, cx| s.set_selected_value(&is_group, window, cx));
+        self.sync_grantee_select(window, cx);
     }
 
     fn apply_template(&mut self, tpl: &str, cx: &mut Context<Self>) {
@@ -2429,7 +2641,8 @@ impl AccessManagementPanelView {
 }
 
 impl Render for AccessManagementPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_selects(window, cx);
         let (tokens, locale, connections, favorites) = {
             let st = self.app_state.read(cx);
             (
@@ -2679,58 +2892,16 @@ impl Render for AccessManagementPanelView {
                                             None,
                                             &tokens,
                                         ))
-                                        .when_some(self.selected_conn_id, |d, cid| {
-                                            let ent_mode = cx.entity();
+                                        .when(self.selected_conn_id.is_some(), |d| {
                                             d.child(labeled_field(
                                                 GovernanceMsg::AccessModeLabel.get(locale),
-                                                SegmentedControl::new("acc-mode-ctrl")
-                                                    .md()
-                                                    .full_width()
-                                                    .item(
-                                                        SegmentedOption::new(
-                                                            "acc-mode-open",
-                                                            GovernanceMsg::AccessModeOpen
-                                                                .get(locale),
-                                                        )
-                                                        .selected(access_mode == "OPEN")
-                                                        .on_select({
-                                                            let ent = ent_mode.clone();
-                                                            move |_, cx| {
-                                                                ent.update(cx, |this, cx| {
-                                                                    let _ = this
-                                                                        .services
-                                                                        .store
-                                                                        .set_connection_access_policy(
-                                                                            cid, "OPEN", None,
-                                                                        );
-                                                                    this.reload(cx);
-                                                                });
-                                                            }
-                                                        }),
-                                                    )
-                                                    .item(
-                                                        SegmentedOption::new(
-                                                            "acc-mode-rest",
-                                                            GovernanceMsg::AccessModeRestricted
-                                                                .get(locale),
-                                                        )
-                                                        .selected(access_mode == "RESTRICTED")
-                                                        .tone(SegmentedTone::Danger)
-                                                        .on_select(move |_, cx| {
-                                                            ent_mode.update(cx, |this, cx| {
-                                                                let _ = this
-                                                                    .services
-                                                                    .store
-                                                                    .set_connection_access_policy(
-                                                                        cid,
-                                                                        "RESTRICTED",
-                                                                        None,
-                                                                    );
-                                                                this.reload(cx);
-                                                            });
-                                                        }),
-                                                    )
-                                                    .into_any_element(),
+                                                styled_form_select(
+                                                    &self.access_mode_select,
+                                                    &tokens,
+                                                    access_mode == "RESTRICTED",
+                                                )
+                                                .id("acc-mode-select")
+                                                .into_any_element(),
                                                 None,
                                                 &tokens,
                                             ))
@@ -2748,88 +2919,50 @@ impl Render for AccessManagementPanelView {
                                     ))
                                 })
                                 .when_some(self.selected_conn_id, |d, cid| {
-                                    let ent_gt = cx.entity();
+                                    let grantee_empty = if self.selected_grantee_is_group {
+                                        self.groups.is_empty()
+                                    } else {
+                                        self.users.is_empty()
+                                    };
+                                    let grantee_placeholder = if grantee_empty {
+                                        GovernanceMsg::AccessNoGranteesOption.get(locale)
+                                    } else if self.selected_grantee_is_group {
+                                        GovernanceMsg::AccessSelectGroupPlaceholder.get(locale)
+                                    } else {
+                                        GovernanceMsg::AccessSelectUserPlaceholder.get(locale)
+                                    };
                                     d.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_MD))
-                                            .flex_wrap()
-                                            .child(
-                                                SegmentedControl::new("acc-gt-ctrl")
-                                                    .md()
-                                                    .item(
-                                                        SegmentedOption::new(
-                                                            "acc-gt-user",
-                                                            GovernanceMsg::AccessGrantByUser
-                                                                .get(locale),
-                                                        )
-                                                        .selected(!self.selected_grantee_is_group)
-                                                        .on_select({
-                                                            let ent = ent_gt.clone();
-                                                            move |_, cx| {
-                                                                ent.update(cx, |this, cx| {
-                                                                    this.selected_grantee_is_group =
-                                                                        false;
-                                                                    this.selected_grantee_id =
-                                                                        this.users
-                                                                            .first()
-                                                                            .map(|u| u.id);
-                                                                    cx.notify();
-                                                                });
-                                                            }
-                                                        }),
-                                                    )
-                                                    .item(
-                                                        SegmentedOption::new(
-                                                            "acc-gt-grp",
-                                                            GovernanceMsg::AccessGrantByGroup
-                                                                .get(locale),
-                                                        )
-                                                        .selected(self.selected_grantee_is_group)
-                                                        .on_select(move |_, cx| {
-                                                            ent_gt.update(cx, |this, cx| {
-                                                                this.selected_grantee_is_group =
-                                                                    true;
-                                                                this.selected_grantee_id = this
-                                                                    .groups
-                                                                    .first()
-                                                                    .map(|g| g.id);
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                    ),
-                                            )
-                                            .children(
-                                                if self.selected_grantee_is_group {
-                                                    self.groups
-                                                        .iter()
-                                                        .map(|g| (g.id, g.name.clone()))
-                                                        .collect::<Vec<_>>()
-                                                } else {
-                                                    self.users
-                                                        .iter()
-                                                        .map(|u| (u.id, u.username.clone()))
-                                                        .collect::<Vec<_>>()
-                                                }
-                                                .into_iter()
-                                                .map(|(gid, name)| {
-                                                    let active =
-                                                        self.selected_grantee_id == Some(gid);
-                                                    Button::new(("acc-gid", gid as usize))
-                                                        .small()
-                                                        .label(name)
-                                                        .when(active, |b| b.secondary())
-                                                        .when(!active, |b| b.ghost())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.selected_grantee_id =
-                                                                    Some(gid);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                }),
-                                            ),
+                                        form_row()
+                                            .child(labeled_field(
+                                                GovernanceMsg::AccessGranteeTypeLabel.get(locale),
+                                                styled_form_select(
+                                                    &self.grantee_type_select,
+                                                    &tokens,
+                                                    false,
+                                                )
+                                                .id("acc-gt-select")
+                                                .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            ))
+                                            .child(labeled_field(
+                                                GovernanceMsg::AccessGranteeTargetLabel.get(locale),
+                                                styled_form_select(
+                                                    &self.grantee_select,
+                                                    &tokens,
+                                                    false,
+                                                )
+                                                .id("acc-grantee-select")
+                                                .placeholder(grantee_placeholder)
+                                                .search_placeholder(
+                                                    GovernanceMsg::AccessSearchGranteePlaceholder
+                                                        .get(locale),
+                                                )
+                                                .disabled(grantee_empty)
+                                                .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            )),
                                     )
                                     .when_some(self.selected_grantee_id, |d2, gid| {
                                         d2.child(
@@ -3099,5 +3232,53 @@ mod tests {
             audit_action_meta_for(raw_code, Locale::En).unwrap().label,
             "Execute SQL"
         );
+    }
+
+    #[test]
+    fn governance_select_items_preserve_danger_tones_and_searchable_grantees() {
+        let roles = build_user_role_items();
+        assert_eq!(roles.len(), 3);
+        assert_eq!(roles[0].tone, SelectTone::Normal);
+        assert_eq!(roles[1].tone, SelectTone::Normal);
+        assert_eq!(roles[2].tone, SelectTone::Danger);
+
+        let modes = build_access_mode_items(Locale::ZhCn);
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].tone, SelectTone::Normal);
+        assert_eq!(modes[1].tone, SelectTone::Danger);
+
+        let users = vec![AppUserRecord {
+            id: 11,
+            provider: "LOCAL".into(),
+            subject: None,
+            username: "alice".into(),
+            display_name: "Alice DBA".into(),
+            role: "ADMIN".into(),
+            enabled: true,
+            auth_version: 1,
+            failed_login_attempts: 0,
+            locked_until: None,
+            last_login_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        let groups = vec![AppUserGroupRecord {
+            id: 21,
+            name: "dba-team".into(),
+            description: None,
+            member_user_ids: vec![11],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+
+        let user_items = build_grantee_target_items(false, &users, &groups);
+        assert_eq!(user_items.len(), 1);
+        assert_eq!(user_items[0].value, 11);
+        assert_eq!(user_items[0].label.as_ref(), "Alice DBA (alice)");
+
+        let group_items = build_grantee_target_items(true, &users, &groups);
+        assert_eq!(group_items.len(), 1);
+        assert_eq!(group_items[0].value, 21);
+        assert_eq!(group_items[0].label.as_ref(), "dba-team");
     }
 }

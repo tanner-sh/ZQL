@@ -16,13 +16,13 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
+        ActiveTheme as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
         scroll::ScrollableElement as _,
         searchable_list::SearchableVec,
-        select::{Select, SelectEvent, SelectState},
+        select::{SelectEvent, SelectState},
     },
     div,
     prelude::FluentBuilder as _,
@@ -43,12 +43,12 @@ use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord
 use zql_ui_shell::{
     AppState, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD, FONT_SM, FONT_XS,
     ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent,
-    action_bar, callout_box, callout_row, centered_content, connection_env_badge,
+    SPACE_XS, SegmentedControl, SegmentedOption, SelectTone, ThemeTokens, ToneSelectItem,
+    WorkbenchEvent, action_bar, callout_box, callout_row, centered_content, connection_env_badge,
     connection_select_trigger, control_well_bg, db_type_badge_for, flat_row, form_cell, form_row,
     form_section, format_byte_size, group_header, inline_feedback_banner, labeled_field, list_row,
     mono_code_badge, neutral_badge, panel_toolbar, progress_bar, section_card, segmented_meter,
-    tinted_badge,
+    styled_form_select, tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +108,65 @@ fn verify_level_label(level: VerificationLevel, locale: Locale) -> &'static str 
     }
 }
 
+fn build_wizard_mode_items(locale: Locale) -> Vec<PlainSelectItem<MigrationWizardMode>> {
+    [
+        MigrationWizardMode::DirectOnline,
+        MigrationWizardMode::ExportArtifact,
+        MigrationWizardMode::ImportArtifact,
+    ]
+    .into_iter()
+    .map(|m| PlainSelectItem::new(m, wizard_mode_label(m, locale)))
+    .collect()
+}
+
+fn build_migration_conflict_items(locale: Locale) -> Vec<ToneSelectItem<MigrationConflictMode>> {
+    [
+        (MigrationConflictMode::Fail, SelectTone::Normal),
+        (MigrationConflictMode::Skip, SelectTone::Normal),
+        (MigrationConflictMode::Truncate, SelectTone::Danger),
+        (MigrationConflictMode::Recreate, SelectTone::Danger),
+    ]
+    .into_iter()
+    .map(|(cm, tone)| ToneSelectItem::new(cm, conflict_mode_label(cm, locale)).tone(tone))
+    .collect()
+}
+
+fn build_case_policy_items(locale: Locale) -> Vec<PlainSelectItem<IdentifierCasePolicy>> {
+    [
+        IdentifierCasePolicy::Preserve,
+        IdentifierCasePolicy::Lower,
+        IdentifierCasePolicy::Upper,
+    ]
+    .into_iter()
+    .map(|cp| PlainSelectItem::new(cp, case_policy_label(cp, locale)))
+    .collect()
+}
+
+fn build_verify_level_items(locale: Locale) -> Vec<PlainSelectItem<VerificationLevel>> {
+    [
+        VerificationLevel::L1Count,
+        VerificationLevel::L2Sampled,
+        VerificationLevel::L3FullHash,
+    ]
+    .into_iter()
+    .map(|vl| PlainSelectItem::new(vl, verify_level_label(vl, locale)))
+    .collect()
+}
+
+/// Apply a migration wizard mode transition; clears stale `assessment` when switching mode.
+pub(crate) fn apply_wizard_mode_transition(
+    current: &mut MigrationWizardMode,
+    next: MigrationWizardMode,
+    assessment: &mut Option<MigrationAssessment>,
+) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    *assessment = None;
+    true
+}
+
 /// Parse lines of `table.column=TARGET_TYPE` into a `BTreeMap`.
 pub fn parse_column_type_overrides(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -137,6 +196,7 @@ pub struct MigrationPanelView {
     sub_tab: MigrationSubTab,
     wizard_step: usize,
     mode: MigrationWizardMode,
+    mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<MigrationWizardMode>>>>,
 
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
@@ -151,8 +211,11 @@ pub struct MigrationPanelView {
     overrides_editor: Entity<EditorState>,
 
     conflict_mode: MigrationConflictMode,
+    conflict_mode_select: Entity<SelectState<SearchableVec<ToneSelectItem<MigrationConflictMode>>>>,
     case_policy: IdentifierCasePolicy,
+    case_policy_select: Entity<SelectState<SearchableVec<PlainSelectItem<IdentifierCasePolicy>>>>,
     verify_level: VerificationLevel,
+    verify_level_select: Entity<SelectState<SearchableVec<PlainSelectItem<VerificationLevel>>>>,
     create_indexes: bool,
 
     assessment: Option<MigrationAssessment>,
@@ -250,6 +313,94 @@ impl MigrationPanelView {
                     });
                     this.artifact_select_dirty = true;
                     this.sync_artifact_select(locale, window, cx);
+                    this.sync_localized_selects(locale, window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_wizard_mode_items(initial_locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let mode_sub = cx.subscribe_in(
+            &mode_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<MigrationWizardMode>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(m)) = ev
+                    && apply_wizard_mode_transition(&mut this.mode, *m, &mut this.assessment)
+                {
+                    cx.notify();
+                }
+            },
+        );
+        let conflict_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_migration_conflict_items(initial_locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let conflict_mode_sub = cx.subscribe_in(
+            &conflict_mode_select,
+            window,
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<ToneSelectItem<MigrationConflictMode>>>,
+             _,
+             cx| {
+                if let SelectEvent::Confirm(Some(cm)) = ev
+                    && this.conflict_mode != *cm
+                {
+                    this.conflict_mode = *cm;
+                    cx.notify();
+                }
+            },
+        );
+        let case_policy_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_case_policy_items(initial_locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let case_policy_sub = cx.subscribe_in(
+            &case_policy_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<IdentifierCasePolicy>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(cp)) = ev
+                    && this.case_policy != *cp
+                {
+                    this.case_policy = *cp;
+                    cx.notify();
+                }
+            },
+        );
+        let verify_level_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_verify_level_items(initial_locale)),
+                Some(IndexPath::new(2)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let verify_level_sub = cx.subscribe_in(
+            &verify_level_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<VerificationLevel>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(vl)) = ev
+                    && this.verify_level != *vl
+                {
+                    this.verify_level = *vl;
                     cx.notify();
                 }
             },
@@ -272,6 +423,7 @@ impl MigrationPanelView {
             sub_tab: MigrationSubTab::Wizard,
             wizard_step: 0,
             mode: MigrationWizardMode::DirectOnline,
+            mode_select,
             source_conn_id: active,
             target_conn_id: None,
             selected_artifact_id: None,
@@ -305,8 +457,11 @@ impl MigrationPanelView {
                     .default_value("")
             }),
             conflict_mode: MigrationConflictMode::Fail,
+            conflict_mode_select,
             case_policy: IdentifierCasePolicy::Preserve,
+            case_policy_select,
             verify_level: VerificationLevel::L3FullHash,
+            verify_level_select,
             create_indexes: true,
             assessment: None,
             jobs: Vec::new(),
@@ -318,7 +473,15 @@ impl MigrationPanelView {
             report_editor: None,
             busy: false,
             status_msg: None,
-            _subs: vec![app_state_sub, lang_sub, art_sub],
+            _subs: vec![
+                app_state_sub,
+                lang_sub,
+                art_sub,
+                mode_sub,
+                conflict_mode_sub,
+                case_policy_sub,
+                verify_level_sub,
+            ],
         };
         view.reload_records(cx);
         view
@@ -381,6 +544,41 @@ impl MigrationPanelView {
             } else {
                 s.set_selected_index(None, window, cx);
             }
+        });
+    }
+
+    fn sync_localized_selects(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_mode = self.mode;
+        self.mode_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_wizard_mode_items(locale)), window, cx);
+            s.set_selected_value(&cur_mode, window, cx);
+        });
+
+        let cur_cm = self.conflict_mode;
+        self.conflict_mode_select.update(cx, |s, cx| {
+            s.set_items(
+                SearchableVec::new(build_migration_conflict_items(locale)),
+                window,
+                cx,
+            );
+            s.set_selected_value(&cur_cm, window, cx);
+        });
+
+        let cur_cp = self.case_policy;
+        self.case_policy_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_case_policy_items(locale)), window, cx);
+            s.set_selected_value(&cur_cp, window, cx);
+        });
+
+        let cur_vl = self.verify_level;
+        self.verify_level_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_verify_level_items(locale)), window, cx);
+            s.set_selected_value(&cur_vl, window, cx);
         });
     }
 
@@ -875,7 +1073,7 @@ impl MigrationPanelView {
         let source_cell = if self.mode == MigrationWizardMode::ImportArtifact {
             form_cell().child(labeled_field(
                 MigrationMsg::FieldSourceArtifact.get(locale),
-                Select::new(&self.artifact_select)
+                styled_form_select(&self.artifact_select, tokens, false)
                     .id("mig-art-select")
                     .placeholder(if self.artifacts.is_empty() {
                         MigrationMsg::NoPackagesExportFirst.get(locale)
@@ -883,7 +1081,6 @@ impl MigrationPanelView {
                         MigrationMsg::SelectOfflinePackage.get(locale)
                     })
                     .disabled(self.artifacts.is_empty())
-                    .menu_width(px(360.0))
                     .into_any_element(),
                 Some(MigrationMsg::HintSourceArtifactTab.get(locale).into()),
                 tokens,
@@ -990,26 +1187,27 @@ impl MigrationPanelView {
                     ),
             );
 
+        // Keep `endpoints_section` without `overflow_hidden` so Select / connection dropdowns are
+        // never clipped; round the top PROD warning rail within the card corners instead.
         let mut endpoints_section = form_section(
             MigrationMsg::SectionEndpoints.get(locale),
             Some(MigrationMsg::SectionEndpointsDesc.get(locale).into()),
             tokens,
         )
-        .relative()
-        .overflow_hidden();
+        .relative();
         if target_is_prod {
             endpoints_section = endpoints_section.child(
                 div()
                     .absolute()
-                    .left_0()
-                    .right_0()
-                    .top_0()
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .top(px(0.5))
                     .h(px(2.0))
+                    .rounded(px(2.0))
                     .bg(ThemeTokens::color(tokens.danger)),
             );
         }
 
-        let ent_mode = entity.clone();
         div()
             .flex()
             .flex_col()
@@ -1021,28 +1219,9 @@ impl MigrationPanelView {
                     tokens,
                 )
                 .child(
-                    div().self_start().child(
-                        SegmentedControl::new("mig-mode-ctrl").md().items(
-                            [
-                                MigrationWizardMode::DirectOnline,
-                                MigrationWizardMode::ExportArtifact,
-                                MigrationWizardMode::ImportArtifact,
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, m)| {
-                                let ent = ent_mode.clone();
-                                SegmentedOption::new(("mig-mode", i), wizard_mode_label(m, locale))
-                                    .selected(self.mode == m)
-                                    .on_select(move |_, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.mode = m;
-                                            this.assessment = None;
-                                            cx.notify();
-                                        });
-                                    })
-                            }),
-                        ),
+                    div().w(px(360.0)).max_w_full().child(
+                        styled_form_select(&self.mode_select, tokens, false)
+                            .id("mig-mode-select"),
                     ),
                 ),
             )
@@ -1110,115 +1289,38 @@ impl MigrationPanelView {
                     tokens,
                 )
                 .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
-                    let ent_cm = cx.entity();
+                    let is_danger_conflict = matches!(
+                        self.conflict_mode,
+                        MigrationConflictMode::Truncate | MigrationConflictMode::Recreate
+                    );
                     d.child(labeled_field(
                         MigrationMsg::FieldConflictMode.get(locale),
-                        SegmentedControl::new("mig-cm-ctrl")
-                            .md()
-                            .full_width()
-                            .items(
-                                [
-                                    (MigrationConflictMode::Fail, false),
-                                    (MigrationConflictMode::Skip, false),
-                                    (MigrationConflictMode::Truncate, true),
-                                    (MigrationConflictMode::Recreate, true),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (cm, danger))| {
-                                    let ent = ent_cm.clone();
-                                    SegmentedOption::new(
-                                        ("mig-cm", i),
-                                        conflict_mode_label(cm, locale),
-                                    )
-                                    .selected(self.conflict_mode == cm)
-                                    .tone(if danger {
-                                        SegmentedTone::Danger
-                                    } else {
-                                        SegmentedTone::Normal
-                                    })
-                                    .on_select(move |_, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.conflict_mode = cm;
-                                            cx.notify();
-                                        });
-                                    })
-                                }),
-                            )
+                        styled_form_select(&self.conflict_mode_select, tokens, is_danger_conflict)
+                            .id("mig-cm-select")
                             .into_any_element(),
                         None,
                         tokens,
                     ))
                 })
-                .child({
-                    let ent_cp = cx.entity();
-                    let ent_vl = cx.entity();
+                .child(
                     form_row()
                         .child(labeled_field(
                             MigrationMsg::FieldCasePolicy.get(locale),
-                            SegmentedControl::new("mig-cp-ctrl")
-                                .md()
-                                .full_width()
-                                .items(
-                                    [
-                                        IdentifierCasePolicy::Preserve,
-                                        IdentifierCasePolicy::Lower,
-                                        IdentifierCasePolicy::Upper,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, cp)| {
-                                        let ent = ent_cp.clone();
-                                        SegmentedOption::new(
-                                            ("mig-cp", i),
-                                            case_policy_label(cp, locale),
-                                        )
-                                        .selected(self.case_policy == cp)
-                                        .on_select(move |_, cx| {
-                                            ent.update(cx, |this, cx| {
-                                                this.case_policy = cp;
-                                                cx.notify();
-                                            });
-                                        })
-                                    }),
-                                )
+                            styled_form_select(&self.case_policy_select, tokens, false)
+                                .id("mig-cp-select")
                                 .into_any_element(),
                             None,
                             tokens,
                         ))
                         .child(labeled_field(
                             MigrationMsg::FieldVerifyLevel.get(locale),
-                            SegmentedControl::new("mig-vl-ctrl")
-                                .md()
-                                .full_width()
-                                .items(
-                                    [
-                                        VerificationLevel::L1Count,
-                                        VerificationLevel::L2Sampled,
-                                        VerificationLevel::L3FullHash,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, vl)| {
-                                        let ent = ent_vl.clone();
-                                        SegmentedOption::new(
-                                            ("mig-vl", i),
-                                            verify_level_label(vl, locale),
-                                        )
-                                        .selected(self.verify_level == vl)
-                                        .on_select(move |_, cx| {
-                                            ent.update(cx, |this, cx| {
-                                                this.verify_level = vl;
-                                                cx.notify();
-                                            });
-                                        })
-                                    }),
-                                )
+                            styled_form_select(&self.verify_level_select, tokens, false)
+                                .id("mig-vl-select")
                                 .into_any_element(),
                             None,
                             tokens,
-                        ))
-                })
+                        )),
+                )
                 .child(
                     Checkbox::new("mig-create-indexes")
                         .checked(self.create_indexes)
@@ -2172,7 +2274,18 @@ impl MigrationPanelView {
                                                 this.artifact_select.update(cx, |s, cx| {
                                                     s.set_selected_value(&aid, window, cx);
                                                 });
-                                                this.mode = MigrationWizardMode::ImportArtifact;
+                                                let _ = apply_wizard_mode_transition(
+                                                    &mut this.mode,
+                                                    MigrationWizardMode::ImportArtifact,
+                                                    &mut this.assessment,
+                                                );
+                                                this.mode_select.update(cx, |s, cx| {
+                                                    s.set_selected_value(
+                                                        &MigrationWizardMode::ImportArtifact,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
                                                 this.wizard_step = 0;
                                                 this.sub_tab = MigrationSubTab::Wizard;
                                                 cx.notify();
@@ -2339,5 +2452,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wizard_mode_transition_clears_assessment_only_on_actual_mode_change() {
+        let dummy = MigrationAssessment {
+            source_db_type: zql_core::DbType::PostgreSql,
+            target_db_type: zql_core::DbType::MySql,
+            source_schema: None,
+            target_schema: None,
+            tables: Vec::new(),
+            execution_order: Vec::new(),
+            cyclic_tables: Vec::new(),
+            policy_warnings: Vec::new(),
+            program_object_warnings: Vec::new(),
+            ready: true,
+        };
+        let mut mode = MigrationWizardMode::DirectOnline;
+        let mut assessment = Some(dummy);
+
+        // Selecting the same mode keeps existing assessment intact.
+        assert!(!apply_wizard_mode_transition(
+            &mut mode,
+            MigrationWizardMode::DirectOnline,
+            &mut assessment
+        ));
+        assert!(assessment.is_some());
+
+        // Switching to a different mode clears stale assessment.
+        assert!(apply_wizard_mode_transition(
+            &mut mode,
+            MigrationWizardMode::ExportArtifact,
+            &mut assessment
+        ));
+        assert_eq!(mode, MigrationWizardMode::ExportArtifact);
+        assert!(assessment.is_none());
+    }
+
+    #[test]
+    fn migration_conflict_select_items_mark_destructive_strategies_danger() {
+        let items = build_migration_conflict_items(Locale::ZhCn);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].tone, SelectTone::Normal);
+        assert_eq!(items[1].tone, SelectTone::Normal);
+        assert_eq!(items[2].tone, SelectTone::Danger);
+        assert_eq!(items[3].tone, SelectTone::Danger);
     }
 }

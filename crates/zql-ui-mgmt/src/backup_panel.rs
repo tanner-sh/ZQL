@@ -16,7 +16,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::SearchableVec,
-        select::{Select, SelectEvent, SelectState},
+        select::{SelectEvent, SelectState},
         switch::Switch,
     },
     div,
@@ -41,12 +41,123 @@ use zql_store::{
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
     MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
-    WorkbenchEvent, active_mono_font, callout_box, callout_row, centered_content, control_well_bg,
-    flat_row, form_row, form_section, format_byte_size, group_header, inline_feedback_banner,
-    labeled_field, labeled_field_with_action, mono_code_badge, neutral_badge, panel_toolbar,
-    progress_bar, section_card, status_beacon, tinted_badge, zql_icon_button,
+    SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SelectTone, ThemeTokens,
+    ToneSelectItem, WorkbenchEvent, active_mono_font, callout_box, callout_row, centered_content,
+    control_well_bg, flat_row, form_row, form_section, format_byte_size, group_header,
+    inline_feedback_banner, labeled_field, labeled_field_with_action, mono_code_badge,
+    neutral_badge, panel_toolbar, progress_bar, section_card, status_beacon, styled_form_select,
+    tinted_badge, zql_icon_button,
 };
+
+const STORAGE_PROTOCOL_OPTIONS: &[&str] = &["SFTP", "FTP", "SMB", "NFS"];
+
+fn build_backup_scope_items(locale: Locale) -> Vec<PlainSelectItem<String>> {
+    vec![
+        PlainSelectItem::new("FULL".to_string(), BackupMsg::ScopeFull.get(locale)),
+        PlainSelectItem::new("SCHEMA".to_string(), BackupMsg::ScopeSchema.get(locale)),
+        PlainSelectItem::new("TABLES".to_string(), BackupMsg::ScopeTables.get(locale)),
+    ]
+}
+
+fn build_backup_method_items(
+    active_db_type: Option<DbType>,
+    current_method: &str,
+    locale: Locale,
+) -> Vec<PlainSelectItem<String>> {
+    let mut items = vec![PlainSelectItem::new(
+        "SQL".to_string(),
+        BackupMsg::MethodLogicalSql.get(locale),
+    )];
+    if let Some(m) = active_db_type.and_then(native_backup_method_for_db) {
+        items.push(PlainSelectItem::new(m.to_string(), m));
+    } else if current_method != "SQL"
+        && matches!(current_method, "MYSQLDUMP" | "PG_DUMP" | "ORACLE_EXP")
+    {
+        items.push(PlainSelectItem::new(
+            current_method.to_string(),
+            current_method.to_string(),
+        ));
+    }
+    items
+}
+
+fn build_restore_format_items(locale: Locale) -> Vec<PlainSelectItem<Option<String>>> {
+    vec![
+        PlainSelectItem::new(None, BackupMsg::FormatAutoDetect.get(locale)),
+        PlainSelectItem::new(Some("SQL".to_string()), "SQL"),
+        PlainSelectItem::new(Some("PG_DUMP".to_string()), "PG_DUMP"),
+        PlainSelectItem::new(Some("ORACLE_DMP".to_string()), "ORACLE_DMP"),
+    ]
+}
+
+fn build_restore_conflict_items(locale: Locale) -> Vec<ToneSelectItem<RestoreConflictMode>> {
+    vec![
+        ToneSelectItem::new(
+            RestoreConflictMode::Safe,
+            RestoreConflictMode::Safe.label_for(locale),
+        ),
+        ToneSelectItem::new(
+            RestoreConflictMode::Append,
+            RestoreConflictMode::Append.label_for(locale),
+        ),
+        ToneSelectItem::new(
+            RestoreConflictMode::Overwrite,
+            RestoreConflictMode::Overwrite.label_for(locale),
+        )
+        .tone(SelectTone::Danger),
+    ]
+}
+
+fn build_storage_protocol_items() -> Vec<PlainSelectItem<String>> {
+    STORAGE_PROTOCOL_OPTIONS
+        .iter()
+        .map(|&st| PlainSelectItem::new(st.to_string(), st))
+        .collect()
+}
+
+fn build_sftp_auth_items(locale: Locale) -> Vec<PlainSelectItem<String>> {
+    vec![
+        PlainSelectItem::new(
+            "PASSWORD".to_string(),
+            BackupMsg::SftpAuthPassword.get(locale),
+        ),
+        PlainSelectItem::new(
+            "PRIVATE_KEY".to_string(),
+            BackupMsg::SftpAuthPrivateKey.get(locale),
+        ),
+    ]
+}
+
+fn build_ftp_tls_items(locale: Locale) -> Vec<PlainSelectItem<String>> {
+    vec![
+        PlainSelectItem::new("NONE".to_string(), BackupMsg::FtpTlsNone.get(locale)),
+        PlainSelectItem::new(
+            "EXPLICIT".to_string(),
+            BackupMsg::FtpTlsExplicit.get(locale),
+        ),
+        PlainSelectItem::new(
+            "IMPLICIT".to_string(),
+            BackupMsg::FtpTlsImplicit.get(locale),
+        ),
+    ]
+}
+
+/// Apply a storage protocol transition; returns `true` and clears volatile port/password fields
+/// only when switching to a genuinely different protocol.
+pub(crate) fn apply_storage_protocol_transition(
+    current_protocol: &mut String,
+    next_protocol: &str,
+    port_text: &mut String,
+    password_text: &mut String,
+) -> bool {
+    if current_protocol == next_protocol {
+        return false;
+    }
+    *current_protocol = next_protocol.to_string();
+    port_text.clear();
+    password_text.clear();
+    true
+}
 
 /// Map a remote storage protocol (+ FTP TLS mode) to a localized semantic label and accent color.
 pub fn storage_protocol_badge_spec_for(
@@ -223,7 +334,10 @@ pub struct BackupPanelView {
     task_enabled: bool,
     task_name_input: Entity<InputState>,
     task_scope: String,  // FULL | SCHEMA | TABLES
+    task_scope_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
     task_method: String, // SQL | MYSQLDUMP | PG_DUMP | ORACLE_EXP
+    task_method_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
+    last_method_db_type: Option<DbType>,
     task_schema_input: Entity<InputState>,
     task_tables_input: Entity<InputState>,
     task_cron_input: Entity<InputState>,
@@ -244,7 +358,9 @@ pub struct BackupPanelView {
     restore_source_kind: String,
     restore_source_id: i64,
     restore_conflict_mode: RestoreConflictMode,
+    restore_conflict_select: Entity<SelectState<SearchableVec<ToneSelectItem<RestoreConflictMode>>>>,
     restore_format_override: Option<String>, // None = 自动检测; Some("SQL" | "PG_DUMP" | "ORACLE_DMP")
+    restore_format_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     restore_use_native_tool: bool,
     restore_ns_map_input: Entity<InputState>,
     restore_preflight: Option<RestorePreflightResponse>,
@@ -252,6 +368,7 @@ pub struct BackupPanelView {
     // Storage Profile form (create + edit + SFTP/FTPS full fields + pre-save test)
     editing_sp_id: Option<i64>,
     sp_type: String, // SFTP | FTP | SMB | NFS
+    sp_type_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
     sp_name_input: Entity<InputState>,
     sp_host_input: Entity<InputState>,
     sp_port_input: Entity<InputState>,
@@ -259,11 +376,13 @@ pub struct BackupPanelView {
     sp_user_input: Entity<InputState>,
     sp_pass_input: Entity<InputState>,
     sp_sftp_auth_mode: String, // PASSWORD | PRIVATE_KEY
+    sp_sftp_auth_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
     sp_private_key_input: Entity<TextareaState>,
     sp_passphrase_input: Entity<InputState>,
     sp_fingerprint_input: Entity<InputState>,
     sp_skip_verify: bool,
     sp_ftp_tls_mode: String, // NONE | EXPLICIT | IMPLICIT
+    sp_ftp_tls_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
     sp_share: Entity<InputState>,
     sp_domain: Entity<InputState>,
     sp_export: Entity<InputState>,
@@ -283,15 +402,29 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let locale = app_state.read(cx).locale();
-        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let (locale, initial_db_type) = {
+            let st = app_state.read(cx);
+            (st.locale(), st.active_connection().map(|c| c.db_type))
+        };
+        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            let (cur_db, cur_locale) = {
+                let st = app_state.read(cx);
+                (st.active_connection().map(|c| c.db_type), st.locale())
+            };
+            if this.last_method_db_type != cur_db {
+                this.sync_task_method_select(cur_locale, window, cx);
+            }
+            cx.notify();
+        });
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
             |this, _, ev: &WorkbenchEvent, window, cx| {
                 if let WorkbenchEvent::LanguageChanged(next_locale) = ev {
-                    this.update_placeholders(*next_locale, window, cx);
-                    this.sync_storage_select(*next_locale, window, cx);
+                    let loc = *next_locale;
+                    this.update_placeholders(loc, window, cx);
+                    this.sync_storage_select(loc, window, cx);
+                    this.sync_localized_selects(loc, window, cx);
                     cx.notify();
                 }
             },
@@ -327,6 +460,150 @@ impl BackupPanelView {
                 }
             },
         );
+        let task_scope_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_backup_scope_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let task_scope_sub = cx.subscribe_in(
+            &task_scope_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(sc)) = ev
+                    && this.task_scope != *sc
+                {
+                    this.task_scope = sc.clone();
+                    cx.notify();
+                }
+            },
+        );
+        let task_method_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_backup_method_items(initial_db_type, "SQL", locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let task_method_sub = cx.subscribe_in(
+            &task_method_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(m)) = ev
+                    && this.task_method != *m
+                {
+                    this.task_method = m.clone();
+                    cx.notify();
+                }
+            },
+        );
+        let restore_format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_restore_format_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let restore_format_sub = cx.subscribe_in(
+            &restore_format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<String>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = ev
+                    && this.restore_format_override != *fmt
+                {
+                    this.restore_format_override = fmt.clone();
+                    cx.notify();
+                }
+            },
+        );
+        let restore_conflict_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_restore_conflict_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let restore_conflict_sub = cx.subscribe_in(
+            &restore_conflict_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ToneSelectItem<RestoreConflictMode>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(cm)) = ev
+                    && this.restore_conflict_mode != *cm
+                {
+                    this.restore_conflict_mode = *cm;
+                    cx.notify();
+                }
+            },
+        );
+        let sp_type_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_storage_protocol_items()),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let sp_type_sub = cx.subscribe_in(
+            &sp_type_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(st)) = ev {
+                    this.apply_storage_protocol_change(st, window, cx);
+                }
+            },
+        );
+        let sp_sftp_auth_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_sftp_auth_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let sp_sftp_auth_sub = cx.subscribe_in(
+            &sp_sftp_auth_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(mode)) = ev
+                    && this.sp_sftp_auth_mode != *mode
+                {
+                    this.sp_sftp_auth_mode = mode.clone();
+                    cx.notify();
+                }
+            },
+        );
+        let sp_ftp_tls_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_ftp_tls_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let sp_ftp_tls_sub = cx.subscribe_in(
+            &sp_ftp_tls_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(mode)) = ev
+                    && this.sp_ftp_tls_mode != *mode
+                {
+                    this.sp_ftp_tls_mode = mode.clone();
+                    cx.notify();
+                }
+            },
+        );
         let env_retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -347,7 +624,10 @@ impl BackupPanelView {
                 InputState::new(window, cx).placeholder(BackupMsg::PlaceholderTaskName.get(locale))
             }),
             task_scope: "FULL".into(),
+            task_scope_select,
             task_method: "SQL".into(),
+            task_method_select,
+            last_method_db_type: initial_db_type,
             task_schema_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(BackupMsg::PlaceholderTaskSchema.get(locale))
@@ -392,7 +672,9 @@ impl BackupPanelView {
             restore_source_kind: "UPLOAD".into(),
             restore_source_id: 0,
             restore_conflict_mode: RestoreConflictMode::Safe,
+            restore_conflict_select,
             restore_format_override: None,
+            restore_format_select,
             restore_use_native_tool: false,
             restore_ns_map_input: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -401,6 +683,7 @@ impl BackupPanelView {
             restore_preflight: None,
             editing_sp_id: None,
             sp_type: "SFTP".into(),
+            sp_type_select,
             sp_name_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpName.get(locale))
             }),
@@ -423,6 +706,7 @@ impl BackupPanelView {
                     .masked(true)
             }),
             sp_sftp_auth_mode: "PASSWORD".into(),
+            sp_sftp_auth_select,
             sp_private_key_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder(BackupMsg::PlaceholderSpPrivateKey.get(locale))
@@ -439,6 +723,7 @@ impl BackupPanelView {
             }),
             sp_skip_verify: false,
             sp_ftp_tls_mode: "NONE".into(),
+            sp_ftp_tls_select,
             sp_share: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(BackupMsg::PlaceholderSpShare.get(locale))
             }),
@@ -459,7 +744,19 @@ impl BackupPanelView {
             }),
             busy: false,
             status_msg: None,
-            _subs: vec![app_state_sub, lang_sub, restore_input_sub, storage_select_sub],
+            _subs: vec![
+                app_state_sub,
+                lang_sub,
+                restore_input_sub,
+                storage_select_sub,
+                task_scope_sub,
+                task_method_sub,
+                restore_format_sub,
+                restore_conflict_sub,
+                sp_type_sub,
+                sp_sftp_auth_sub,
+                sp_ftp_tls_sub,
+            ],
         };
         view.reload_all(window, cx);
         view
@@ -486,6 +783,95 @@ impl BackupPanelView {
             s.set_items(SearchableVec::new(items), window, cx);
             s.set_selected_value(&selected, window, cx);
         });
+    }
+
+    fn sync_task_method_select(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_db_type = self.app_state.read(cx).active_connection().map(|c| c.db_type);
+        self.last_method_db_type = active_db_type;
+        let items = build_backup_method_items(active_db_type, &self.task_method, locale);
+        if !items.iter().any(|it| it.value == self.task_method) {
+            self.task_method = "SQL".to_string();
+        }
+        let selected = self.task_method.clone();
+        self.task_method_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    fn sync_localized_selects(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_scope = self.task_scope.clone();
+        self.task_scope_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_backup_scope_items(locale)), window, cx);
+            s.set_selected_value(&cur_scope, window, cx);
+        });
+
+        self.sync_task_method_select(locale, window, cx);
+
+        let cur_restore_fmt = self.restore_format_override.clone();
+        self.restore_format_select.update(cx, |s, cx| {
+            s.set_items(
+                SearchableVec::new(build_restore_format_items(locale)),
+                window,
+                cx,
+            );
+            s.set_selected_value(&cur_restore_fmt, window, cx);
+        });
+
+        let cur_restore_cm = self.restore_conflict_mode;
+        self.restore_conflict_select.update(cx, |s, cx| {
+            s.set_items(
+                SearchableVec::new(build_restore_conflict_items(locale)),
+                window,
+                cx,
+            );
+            s.set_selected_value(&cur_restore_cm, window, cx);
+        });
+
+        let cur_sftp_auth = self.sp_sftp_auth_mode.clone();
+        self.sp_sftp_auth_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_sftp_auth_items(locale)), window, cx);
+            s.set_selected_value(&cur_sftp_auth, window, cx);
+        });
+
+        let cur_ftp_tls = self.sp_ftp_tls_mode.clone();
+        self.sp_ftp_tls_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(build_ftp_tls_items(locale)), window, cx);
+            s.set_selected_value(&cur_ftp_tls, window, cx);
+        });
+    }
+
+    fn apply_storage_protocol_change(
+        &mut self,
+        next_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut port_val = self.sp_port_input.read(cx).value().to_string();
+        let mut pass_val = self.sp_pass_input.read(cx).value().to_string();
+        if !apply_storage_protocol_transition(
+            &mut self.sp_type,
+            next_type,
+            &mut port_val,
+            &mut pass_val,
+        ) {
+            return;
+        }
+        self.sp_port_input
+            .update(cx, |i, cx| i.set_value(port_val, window, cx));
+        self.sp_pass_input
+            .update(cx, |i, cx| i.set_value(pass_val, window, cx));
+        cx.notify();
     }
 
     fn update_placeholders(&self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
@@ -551,6 +937,7 @@ impl BackupPanelView {
         self.restore_jobs = list_restore_jobs(&services.store, 50).unwrap_or_default();
         self.storage_profiles = services.store.list_storage_profiles().unwrap_or_default();
         self.sync_storage_select(locale, window, cx);
+        self.sync_task_method_select(locale, window, cx);
         self.detect_native_tools(window, cx);
         cx.notify();
     }
@@ -590,10 +977,14 @@ impl BackupPanelView {
     }
 
     fn begin_edit_task(&mut self, task: &BackupTask, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.editing_task_id = Some(task.id);
         self.task_enabled = task.enabled;
         self.task_scope = task.scope.clone();
+        self.task_scope_select
+            .update(cx, |s, cx| s.set_selected_value(&self.task_scope, window, cx));
         self.task_method = task.backup_method.clone();
+        self.sync_task_method_select(locale, window, cx);
         self.task_storage_id = task.storage_profile_id;
         self.task_storage_select.update(cx, |s, cx| {
             s.set_selected_value(&task.storage_profile_id, window, cx);
@@ -635,7 +1026,6 @@ impl BackupPanelView {
         self.task_remote_path_input.update(cx, |i, cx| {
             i.set_value(task.remote_path.clone().unwrap_or_default(), window, cx);
         });
-        let locale = self.app_state.read(cx).locale();
         self.status_msg = Some((
             true,
             backup::format_editing_backup_task(&task.name, locale),
@@ -644,8 +1034,14 @@ impl BackupPanelView {
     }
 
     fn reset_task_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         self.editing_task_id = None;
         self.task_enabled = true;
+        self.task_scope = "FULL".into();
+        self.task_scope_select
+            .update(cx, |s, cx| s.set_selected_value(&self.task_scope, window, cx));
+        self.task_method = "SQL".into();
+        self.sync_task_method_select(locale, window, cx);
         self.task_storage_id = None;
         self.task_storage_select
             .update(cx, |s, cx| s.set_selected_value(&None, window, cx));
@@ -1299,11 +1695,19 @@ impl BackupPanelView {
     ) {
         self.editing_sp_id = Some(sp.id);
         self.sp_type = sp.storage_type.clone();
+        self.sp_type_select
+            .update(cx, |s, cx| s.set_selected_value(&self.sp_type, window, cx));
         self.sp_sftp_auth_mode = sp
             .sftp_auth_mode
             .clone()
             .unwrap_or_else(|| "PASSWORD".into());
+        self.sp_sftp_auth_select.update(cx, |s, cx| {
+            s.set_selected_value(&self.sp_sftp_auth_mode, window, cx);
+        });
         self.sp_ftp_tls_mode = sp.ftp_tls_mode.clone().unwrap_or_else(|| "NONE".into());
+        self.sp_ftp_tls_select.update(cx, |s, cx| {
+            s.set_selected_value(&self.sp_ftp_tls_mode, window, cx);
+        });
         self.sp_skip_verify = sp.skip_server_verification;
         self.sp_name_input
             .update(cx, |i, cx| i.set_value(sp.name.clone(), window, cx));
@@ -1373,7 +1777,13 @@ impl BackupPanelView {
         self.editing_sp_id = None;
         self.sp_skip_verify = false;
         self.sp_sftp_auth_mode = "PASSWORD".into();
+        self.sp_sftp_auth_select.update(cx, |s, cx| {
+            s.set_selected_value(&self.sp_sftp_auth_mode, window, cx);
+        });
         self.sp_ftp_tls_mode = "NONE".into();
+        self.sp_ftp_tls_select.update(cx, |s, cx| {
+            s.set_selected_value(&self.sp_ftp_tls_mode, window, cx);
+        });
         for inp in [
             &self.sp_name_input,
             &self.sp_host_input,
@@ -1542,50 +1952,17 @@ impl BackupPanelView {
         let tasks = self.tasks.clone();
         let entity = cx.entity().clone();
 
-        let active_native = self
-            .app_state
-            .read(cx)
-            .active_connection()
-            .and_then(|c| native_backup_method_for_db(c.db_type));
-        let logical_sql_label = BackupMsg::MethodLogicalSql.get(locale);
-        let mut methods: Vec<(&'static str, &'static str)> = vec![("SQL", logical_sql_label)];
-        if let Some(m) = active_native {
-            methods.push((m, m));
-        } else if self.task_method != "SQL" {
-            for m in ["MYSQLDUMP", "PG_DUMP", "ORACLE_EXP"] {
-                if self.task_method == m {
-                    methods.push((m, m));
-                }
-            }
-        }
+        let active_db_type = self.app_state.read(cx).active_connection().map(|c| c.db_type);
+        let method_items = build_backup_method_items(active_db_type, &self.task_method, locale);
 
-        let ent_sc = entity.clone();
-        let scope_trough = SegmentedControl::new("bk-sc-seg-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    ("FULL", BackupMsg::ScopeFull.get(locale)),
-                    ("SCHEMA", BackupMsg::ScopeSchema.get(locale)),
-                    ("TABLES", BackupMsg::ScopeTables.get(locale)),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (sc, lbl))| {
-                    let ent = ent_sc.clone();
-                    SegmentedOption::new(("bk-sc-seg", i), lbl)
-                        .selected(self.task_scope == sc)
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.task_scope = sc.into();
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let scope_select = styled_form_select(&self.task_scope_select, tokens, false)
+            .id("bk-sc-select");
 
-        let method_control: gpui_kit::AnyElement = if methods.len() <= 1 {
-            let lbl = methods.first().map(|(_, l)| *l).unwrap_or(logical_sql_label);
+        let method_control: gpui_kit::AnyElement = if method_items.len() <= 1 {
+            let lbl = method_items
+                .first()
+                .map(|item| item.label.clone())
+                .unwrap_or_else(|| BackupMsg::MethodLogicalSql.get(locale).into());
             div()
                 .w_full()
                 .h(px(CONTROL_MD))
@@ -1611,28 +1988,14 @@ impl BackupPanelView {
                 ))
                 .into_any_element()
         } else {
-            let ent_m = entity.clone();
-            SegmentedControl::new("bk-method-seg-ctrl")
-                .md()
-                .full_width()
-                .items(methods.into_iter().enumerate().map(|(i, (m, lbl))| {
-                    let ent = ent_m.clone();
-                    SegmentedOption::new(("bk-method-seg", i), lbl)
-                        .selected(self.task_method == m)
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.task_method = m.into();
-                                cx.notify();
-                            });
-                        })
-                }))
+            styled_form_select(&self.task_method_select, tokens, false)
+                .id("bk-method-select")
                 .into_any_element()
         };
 
-        let storage_selector = Select::new(&self.task_storage_select)
+        let storage_selector = styled_form_select(&self.task_storage_select, tokens, false)
             .id("bk-storage-select")
-            .placeholder(BackupMsg::StorageLocalOnly.get(locale))
-            .menu_width(px(280.0));
+            .placeholder(BackupMsg::StorageLocalOnly.get(locale));
 
         let cron_hint = (!self.cron_preview.is_empty()).then(|| {
             (
@@ -1685,7 +2048,7 @@ impl BackupPanelView {
                             form_row()
                                 .child(labeled_field(
                                     BackupMsg::FieldBackupScope.get(locale),
-                                    scope_trough.into_any_element(),
+                                    scope_select.into_any_element(),
                                     None,
                                     tokens,
                                 ))
@@ -2294,6 +2657,14 @@ impl BackupPanelView {
                                                             "BACKUP_HISTORY".into();
                                                         this.restore_source_id = hid;
                                                         this.restore_format_override = None;
+                                                        this.restore_format_select.update(
+                                                            cx,
+                                                            |s, cx| {
+                                                                s.set_selected_value(
+                                                                    &None, window, cx,
+                                                                );
+                                                            },
+                                                        );
                                                         this.restore_preflight = None;
                                                         this.restore_file_input.update(
                                                             cx,
@@ -2450,10 +2821,13 @@ impl BackupPanelView {
                                 let _ = inp.update_in(cx, |st, window, cx| {
                                     st.set_value(p, window, cx);
                                 });
-                                update_weak(&weak, cx, |this, _, cx| {
+                                update_weak(&weak, cx, |this, window, cx| {
                                     this.restore_source_kind = "UPLOAD".into();
                                     this.restore_source_id = 0;
                                     this.restore_format_override = None;
+                                    this.restore_format_select.update(cx, |s, cx| {
+                                        s.set_selected_value(&None, window, cx);
+                                    });
                                     this.restore_preflight = None;
                                     cx.notify();
                                 });
@@ -2463,64 +2837,15 @@ impl BackupPanelView {
                     })),
             );
 
-        let ent_fmt = cx.entity();
-        let format_trough = SegmentedControl::new("rst-fmt-seg-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (None, BackupMsg::FormatAutoDetect.get(locale)),
-                    (Some("SQL"), "SQL"),
-                    (Some("PG_DUMP"), "PG_DUMP"),
-                    (Some("ORACLE_DMP"), "ORACLE_DMP"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (fmt, lbl))| {
-                    let active = self.restore_format_override.as_deref() == fmt;
-                    let fmt_owned = fmt.map(ToString::to_string);
-                    let ent = ent_fmt.clone();
-                    SegmentedOption::new(("rst-fmt-seg", i), lbl)
-                        .selected(active)
-                        .on_select(move |_, cx| {
-                            let f = fmt_owned.clone();
-                            ent.update(cx, |this, cx| {
-                                this.restore_format_override = f;
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let format_select = styled_form_select(&self.restore_format_select, tokens, false)
+            .id("rst-fmt-select");
 
-        let ent_cm = cx.entity();
-        let conflict_trough = SegmentedControl::new("rst-cm-seg-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (RestoreConflictMode::Safe, false),
-                    (RestoreConflictMode::Append, false),
-                    (RestoreConflictMode::Overwrite, true),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (cm, is_danger))| {
-                    let ent = ent_cm.clone();
-                    SegmentedOption::new(("rst-cm-seg", i), cm.label_for(locale))
-                        .selected(self.restore_conflict_mode == cm)
-                        .tone(if is_danger {
-                            SegmentedTone::Danger
-                        } else {
-                            SegmentedTone::Normal
-                        })
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.restore_conflict_mode = cm;
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let conflict_select = styled_form_select(
+            &self.restore_conflict_select,
+            tokens,
+            self.restore_conflict_mode == RestoreConflictMode::Overwrite,
+        )
+        .id("rst-cm-select");
 
         let native_engine_control = div()
             .h(px(CONTROL_MD))
@@ -2584,13 +2909,13 @@ impl BackupPanelView {
                             form_row()
                                 .child(labeled_field(
                                     BackupMsg::FieldFormatOverride.get(locale),
-                                    format_trough.into_any_element(),
+                                    format_select.into_any_element(),
                                     None,
                                     tokens,
                                 ))
                                 .child(labeled_field(
                                     BackupMsg::FieldConflictMode.get(locale),
-                                    conflict_trough.into_any_element(),
+                                    conflict_select.into_any_element(),
                                     None,
                                     tokens,
                                 )),
@@ -2912,79 +3237,14 @@ impl BackupPanelView {
         let profiles = self.storage_profiles.clone();
         let entity = cx.entity().clone();
 
-        let ent_proto = entity.clone();
-        let protocol_trough = SegmentedControl::new("sp-type-seg-ctrl")
-            .md()
-            .full_width()
-            .items(["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
-                |(i, st)| {
-                    let ent = ent_proto.clone();
-                    SegmentedOption::new(("sp-type-seg", i), st)
-                        .selected(self.sp_type == st)
-                        .on_select(move |window, cx| {
-                            ent.update(cx, |this, cx| {
-                                if this.sp_type == st {
-                                    return;
-                                }
-                                this.sp_type = st.into();
-                                this.sp_port_input
-                                    .update(cx, |i, cx| i.set_value("", window, cx));
-                                this.sp_pass_input
-                                    .update(cx, |i, cx| i.set_value("", window, cx));
-                                cx.notify();
-                            });
-                        })
-                },
-            ));
+        let protocol_select =
+            styled_form_select(&self.sp_type_select, tokens, false).id("sp-type-select");
 
-        let ent_sftp_auth = entity.clone();
-        let sftp_auth_trough = SegmentedControl::new("sp-sftp-auth-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    ("PASSWORD", BackupMsg::SftpAuthPassword.get(locale)),
-                    ("PRIVATE_KEY", BackupMsg::SftpAuthPrivateKey.get(locale)),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (mode, lbl))| {
-                    let ent = ent_sftp_auth.clone();
-                    SegmentedOption::new(("sp-sftp-auth-seg", i), lbl)
-                        .selected(self.sp_sftp_auth_mode == mode)
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.sp_sftp_auth_mode = mode.into();
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let sftp_auth_select =
+            styled_form_select(&self.sp_sftp_auth_select, tokens, false).id("sp-sftp-auth-select");
 
-        let ent_ftp_tls = entity.clone();
-        let ftp_tls_trough = SegmentedControl::new("sp-ftp-tls-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    ("NONE", BackupMsg::FtpTlsNone.get(locale)),
-                    ("EXPLICIT", BackupMsg::FtpTlsExplicit.get(locale)),
-                    ("IMPLICIT", BackupMsg::FtpTlsImplicit.get(locale)),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (mode, lbl))| {
-                    let ent = ent_ftp_tls.clone();
-                    SegmentedOption::new(("sp-ftp-tls-seg", i), lbl)
-                        .selected(self.sp_ftp_tls_mode == mode)
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.sp_ftp_tls_mode = mode.into();
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let ftp_tls_select =
+            styled_form_select(&self.sp_ftp_tls_select, tokens, false).id("sp-ftp-tls-select");
 
         let skip_verify_box = |id: &'static str, label: &'static str| {
             div()
@@ -3038,7 +3298,7 @@ impl BackupPanelView {
                             form_row()
                                 .child(labeled_field(
                                     BackupMsg::FieldStorageProtocol.get(locale),
-                                    protocol_trough.into_any_element(),
+                                    protocol_select.into_any_element(),
                                     None,
                                     tokens,
                                 ))
@@ -3101,7 +3361,7 @@ impl BackupPanelView {
                                     ))
                                     .child(labeled_field(
                                         BackupMsg::FieldSftpAuthMode.get(locale),
-                                        sftp_auth_trough.into_any_element(),
+                                        sftp_auth_select.into_any_element(),
                                         None,
                                         tokens,
                                     )),
@@ -3182,7 +3442,7 @@ impl BackupPanelView {
                                 form_row()
                                     .child(labeled_field(
                                         BackupMsg::FieldFtpTlsMode.get(locale),
-                                        ftp_tls_trough.into_any_element(),
+                                        ftp_tls_select.into_any_element(),
                                         None,
                                         tokens,
                                     ))
@@ -3814,5 +4074,45 @@ mod tests {
             storage_readiness_badge_spec_for(&sample_sp, Locale::En, &light),
             ("Mount-only (no direct config -> 501)", Some(light.warning))
         );
+    }
+
+    #[test]
+    fn storage_protocol_transition_clears_port_and_password_only_when_protocol_changes() {
+        let mut proto = "SFTP".to_string();
+        let mut port = "22".to_string();
+        let mut pass = "secret-pass".to_string();
+
+        // Re-selecting same protocol preserves user inputs.
+        assert!(!apply_storage_protocol_transition(
+            &mut proto, "SFTP", &mut port, &mut pass
+        ));
+        assert_eq!(proto, "SFTP");
+        assert_eq!(port, "22");
+        assert_eq!(pass, "secret-pass");
+
+        // Switching protocol updates protocol and clears port & password.
+        assert!(apply_storage_protocol_transition(
+            &mut proto, "FTP", &mut port, &mut pass
+        ));
+        assert_eq!(proto, "FTP");
+        assert!(port.is_empty());
+        assert!(pass.is_empty());
+    }
+
+    #[test]
+    fn backup_method_and_restore_conflict_items_preserve_dialect_and_danger_tone() {
+        let sqlite_items = build_backup_method_items(Some(DbType::Sqlite), "SQL", Locale::ZhCn);
+        assert_eq!(sqlite_items.len(), 1);
+        assert_eq!(sqlite_items[0].value, "SQL");
+
+        let pg_items = build_backup_method_items(Some(DbType::PostgreSql), "SQL", Locale::En);
+        assert_eq!(pg_items.len(), 2);
+        assert_eq!(pg_items[1].value, "PG_DUMP");
+
+        let conflicts = build_restore_conflict_items(Locale::ZhCn);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(conflicts[0].tone, SelectTone::Normal);
+        assert_eq!(conflicts[1].tone, SelectTone::Normal);
+        assert_eq!(conflicts[2].tone, SelectTone::Danger);
     }
 }

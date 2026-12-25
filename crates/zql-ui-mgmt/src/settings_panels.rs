@@ -19,7 +19,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
         searchable_list::{SearchableListItem, SearchableVec},
-        select::{Select, SelectEvent, SelectState},
+        select::{SelectEvent, SelectState},
         switch::Switch,
     },
     div,
@@ -32,11 +32,11 @@ use zql_core::i18n::{LanguagePreference, Locale};
 use zql_ops::AppServices;
 use zql_ui_shell::{
     ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
-    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, ShortcutCategory, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content,
-    control_well_bg, effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display,
-    group_header, inline_feedback_banner, kbd_chip, keystroke_to_binding_str_for, mono_code_badge,
-    neutral_badge, settings_card, tinted_badge, zql_brand_icon, zql_icon_button,
+    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ShortcutCategory,
+    ThemeMode, ThemeTokens, WorkbenchEvent, centered_content, control_well_bg,
+    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display, group_header,
+    inline_feedback_banner, kbd_chip, keystroke_to_binding_str_for, mono_code_badge, neutral_badge,
+    settings_card, styled_form_select, tinted_badge, zql_brand_icon, zql_icon_button,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,8 +61,25 @@ const CURATED_MONO_FONTS: &[&str] = &[
     "Courier New",
 ];
 
-const EDITOR_FONT_SIZES: &[f32] = &[13.0, 14.0, 15.0, 16.0];
+const EDITOR_FONT_SIZES: &[u32] = &[13, 14, 15, 16];
 const SQL_PAGE_SIZES: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
+
+fn build_editor_font_size_items() -> Vec<PlainSelectItem<u32>> {
+    EDITOR_FONT_SIZES
+        .iter()
+        .copied()
+        .map(|sz| PlainSelectItem::new(sz, format!("{sz}px")))
+        .collect()
+}
+
+fn nearest_editor_font_size(size: f32) -> u32 {
+    let rounded = size.round() as u32;
+    EDITOR_FONT_SIZES
+        .iter()
+        .copied()
+        .min_by_key(|&cand| cand.abs_diff(rounded))
+        .unwrap_or(14)
+}
 
 fn setting_row(
     title: impl Into<SharedString>,
@@ -324,14 +341,13 @@ impl Render for GeneralSettingsPanelView {
         let export_dir_str = export_dir.display().to_string();
         let data_dir_copy = data_dir.clone();
 
-        let lang_control = Select::new(&self.lang_select)
-            .id("set-language-select")
+        let lang_control = div()
             .w(px(220.0))
-            .menu_width(px(220.0))
-            .accessibility_label(SettingsMsg::GeneralLanguageLabel.get(locale))
-            .when(tokens.mode.is_dark(), |sel| {
-                sel.bg(control_well_bg(&tokens))
-            })
+            .child(
+                styled_form_select(&self.lang_select, &tokens, false)
+                    .id("set-language-select")
+                    .accessibility_label(SettingsMsg::GeneralLanguageLabel.get(locale)),
+            )
             .into_any_element();
 
         let pick_dir_prompt = SettingsMsg::GeneralPickDirPrompt.get(locale);
@@ -431,12 +447,8 @@ impl Render for GeneralSettingsPanelView {
         let sql_page_size_control = div()
             .w(px(176.0))
             .child(
-                Select::new(&self.sql_page_size_select)
-                    .id("set-sql-page-size")
-                    .menu_width(px(176.0))
-                    .when(tokens.mode.is_dark(), |sel| {
-                        sel.bg(control_well_bg(&tokens))
-                    }),
+                styled_form_select(&self.sql_page_size_select, &tokens, false)
+                    .id("set-sql-page-size"),
             )
             .into_any_element();
 
@@ -541,6 +553,7 @@ pub struct AppearanceSettingsPanelView {
     installed_mono_fonts: Vec<String>,
     last_synced_locale: Locale,
     font_family_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
+    font_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<u32>>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -569,9 +582,13 @@ impl AppearanceSettingsPanelView {
                 .collect();
         }
 
-        let (initial_locale, current_font) = {
+        let (initial_locale, current_font, current_font_size) = {
             let st = app_state.read(cx);
-            (st.locale(), st.editor_font_family.clone())
+            (
+                st.locale(),
+                st.editor_font_family.clone(),
+                nearest_editor_font_size(st.editor_font_size),
+            )
         };
         let font_items =
             build_font_family_items(&installed_mono_fonts, current_font.as_deref(), initial_locale);
@@ -592,6 +609,19 @@ impl AppearanceSettingsPanelView {
             )
             .searchable(true)
         });
+        let init_size_ix = EDITOR_FONT_SIZES
+            .iter()
+            .position(|&sz| sz == current_font_size)
+            .unwrap_or(1);
+        let font_size_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_editor_font_size_items()),
+                Some(IndexPath::new(init_size_ix)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
 
         let select_sub = cx.subscribe_in(
             &font_family_select,
@@ -601,6 +631,17 @@ impl AppearanceSettingsPanelView {
                     let next = chosen.clone();
                     this.app_state
                         .update(cx, |s, cx| s.set_editor_font_family(next, cx));
+                }
+            },
+        );
+        let font_size_sub = cx.subscribe_in(
+            &font_size_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<u32>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(sz)) = ev {
+                    let next = *sz as f32;
+                    this.app_state
+                        .update(cx, |s, cx| s.set_editor_font_size(next, cx));
                 }
             },
         );
@@ -615,15 +656,23 @@ impl AppearanceSettingsPanelView {
             },
         );
         let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
-            let (loc, cur) = {
+            let (loc, cur, cur_size) = {
                 let st = app_state.read(cx);
-                (st.locale(), st.editor_font_family.clone())
+                (
+                    st.locale(),
+                    st.editor_font_family.clone(),
+                    nearest_editor_font_size(st.editor_font_size),
+                )
             };
             if loc != this.last_synced_locale {
                 this.sync_font_select(loc, window, cx);
             } else if this.font_family_select.read(cx).selected_value() != Some(&cur) {
                 this.font_family_select
                     .update(cx, |s, cx| s.set_selected_value(&cur, window, cx));
+            }
+            if this.font_size_select.read(cx).selected_value() != Some(&cur_size) {
+                this.font_size_select
+                    .update(cx, |s, cx| s.set_selected_value(&cur_size, window, cx));
             }
             cx.notify();
         });
@@ -632,7 +681,8 @@ impl AppearanceSettingsPanelView {
             installed_mono_fonts,
             last_synced_locale: initial_locale,
             font_family_select,
-            _subs: vec![select_sub, lang_sub, app_state_sub],
+            font_size_select,
+            _subs: vec![select_sub, font_size_sub, lang_sub, app_state_sub],
         }
     }
 
@@ -903,7 +953,7 @@ fn render_large_theme_card(
 
 impl Render for AppearanceSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, theme_mode, sidebar_default_open, explorer_width, font_size) = {
+        let (tokens, locale, theme_mode, sidebar_default_open, explorer_width) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
@@ -911,7 +961,6 @@ impl Render for AppearanceSettingsPanelView {
                 st.theme_mode,
                 !st.preferred_explorer_collapsed(),
                 st.explorer_width,
-                st.editor_font_size,
             )
         };
         let active_mono_family = cx.theme().mono_font_family.clone();
@@ -994,28 +1043,19 @@ impl Render for AppearanceSettingsPanelView {
         let font_picker = div()
             .w(px(220.0))
             .child(
-                Select::new(&self.font_family_select)
+                styled_form_select(&self.font_family_select, &tokens, false)
                     .id("settings-editor-font-family")
-                    .menu_width(px(220.0))
-                    .search_placeholder(SettingsMsg::AppearanceFontSearchPlaceholder.get(locale))
-                    .when(tokens.mode.is_dark(), |sel| {
-                        sel.bg(control_well_bg(&tokens))
-                    }),
+                    .search_placeholder(SettingsMsg::AppearanceFontSearchPlaceholder.get(locale)),
             )
             .into_any_element();
 
-        let st_size = self.app_state.clone();
-        let size_control = SegmentedControl::new("settings-font-size-seg")
-            .md()
-            .items(EDITOR_FONT_SIZES.iter().enumerate().map(|(ix, &sz)| {
-                let active = (font_size - sz).abs() < 0.5;
-                let st = st_size.clone();
-                SegmentedOption::new(("settings-font-size", ix), format!("{}px", sz as u32))
-                    .selected(active)
-                    .on_select(move |_, cx| {
-                        st.update(cx, |s, cx| s.set_editor_font_size(sz, cx));
-                    })
-            }))
+        let size_control = div()
+            .w(px(220.0))
+            .child(
+                styled_form_select(&self.font_size_select, &tokens, false)
+                    .id("settings-font-size-select")
+                    .accessibility_label(SettingsMsg::AppearanceFontSizeLabel.get(locale)),
+            )
             .into_any_element();
 
         let font_preview = div()
@@ -1814,5 +1854,19 @@ mod tests {
             }
             assert_eq!(covered, ALL_SHORTCUT_DESCRIPTORS.len());
         }
+    }
+
+    #[test]
+    fn editor_font_size_select_items_and_rounding_match_supported_presets() {
+        let items = build_editor_font_size_items();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].value, 13);
+        assert_eq!(items[0].label.as_ref(), "13px");
+        assert_eq!(items[3].value, 16);
+        assert_eq!(items[3].label.as_ref(), "16px");
+
+        assert_eq!(nearest_editor_font_size(12.0), 13);
+        assert_eq!(nearest_editor_font_size(14.2), 14);
+        assert_eq!(nearest_editor_font_size(15.8), 16);
     }
 }

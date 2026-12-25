@@ -43,15 +43,31 @@ use zql_store::{
     SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ConnectionSelectOptions, FONT_MD, FONT_SM, ICON_SM,
-    MGMT_CONTENT_MAX_W, PanelEmpty, ROW_LIST, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens, WorkbenchEvent,
-    active_mono_font, callout_box, callout_row, centered_content, connection_select_trigger,
-    control_well_bg, flat_row, form_cell, form_row, format_byte_size, group_header,
-    inline_feedback_banner, inline_field, labeled_field, list_row, mono_code_badge, neutral_badge,
-    null_pill, panel_toolbar, progress_bar, section_card, settings_card, table_head_strip,
-    task_kind_badge_for, tinted_badge, type_chip, zql_icon_button,
+    AppState, ConfirmationPrompt, ConnectionSelectOptions, DropdownOption, DropdownSelect,
+    DropdownTone, FONT_MD, FONT_SM, ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, ROW_LIST,
+    ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens,
+    WorkbenchEvent, active_mono_font, callout_box, callout_row, centered_content,
+    connection_select_trigger, control_well_bg, flat_row, form_cell, form_row, format_byte_size,
+    group_header, inline_feedback_banner, inline_field, labeled_field, list_row, mono_code_badge,
+    neutral_badge, null_pill, panel_toolbar, progress_bar, section_card, settings_card,
+    styled_form_select, table_head_strip, task_kind_badge_for, tinted_badge, type_chip,
+    zql_icon_button,
 };
+
+fn build_transfer_source_mode_items(locale: Locale) -> Vec<PlainSelectItem<bool>> {
+    vec![
+        PlainSelectItem::new(false, DataMsg::TransferModeTable.get(locale)),
+        PlainSelectItem::new(true, DataMsg::TransferModeCustomSql.get(locale)),
+    ]
+}
+
+fn build_transfer_conflict_items() -> Vec<PlainSelectItem<ImportConflictMode>> {
+    vec![
+        PlainSelectItem::new(ImportConflictMode::Insert, "INSERT"),
+        PlainSelectItem::new(ImportConflictMode::Skip, "SKIP"),
+        PlainSelectItem::new(ImportConflictMode::Upsert, "UPSERT"),
+    ]
+}
 
 const EXPORT_FORMAT_OPTIONS: &[(ExportFormat, DataMsg)] = &[
     (ExportFormat::Csv, DataMsg::ExportFmtCsv),
@@ -2130,26 +2146,37 @@ impl Render for DataDiffPanelView {
             .child(if let Some(res) = &self.result {
                 let total_filtered = self.filtered_indices.len();
                 let filter_options = [
-                    (None, i18n::format_filter_all(res.changes.len(), locale)),
                     (
+                        "dd-flt-all",
+                        None,
+                        i18n::format_filter_all(res.changes.len(), locale),
+                        DropdownTone::Normal,
+                    ),
+                    (
+                        "dd-flt-src",
                         Some("SOURCE_ONLY"),
                         i18n::format_data_diff_source_only_tab(res.source_only_count, locale),
+                        DropdownTone::SemanticDot(tokens.success),
                     ),
                     (
+                        "dd-flt-mod",
                         Some("MODIFIED"),
                         i18n::format_data_diff_modified_tab(res.modified_count, locale),
+                        DropdownTone::SemanticDot(tokens.warning),
                     ),
                     (
+                        "dd-flt-dst",
                         Some("TARGET_ONLY"),
                         i18n::format_data_diff_target_only_tab(res.target_only_count, locale),
+                        DropdownTone::SemanticDot(tokens.danger),
                     ),
                 ]
                 .into_iter()
-                .enumerate()
-                .map(|(ix, (f_val, lbl))| {
+                .map(|(opt_id, f_val, lbl, tone)| {
                     let ent = entity.clone();
-                    SegmentedOption::new(("dd-flt", ix), lbl)
+                    DropdownOption::new(opt_id, lbl)
                         .selected(self.kind_filter == f_val)
+                        .tone(tone)
                         .on_select(move |_, cx| {
                             ent.update(cx, |this, cx| {
                                 this.kind_filter = f_val;
@@ -2160,9 +2187,33 @@ impl Render for DataDiffPanelView {
                             });
                         })
                 });
-                let filter_trough = SegmentedControl::new("dd-flt-ctrl")
+                let filter_dropdown = DropdownSelect::new("dd-flt-select")
                     .sm()
+                    .locale(locale)
+                    .menu_min_width(184.0)
                     .items(filter_options);
+
+                let diff_summary_badges = div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_wrap()
+                    .child(tinted_badge(
+                        i18n::format_data_diff_source_only_tab(res.source_only_count, locale),
+                        tokens.success,
+                        &tokens,
+                    ))
+                    .child(tinted_badge(
+                        i18n::format_data_diff_modified_tab(res.modified_count, locale),
+                        tokens.warning,
+                        &tokens,
+                    ))
+                    .child(tinted_badge(
+                        i18n::format_data_diff_target_only_tab(res.target_only_count, locale),
+                        tokens.danger,
+                        &tokens,
+                    ));
 
                 let key_cols_label =
                     i18n::format_data_diff_pk_header(&res.key_columns.join(", "), locale);
@@ -2184,7 +2235,16 @@ impl Render for DataDiffPanelView {
                             .justify_between()
                             .gap(px(SPACE_MD))
                             .flex_wrap()
-                            .child(filter_trough)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .flex_wrap()
+                                    .child(filter_dropdown)
+                                    .child(diff_summary_badges),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -2879,10 +2939,6 @@ impl Render for SchemaExportPanelView {
         let export_script_opt = self.result.as_ref().map(|r| r.script.clone());
 
         let kw = self.search_input.read(cx).value().trim().to_ascii_lowercase();
-        let mut available_types: Vec<String> =
-            self.candidates.iter().map(|(_, ty)| ty.clone()).collect();
-        available_types.sort();
-        available_types.dedup();
 
         let filtered: Vec<(String, String)> = self
             .candidates
@@ -2899,9 +2955,7 @@ impl Render for SchemaExportPanelView {
             .collect();
         let filtered_names_all: Vec<String> = filtered.iter().map(|(n, _)| n.clone()).collect();
         let filtered_count = filtered.len();
-        let total_count = self.candidates.len();
         let sel_count = self.selected.len();
-        let entity = cx.entity().clone();
 
         div()
             .id("se-scroll")
@@ -3099,55 +3153,18 @@ impl Render for SchemaExportPanelView {
                         )
                         .into_any_element()
                     } else {
-                        let type_selector: AnyElement = if available_types.len() <= 3 {
-                            let ent_all = entity.clone();
-                            let mut opts = Vec::with_capacity(available_types.len() + 1);
-                            opts.push(
-                                SegmentedOption::new(
-                                    "se-ty-all",
-                                    i18n::format_filter_all(total_count, locale),
-                                )
-                                .selected(self.type_filter.is_none())
-                                .on_select(move |window, cx| {
-                                    ent_all.update(cx, |this, cx| {
-                                        this.type_filter = None;
-                                        this.sync_type_filter_select(window, cx);
-                                        cx.notify();
-                                    });
-                                }),
-                            );
-                            for (i, ty) in available_types.into_iter().enumerate() {
-                                let active = self.type_filter.as_deref() == Some(ty.as_str());
-                                let ty_click = ty.clone();
-                                let ent = entity.clone();
-                                opts.push(
-                                    SegmentedOption::new(("se-ty", i), ty)
-                                        .selected(active)
-                                        .on_select(move |window, cx| {
-                                            let next = ty_click.clone();
-                                            ent.update(cx, |this, cx| {
-                                                this.type_filter = Some(next);
-                                                this.sync_type_filter_select(window, cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
-                            SegmentedControl::new("se-ty-seg")
-                                .sm()
-                                .items(opts)
-                                .into_any_element()
-                        } else {
-                            div()
-                                .w(px(196.0))
-                                .child(
-                                    Select::new(&self.type_filter_select)
-                                        .id("se-ty-select")
-                                        .small()
-                                        .menu_width(px(220.0)),
-                                )
-                                .into_any_element()
-                        };
+                        let type_selector: AnyElement = div()
+                            .w(px(196.0))
+                            .child(
+                                Select::new(&self.type_filter_select)
+                                    .id("se-ty-select")
+                                    .small()
+                                    .menu_width(px(220.0))
+                                    .when(tokens.mode.is_dark(), |s| {
+                                        s.bg(control_well_bg(&tokens))
+                                    }),
+                            )
+                            .into_any_element();
 
                         section_card(&tokens)
                             .child(
@@ -3700,12 +3717,11 @@ impl Render for ScheduledExportsPanelView {
         };
         let entity = cx.entity().clone();
 
-        let fmt_dropdown = Select::new(&self.format_select)
-            .id("sq-fmt-select")
-            .menu_width(px(260.0));
+        let fmt_dropdown = styled_form_select(&self.format_select, &tokens, false)
+            .id("sq-fmt-select");
 
         let tz_dropdown = div().w(px(148.0)).flex_shrink_0().child(
-            Select::new(&self.tz_preset_select)
+            styled_form_select(&self.tz_preset_select, &tokens, false)
                 .id("sq-tz-preset")
                 .placeholder(DataMsg::ScheduledBtnCommonTimezones.get(locale))
                 .menu_width(px(196.0)),
@@ -4283,6 +4299,7 @@ pub struct DataTransferPanelView {
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
     use_sql_source: bool,
+    source_mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<bool>>>>,
     src_schema: Entity<InputState>,
     src_table: Entity<InputState>,
     src_sql: Entity<EditorState>,
@@ -4293,6 +4310,7 @@ pub struct DataTransferPanelView {
     dst_schemas: Vec<String>,
     dst_tables: Vec<String>,
     conflict_mode: ImportConflictMode,
+    conflict_mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<ImportConflictMode>>>>,
     prepared_task: Option<DataTransferPreparedTask>,
     execution_result: Option<SqlFileExecutionRecord>,
     result: Option<DataTransferResult>,
@@ -4347,6 +4365,57 @@ impl DataTransferPanelView {
                             cx,
                         );
                     });
+                    let cur_sql_mode = this.use_sql_source;
+                    this.source_mode_select.update(cx, |s, cx| {
+                        s.set_items(
+                            SearchableVec::new(build_transfer_source_mode_items(loc)),
+                            window,
+                            cx,
+                        );
+                        s.set_selected_value(&cur_sql_mode, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
+        let source_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_transfer_source_mode_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let source_mode_sub = cx.subscribe_in(
+            &source_mode_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<bool>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(use_sql)) = ev
+                    && this.use_sql_source != *use_sql
+                {
+                    this.use_sql_source = *use_sql;
+                    cx.notify();
+                }
+            },
+        );
+        let conflict_mode_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_transfer_conflict_items()),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let conflict_mode_sub = cx.subscribe_in(
+            &conflict_mode_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ImportConflictMode>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(cm)) = ev
+                    && this.conflict_mode != *cm
+                {
+                    this.conflict_mode = *cm;
                     cx.notify();
                 }
             },
@@ -4357,6 +4426,7 @@ impl DataTransferPanelView {
             source_conn_id: active,
             target_conn_id: active,
             use_sql_source: false,
+            source_mode_select,
             src_schema: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(DataMsg::PlaceholderLeaveBlankDefaultSchema.get(locale))
@@ -4383,12 +4453,13 @@ impl DataTransferPanelView {
             dst_schemas: Vec::new(),
             dst_tables: Vec::new(),
             conflict_mode: ImportConflictMode::Insert,
+            conflict_mode_select,
             prepared_task: None,
             execution_result: None,
             result: None,
             busy: false,
             error: None,
-            _subscriptions: vec![app_state_sub, lang_sub],
+            _subscriptions: vec![app_state_sub, lang_sub, source_mode_sub, conflict_mode_sub],
         };
         if let Some(cid) = active {
             view.load_metadata(true, cid, None, window, cx);
@@ -5221,69 +5292,21 @@ impl Render for DataTransferPanelView {
                                 form_row()
                                     .child(labeled_field(
                                         DataMsg::TransferLabelSourceMode.get(locale),
-                                        {
-                                            let ent_tbl = entity.clone();
-                                            let ent_sql = entity.clone();
-                                            SegmentedControl::new("dt-mode-seg")
-                                                .md()
-                                                .full_width()
-                                                .item(
-                                                    SegmentedOption::new(
-                                                        "dt-mode-tbl",
-                                                        DataMsg::TransferModeTable.get(locale),
-                                                    )
-                                                    .selected(!self.use_sql_source)
-                                                    .on_select(move |_, cx| {
-                                                        ent_tbl.update(cx, |this, cx| {
-                                                            this.use_sql_source = false;
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                                )
-                                                .item(
-                                                    SegmentedOption::new(
-                                                        "dt-mode-sql",
-                                                        DataMsg::TransferModeCustomSql.get(locale),
-                                                    )
-                                                    .selected(self.use_sql_source)
-                                                    .on_select(move |_, cx| {
-                                                        ent_sql.update(cx, |this, cx| {
-                                                            this.use_sql_source = true;
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                                )
-                                                .into_any_element()
-                                        },
+                                        styled_form_select(&self.source_mode_select, &tokens, false)
+                                            .id("dt-mode-select")
+                                            .into_any_element(),
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
                                         DataMsg::TransferLabelConflictMode.get(locale),
-                                        SegmentedControl::new("dt-cm-seg")
-                                            .md()
-                                            .full_width()
-                                            .items(
-                                                [
-                                                    (ImportConflictMode::Insert, "INSERT"),
-                                                    (ImportConflictMode::Skip, "SKIP"),
-                                                    (ImportConflictMode::Upsert, "UPSERT"),
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, (cm, lbl))| {
-                                                    let ent = entity.clone();
-                                                    SegmentedOption::new(("dt-cm", i), lbl)
-                                                        .selected(self.conflict_mode == cm)
-                                                        .on_select(move |_, cx| {
-                                                            ent.update(cx, |this, cx| {
-                                                                this.conflict_mode = cm;
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                }),
-                                            )
-                                            .into_any_element(),
+                                        styled_form_select(
+                                            &self.conflict_mode_select,
+                                            &tokens,
+                                            false,
+                                        )
+                                        .id("dt-cm-select")
+                                        .into_any_element(),
                                         None,
                                         &tokens,
                                     )),
@@ -6054,7 +6077,7 @@ impl Render for DataSearchPanelView {
         )
         .into_any_element();
 
-        let schema_picker = Select::new(&self.schema_select)
+        let schema_picker = styled_form_select(&self.schema_select, &tokens, false)
             .id("ds-schema-pick")
             .placeholder(if self.schemas_loading {
                 DataMsg::SearchLoadingSchemas.get(locale)
@@ -6063,7 +6086,6 @@ impl Render for DataSearchPanelView {
             })
             .search_placeholder(DataMsg::SearchSchemaPlaceholder.get(locale))
             .disabled(self.selected_connection_id.is_none() || self.schemas_loading)
-            .menu_width(px(280.0))
             .into_any_element();
 
         div()
@@ -6537,5 +6559,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn transfer_source_mode_and_conflict_select_items_are_trilingual_and_complete() {
+        for &loc in Locale::ALL {
+            let modes = build_transfer_source_mode_items(loc);
+            assert_eq!(modes.len(), 2);
+            assert!(!modes[0].value);
+            assert!(modes[1].value);
+            if loc == Locale::En {
+                for m in &modes {
+                    assert!(!zql_core::i18n::contains_cjk(m.label.as_ref()));
+                }
+            }
+        }
+        let conflicts = build_transfer_conflict_items();
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(conflicts[0].value, ImportConflictMode::Insert);
+        assert_eq!(conflicts[1].value, ImportConflictMode::Skip);
+        assert_eq!(conflicts[2].value, ImportConflictMode::Upsert);
     }
 }

@@ -13,10 +13,12 @@ use gpui_kit::{
     PathPromptOptions, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{SelectEvent, SelectState},
         switch::Switch,
     },
     div,
@@ -34,11 +36,31 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, action_bar,
-    centered_content, control_well_bg, form_row, form_section, inline_feedback_banner,
-    labeled_field, labeled_field_with_action,
+    AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SelectTone,
+    ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content, control_well_bg,
+    form_row, form_section, inline_feedback_banner, labeled_field, labeled_field_with_action,
+    styled_form_select,
 };
+
+fn build_archive_conflict_items(
+    locale: Locale,
+) -> Vec<ToneSelectItem<ConfigArchiveConflictStrategy>> {
+    vec![
+        ToneSelectItem::new(
+            ConfigArchiveConflictStrategy::Skip,
+            SettingsMsg::ArchiveConflictSkip.get(locale),
+        ),
+        ToneSelectItem::new(
+            ConfigArchiveConflictStrategy::Rename,
+            SettingsMsg::ArchiveConflictRename.get(locale),
+        ),
+        ToneSelectItem::new(
+            ConfigArchiveConflictStrategy::Overwrite,
+            SettingsMsg::ArchiveConflictOverwrite.get(locale),
+        )
+        .tone(SelectTone::Danger),
+    ]
+}
 
 /// 格式化配置归档导入结果摘要（显式语种，包含重命名与可选 MCP 统计）。
 pub fn format_archive_import_summary_for(
@@ -62,6 +84,8 @@ pub struct ConfigArchivePanelView {
     path_input: Entity<InputState>,
     include_mcp: bool,
     conflict_strategy: ConfigArchiveConflictStrategy,
+    conflict_strategy_select:
+        Entity<SelectState<SearchableVec<ToneSelectItem<ConfigArchiveConflictStrategy>>>>,
     busy: bool,
     status_msg: Option<(bool, String)>,
     _subs: Vec<Subscription>,
@@ -81,6 +105,31 @@ impl ConfigArchivePanelView {
                 st.default_export_dir().join("zql-connections.zql.json"),
             )
         };
+        let conflict_strategy_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_archive_conflict_items(initial_locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let conflict_sub = cx.subscribe_in(
+            &conflict_strategy_select,
+            window,
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<ToneSelectItem<ConfigArchiveConflictStrategy>>>,
+             _,
+             cx| {
+                if let SelectEvent::Confirm(Some(strategy)) = ev
+                    && this.conflict_strategy != *strategy
+                {
+                    this.conflict_strategy = *strategy;
+                    cx.notify();
+                }
+            },
+        );
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let lang_sub = cx.subscribe_in(
             &app_state,
@@ -102,6 +151,15 @@ impl ConfigArchivePanelView {
                             cx,
                         );
                     });
+                    let cur_strategy = this.conflict_strategy;
+                    this.conflict_strategy_select.update(cx, |sel, cx| {
+                        sel.set_items(
+                            SearchableVec::new(build_archive_conflict_items(loc)),
+                            window,
+                            cx,
+                        );
+                        sel.set_selected_value(&cur_strategy, window, cx);
+                    });
                     cx.notify();
                 }
             },
@@ -122,9 +180,10 @@ impl ConfigArchivePanelView {
             }),
             include_mcp: false,
             conflict_strategy: ConfigArchiveConflictStrategy::Skip,
+            conflict_strategy_select,
             busy: false,
             status_msg: None,
-            _subs: vec![app_state_sub, lang_sub],
+            _subs: vec![app_state_sub, lang_sub, conflict_sub],
         }
     }
 
@@ -347,47 +406,12 @@ impl Render for ConfigArchivePanelView {
         };
         let selected_count = self.selected_ids.len();
 
-        let entity_seg = cx.entity();
-        let conflict_trough = SegmentedControl::new("settings-arch-conflict")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (
-                        ConfigArchiveConflictStrategy::Skip,
-                        SettingsMsg::ArchiveConflictSkip.get(locale),
-                        false,
-                    ),
-                    (
-                        ConfigArchiveConflictStrategy::Rename,
-                        SettingsMsg::ArchiveConflictRename.get(locale),
-                        false,
-                    ),
-                    (
-                        ConfigArchiveConflictStrategy::Overwrite,
-                        SettingsMsg::ArchiveConflictOverwrite.get(locale),
-                        true,
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (strategy, lbl, is_danger))| {
-                    let ent = entity_seg.clone();
-                    SegmentedOption::new(("settings-arch-conflict-seg", i), lbl)
-                        .selected(self.conflict_strategy == strategy)
-                        .tone(if is_danger {
-                            SegmentedTone::Danger
-                        } else {
-                            SegmentedTone::Normal
-                        })
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.conflict_strategy = strategy;
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let conflict_select = styled_form_select(
+            &self.conflict_strategy_select,
+            &tokens,
+            self.conflict_strategy == ConfigArchiveConflictStrategy::Overwrite,
+        )
+        .id("settings-arch-conflict-select");
 
         let mcp_switch_box = div()
             .h(px(CONTROL_MD))
@@ -520,7 +544,7 @@ impl Render for ConfigArchivePanelView {
                                     form_row()
                                         .child(labeled_field(
                                             SettingsMsg::ArchiveConflictLabel.get(locale),
-                                            conflict_trough.into_any_element(),
+                                            conflict_select.into_any_element(),
                                             None,
                                             &tokens,
                                         ))
@@ -634,5 +658,24 @@ mod tests {
         assert!(mcp_en.contains("agents +3/~1/=0"));
         assert!(mcp_en.contains("5 grants remapped"));
         assert!(!contains_cjk(&mcp_en));
+    }
+
+    #[test]
+    fn archive_conflict_select_items_mark_overwrite_danger_across_locales() {
+        for &loc in Locale::ALL {
+            let items = build_archive_conflict_items(loc);
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].value, ConfigArchiveConflictStrategy::Skip);
+            assert_eq!(items[0].tone, SelectTone::Normal);
+            assert_eq!(items[1].value, ConfigArchiveConflictStrategy::Rename);
+            assert_eq!(items[1].tone, SelectTone::Normal);
+            assert_eq!(items[2].value, ConfigArchiveConflictStrategy::Overwrite);
+            assert_eq!(items[2].tone, SelectTone::Danger);
+            if loc == Locale::En {
+                for it in &items {
+                    assert!(!contains_cjk(it.label.as_ref()));
+                }
+            }
+        }
     }
 }

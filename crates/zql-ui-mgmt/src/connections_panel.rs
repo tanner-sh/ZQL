@@ -8,6 +8,7 @@ use crate::i18n::connections::{
     is_driver_or_501_diagnostic_message,
 };
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
@@ -45,13 +46,13 @@ use zql_ops::AppServices;
 use zql_ui_shell::{
     AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG,
     ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
-    SegmentedTone, SettingsSection, ThemeMode, ThemeTokens, WorkbenchEvent, action_bar,
-    centered_content, connection_avatar, connection_avatar_with_dot, connection_env_badge,
-    control_well_bg, db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row,
-    form_cell, form_row, form_section, inline_feedback_banner, is_staging_tags, labeled_field,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SelectTone, SettingsSection,
+    ThemeMode, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content,
+    connection_avatar, connection_avatar_with_dot, connection_env_badge, control_well_bg,
+    db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row, form_cell, form_row,
+    form_section, inline_feedback_banner, is_staging_tags, labeled_field,
     labeled_field_with_action, matched_text, mono_code_badge, neutral_badge, panel_toolbar,
-    readonly_badge_for, settings_card, tinted_badge, zql_icon_button,
+    readonly_badge_for, settings_card, styled_form_select, tinted_badge, zql_icon_button,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -514,6 +515,39 @@ impl SearchableListItem for DriverModeSelectItem {
     }
 }
 
+fn build_environment_select_items(
+    locale: Locale,
+    tokens: &ThemeTokens,
+) -> Vec<ToneSelectItem<Environment>> {
+    vec![
+        ToneSelectItem::new(Environment::Dev, ConnectionsMsg::EnvSegmentDev.get(locale))
+            .tone(SelectTone::SemanticDot(tokens.success)),
+        ToneSelectItem::new(
+            Environment::Test,
+            ConnectionsMsg::EnvSegmentTest.get(locale),
+        )
+        .tone(SelectTone::SemanticDot(tokens.env_test)),
+        ToneSelectItem::new(
+            Environment::Prod,
+            ConnectionsMsg::EnvSegmentProd.get(locale),
+        )
+        .tone(SelectTone::Danger),
+    ]
+}
+
+fn build_ssh_auth_select_items(locale: Locale) -> Vec<PlainSelectItem<SshAuthMode>> {
+    vec![
+        PlainSelectItem::new(
+            SshAuthMode::Password,
+            ConnectionsMsg::SshAuthPassword.get(locale),
+        ),
+        PlainSelectItem::new(
+            SshAuthMode::PrivateKey,
+            ConnectionsMsg::SshAuthPrivateKey.get(locale),
+        ),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnPanelTab {
     List,
@@ -549,6 +583,8 @@ pub struct ConnectionsPanelView {
     driver_mode: DriverMode,
     driver_mode_select: Entity<SelectState<SearchableVec<DriverModeSelectItem>>>,
     environment: Environment,
+    env_select: Entity<SelectState<SearchableVec<ToneSelectItem<Environment>>>>,
+    last_synced_theme_mode: ThemeMode,
     readonly: bool,
     manual_url: bool,
     last_synced_host: String,
@@ -572,6 +608,7 @@ pub struct ConnectionsPanelView {
     ssh_expanded: bool,
     ssh_enabled: bool,
     ssh_auth_mode: SshAuthMode,
+    ssh_auth_select: Entity<SelectState<SearchableVec<PlainSelectItem<SshAuthMode>>>>,
     ssh_skip_host_key: bool,
     ssh_host_input: Entity<InputState>,
     ssh_port_input: Entity<InputState>,
@@ -596,7 +633,10 @@ impl ConnectionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let locale = app_state.read(cx).locale();
+        let (locale, initial_tokens) = {
+            let st = app_state.read(cx);
+            (st.locale(), st.tokens())
+        };
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(ConnectionsMsg::SearchPlaceholder.get(locale))
@@ -649,6 +689,25 @@ impl ConnectionsPanelView {
                 window,
                 cx,
             )
+            .searchable(false)
+        });
+        let env_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_environment_select_items(locale, &initial_tokens)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let ssh_auth_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_ssh_auth_select_items(locale)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(false)
         });
 
         let initial_host = "localhost".to_string();
@@ -707,6 +766,32 @@ impl ConnectionsPanelView {
                 };
                 if this.driver_mode != *new_mode {
                     this.driver_mode = *new_mode;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_env = cx.subscribe_in(
+            &env_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ToneSelectItem<Environment>>>, _, cx| {
+                let SelectEvent::Confirm(Some(new_env)) = ev else {
+                    return;
+                };
+                if this.environment != *new_env {
+                    this.environment = *new_env;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_ssh_auth = cx.subscribe_in(
+            &ssh_auth_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<SshAuthMode>>>, _, cx| {
+                let SelectEvent::Confirm(Some(new_mode)) = ev else {
+                    return;
+                };
+                if this.ssh_auth_mode != *new_mode {
+                    this.ssh_auth_mode = *new_mode;
                     cx.notify();
                 }
             },
@@ -790,7 +875,25 @@ impl ConnectionsPanelView {
                 }
             },
         );
-        let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let sub_app_state = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            let (theme_mode, locale, tokens) = {
+                let st = app_state.read(cx);
+                (st.theme_mode, st.locale(), st.tokens())
+            };
+            if this.last_synced_theme_mode != theme_mode {
+                this.last_synced_theme_mode = theme_mode;
+                let cur_env = this.environment;
+                this.env_select.update(cx, |select, cx| {
+                    select.set_items(
+                        SearchableVec::new(build_environment_select_items(locale, &tokens)),
+                        window,
+                        cx,
+                    );
+                    select.set_selected_value(&cur_env, window, cx);
+                });
+            }
+            cx.notify();
+        });
 
         let view = Self {
             services,
@@ -814,6 +917,8 @@ impl ConnectionsPanelView {
             driver_mode: initial_driver_mode,
             driver_mode_select,
             environment: Environment::Dev,
+            env_select,
+            last_synced_theme_mode: initial_tokens.mode,
             readonly: false,
             manual_url: false,
             last_synced_host: initial_host,
@@ -860,6 +965,7 @@ impl ConnectionsPanelView {
             ssh_expanded: false,
             ssh_enabled: false,
             ssh_auth_mode: SshAuthMode::Password,
+            ssh_auth_select,
             ssh_skip_host_key: false,
             ssh_host_input: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -903,6 +1009,8 @@ impl ConnectionsPanelView {
                 sub_env_filter,
                 sub_db_type,
                 sub_driver_mode,
+                sub_env,
+                sub_ssh_auth,
                 sub_host,
                 sub_port,
                 sub_db,
@@ -979,6 +1087,28 @@ impl ConnectionsPanelView {
                 cx,
             );
             select.set_selected_value(&current_driver_mode, window, cx);
+        });
+
+        let current_env = self.environment;
+        let tokens = self.app_state.read(cx).tokens();
+        self.last_synced_theme_mode = tokens.mode;
+        self.env_select.update(cx, |select, cx| {
+            select.set_items(
+                SearchableVec::new(build_environment_select_items(locale, &tokens)),
+                window,
+                cx,
+            );
+            select.set_selected_value(&current_env, window, cx);
+        });
+
+        let current_ssh_auth = self.ssh_auth_mode;
+        self.ssh_auth_select.update(cx, |select, cx| {
+            select.set_items(
+                SearchableVec::new(build_ssh_auth_select_items(locale)),
+                window,
+                cx,
+            );
+            select.set_selected_value(&current_ssh_auth, window, cx);
         });
     }
 
@@ -1243,11 +1373,16 @@ impl ConnectionsPanelView {
             )
         });
         self.environment = Environment::Dev;
+        self.env_select
+            .update(cx, |s, cx| s.set_selected_value(&Environment::Dev, window, cx));
         self.readonly = false;
         self.manual_url = false;
         self.ssh_expanded = false;
         self.ssh_enabled = false;
         self.ssh_auth_mode = SshAuthMode::Password;
+        self.ssh_auth_select.update(cx, |s, cx| {
+            s.set_selected_value(&SshAuthMode::Password, window, cx);
+        });
         self.ssh_skip_host_key = false;
         self.status_msg = None;
 
@@ -1317,11 +1452,15 @@ impl ConnectionsPanelView {
             )
         });
         self.environment = conn.environment;
+        self.env_select
+            .update(cx, |s, cx| s.set_selected_value(&conn.environment, window, cx));
         self.readonly = conn.readonly;
         self.manual_url = false;
         self.ssh_enabled = conn.ssh.enabled;
         self.ssh_expanded = conn.ssh.enabled;
         self.ssh_auth_mode = conn.ssh.auth_mode;
+        self.ssh_auth_select
+            .update(cx, |s, cx| s.set_selected_value(&conn.ssh.auth_mode, window, cx));
         self.ssh_skip_host_key = conn.ssh.skip_host_key_check;
         self.status_msg = None;
 
@@ -2203,11 +2342,11 @@ impl ConnectionsPanelView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Select::new(&self.db_type_select).id("cf-dbtype-select")),
+                    .child(styled_form_select(&self.db_type_select, tokens, false).id("cf-dbtype-select")),
             )
             .into_any_element();
 
-        let driver_mode_control = Select::new(&self.driver_mode_select)
+        let driver_mode_control = styled_form_select(&self.driver_mode_select, tokens, false)
             .id("cf-driver-mode-select")
             .into_any_element();
 
@@ -2387,44 +2526,13 @@ impl ConnectionsPanelView {
                 )),
         );
 
-        // 4. Security section (`M8`): Environment semantic 3-tone segmented control + Read-only Switch
-        let ent_env = cx.entity();
-        let env_trough = SegmentedControl::new("cf-env-seg-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (
-                        Environment::Dev,
-                        ConnectionsMsg::EnvSegmentDev.get(locale),
-                        tokens.success,
-                    ),
-                    (
-                        Environment::Test,
-                        ConnectionsMsg::EnvSegmentTest.get(locale),
-                        tokens.env_test,
-                    ),
-                    (
-                        Environment::Prod,
-                        ConnectionsMsg::EnvSegmentProd.get(locale),
-                        tokens.danger,
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (env, lbl, tone))| {
-                    let ent = ent_env.clone();
-                    SegmentedOption::new(("cf-env-seg", i), lbl)
-                        .selected(self.environment == env)
-                        .tone(SegmentedTone::SemanticDot(tone))
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.environment = env;
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        // 4. Security section (`M8`): Environment semantic 3-tone Select + Read-only Switch
+        let env_select_control = styled_form_select(
+            &self.env_select,
+            tokens,
+            self.environment == Environment::Prod,
+        )
+        .id("cf-env-select");
 
         let env_hint_color = match self.environment {
             Environment::Prod => tokens.danger,
@@ -2481,7 +2589,7 @@ impl ConnectionsPanelView {
                                 ConnectionsMsg::FieldEnvironment.get(locale),
                                 tokens,
                             ))
-                            .child(env_trough)
+                            .child(env_select_control)
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
@@ -2532,36 +2640,9 @@ impl ConnectionsPanelView {
                 ));
 
         // 6. SSH Tunnel (collapsible) section — backed by `gpui-kit` `Collapsible`
-        let ent_ssh_auth = cx.entity();
-        let ssh_auth_trough = SegmentedControl::new("cf-ssh-auth-ctrl")
-            .md()
-            .full_width()
-            .items(
-                [
-                    (
-                        SshAuthMode::Password,
-                        ConnectionsMsg::SshAuthPassword.get(locale),
-                    ),
-                    (
-                        SshAuthMode::PrivateKey,
-                        ConnectionsMsg::SshAuthPrivateKey.get(locale),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (mode, lbl))| {
-                    let ent = ent_ssh_auth.clone();
-                    SegmentedOption::new(("cf-ssh-auth-seg", i), lbl)
-                        .selected(self.ssh_auth_mode == mode)
-                        .disabled(!self.ssh_enabled)
-                        .on_select(move |_, cx| {
-                            ent.update(cx, |this, cx| {
-                                this.ssh_auth_mode = mode;
-                                cx.notify();
-                            });
-                        })
-                }),
-            );
+        let ssh_auth_control = styled_form_select(&self.ssh_auth_select, tokens, false)
+            .id("cf-ssh-auth-select")
+            .disabled(!self.ssh_enabled);
 
         let mut ssh_header = div()
             .w_full()
@@ -2675,7 +2756,7 @@ impl ConnectionsPanelView {
                     ))
                     .child(labeled_field(
                         ConnectionsMsg::FieldSshAuthMode.get(locale),
-                        ssh_auth_trough.into_any_element(),
+                        ssh_auth_control.into_any_element(),
                         None,
                         tokens,
                     )),
@@ -2751,15 +2832,17 @@ impl ConnectionsPanelView {
                 )
             });
 
-        let mut ssh_card = settings_card(tokens).relative().overflow_hidden();
+        // Keep `ssh_card` without `overflow_hidden` so the SSH auth Select popover is never clipped.
+        let mut ssh_card = settings_card(tokens).relative();
         if self.ssh_enabled {
             ssh_card = ssh_card.child(
                 div()
                     .absolute()
                     .left_0()
-                    .top_0()
-                    .bottom_0()
+                    .top(px(6.0))
+                    .bottom(px(6.0))
                     .w(px(2.0))
+                    .rounded(px(2.0))
                     .bg(ThemeTokens::color(tokens.primary)),
             );
         }
@@ -4123,6 +4206,37 @@ mod tests {
                         "English env filter menu label contains CJK: {:?}",
                         item.menu_label
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn form_env_and_ssh_auth_select_items_preserve_semantic_tones_across_locales() {
+        use zql_core::i18n::contains_cjk;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = ThemeTokens::for_mode(mode);
+            for &loc in Locale::ALL {
+                let env_items = build_environment_select_items(loc, &tokens);
+                assert_eq!(env_items.len(), 3);
+                assert_eq!(env_items[0].value, Environment::Dev);
+                assert_eq!(env_items[0].tone, SelectTone::SemanticDot(tokens.success));
+                assert_eq!(env_items[1].value, Environment::Test);
+                assert_eq!(env_items[1].tone, SelectTone::SemanticDot(tokens.env_test));
+                assert_eq!(env_items[2].value, Environment::Prod);
+                assert_eq!(env_items[2].tone, SelectTone::Danger);
+
+                let ssh_items = build_ssh_auth_select_items(loc);
+                assert_eq!(ssh_items.len(), 2);
+                assert_eq!(ssh_items[0].value, SshAuthMode::Password);
+                assert_eq!(ssh_items[1].value, SshAuthMode::PrivateKey);
+                if loc == Locale::En {
+                    for it in &env_items {
+                        assert!(!contains_cjk(it.label.as_ref()));
+                    }
+                    for it in &ssh_items {
+                        assert!(!contains_cjk(it.label.as_ref()));
+                    }
                 }
             }
         }
