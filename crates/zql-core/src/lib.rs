@@ -6,6 +6,7 @@ pub mod enums;
 pub mod er_layout;
 pub mod error;
 pub mod guard;
+pub mod i18n;
 pub mod join_inference;
 pub mod models;
 pub mod schema_export_order;

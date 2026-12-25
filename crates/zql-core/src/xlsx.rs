@@ -1,4 +1,5 @@
 use crate::error::{ZqlError, ZqlResult};
+use crate::i18n::{CoreMsg, messages};
 use crate::models::{CellValue, ResultColumn};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 use quick_xml::events::Event;
@@ -41,7 +42,7 @@ pub fn write_xlsx_to_writer<W: Write + Seek>(
     rows: &[Vec<CellValue>],
 ) -> ZqlResult<()> {
     if rows.len() + 1 > XLSX_MAX_ROWS {
-        return Err(ZqlError::bad_request("导出行数超过 Excel 单表上限。"));
+        return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
     }
     let clean_name = sanitize_sheet_name(sheet_name);
     let mut zip = ZipWriter::new(writer);
@@ -54,9 +55,9 @@ pub fn write_xlsx_to_writer<W: Write + Seek>(
         body: &str,
     ) -> ZqlResult<()> {
         zip.start_file(name, opts)
-            .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
         zip.write_all(body.as_bytes())
-            .map_err(|e| ZqlError::internal(format!("写入 xlsx 失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_xlsx_write_failed(e)))?;
         Ok(())
     }
 
@@ -70,7 +71,7 @@ pub fn write_xlsx_to_writer<W: Write + Seek>(
     write_part(&mut zip, opts, "xl/_rels/workbook.xml.rels", WORKBOOK_RELS)?;
 
     zip.start_file("xl/worksheets/sheet1.xml", opts)
-        .map_err(|e| ZqlError::internal(format!("写入 xlsx 工作表失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(messages::format_xlsx_write_sheet_failed(e)))?;
 
     // Precompute column letter prefixes ("A", "B", ..., "AA") once instead of per-cell allocation
     let col_letters: Vec<String> = (1..=columns.len()).map(column_letters).collect();
@@ -106,16 +107,16 @@ pub fn write_xlsx_to_writer<W: Write + Seek>(
         chunk_buf.push_str("</row>");
         if chunk_buf.len() >= 8192 {
             zip.write_all(chunk_buf.as_bytes())
-                .map_err(|e| ZqlError::internal(format!("写入 xlsx 数据失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(messages::format_xlsx_write_data_failed(e)))?;
             chunk_buf.clear();
         }
     }
 
     chunk_buf.push_str("</sheetData></worksheet>");
     zip.write_all(chunk_buf.as_bytes())
-        .map_err(|e| ZqlError::internal(format!("写入 xlsx 数据失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(messages::format_xlsx_write_data_failed(e)))?;
     zip.finish()
-        .map_err(|e| ZqlError::internal(format!("封装 xlsx 失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(messages::format_xlsx_finish_failed(e)))?;
     Ok(())
 }
 
@@ -247,7 +248,7 @@ pub struct XlsxTable {
 /// Note: `quick-xml` does NOT resolve DTDs or external entities by design (safe against XXE).
 pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| ZqlError::bad_request(format!("无法打开 Excel 文件：{e}")))?;
+        .map_err(|e| ZqlError::bad_request(messages::format_xlsx_open_failed(e)))?;
 
     for name in [
         "xl/workbook.xml",
@@ -272,7 +273,7 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
         .unwrap_or_default();
 
     let sheet_xml = read_zip_text(&mut archive, &sheet_path)
-        .ok_or_else(|| ZqlError::bad_request(format!("Excel 文件缺少工作表 {sheet_path}。")))?;
+        .ok_or_else(|| ZqlError::bad_request(messages::format_xlsx_missing_sheet(&sheet_path)))?;
 
     let mut raw_rows = parse_sheet_rows(&sheet_xml, &shared_strings, &date_styles)?;
     // 跳过末尾全空行
@@ -288,7 +289,7 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
 
     let width = raw_rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if width.saturating_mul(raw_rows.len()) > 4_000_000 {
-        return Err(ZqlError::bad_request("Excel 数据区域超过 400 万个单元格。"));
+        return Err(ZqlError::bad_request(CoreMsg::XlsxDataRangeTooLarge.text()));
     }
     let headers: Vec<String> = (0..width)
         .map(|i| {
@@ -324,7 +325,7 @@ fn check_zip_entry_size(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> 
         .by_name(name)
         .is_ok_and(|f| f.size() > 64 * 1024 * 1024)
     {
-        return Err(ZqlError::bad_request("Excel 解压后的单个 XML 文件超过 64 MiB。"));
+        return Err(ZqlError::bad_request(CoreMsg::XlsxXmlEntryTooLarge.text()));
     }
     Ok(())
 }
@@ -359,7 +360,7 @@ fn resolve_first_sheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>) -> ZqlResul
     fallback
         .into_iter()
         .next()
-        .ok_or_else(|| ZqlError::bad_request("Excel 文件缺少可用工作表（未找到任何 worksheet XML）。"))
+        .ok_or_else(|| ZqlError::bad_request(CoreMsg::XlsxNoUsableWorksheet.text()))
 }
 
 fn parse_first_sheet_rel_id(xml: &str) -> ZqlResult<Option<String>> {
@@ -383,7 +384,7 @@ fn parse_first_sheet_rel_id(xml: &str) -> ZqlResult<Option<String>> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(format!("解析 workbook.xml 失败：{e}"))),
+            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_workbook_failed(e))),
             _ => {}
         }
         buf.clear();
@@ -415,9 +416,7 @@ fn parse_workbook_rels(xml: &str) -> ZqlResult<HashMap<String, String>> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return Err(ZqlError::bad_request(format!(
-                    "解析 workbook.xml.rels 失败：{e}"
-                )));
+                return Err(ZqlError::bad_request(messages::format_xlsx_parse_rels_failed(e)));
             }
             _ => {}
         }
@@ -429,7 +428,7 @@ fn parse_workbook_rels(xml: &str) -> ZqlResult<HashMap<String, String>> {
 fn normalize_ooxml_target(base_dir: &str, target: &str) -> ZqlResult<String> {
     let cleaned = target.trim().replace('\\', "/");
     if cleaned.is_empty() {
-        return Err(ZqlError::bad_request("Excel 工作表关系路径为空。"));
+        return Err(ZqlError::bad_request(CoreMsg::XlsxRelPathEmpty.text()));
     }
     let raw_path = if let Some(abs) = cleaned.strip_prefix('/') {
         abs.to_string()
@@ -444,14 +443,14 @@ fn normalize_ooxml_target(base_dir: &str, target: &str) -> ZqlResult<String> {
             "" | "." => {}
             ".." => {
                 if parts.pop().is_none() {
-                    return Err(ZqlError::bad_request("Excel 工作表路径包含非法越界引用。"));
+                    return Err(ZqlError::bad_request(CoreMsg::XlsxPathTraversal.text()));
                 }
             }
             other => parts.push(other),
         }
     }
     if parts.is_empty() {
-        return Err(ZqlError::bad_request("Excel 工作表关系路径无效。"));
+        return Err(ZqlError::bad_request(CoreMsg::XlsxRelPathInvalid.text()));
     }
     Ok(parts.join("/"))
 }
@@ -484,7 +483,7 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
             Ok(Event::Text(e)) if in_si && in_t => {
                 let text = e
                     .unescape()
-                    .map_err(|err| ZqlError::bad_request(format!("解析 sharedStrings 失败：{err}")))?;
+                    .map_err(|err| ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_failed(err)))?;
                 current.push_str(&text);
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -496,7 +495,7 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(format!("解析 sharedStrings XML 失败：{e}"))),
+            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_xml_failed(e))),
             _ => {}
         }
         buf.clear();
@@ -617,7 +616,7 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
                 in_cell_xfs = false;
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(format!("解析 styles.xml 失败：{e}"))),
+            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_styles_failed(e))),
             _ => {}
         }
         buf.clear();
@@ -757,7 +756,7 @@ fn parse_sheet_rows(
             Ok(Event::Text(e)) if in_row && (in_v || in_is_t) => {
                 let text = e
                     .unescape()
-                    .map_err(|err| ZqlError::bad_request(format!("解析工作表单元格失败：{err}")))?;
+                    .map_err(|err| ZqlError::bad_request(messages::format_xlsx_parse_cell_failed(err)))?;
                 cur_val.push_str(&text);
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -790,7 +789,7 @@ fn parse_sheet_rows(
                     cells = cells.saturating_add(cur_col_idx.saturating_add(1).saturating_sub(cur_row.len()));
                     text_bytes = text_bytes.saturating_add(resolved.as_ref().map_or(0,String::len));
                     if cur_col_idx >= 16_384 || cells > 4_000_000 || text_bytes > 64 * 1024 * 1024 {
-                        return Err(ZqlError::bad_request("Excel 列号或单元格内容超过导入限制。"));
+                        return Err(ZqlError::bad_request(CoreMsg::XlsxImportLimitExceeded.text()));
                     }
                     if cur_row.len() <= cur_col_idx {
                         cur_row.resize(cur_col_idx + 1, None);
@@ -801,14 +800,14 @@ fn parse_sheet_rows(
                 b"row" if in_row => {
                     in_row = false;
                     if rows.len() >= XLSX_MAX_ROWS {
-                        return Err(ZqlError::bad_request("Excel 超过单表行数上限。"));
+                        return Err(ZqlError::bad_request(CoreMsg::XlsxMaxRowsExceeded.text()));
                     }
                     rows.push(std::mem::take(&mut cur_row));
                 }
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(format!("解析工作表 XML 失败：{e}"))),
+            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_sheet_xml_failed(e))),
             _ => {}
         }
         buf.clear();

@@ -1,3 +1,4 @@
+use crate::i18n::{ConsoleMsg, console as i18n_console};
 use crate::style::guide_strip;
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
@@ -12,16 +13,17 @@ use gpui_kit::{
     },
     div, px,
 };
+use zql_core::i18n::Locale;
 use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
 use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DocumentTabId, FONT_SM, HeaderDockAction,
-    HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, TAB_STRIP_HEIGHT,
-    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, connection_avatar,
-    connection_env_badge, db_type_badge, hairline_v, readonly_badge, status_beacon, tinted_badge,
-    workspace_toolbar, zql_tool_button,
+    AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DockBadgeTone, DocumentTabId, FONT_SM,
+    HeaderDockAction, HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET,
+    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
+    SegmentedOption, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, connection_avatar, connection_env_badge, db_type_badge_for, hairline_v,
+    readonly_badge_for, status_beacon, tinted_badge, workspace_toolbar, zql_tool_button,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -97,6 +99,10 @@ impl CommandConsoleView {
                 this.sync_header_dock(cx);
                 cx.notify();
             }
+            WorkbenchEvent::LanguageChanged(_) => {
+                this.sync_header_dock(cx);
+                cx.notify();
+            }
             WorkbenchEvent::HeaderDockActionClicked(action_id)
                 if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
             {
@@ -154,15 +160,19 @@ impl CommandConsoleView {
     }
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
-        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id) {
+        let (is_active, locale) = {
+            let s = self.app_state.read(cx);
+            (s.active_tab_id.as_ref() == Some(&self.tab_id), s.locale())
+        };
+        if !is_active {
             return;
         }
         let mut actions = vec![
             HeaderDockAction {
                 id: "cmd.on_error".into(),
                 label: match self.on_error {
-                    CommandOnError::Stop => "遇错停止".into(),
-                    CommandOnError::Continue => "继续执行".into(),
+                    CommandOnError::Stop => ConsoleMsg::OnErrorStop.get(locale).into(),
+                    CommandOnError::Continue => ConsoleMsg::OnErrorContinue.get(locale).into(),
                 },
                 shortcut: None,
                 primary: false,
@@ -171,7 +181,7 @@ impl CommandConsoleView {
             },
             HeaderDockAction {
                 id: "cmd.clear".into(),
-                label: "清空日志".into(),
+                label: ConsoleMsg::ClearLog.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -181,7 +191,7 @@ impl CommandConsoleView {
         if self.running {
             actions.push(HeaderDockAction {
                 id: "cmd.cancel".into(),
-                label: "停止".into(),
+                label: ConsoleMsg::DockStop.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: true,
@@ -190,15 +200,29 @@ impl CommandConsoleView {
         }
         actions.push(HeaderDockAction {
             id: "cmd.run".into(),
-            label: "执行脚本".into(),
+            label: ConsoleMsg::DockRun.get(locale).into(),
             shortcut: None,
             primary: true,
             danger: false,
             disabled: self.running,
         });
-        let badge_text = self.located_line.map(|ln| format!("第 {ln} 行"));
+        let badge_text = self
+            .located_line
+            .map(|ln| i18n_console::format_dock_line_badge(ln, locale));
+        let badge_tone = if self.running {
+            DockBadgeTone::Running
+        } else {
+            DockBadgeTone::Default
+        };
         self.app_state.update(cx, |s, cx| {
-            s.set_header_dock(HeaderDockState { actions, badge_text }, cx);
+            s.set_header_dock_with_tone(
+                HeaderDockState {
+                    actions,
+                    badge_text,
+                },
+                badge_tone,
+                cx,
+            );
         });
     }
 
@@ -287,6 +311,7 @@ impl CommandConsoleView {
                     let preview: String =
                         span.sql.lines().next().unwrap_or("").chars().take(120).collect();
 
+                    let cur_locale = app_state.read_with(cx, |s, _| s.locale());
                     match res {
                         Ok(Ok(sql_res)) => {
                             ok_count += 1;
@@ -296,10 +321,10 @@ impl CommandConsoleView {
                                 end_line: span.end_line,
                                 elapsed_ms,
                                 ok: true,
-                                summary: format!(
-                                    "成功 · {} 行结果 / {} 行受影响",
+                                summary: i18n_console::format_stmt_success_summary(
                                     sql_res.rows.len(),
-                                    sql_res.affected_rows
+                                    sql_res.affected_rows,
+                                    cur_locale,
                                 ),
                                 sql_preview: preview,
                                 compilation_errors: sql_res.compilation_errors,
@@ -315,7 +340,10 @@ impl CommandConsoleView {
                                         .confirmation_text
                                         .clone()
                                         .unwrap_or_else(|| conn_name.clone()),
-                                    action_label: format!("命令窗口执行第 {} 条语句", idx + 1),
+                                    action_label: i18n_console::format_confirm_stmt_action(
+                                        idx + 1,
+                                        cur_locale,
+                                    ),
                                     detail: Some(err.message.clone()),
                                 }
                             } else {
@@ -343,13 +371,16 @@ impl CommandConsoleView {
                                 continue;
                             }
                             fail_count += 1;
+                            let cancel_locale = app_state.read_with(cx, |s, _| s.locale());
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
                                 start_line: span.start_line,
                                 end_line: span.end_line,
                                 elapsed_ms,
                                 ok: false,
-                                summary: "已取消安全确认，停止执行".to_string(),
+                                summary: ConsoleMsg::ConfirmCancelledSummary
+                                    .get(cancel_locale)
+                                    .to_string(),
                                 sql_preview: preview,
                                 compilation_errors: Vec::new(),
                             });
@@ -375,7 +406,10 @@ impl CommandConsoleView {
                                 end_line: span.end_line,
                                 elapsed_ms,
                                 ok: false,
-                                summary: format!("任务异常: {e}"),
+                                summary: i18n_console::format_task_exception(
+                                    &e.to_string(),
+                                    cur_locale,
+                                ),
                                 sql_preview: preview,
                                 compilation_errors: Vec::new(),
                             });
@@ -403,6 +437,7 @@ impl CommandConsoleView {
                 *g = None;
             }
             let _ = this.update(cx, |this, cx| {
+                let done_locale = app_state.read(cx).locale();
                 this.running = false;
                 this.active_exec_id = None;
                 this.sync_header_dock(cx);
@@ -414,8 +449,10 @@ impl CommandConsoleView {
                             } else {
                                 StatusKind::Error
                             },
-                            text: format!(
-                                "命令窗口执行完成：成功 {ok_count} 条，失败 {fail_count} 条"
+                            text: i18n_console::format_console_finished(
+                                ok_count,
+                                fail_count,
+                                done_locale,
                             ),
                             detail: None,
                         },
@@ -452,14 +489,18 @@ impl Render for CommandConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const EMPTY_LOG_STRIP_HEIGHT: f32 = 88.0;
 
-        let (tokens, conn_opt) = {
+        let (tokens, locale, conn_opt) = {
             let s = self.app_state.read(cx);
-            (s.tokens(), s.connection_by_id(self.connection_id).cloned())
+            (
+                s.tokens(),
+                s.locale(),
+                s.connection_by_id(self.connection_id).cloned(),
+            )
         };
         let conn_name = conn_opt
             .as_ref()
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| "命令窗口".to_string());
+            .unwrap_or_else(|| ConsoleMsg::TabTitle.get(locale).to_string());
         let mono_font = cx.theme().mono_font_family.clone();
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
@@ -471,6 +512,7 @@ impl Render for CommandConsoleView {
         let available_h =
             (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + BREADCRUMB_HEIGHT)).max(220.0);
         let has_log_output = !self.logs.is_empty() || self.running;
+        let compact_clear = viewport_w < 1000.0 || locale == Locale::En;
 
         let weak_stop = cx.weak_entity();
         let weak_cont = cx.weak_entity();
@@ -485,42 +527,53 @@ impl Render for CommandConsoleView {
                         SegmentedControl::new("cmd-on-error-seg")
                             .sm()
                             .item(
-                                SegmentedOption::new("cmd-err-stop", "遇错停止")
-                                    .selected(self.on_error == CommandOnError::Stop)
-                                    .on_select(move |_, cx| {
-                                        let _ = weak_stop.update(cx, |this, cx| {
-                                            if this.on_error != CommandOnError::Stop {
-                                                this.on_error = CommandOnError::Stop;
-                                                this.sync_header_dock(cx);
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
+                                SegmentedOption::new(
+                                    "cmd-err-stop",
+                                    ConsoleMsg::OnErrorStopShort.get(locale),
+                                )
+                                .selected(self.on_error == CommandOnError::Stop)
+                                .on_select(move |_, cx| {
+                                    let _ = weak_stop.update(cx, |this, cx| {
+                                        if this.on_error != CommandOnError::Stop {
+                                            this.on_error = CommandOnError::Stop;
+                                            this.sync_header_dock(cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
                             )
                             .item(
-                                SegmentedOption::new("cmd-err-cont", "继续执行")
-                                    .selected(self.on_error == CommandOnError::Continue)
-                                    .on_select(move |_, cx| {
-                                        let _ = weak_cont.update(cx, |this, cx| {
-                                            if this.on_error != CommandOnError::Continue {
-                                                this.on_error = CommandOnError::Continue;
-                                                this.sync_header_dock(cx);
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
+                                SegmentedOption::new(
+                                    "cmd-err-cont",
+                                    ConsoleMsg::OnErrorContinueShort.get(locale),
+                                )
+                                .selected(self.on_error == CommandOnError::Continue)
+                                .on_select(move |_, cx| {
+                                    let _ = weak_cont.update(cx, |this, cx| {
+                                        if this.on_error != CommandOnError::Continue {
+                                            this.on_error = CommandOnError::Continue;
+                                            this.sync_header_dock(cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
                             ),
                     )
                     .child(hairline_v(14.0, &tokens))
                     .child(
-                        zql_tool_button("cmd-console-clear", IconName::Trash, Some("清空日志".into()))
-                            .disabled(self.logs.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.logs.clear();
-                                this.located_line = None;
-                                this.sync_header_dock(cx);
-                                cx.notify();
-                            })),
+                        zql_tool_button(
+                            "cmd-console-clear",
+                            IconName::Trash,
+                            (!compact_clear).then(|| ConsoleMsg::ClearLog.get(locale).into()),
+                        )
+                        .tooltip(ConsoleMsg::ClearLog.get(locale))
+                        .disabled(self.logs.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.logs.clear();
+                            this.located_line = None;
+                            this.sync_header_dock(cx);
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -534,7 +587,7 @@ impl Render for CommandConsoleView {
                             .danger()
                             .small()
                             .icon(IconName::Square)
-                            .label("停止")
+                            .label(ConsoleMsg::DockStop.get(locale))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_script(cx)))
                     }))
                     .child(
@@ -542,7 +595,8 @@ impl Render for CommandConsoleView {
                             .primary()
                             .small()
                             .icon(IconName::Play)
-                            .label("执行脚本")
+                            .label(ConsoleMsg::DockRun.get(locale))
+                            .tooltip(ConsoleMsg::ToolbarRunScript.get(locale))
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
                     ),
@@ -608,8 +662,8 @@ impl Render for CommandConsoleView {
         if let Some(ref conn) = conn_opt {
             crumb_left = crumb_left
                 .child(connection_env_badge(conn.environment, &conn.tags, &tokens))
-                .children(conn.readonly.then(|| readonly_badge(&tokens)))
-                .child(db_type_badge(conn.db_type, &tokens));
+                .children(conn.readonly.then(|| readonly_badge_for(locale, &tokens)))
+                .child(db_type_badge_for(conn.db_type, locale, &tokens));
         }
 
         let mut crumb_right = div()
@@ -624,16 +678,28 @@ impl Render for CommandConsoleView {
                     .items_center()
                     .gap(px(SPACE_XS))
                     .child(status_beacon(tokens.primary, 12.0, &tokens))
-                    .child(tinted_badge("正在逐条执行", tokens.primary, &tokens)),
+                    .child(tinted_badge(
+                        ConsoleMsg::RunningStepByStep.get(locale),
+                        tokens.primary,
+                        &tokens,
+                    )),
             );
         }
         crumb_right = crumb_right.child(match self.on_error {
-            CommandOnError::Stop => tinted_badge("策略: 遇错停止", tokens.warning, &tokens),
-            CommandOnError::Continue => tinted_badge("策略: 继续执行", tokens.code_type, &tokens),
+            CommandOnError::Stop => tinted_badge(
+                ConsoleMsg::PolicyStopBadge.get(locale),
+                tokens.warning,
+                &tokens,
+            ),
+            CommandOnError::Continue => tinted_badge(
+                ConsoleMsg::PolicyContinueBadge.get(locale),
+                tokens.code_type,
+                &tokens,
+            ),
         });
         if let Some(ln) = self.located_line {
             crumb_right = crumb_right.child(tinted_badge(
-                format!("已定位 L{ln}"),
+                i18n_console::format_located_line_badge(ln, locale),
                 tokens.primary,
                 &tokens,
             ));
@@ -660,8 +726,8 @@ impl Render for CommandConsoleView {
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .child(guide_strip(
                     IconName::Terminal,
-                    "命令窗口日志为空",
-                    "输入多条 SQL 语句并点击右上角「执行脚本」实时查看逐条输出",
+                    ConsoleMsg::EmptyLogTitle.get(locale),
+                    ConsoleMsg::EmptyLogHint.get(locale),
                     &tokens,
                 ))
                 .into_any_element()
@@ -807,9 +873,10 @@ impl Render for CommandConsoleView {
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child(format!(
-                                                            "定位 L{}-{}",
-                                                            entry.start_line, entry.end_line
+                                                        .child(i18n_console::format_jump_line_range(
+                                                            entry.start_line,
+                                                            entry.end_line,
+                                                            locale,
                                                         )),
                                                 ),
                                         ),

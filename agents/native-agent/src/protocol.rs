@@ -1,9 +1,21 @@
 //! Byte-compatible JSON-RPC 2.0 wire types matching `crates/zql-engine/src/drivers/agent.rs`
 //! and `agents/jdbc-agent/` protocol extensions.
 
-use serde::{Deserialize, Serialize};
+use crate::i18n::{self, Locale};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+
+fn deserialize_optional_locale<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    })
+}
 
 pub const PROTOCOL_VERSION: &str = "2.0";
 pub const MAX_EXTRA_RESULT_SETS: usize = 20;
@@ -148,6 +160,8 @@ pub struct OpenSessionRequest {
     pub default_schema: Option<String>,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
+    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 fn default_connect_timeout() -> u64 {
@@ -249,6 +263,8 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,10 +286,14 @@ impl RpcError {
     }
 
     pub fn method_not_found(method: &str) -> Self {
+        Self::method_not_found_for(i18n::current_locale(), method)
+    }
+
+    pub fn method_not_found_for(locale: Locale, method: &str) -> Self {
         Self {
             code: -32601,
             http_status: 400,
-            message: format!("未知的驱动代理方法：{method}"),
+            message: i18n::method_not_found(locale, method),
             details: None,
         }
     }

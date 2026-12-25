@@ -1,4 +1,13 @@
 use crate::{
+    i18n::{
+        CommonMsg, ObjectDetailMsg,
+        object_detail::{
+            format_ddl_line_count, format_inbound_fk_heading, format_mysql_props_updated_status,
+            format_oracle_partition_count, format_oracle_partition_list_heading,
+            format_outbound_fk_heading, format_prod_mysql_props_action, format_structure_tab_title,
+            format_summary_counts, format_tab_with_count,
+        },
+    },
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
     style::accent_sub_tab_pill,
@@ -20,18 +29,21 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
-use zql_core::{DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus};
+use zql_core::{
+    DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus,
+    i18n::{Locale, current_locale},
+};
 use zql_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, FONT_XS,
-    HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, ROW_GRID, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    action_bar, active_mono_font, db_type_badge, form_row, group_header, hairline_v,
-    inline_feedback_banner, key_badge, labeled_field, metadata_row, object_type_badge, pill_badge,
-    sub_toolbar, table_head_strip, tinted_badge, type_chip, workspace_toolbar, zql_icon_button,
-    zql_tool_button,
+    AppState, CONTROL_SM, DockBadgeTone, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM,
+    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, ROW_GRID,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
+    WorkbenchEvent, action_bar, active_mono_font, db_type_badge_for, form_row, group_header,
+    hairline_v, inline_feedback_banner, key_badge, labeled_field, metadata_row, object_type_badge,
+    pill_badge, sub_toolbar, table_head_strip, tinted_badge, type_chip, workspace_toolbar,
+    zql_icon_button, zql_tool_button,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,21 +58,50 @@ pub enum ObjectDetailTab {
 }
 
 impl ObjectDetailTab {
-    pub fn label(self, designer_dirty: bool) -> String {
+    pub fn label_for(self, designer_dirty: bool, locale: Locale) -> String {
         match self {
-            Self::Columns => "列".into(),
-            Self::Indexes => "索引".into(),
-            Self::OracleStorage => "存储与分区".into(),
-            Self::MySqlProperties => "表属性".into(),
-            Self::Relations => "外键关系".into(),
-            Self::Ddl => "DDL".into(),
+            Self::Columns => ObjectDetailMsg::TabColumnsShort.get(locale).into(),
+            Self::Indexes => ObjectDetailMsg::TabIndexes.get(locale).into(),
+            Self::OracleStorage => ObjectDetailMsg::TabOracleStorage.get(locale).into(),
+            Self::MySqlProperties => ObjectDetailMsg::TabMySqlProperties.get(locale).into(),
+            Self::Relations => ObjectDetailMsg::TabRelations.get(locale).into(),
+            Self::Ddl => ObjectDetailMsg::TabDdl.get(locale).into(),
             Self::Designer => {
                 if designer_dirty {
-                    "表设计器 *".into()
+                    ObjectDetailMsg::TabDesignerDirty.get(locale).into()
                 } else {
-                    "表设计器".into()
+                    ObjectDetailMsg::TabDesigner.get(locale).into()
                 }
             }
+        }
+    }
+
+    pub fn label(self, designer_dirty: bool) -> String {
+        self.label_for(designer_dirty, current_locale())
+    }
+
+    pub fn label_with_counts_for(
+        self,
+        col_count: Option<usize>,
+        idx_count: Option<usize>,
+        rel_count: Option<usize>,
+        designer_dirty: bool,
+        locale: Locale,
+    ) -> String {
+        match self {
+            Self::Columns => match col_count {
+                Some(n) => format_tab_with_count(ObjectDetailMsg::TabColumns.get(locale), n),
+                None => ObjectDetailMsg::TabColumns.get(locale).into(),
+            },
+            Self::Indexes => match idx_count {
+                Some(n) => format_tab_with_count(ObjectDetailMsg::TabIndexes.get(locale), n),
+                None => ObjectDetailMsg::TabIndexes.get(locale).into(),
+            },
+            Self::Relations => match rel_count {
+                Some(n) => format_tab_with_count(ObjectDetailMsg::TabRelations.get(locale), n),
+                None => ObjectDetailMsg::TabRelations.get(locale).into(),
+            },
+            other => other.label_for(designer_dirty, locale),
         }
     }
 
@@ -71,21 +112,13 @@ impl ObjectDetailTab {
         rel_count: Option<usize>,
         designer_dirty: bool,
     ) -> String {
-        match self {
-            Self::Columns => match col_count {
-                Some(n) => format!("字段 ({n})"),
-                None => "字段".into(),
-            },
-            Self::Indexes => match idx_count {
-                Some(n) => format!("索引 ({n})"),
-                None => "索引".into(),
-            },
-            Self::Relations => match rel_count {
-                Some(n) => format!("外键关系 ({n})"),
-                None => "外键关系".into(),
-            },
-            other => other.label(designer_dirty),
-        }
+        self.label_with_counts_for(
+            col_count,
+            idx_count,
+            rel_count,
+            designer_dirty,
+            current_locale(),
+        )
     }
 }
 
@@ -163,6 +196,47 @@ impl ObjectDetailWorkspaceView {
                 WorkbenchEvent::ActivateTab(id) if this.matches_tab_id(id) => {
                     this.sync_header_dock(cx);
                 }
+                WorkbenchEvent::LanguageChanged(locale) => {
+                    if let Some(ref form) = this.mysql_props {
+                        form.engine.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                ObjectDetailMsg::MysqlEnginePlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                        form.charset.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                ObjectDetailMsg::MysqlCharsetPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                        form.collation.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                ObjectDetailMsg::MysqlCollationPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                        form.auto_increment.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                ObjectDetailMsg::MysqlAutoIncPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                        form.table_comment.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                ObjectDetailMsg::MysqlCommentPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }
                 WorkbenchEvent::HeaderDockActionClicked(action_id) if this.is_active_tab(cx) => {
                     match action_id.as_str() {
                         "obj.open_data" => {
@@ -231,6 +305,7 @@ impl ObjectDetailWorkspaceView {
         if !self.is_active_tab(cx) {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         // Single-primary rule: Designer and MySqlProperties have their own primary Save/Execute button.
         let open_data_is_primary = !matches!(
             self.active_tab,
@@ -239,7 +314,7 @@ impl ObjectDetailWorkspaceView {
         let actions = vec![
             HeaderDockAction {
                 id: "obj.open_data".into(),
-                label: "打开数据".into(),
+                label: ObjectDetailMsg::DockOpenData.get(locale).into(),
                 shortcut: None,
                 primary: open_data_is_primary,
                 danger: false,
@@ -247,7 +322,7 @@ impl ObjectDetailWorkspaceView {
             },
             HeaderDockAction {
                 id: "obj.script".into(),
-                label: "SQL 打开 DDL".into(),
+                label: ObjectDetailMsg::DockOpenDdl.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -255,7 +330,7 @@ impl ObjectDetailWorkspaceView {
             },
             HeaderDockAction {
                 id: "obj.rename".into(),
-                label: "重命名".into(),
+                label: ObjectDetailMsg::DockRename.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -263,7 +338,7 @@ impl ObjectDetailWorkspaceView {
             },
             HeaderDockAction {
                 id: "obj.refresh".into(),
-                label: "刷新".into(),
+                label: CommonMsg::Refresh.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -271,11 +346,12 @@ impl ObjectDetailWorkspaceView {
             },
         ];
         self.app_state.update(cx, |s, cx| {
-            s.set_header_dock(
+            s.set_header_dock_with_tone(
                 HeaderDockState {
                     actions,
                     badge_text: None,
                 },
+                DockBadgeTone::Default,
                 cx,
             );
         });
@@ -463,24 +539,25 @@ impl ObjectDetailWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let engine = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如 InnoDB")
+                .placeholder(ObjectDetailMsg::MysqlEnginePlaceholder.get(locale))
                 .default_value(props.engine.unwrap_or_default())
         });
         let charset = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如 utf8mb4")
+                .placeholder(ObjectDetailMsg::MysqlCharsetPlaceholder.get(locale))
                 .default_value(props.charset.unwrap_or_default())
         });
         let collation = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如 utf8mb4_unicode_ci")
+                .placeholder(ObjectDetailMsg::MysqlCollationPlaceholder.get(locale))
                 .default_value(props.collation.unwrap_or_default())
         });
         let auto_increment = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("自增起始值")
+                .placeholder(ObjectDetailMsg::MysqlAutoIncPlaceholder.get(locale))
                 .default_value(
                     props
                         .auto_increment
@@ -490,7 +567,7 @@ impl ObjectDetailWorkspaceView {
         });
         let table_comment = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("表注释...")
+                .placeholder(ObjectDetailMsg::MysqlCommentPlaceholder.get(locale))
                 .default_value(props.table_comment.unwrap_or_default())
         });
         self.mysql_props = Some(MySqlPropsForm {
@@ -535,6 +612,7 @@ impl ObjectDetailWorkspaceView {
         let Some(change) = self.build_mysql_props_change(cx) else {
             return;
         };
+        let locale = self.app_state.read(cx).locale();
         match self
             .engine
             .design
@@ -542,7 +620,7 @@ impl ObjectDetailWorkspaceView {
         {
             Ok(resp) => {
                 let sql = if resp.statements.is_empty() {
-                    "-- 无属性变更".to_string()
+                    ObjectDetailMsg::MysqlNoChangeComment.get(locale).to_string()
                 } else {
                     resp.statements.join(";\n") + ";"
                 };
@@ -579,6 +657,7 @@ impl ObjectDetailWorkspaceView {
         }
         cx.notify();
 
+        let locale = self.app_state.read(cx).locale();
         let profile = self
             .app_state
             .read(cx)
@@ -594,7 +673,7 @@ impl ObjectDetailWorkspaceView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("修改 MySQL 表属性 ({table})"),
+                format_prod_mysql_props_action(&table, locale),
                 None,
                 cx,
             )
@@ -627,11 +706,12 @@ impl ObjectDetailWorkspaceView {
                 }
                 match res {
                     Ok(_) => {
+                        let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!("已更新表属性：{table}"),
+                                    text: format_mysql_props_updated_status(&table, status_locale),
                                     detail: None,
                                 },
                                 cx,
@@ -715,6 +795,7 @@ impl ObjectDetailWorkspaceView {
     }
 
     fn open_table_detail(&self, schema: Option<String>, table: String, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let sc = schema.or_else(|| self.schema_name.clone());
         let tab = DocumentTab {
             id: DocumentTabId::ObjectDetail {
@@ -723,7 +804,7 @@ impl ObjectDetailWorkspaceView {
                 name: table.clone(),
                 object_type: "TABLE".into(),
             },
-            title: format!("{table}（结构）"),
+            title: format_structure_tab_title(&table, locale),
             connection_id: self.connection_id,
             execution_schema: sc,
             dirty: false,
@@ -748,7 +829,12 @@ impl ObjectDetailWorkspaceView {
         });
     }
 
-    fn render_columns_tab(&self, detail: &ObjectDetail, tokens: &ThemeTokens) -> impl IntoElement {
+    fn render_columns_tab(
+        &self,
+        detail: &ObjectDetail,
+        tokens: &ThemeTokens,
+        locale: Locale,
+    ) -> impl IntoElement {
         let rows = detail.columns.iter().map(|c| {
             let size_text = match (c.column_size, c.decimal_digits) {
                 (Some(s), Some(d)) if d > 0 => format!("{s},{d}"),
@@ -791,8 +877,9 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(72.0))
+                        .w(px(104.0))
                         .flex_shrink_0()
+                        .truncate()
                         .font_family(active_mono_font())
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
@@ -800,7 +887,7 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(72.0))
+                        .w(px(96.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -845,12 +932,48 @@ impl ObjectDetailWorkspaceView {
             .flex_col()
             .child(
                 table_head_strip(tokens)
-                    .child(div().w(px(210.0)).flex_shrink_0().child("列名"))
-                    .child(div().w(px(140.0)).flex_shrink_0().child("数据类型"))
-                    .child(div().w(px(72.0)).flex_shrink_0().child("长度/精度"))
-                    .child(div().w(px(72.0)).flex_shrink_0().child("约束"))
-                    .child(div().w(px(130.0)).flex_shrink_0().child("默认值"))
-                    .child(div().flex_1().min_w_0().child("注释")),
+                    .child(
+                        div()
+                            .w(px(210.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderName.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderType.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(104.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderLengthPrec.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderConstraint.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(130.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderDefault.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::ColHeaderComment.get(locale)),
+                    ),
             )
             .child(
                 div()
@@ -862,10 +985,20 @@ impl ObjectDetailWorkspaceView {
             )
     }
 
-    fn render_indexes_tab(&self, detail: &ObjectDetail, tokens: &ThemeTokens) -> impl IntoElement {
+    fn render_indexes_tab(
+        &self,
+        detail: &ObjectDetail,
+        tokens: &ThemeTokens,
+        locale: Locale,
+    ) -> impl IntoElement {
         if detail.indexes.is_empty() {
-            return PanelEmpty::render(IconName::Key, "该表暂无索引定义", None, tokens)
-                .into_any_element();
+            return PanelEmpty::render(
+                IconName::Key,
+                ObjectDetailMsg::EmptyIndexes.get(locale),
+                None,
+                tokens,
+            )
+            .into_any_element();
         }
         let rows = detail.indexes.iter().map(|idx| {
             metadata_row(tokens)
@@ -928,10 +1061,34 @@ impl ObjectDetailWorkspaceView {
             .flex_col()
             .child(
                 table_head_strip(tokens)
-                    .child(div().w(px(230.0)).flex_shrink_0().child("索引名"))
-                    .child(div().w(px(110.0)).flex_shrink_0().child("类型"))
-                    .child(div().flex_1().min_w_0().child("包含列"))
-                    .child(div().w(px(100.0)).flex_shrink_0().child("方法")),
+                    .child(
+                        div()
+                            .w(px(230.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::IdxHeaderName.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::IdxHeaderType.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::IdxHeaderColumns.get(locale)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(ObjectDetailMsg::IdxHeaderMethod.get(locale)),
+                    ),
             )
             .child(
                 div()
@@ -944,66 +1101,72 @@ impl ObjectDetailWorkspaceView {
             .into_any_element()
     }
 
-    fn render_oracle_storage_tab(&self, tokens: &ThemeTokens) -> impl IntoElement {
+    fn render_oracle_storage_tab(
+        &self,
+        tokens: &ThemeTokens,
+        locale: Locale,
+    ) -> impl IntoElement {
         let Some(ref st) = self.oracle_storage else {
             return PanelEmpty::render(
                 IconName::Database,
-                "未获取到 Oracle 存储与分区信息",
-                Some("请确认当前账号具备查询 ALL_TABLES / USER_TABLES 权限。".into()),
+                ObjectDetailMsg::OracleEmptyTitle.get(locale),
+                Some(ObjectDetailMsg::OracleEmptyDesc.get(locale).into()),
                 tokens,
             )
             .into_any_element();
         };
+        let yes_str = ObjectDetailMsg::OracleBoolYes.get(locale);
+        let no_str = ObjectDetailMsg::OracleBoolNo.get(locale);
         let mut kv: Vec<(&'static str, String)> = vec![
             (
-                "表空间 (TABLESPACE)",
+                ObjectDetailMsg::OracleKvTablespace.get(locale),
                 st.tablespace_name.clone().unwrap_or_else(|| "-".into()),
             ),
             (
-                "是否分区表 (PARTITIONED)",
-                if st.partitioned { "是 (YES)" } else { "否 (NO)" }.into(),
+                ObjectDetailMsg::OracleKvPartitioned.get(locale),
+                if st.partitioned { yes_str } else { no_str }.into(),
             ),
             (
-                "是否临时表 (TEMPORARY)",
-                if st.temporary { "是 (YES)" } else { "否 (NO)" }.into(),
+                ObjectDetailMsg::OracleKvTemporary.get(locale),
+                if st.temporary { yes_str } else { no_str }.into(),
             ),
             (
-                "压缩模式 (COMPRESSION)",
+                ObjectDetailMsg::OracleKvCompression.get(locale),
                 st.compression.clone().unwrap_or_else(|| "-".into()),
             ),
             (
-                "空闲保留百分比 (PCT_FREE)",
+                ObjectDetailMsg::OracleKvPctFree.get(locale),
                 st.pct_free
                     .map(|n| format!("{n}%"))
                     .unwrap_or_else(|| "-".into()),
             ),
             (
-                "初始区大小 (INITIAL_EXTENT)",
+                ObjectDetailMsg::OracleKvInitialExtent.get(locale),
                 st.initial_extent
                     .map(format_oracle_bytes)
                     .unwrap_or_else(|| "-".into()),
             ),
             (
-                "下一区大小 (NEXT_EXTENT)",
+                ObjectDetailMsg::OracleKvNextExtent.get(locale),
                 st.next_extent
                     .map(format_oracle_bytes)
                     .unwrap_or_else(|| "-".into()),
             ),
             (
-                "统计估算行数 (NUM_ROWS)",
+                ObjectDetailMsg::OracleKvNumRows.get(locale),
                 st.num_rows
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "-".into()),
             ),
             (
-                "数据块数 (BLOCKS)",
+                ObjectDetailMsg::OracleKvBlocks.get(locale),
                 st.blocks
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "-".into()),
             ),
         ];
         if let Some(ref owner) = st.owner {
-            kv.insert(0, ("所有者 (OWNER)", owner.clone()));
+            kv.insert(0, (ObjectDetailMsg::OracleKvOwner.get(locale), owner.clone()));
         }
         if st.partitioned
             || st.partitioning_type.is_some()
@@ -1011,16 +1174,16 @@ impl ObjectDetailWorkspaceView {
             || st.partition_count.is_some()
         {
             kv.push((
-                "分区类型 (PARTITIONING_TYPE)",
+                ObjectDetailMsg::OracleKvPartType.get(locale),
                 st.partitioning_type.clone().unwrap_or_else(|| "-".into()),
             ));
             if let Some(ref sub) = st.subpartitioning_type
                 && !sub.eq_ignore_ascii_case("NONE")
             {
-                kv.push(("子分区类型 (SUBPARTITIONING_TYPE)", sub.clone()));
+                kv.push((ObjectDetailMsg::OracleKvSubpartType.get(locale), sub.clone()));
             }
             kv.push((
-                "分区数量 (PARTITION_COUNT)",
+                ObjectDetailMsg::OracleKvPartCount.get(locale),
                 st.partition_count
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| st.partitions.len().to_string()),
@@ -1070,7 +1233,7 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(84.0))
+                        .w(px(104.0))
                         .flex_shrink_0()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .truncate()
@@ -1078,8 +1241,9 @@ impl ObjectDetailWorkspaceView {
                 )
                 .child(
                     div()
-                        .w(px(84.0))
+                        .w(px(108.0))
                         .flex_shrink_0()
+                        .truncate()
                         .text_color(ThemeTokens::color(tokens.text_secondary))
                         .child(
                             p.num_rows
@@ -1161,7 +1325,7 @@ impl ObjectDetailWorkspaceView {
                             .font_family(active_mono_font())
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(format!("{} 分区", st.partitions.len())),
+                            .child(format_oracle_partition_count(st.partitions.len(), locale)),
                     ),
             );
 
@@ -1189,7 +1353,7 @@ impl ObjectDetailWorkspaceView {
                                     .text_size(px(FONT_MD))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(ThemeTokens::color(tokens.text))
-                                    .child("表空间与物理存储参数"),
+                                    .child(ObjectDetailMsg::OracleStorageParamsTitle.get(locale)),
                             )
                             .children(kv.into_iter().enumerate().map(|(ix, (k, v))| {
                                 div()
@@ -1238,7 +1402,10 @@ impl ObjectDetailWorkspaceView {
                                                 .text_size(px(FONT_MD))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(ThemeTokens::color(tokens.text))
-                                                .child(format!("分区清单 ({})", st.partitions.len())),
+                                                .child(format_oracle_partition_list_heading(
+                                                    st.partitions.len(),
+                                                    locale,
+                                                )),
                                         )
                                         .when_some(st.partitioning_type.clone(), |d2, ptype| {
                                             d2.child(pill_badge(
@@ -1253,7 +1420,9 @@ impl ObjectDetailWorkspaceView {
                                         .py(px(SPACE_MD))
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("未查询到分区明细（请确认账号具备 ALL_TAB_PARTITIONS / USER_TAB_PARTITIONS 权限）。")
+                                        .child(
+                                            ObjectDetailMsg::OracleNoPartitionsDetail.get(locale),
+                                        )
                                         .into_any_element()
                                 } else {
                                     div()
@@ -1266,25 +1435,54 @@ impl ObjectDetailWorkspaceView {
                                             table_head_strip(tokens)
                                                 .child(div().w(px(36.0)).flex_shrink_0().child("#"))
                                                 .child(
-                                                    div().w(px(160.0)).flex_shrink_0().child("分区名"),
-                                                )
-                                                .child(
-                                                    div().w(px(120.0)).flex_shrink_0().child("表空间"),
-                                                )
-                                                .child(
-                                                    div().w(px(84.0)).flex_shrink_0().child("压缩"),
+                                                    div()
+                                                        .w(px(160.0))
+                                                        .flex_shrink_0()
+                                                        .truncate()
+                                                        .child(
+                                                            ObjectDetailMsg::PartHeaderName
+                                                                .get(locale),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(84.0))
+                                                        .w(px(120.0))
                                                         .flex_shrink_0()
-                                                        .child("估算行数"),
+                                                        .truncate()
+                                                        .child(
+                                                            ObjectDetailMsg::PartHeaderTablespace
+                                                                .get(locale),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(104.0))
+                                                        .flex_shrink_0()
+                                                        .truncate()
+                                                        .child(
+                                                            ObjectDetailMsg::PartHeaderCompression
+                                                                .get(locale),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(108.0))
+                                                        .flex_shrink_0()
+                                                        .truncate()
+                                                        .child(
+                                                            ObjectDetailMsg::PartHeaderEstRows
+                                                                .get(locale),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .child("分区上限 (HIGH_VALUE)"),
+                                                        .truncate()
+                                                        .child(
+                                                            ObjectDetailMsg::PartHeaderHighValue
+                                                                .get(locale),
+                                                        ),
                                                 ),
                                         )
                                         .children(partition_rows)
@@ -1299,12 +1497,13 @@ impl ObjectDetailWorkspaceView {
     fn render_mysql_props_tab(
         &self,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(ref form) = self.mysql_props else {
             return PanelEmpty::render(
                 IconName::Settings,
-                "当前连接不支持 MySQL 表属性面板",
+                ObjectDetailMsg::MysqlNotSupported.get(locale),
                 None,
                 tokens,
             )
@@ -1332,7 +1531,7 @@ impl ObjectDetailWorkspaceView {
                             .flex_col()
                             .gap(px(SPACE_LG))
                             .child(group_header(
-                                "MySQL / MariaDB 表级物理属性",
+                                ObjectDetailMsg::MysqlSectionTitle.get(locale),
                                 None,
                                 None,
                                 tokens,
@@ -1340,13 +1539,13 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "存储引擎 (ENGINE)",
+                                        ObjectDetailMsg::MysqlLabelEngine.get(locale),
                                         Input::new(&form.engine).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "自增起始值 (AUTO_INCREMENT)",
+                                        ObjectDetailMsg::MysqlLabelAutoInc.get(locale),
                                         Input::new(&form.auto_increment).into_any_element(),
                                         None,
                                         tokens,
@@ -1355,20 +1554,20 @@ impl ObjectDetailWorkspaceView {
                             .child(
                                 form_row()
                                     .child(labeled_field(
-                                        "字符集 (DEFAULT CHARSET)",
+                                        ObjectDetailMsg::MysqlLabelCharset.get(locale),
                                         Input::new(&form.charset).into_any_element(),
                                         None,
                                         tokens,
                                     ))
                                     .child(labeled_field(
-                                        "排序规则 (COLLATE)",
+                                        ObjectDetailMsg::MysqlLabelCollation.get(locale),
                                         Input::new(&form.collation).into_any_element(),
                                         None,
                                         tokens,
                                     )),
                             )
                             .child(labeled_field(
-                                "表注释 (COMMENT)",
+                                ObjectDetailMsg::MysqlLabelComment.get(locale),
                                 Input::new(&form.table_comment).into_any_element(),
                                 None,
                                 tokens,
@@ -1402,7 +1601,7 @@ impl ObjectDetailWorkspaceView {
                         Button::new("mysql-props-preview")
                             .outline()
                             .icon(IconName::Eye)
-                            .label("预览 ALTER TABLE")
+                            .label(ObjectDetailMsg::BtnPreviewAlterTable.get(locale))
                             .disabled(form.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.preview_mysql_props(window, cx);
@@ -1412,7 +1611,7 @@ impl ObjectDetailWorkspaceView {
                         Button::new("mysql-props-exec")
                             .primary()
                             .icon(IconName::Save)
-                            .label("执行属性变更")
+                            .label(ObjectDetailMsg::BtnExecPropsChange.get(locale))
                             .loading(form.busy)
                             .disabled(form.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1427,6 +1626,7 @@ impl ObjectDetailWorkspaceView {
         &self,
         detail: &ObjectDetail,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let render_fk_list = |prefix: &'static str, fks: &[ForeignKeyInfo], inbound: bool| {
@@ -1527,7 +1727,7 @@ impl ObjectDetailWorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Table2)
-                                    .label("打开数据")
+                                    .label(ObjectDetailMsg::InlineOpenData.get(locale))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_table_data(
                                             target_schema_for_data.clone(),
@@ -1541,7 +1741,7 @@ impl ObjectDetailWorkspaceView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::ExternalLink)
-                                    .label("查看结构")
+                                    .label(ObjectDetailMsg::BtnViewStructure.get(locale))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_table_detail(
                                             target_schema.clone(),
@@ -1585,9 +1785,9 @@ impl ObjectDetailWorkspaceView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "出向外键 — 引用其他表 ({})",
-                                                detail.foreign_keys.len()
+                                            .child(format_outbound_fk_heading(
+                                                detail.foreign_keys.len(),
+                                                locale,
                                             )),
                                     ),
                             )
@@ -1596,7 +1796,7 @@ impl ObjectDetailWorkspaceView {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("无出向外键引用")
+                                    .child(ObjectDetailMsg::EmptyOutboundFk.get(locale))
                                     .into_any_element()
                             } else {
                                 render_fk_list("fk-out", &detail.foreign_keys, false).into_any_element()
@@ -1624,9 +1824,9 @@ impl ObjectDetailWorkspaceView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "入向外键 — 被其他表引用 ({})",
-                                                self.incoming_fks.len()
+                                            .child(format_inbound_fk_heading(
+                                                self.incoming_fks.len(),
+                                                locale,
                                             )),
                                     ),
                             )
@@ -1635,7 +1835,7 @@ impl ObjectDetailWorkspaceView {
                                     .py(px(SPACE_MD))
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("暂无其他表通过外键引用当前表")
+                                    .child(ObjectDetailMsg::EmptyInboundFk.get(locale))
                                     .into_any_element()
                             } else {
                                 render_fk_list("fk-in", &self.incoming_fks, true).into_any_element()
@@ -1644,7 +1844,12 @@ impl ObjectDetailWorkspaceView {
             )
     }
 
-    fn render_ddl_tab(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ddl_tab(
+        &self,
+        tokens: &ThemeTokens,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let db_type = self.db_type(cx);
         let line_cnt = if self.ddl_text.is_empty() {
             0
@@ -1662,7 +1867,7 @@ impl ObjectDetailWorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_SM))
-                            .child(db_type_badge(db_type, tokens))
+                            .child(db_type_badge_for(db_type, locale, tokens))
                             .child(object_type_badge(None, "READ-ONLY DDL", tokens))
                             .when(line_cnt > 0, |d| {
                                 d.child(
@@ -1670,7 +1875,7 @@ impl ObjectDetailWorkspaceView {
                                         .font_family(active_mono_font())
                                         .text_size(px(FONT_XS))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(format!("{line_cnt} lines")),
+                                        .child(format_ddl_line_count(line_cnt, locale)),
                                 )
                             }),
                     )
@@ -1680,8 +1885,13 @@ impl ObjectDetailWorkspaceView {
                             .items_center()
                             .gap(px(SPACE_SM))
                             .child(
-                                zql_tool_button("od-copy-ddl", IconName::Copy, Some("复制 DDL".into()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                zql_tool_button(
+                                    "od-copy-ddl",
+                                    IconName::Copy,
+                                    Some(ObjectDetailMsg::BtnCopyDdl.get(locale).into()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                        let loc = this.app_state.read(cx).locale();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             this.ddl_text.clone(),
                                         ));
@@ -1689,7 +1899,9 @@ impl ObjectDetailWorkspaceView {
                                             s.set_status(
                                                 WorkspaceStatus {
                                                     kind: StatusKind::Success,
-                                                    text: "已复制表 DDL 到剪贴板".into(),
+                                                    text: ObjectDetailMsg::StatusCopiedDdl
+                                                        .get(loc)
+                                                        .into(),
                                                     detail: None,
                                                 },
                                                 cx,
@@ -1702,7 +1914,7 @@ impl ObjectDetailWorkspaceView {
                                     .secondary()
                                     .small()
                                     .icon(IconName::FileCode)
-                                    .label("在 SQL 工作台打开")
+                                    .label(ObjectDetailMsg::BtnOpenInSql.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_ddl_in_sql(cx);
                                     })),
@@ -1723,8 +1935,13 @@ impl ObjectDetailWorkspaceView {
                             .readonly(true)
                             .into_any_element()
                     } else {
-                        PanelEmpty::render(IconName::FileCode, "暂无 DDL 内容", None, tokens)
-                            .into_any_element()
+                        PanelEmpty::render(
+                            IconName::FileCode,
+                            ObjectDetailMsg::EmptyDdl.get(locale),
+                            None,
+                            tokens,
+                        )
+                        .into_any_element()
                     }),
             )
     }
@@ -1732,7 +1949,10 @@ impl ObjectDetailWorkspaceView {
 
 impl Render for ObjectDetailWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let db_type = self.db_type(cx);
         let tabs = visible_detail_tabs(db_type);
         let designer_dirty = self.designer_dirty;
@@ -1793,14 +2013,14 @@ impl Render for ObjectDetailWorkspaceView {
 
             let ent_more = entity_menu.clone();
             let more_menu_btn = zql_icon_button("od-more-actions", IconName::Ellipsis)
-                .tooltip("表生命周期操作")
+                .tooltip(ObjectDetailMsg::TooltipLifecycleMenu.get(locale))
                 .dropdown_menu(move |menu: PopupMenu, _, _| {
                     let e_create = ent_more.clone();
                     let e_rename = ent_more.clone();
                     let e_drop = ent_more.clone();
-                    menu.min_w(px(184.0))
+                    menu.min_w(px(200.0))
                         .item(
-                            PopupMenuItem::new("新建表（可视化建表）…")
+                            PopupMenuItem::new(ObjectDetailMsg::MenuCreateTable.get(locale))
                                 .icon(IconName::Plus)
                                 .on_click(move |_, window, cx| {
                                     e_create.update(cx, |this, cx| {
@@ -1809,7 +2029,7 @@ impl Render for ObjectDetailWorkspaceView {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("重命名当前表…")
+                            PopupMenuItem::new(ObjectDetailMsg::MenuRenameTable.get(locale))
                                 .icon(IconName::Pencil)
                                 .on_click(move |_, window, cx| {
                                     e_rename.update(cx, |this, cx| {
@@ -1819,7 +2039,7 @@ impl Render for ObjectDetailWorkspaceView {
                         )
                         .separator()
                         .item(
-                            PopupMenuItem::new("删除当前表…")
+                            PopupMenuItem::new(ObjectDetailMsg::MenuDropTable.get(locale))
                                 .icon(IconName::Trash)
                                 .danger()
                                 .on_click(move |_, window, cx| {
@@ -1867,7 +2087,7 @@ impl Render for ObjectDetailWorkspaceView {
                                 .child(display_name),
                         )
                         .child(object_type_badge(None, obj_type, &tokens))
-                        .child(db_type_badge(db_type, &tokens))
+                        .child(db_type_badge_for(db_type, locale, &tokens))
                         .when_some(display_schema, |el, sc| {
                             el.child(tinted_badge(sc, tokens.text_secondary, &tokens))
                         })
@@ -1902,7 +2122,7 @@ impl Render for ObjectDetailWorkspaceView {
                                         .gap(px(SPACE_MD))
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(format!("{cc} 字段 · {ic} 索引 · {fkc} 外键")),
+                                        .child(format_summary_counts(cc, ic, fkc, locale)),
                                 )
                             },
                         )
@@ -1910,7 +2130,8 @@ impl Render for ObjectDetailWorkspaceView {
                             let mut open_btn = Button::new("od-open-data")
                                 .small()
                                 .icon(IconName::Table2)
-                                .label("打开数据")
+                                .label(ObjectDetailMsg::DockOpenData.get(locale))
+                                .tooltip(ObjectDetailMsg::InlineOpenData.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let sc = this.schema_name.clone();
                                     let name = this.object_name.clone();
@@ -1924,19 +2145,18 @@ impl Render for ObjectDetailWorkspaceView {
                             d.child(hairline_v(14.0, &tokens))
                                 .child(open_btn)
                                 .child(
-                                    zql_tool_button(
-                                        "od-open-ddl-inline",
-                                        IconName::FileCode,
-                                        Some("SQL 打开 DDL".into()),
-                                    )
-                                    .disabled(self.ddl_text.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_ddl_in_sql(cx);
-                                    })),
+                                    zql_icon_button("od-open-ddl-inline", IconName::FileCode)
+                                        .tooltip(ObjectDetailMsg::DockOpenDdl.get(locale))
+                                        .disabled(self.ddl_text.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_ddl_in_sql(cx);
+                                        })),
                                 )
                                 .child(
                                     zql_icon_button("od-refresh", IconName::RefreshCw)
-                                        .tooltip("刷新结构")
+                                        .tooltip(
+                                            ObjectDetailMsg::TooltipRefreshStructure.get(locale),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reload(window, cx);
                                         })),
@@ -1955,43 +2175,43 @@ impl Render for ObjectDetailWorkspaceView {
                 let (tab_icon, tab_title, tab_cnt, tab_accent) = match t {
                     ObjectDetailTab::Columns => (
                         Some(IconName::Table2),
-                        "字段",
+                        ObjectDetailMsg::TabColumns.get(locale),
                         col_count,
                         tokens.object_table,
                     ),
                     ObjectDetailTab::Indexes => (
                         Some(IconName::Key),
-                        "索引",
+                        ObjectDetailMsg::TabIndexes.get(locale),
                         idx_count,
                         tokens.object_routine,
                     ),
                     ObjectDetailTab::OracleStorage => (
                         Some(IconName::Database),
-                        "存储与分区",
+                        ObjectDetailMsg::TabOracleStorage.get(locale),
                         None,
                         tokens.object_trigger,
                     ),
                     ObjectDetailTab::MySqlProperties => (
                         Some(IconName::Settings),
-                        "表属性",
+                        ObjectDetailMsg::TabMySqlProperties.get(locale),
                         None,
                         tokens.object_matview,
                     ),
                     ObjectDetailTab::Relations => (
                         Some(IconName::Link),
-                        "外键关系",
+                        ObjectDetailMsg::TabRelations.get(locale),
                         rel_count,
                         tokens.primary,
                     ),
                     ObjectDetailTab::Ddl => (
                         Some(IconName::FileCode),
-                        "DDL",
+                        ObjectDetailMsg::TabDdl.get(locale),
                         None,
                         tokens.code_keyword,
                     ),
                     ObjectDetailTab::Designer => (
                         Some(IconName::Pencil),
-                        "表设计器",
+                        ObjectDetailMsg::TabDesigner.get(locale),
                         None,
                         tokens.primary,
                     ),
@@ -2014,46 +2234,61 @@ impl Render for ObjectDetailWorkspaceView {
             }));
 
         let content = if self.loading {
-            PanelLoading::render("正在加载对象结构...", &tokens).into_any_element()
+            PanelLoading::render(ObjectDetailMsg::LoadingStructure.get(locale), &tokens)
+                .into_any_element()
         } else if let Some(ref err) = self.error {
             div()
                 .p(px(SPACE_XL))
-                .child(ErrorBanner::render(
+                .child(ErrorBanner::render_for(
                     "od-retry",
                     err.clone(),
                     Some(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    locale,
                     &tokens,
                 ))
                 .into_any_element()
         } else if let Some(detail) = self.detail.clone() {
             match self.active_tab {
-                ObjectDetailTab::Columns => {
-                    self.render_columns_tab(&detail, &tokens).into_any_element()
-                }
-                ObjectDetailTab::Indexes => {
-                    self.render_indexes_tab(&detail, &tokens).into_any_element()
-                }
-                ObjectDetailTab::OracleStorage => {
-                    self.render_oracle_storage_tab(&tokens).into_any_element()
-                }
+                ObjectDetailTab::Columns => self
+                    .render_columns_tab(&detail, &tokens, locale)
+                    .into_any_element(),
+                ObjectDetailTab::Indexes => self
+                    .render_indexes_tab(&detail, &tokens, locale)
+                    .into_any_element(),
+                ObjectDetailTab::OracleStorage => self
+                    .render_oracle_storage_tab(&tokens, locale)
+                    .into_any_element(),
                 ObjectDetailTab::MySqlProperties => self
-                    .render_mysql_props_tab(&tokens, cx)
+                    .render_mysql_props_tab(&tokens, locale, cx)
                     .into_any_element(),
                 ObjectDetailTab::Relations => self
-                    .render_relations_tab(&detail, &tokens, cx)
+                    .render_relations_tab(&detail, &tokens, locale, cx)
                     .into_any_element(),
-                ObjectDetailTab::Ddl => self.render_ddl_tab(&tokens, cx).into_any_element(),
+                ObjectDetailTab::Ddl => self
+                    .render_ddl_tab(&tokens, locale, cx)
+                    .into_any_element(),
                 ObjectDetailTab::Designer => {
                     if let Some(ref designer) = self.designer {
                         designer.clone().into_any_element()
                     } else {
-                        PanelEmpty::render(IconName::Settings, "设计器尚未初始化", None, &tokens)
-                            .into_any_element()
+                        PanelEmpty::render(
+                            IconName::Settings,
+                            ObjectDetailMsg::DesignerNotInitialized.get(locale),
+                            None,
+                            &tokens,
+                        )
+                        .into_any_element()
                     }
                 }
             }
         } else {
-            PanelEmpty::render(IconName::Table, "暂无表结构详情", None, &tokens).into_any_element()
+            PanelEmpty::render(
+                IconName::Table,
+                ObjectDetailMsg::EmptyTableDetail.get(locale),
+                None,
+                &tokens,
+            )
+            .into_any_element()
         };
 
         div()
@@ -2118,8 +2353,50 @@ mod tests {
         assert!(!pg_tabs.contains(&ObjectDetailTab::OracleStorage));
         assert!(!pg_tabs.contains(&ObjectDetailTab::MySqlProperties));
         assert!(pg_tabs.contains(&ObjectDetailTab::Designer));
-        assert_eq!(ObjectDetailTab::Designer.label(true), "表设计器 *");
-        assert_eq!(ObjectDetailTab::Designer.label(false), "表设计器");
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(true, Locale::ZhCn),
+            "表设计器 *"
+        );
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(false, Locale::ZhCn),
+            "表设计器"
+        );
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(true, Locale::ZhTw),
+            "資料表設計器 *"
+        );
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(false, Locale::ZhTw),
+            "資料表設計器"
+        );
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(true, Locale::En),
+            "Designer *"
+        );
+        assert_eq!(
+            ObjectDetailTab::Designer.label_for(false, Locale::En),
+            "Designer"
+        );
+        for &loc in Locale::ALL {
+            for tab in [
+                ObjectDetailTab::Columns,
+                ObjectDetailTab::Indexes,
+                ObjectDetailTab::OracleStorage,
+                ObjectDetailTab::MySqlProperties,
+                ObjectDetailTab::Relations,
+                ObjectDetailTab::Ddl,
+                ObjectDetailTab::Designer,
+            ] {
+                let lbl = tab.label_with_counts_for(Some(4), Some(2), Some(1), true, loc);
+                assert!(!lbl.is_empty());
+                if loc == Locale::En {
+                    assert!(
+                        !zql_core::i18n::contains_cjk(&lbl),
+                        "CJK leaked into English tab label: {lbl}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

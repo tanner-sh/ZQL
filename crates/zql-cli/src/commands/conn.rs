@@ -4,34 +4,59 @@ use crate::client::RequestOptions;
 use crate::commands::{CommandContext, resolve_connection};
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
+use crate::i18n::CliMsg;
 use crate::types::{
     ConnectionDto, ConnectionTestResponseDto, DatabaseServerInfoDto, OutputFormat,
 };
 
 pub async fn handle_conn_ls(ctx: &CommandContext) -> CliResult<()> {
+    let locale = ctx.locale();
     let connections: Vec<ConnectionDto> = ctx
         .client
         .request_json("/api/connections", &RequestOptions::get())
         .await?;
 
-    let headers = vec![
-        "ID".to_string(),
-        "Name".to_string(),
-        "Type".to_string(),
-        "Env".to_string(),
-        "Mode".to_string(),
-        "JDBC URL".to_string(),
-    ];
+    let is_table = ctx.format == OutputFormat::Table;
+    let headers = if is_table {
+        vec![
+            CliMsg::ColId.get(locale).to_string(),
+            CliMsg::ColName.get(locale).to_string(),
+            CliMsg::ColType.get(locale).to_string(),
+            CliMsg::ColEnv.get(locale).to_string(),
+            CliMsg::ColMode.get(locale).to_string(),
+            CliMsg::ColJdbcUrl.get(locale).to_string(),
+        ]
+    } else {
+        vec![
+            "ID".to_string(),
+            "Name".to_string(),
+            "Type".to_string(),
+            "Env".to_string(),
+            "Mode".to_string(),
+            "JDBC URL".to_string(),
+        ]
+    };
 
     let rows: Vec<Vec<Value>> = connections
         .iter()
         .map(|c| {
+            let mode = if is_table {
+                if c.readonly {
+                    CliMsg::ModeReadonly.get(locale)
+                } else {
+                    CliMsg::ModeReadwrite.get(locale)
+                }
+            } else if c.readonly {
+                "readonly"
+            } else {
+                "readwrite"
+            };
             vec![
                 Value::Number(c.id.into()),
                 Value::String(c.name.clone()),
                 Value::String(c.db_type.clone()),
                 Value::String(c.environment.clone()),
-                Value::String(if c.readonly { "readonly" } else { "readwrite" }.into()),
+                Value::String(mode.into()),
                 Value::String(c.jdbc_url.clone()),
             ]
         })
@@ -43,6 +68,7 @@ pub async fn handle_conn_ls(ctx: &CommandContext) -> CliResult<()> {
 }
 
 pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult<()> {
+    let locale = ctx.locale();
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
     let server_info: Option<DatabaseServerInfoDto> = ctx
         .client
@@ -53,13 +79,22 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
         .await
         .ok();
 
+    let is_table = ctx.format == OutputFormat::Table;
+    let key = |msg: CliMsg, machine: &str| -> String {
+        if is_table {
+            msg.get(locale).to_string()
+        } else {
+            machine.to_string()
+        }
+    };
+
     let mut entries: Vec<(String, Value)> = vec![
-        ("ID".into(), Value::Number(connection.id.into())),
-        ("Name".into(), Value::String(connection.name.clone())),
-        ("Type".into(), Value::String(connection.db_type.clone())),
-        ("Env".into(), Value::String(connection.environment.clone())),
-        ("Readonly".into(), Value::Bool(connection.readonly)),
-        ("JDBC URL".into(), Value::String(connection.jdbc_url.clone())),
+        (key(CliMsg::ColId, "ID"), Value::Number(connection.id.into())),
+        (key(CliMsg::ColName, "Name"), Value::String(connection.name.clone())),
+        (key(CliMsg::ColType, "Type"), Value::String(connection.db_type.clone())),
+        (key(CliMsg::ColEnv, "Env"), Value::String(connection.environment.clone())),
+        (key(CliMsg::ColReadonly, "Readonly"), Value::Bool(connection.readonly)),
+        (key(CliMsg::ColJdbcUrl, "JDBC URL"), Value::String(connection.jdbc_url.clone())),
     ];
 
     if let Some(info) = &server_info {
@@ -69,16 +104,19 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
             let label = format!("{} {}", product.unwrap_or(""), version.unwrap_or(""))
                 .trim()
                 .to_string();
-            entries.push(("Server".into(), Value::String(label)));
+            entries.push((key(CliMsg::ColServer, "Server"), Value::String(label)));
         }
         if let Some(db) = &info.database_name {
-            entries.push(("Database".into(), Value::String(db.clone())));
+            entries.push((key(CliMsg::ColDatabase, "Database"), Value::String(db.clone())));
         }
         if let Some(schema) = &info.current_schema {
-            entries.push(("Current Schema".into(), Value::String(schema.clone())));
+            entries.push((
+                key(CliMsg::ColCurrentSchema, "Current Schema"),
+                Value::String(schema.clone()),
+            ));
         }
         if let Some(user) = &info.current_user {
-            entries.push(("DB User".into(), Value::String(user.clone())));
+            entries.push((key(CliMsg::ColDbUser, "DB User"), Value::String(user.clone())));
         }
     }
 
@@ -91,6 +129,7 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
 }
 
 pub async fn handle_conn_test(ctx: &CommandContext, conn_ref: &str) -> CliResult<()> {
+    let locale = ctx.locale();
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
     let result: ConnectionTestResponseDto = ctx
         .client
@@ -121,9 +160,9 @@ pub async fn handle_conn_test(ctx: &CommandContext, conn_ref: &str) -> CliResult
             let icon = if result.ok { "OK" } else { "FAIL" };
             let msg = if result.message.is_empty() {
                 if result.ok {
-                    "Connection succeeded"
+                    CliMsg::ConnTestSucceeded.get(locale)
                 } else {
-                    "Connection failed"
+                    CliMsg::ConnTestFailed.get(locale)
                 }
             } else {
                 result.message.as_str()
@@ -136,7 +175,7 @@ pub async fn handle_conn_test(ctx: &CommandContext, conn_ref: &str) -> CliResult
                     .as_deref()
                     .or(step.label.as_deref())
                     .or(step.name.as_deref())
-                    .unwrap_or("step");
+                    .unwrap_or_else(|| CliMsg::ConnTestStepFallback.get(locale));
                 let timing = step
                     .elapsed_ms
                     .map(|ms| format!(" ({ms}ms)"))
@@ -158,7 +197,7 @@ pub async fn handle_conn_test(ctx: &CommandContext, conn_ref: &str) -> CliResult
         return Err(CliError::execution(
             "CONNECTION_TEST_FAILED",
             if result.message.is_empty() {
-                "Connection test failed.".to_string()
+                CliMsg::ConnTestFailedErr.get(locale).to_string()
             } else {
                 result.message
             },

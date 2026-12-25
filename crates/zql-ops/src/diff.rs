@@ -1,3 +1,5 @@
+use crate::i18n::diff_transfer as i18n;
+use crate::i18n::diff_transfer::{DiffSide, DiffTransferMsg};
 use zql_core::{
     CellValue, ColumnDesign, ErrorCode, IndexDesign, ZqlError, ZqlResult, ObjectDetail,
     TableDesignRequest,
@@ -120,7 +122,7 @@ impl SchemaDiffService {
                 req.source_connection_id,
                 req.source_schema.as_deref(),
                 table_filter.as_ref(),
-                "源",
+                DiffSide::Source,
             )
             .await?;
         let (dst_tables, dst_warnings) = self
@@ -128,7 +130,7 @@ impl SchemaDiffService {
                 req.target_connection_id,
                 req.target_schema.as_deref(),
                 table_filter.as_ref(),
-                "目标",
+                DiffSide::Target,
             )
             .await?;
         warnings.extend(dst_warnings);
@@ -175,7 +177,7 @@ impl SchemaDiffService {
         connection_id: i64,
         schema: Option<&str>,
         table_filter: Option<&HashSet<String>>,
-        side_label: &str,
+        side: DiffSide,
     ) -> ZqlResult<(Vec<ObjectDetail>, Vec<String>)> {
         let objs = self
             .engine
@@ -190,8 +192,10 @@ impl SchemaDiffService {
             })
             .collect();
         if base.len() > 500 {
-            return Err(ZqlError::bad_request("单次结构对比最多支持 500 张表。")
-                .with_details(serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables })));
+            return Err(
+                ZqlError::bad_request(DiffTransferMsg::SchemaDiffTooManyTables.text())
+                    .with_details(serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables })),
+            );
         }
         let mut details = Vec::with_capacity(base.len());
         let mut warnings = Vec::new();
@@ -204,9 +208,10 @@ impl SchemaDiffService {
             {
                 Ok(d) => details.push(d),
                 Err(err) => {
-                    warnings.push(format!(
-                        "未能读取{side_label}端表「{}」的结构（已跳过）：{}",
-                        o.name, err.message
+                    warnings.push(i18n::format_schema_diff_read_table_failed(
+                        side,
+                        &o.name,
+                        &err.message,
                     ));
                 }
             }
@@ -262,9 +267,9 @@ pub fn compare_object_details_with_options(
                     match d.create_table_sql(target_schema, &s.name, &req) {
                         Ok(stmts) => stmts,
                         Err(err) => {
-                            warnings.push(format!(
-                                "表「{}」未能自动生成建表 DDL（已保留差异明细）：{}",
-                                s.name, err.message
+                            warnings.push(i18n::format_schema_diff_create_ddl_failed(
+                                &s.name,
+                                &err.message,
                             ));
                             vec![]
                         }
@@ -276,7 +281,7 @@ pub fn compare_object_details_with_options(
                 items.push(TableDiffItem {
                     table_name: s.name.clone(),
                     status: "ADDED".into(),
-                    column_diffs: vec![format!("源端新增表（{} 列）", s.columns.len())],
+                    column_diffs: vec![i18n::format_schema_diff_added_table(s.columns.len())],
                     index_diffs: vec![],
                     ddl_statements: ddl,
                 });
@@ -294,13 +299,13 @@ pub fn compare_object_details_with_options(
                 items.push(TableDiffItem {
                     table_name: t.name.clone(),
                     status: "REMOVED".into(),
-                    column_diffs: vec!["仅存在于目标端".into()],
+                    column_diffs: vec![DiffTransferMsg::SchemaDiffTargetOnlyTable.text().into()],
                     index_diffs: vec![],
                     ddl_statements: ddl,
                 });
             }
             (Some(s), Some(t)) => {
-                let (col_diffs, idx_diffs) = diff_single_table(s, t);
+                let (col_diffs, idx_diffs) = diff_single_table(s, t, false);
                 if col_diffs.is_empty() && idx_diffs.is_empty() {
                     identical += 1;
                     items.push(TableDiffItem {
@@ -317,9 +322,9 @@ pub fn compare_object_details_with_options(
                         match d.alter_table_sql(target_schema, &t.name, t, &req) {
                             Ok(stmts) => stmts,
                             Err(err) => {
-                                warnings.push(format!(
-                                    "表「{}」未能自动生成同步 DDL（已保留差异明细）：{}",
-                                    t.name, err.message
+                                warnings.push(i18n::format_schema_diff_alter_ddl_failed(
+                                    &t.name,
+                                    &err.message,
                                 ));
                                 vec![]
                             }
@@ -382,7 +387,7 @@ pub fn compare_snapshot_drift(
                 items.push(TableDiffItem {
                     table_name: cur.name.clone(),
                     status: "ADDED".into(),
-                    column_diffs: vec![format!("当前结构较基线新增表（{} 列）", cur.columns.len())],
+                    column_diffs: vec![i18n::format_snapshot_drift_added_table(cur.columns.len())],
                     index_diffs: vec![],
                     ddl_statements: vec![],
                 });
@@ -392,21 +397,13 @@ pub fn compare_snapshot_drift(
                 items.push(TableDiffItem {
                     table_name: base.name.clone(),
                     status: "REMOVED".into(),
-                    column_diffs: vec!["当前结构较基线已删除表".into()],
+                    column_diffs: vec![DiffTransferMsg::SnapshotDriftTableRemoved.text().into()],
                     index_diffs: vec![],
                     ddl_statements: vec![],
                 });
             }
             (Some(base), Some(cur)) => {
-                let (col_diffs, idx_diffs) = diff_single_table(cur, base);
-                let col_diffs: Vec<String> = col_diffs
-                    .into_iter()
-                    .map(|d| d.replace("目标端多余列 ", "较基线已删除列 "))
-                    .collect();
-                let idx_diffs: Vec<String> = idx_diffs
-                    .into_iter()
-                    .map(|d| d.replace("目标端多余索引 ", "较基线已删除索引 "))
-                    .collect();
+                let (col_diffs, idx_diffs) = diff_single_table(cur, base, true);
                 if col_diffs.is_empty() && idx_diffs.is_empty() {
                     identical += 1;
                     items.push(TableDiffItem {
@@ -458,7 +455,11 @@ fn extract_primary_keys(detail: &ObjectDetail) -> Vec<String> {
         .collect()
 }
 
-fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<String>) {
+fn diff_single_table(
+    s: &ObjectDetail,
+    t: &ObjectDetail,
+    is_drift: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut col_diffs = Vec::new();
     let s_cols: HashMap<String, &zql_core::ColumnInfo> = s
         .columns
@@ -473,39 +474,45 @@ fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<St
 
     for sc in &s.columns {
         match t_cols.get(&sc.name.to_lowercase()) {
-            None => col_diffs.push(format!("新增列 {} ({})", sc.name, sc.type_name)),
+            None => col_diffs.push(i18n::format_diff_added_column(&sc.name, &sc.type_name)),
             Some(tc) => {
                 if !sc.type_name.eq_ignore_ascii_case(&tc.type_name) {
-                    col_diffs.push(format!("列 {} 类型变化：{} -> {}", sc.name, tc.type_name, sc.type_name));
+                    col_diffs.push(i18n::format_diff_column_type_changed(
+                        &sc.name,
+                        &tc.type_name,
+                        &sc.type_name,
+                    ));
                 }
                 if sc.nullable != tc.nullable {
-                    col_diffs.push(format!("列 {} 可空性变化：{} -> {}", sc.name, tc.nullable, sc.nullable));
+                    col_diffs.push(i18n::format_diff_column_nullable_changed(
+                        &sc.name,
+                        tc.nullable,
+                        sc.nullable,
+                    ));
                 }
                 let s_def = normalize_default(sc.default_value.as_deref());
                 let t_def = normalize_default(tc.default_value.as_deref());
                 if s_def != t_def {
-                    col_diffs.push(format!(
-                        "列 {} 默认值变化：{} -> {}",
-                        sc.name,
-                        if t_def.is_empty() { "<无>" } else { t_def },
-                        if s_def.is_empty() { "<无>" } else { s_def }
+                    col_diffs.push(i18n::format_diff_column_default_changed(
+                        &sc.name, t_def, s_def,
                     ));
                 }
                 if sc.auto_increment != tc.auto_increment {
-                    col_diffs.push(format!(
-                        "列 {} 自增属性变化：{} -> {}",
-                        sc.name, tc.auto_increment, sc.auto_increment
+                    col_diffs.push(i18n::format_diff_column_auto_inc_changed(
+                        &sc.name,
+                        tc.auto_increment,
+                        sc.auto_increment,
                     ));
                 }
                 if sc.remarks.as_deref().unwrap_or("") != tc.remarks.as_deref().unwrap_or("") {
-                    col_diffs.push(format!("列 {} 注释变化", sc.name));
+                    col_diffs.push(i18n::format_diff_column_comment_changed(&sc.name));
                 }
             }
         }
     }
     for tc in &t.columns {
         if !s_cols.contains_key(&tc.name.to_lowercase()) {
-            col_diffs.push(format!("目标端多余列 {}", tc.name));
+            col_diffs.push(i18n::format_diff_extra_column(&tc.name, is_drift));
         }
     }
 
@@ -515,10 +522,9 @@ fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<St
     let s_pks_lower: Vec<String> = s_pks.iter().map(|k| k.to_lowercase()).collect();
     let t_pks_lower: Vec<String> = t_pks.iter().map(|k| k.to_lowercase()).collect();
     if s_pks_lower != t_pks_lower {
-        idx_diffs.push(format!(
-            "主键变化：[{}] -> [{}]",
-            t_pks.join(", "),
-            s_pks.join(", ")
+        idx_diffs.push(i18n::format_diff_pk_changed(
+            &t_pks.join(", "),
+            &s_pks.join(", "),
         ));
     }
 
@@ -536,16 +542,16 @@ fn diff_single_table(s: &ObjectDetail, t: &ObjectDetail) -> (Vec<String>, Vec<St
         .collect();
     for (k, si) in &s_idx {
         match t_idx.get(k) {
-            None => idx_diffs.push(format!("新增索引 {}", si.name)),
+            None => idx_diffs.push(i18n::format_diff_added_index(&si.name)),
             Some(ti) if ti.unique != si.unique || ti.columns != si.columns => {
-                idx_diffs.push(format!("索引 {} 定义变化", si.name));
+                idx_diffs.push(i18n::format_diff_index_changed(&si.name));
             }
             _ => {}
         }
     }
     for (k, ti) in &t_idx {
         if !s_idx.contains_key(k) {
-            idx_diffs.push(format!("目标端多余索引 {}", ti.name));
+            idx_diffs.push(i18n::format_diff_extra_index(&ti.name, is_drift));
         }
     }
     (col_diffs, idx_diffs)
@@ -667,7 +673,7 @@ impl DataDiffService {
             ZqlError::new(
                 429,
                 ErrorCode::DataDiffBusy,
-                format!("已有 {DATA_DIFF_MAX_CONCURRENT} 个数据对比任务正在运行，请稍后重试。"),
+                i18n::format_data_diff_busy(DATA_DIFF_MAX_CONCURRENT),
             )
         })?;
 
@@ -688,8 +694,10 @@ impl DataDiffService {
             .await?;
 
         if keys.is_empty() && (src_detail.primary_keys.is_empty() || dst_detail.primary_keys.is_empty()) {
-            return Err(ZqlError::bad_request("数据对比要求源表与目标表均具有主键。")
-                .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })));
+            return Err(
+                ZqlError::bad_request(DiffTransferMsg::DataDiffNoKey.text())
+                    .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })),
+            );
         }
 
         let src_col_map: HashMap<String, &zql_core::ColumnInfo> = src_detail
@@ -709,12 +717,12 @@ impl DataDiffService {
         for sc in &src_detail.columns {
             let Some(tc) = dst_col_map.get(&sc.name.to_lowercase()) else {
                 skipped_columns.push(sc.name.clone());
-                warnings.push(format!("源表独有列「{}」在目标表不存在，已跳过。", sc.name));
+                warnings.push(i18n::format_data_diff_src_only_col(&sc.name));
                 continue;
             };
             if is_binary_or_lob(&sc.type_name) || is_binary_or_lob(&tc.type_name) {
                 skipped_columns.push(sc.name.clone());
-                warnings.push(format!("二进制/大对象列「{}」不参与数据对比，已跳过。", sc.name));
+                warnings.push(i18n::format_data_diff_binary_col_skipped(&sc.name));
                 continue;
             }
             compared_columns.push(sc.name.clone());
@@ -722,17 +730,23 @@ impl DataDiffService {
         for tc in &dst_detail.columns {
             if !src_col_map.contains_key(&tc.name.to_lowercase()) {
                 skipped_columns.push(tc.name.clone());
-                warnings.push(format!("目标表独有列「{}」在源表不存在，已跳过。", tc.name));
+                warnings.push(i18n::format_data_diff_dst_only_col(&tc.name));
             }
         }
 
         let requested = if keys.is_empty() { &src_detail.primary_keys } else { keys };
         let mut key_columns = Vec::new();
         for name in requested {
-            let col = compared_columns.iter().find(|c|c.eq_ignore_ascii_case(name))
-                .ok_or_else(||ZqlError::bad_request(format!("比对键 {name} 必须是两表共有的可比较列。")))?;
+            let col = compared_columns
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    ZqlError::bad_request(i18n::format_data_diff_key_not_comparable(name))
+                })?;
             if key_columns.contains(col) {
-                return Err(ZqlError::bad_request("比对键不能重复。"));
+                return Err(ZqlError::bad_request(
+                    DiffTransferMsg::DataDiffDuplicateKeyParam.text(),
+                ));
             }
             key_columns.push(col.clone());
         }
@@ -783,7 +797,7 @@ impl DataDiffService {
                 return Err(ZqlError::new(
                     413,
                     ErrorCode::DataDiffMemoryLimit,
-                    "数据对比内存预算已达上限（64 MiB，含同步脚本），请缩小对比范围。",
+                    DiffTransferMsg::DataDiffMemoryLimitWithScript.text(),
                 ));
             }
             sync_stmts.push(stmt);
@@ -897,9 +911,7 @@ impl DataDiffService {
         }
 
         if truncated {
-            warnings.push(format!(
-                "差异行数超过单次展示上限（{DATA_DIFF_MAX_DIFFERENCES} 行），已截断差异明细与同步脚本，汇总计数保持完整。"
-            ));
+            warnings.push(i18n::format_data_diff_truncated(DATA_DIFF_MAX_DIFFERENCES));
         }
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
@@ -957,7 +969,7 @@ impl DataDiffService {
             return Err(ZqlError::new(
                 413,
                 ErrorCode::DataDiffTooManyRows,
-                format!("表「{canonical_table}」超过数据对比单侧行数上限（{max_rows} 行）。"),
+                i18n::format_data_diff_too_many_rows(canonical_table, max_rows),
             ));
         }
 
@@ -971,7 +983,7 @@ impl DataDiffService {
                     return Err(ZqlError::new(
                         413,
                         ErrorCode::DataDiffCellLimit,
-                        format!("列「{c}」存在超过单字段长度上限（{DATA_DIFF_MAX_CELL_CHARS} 字符）的值。"),
+                        i18n::format_data_diff_cell_limit(c, DATA_DIFF_MAX_CELL_CHARS),
                     ));
                 }
                 *estimated_bytes += disp.len() + 32;
@@ -979,7 +991,7 @@ impl DataDiffService {
                     return Err(ZqlError::new(
                         413,
                         ErrorCode::DataDiffMemoryLimit,
-                        "数据对比内存预算已达上限（64 MiB），请缩小对比范围。",
+                        DiffTransferMsg::DataDiffMemoryLimit.text(),
                     ));
                 }
                 row_map.insert(c.clone(), val);
@@ -989,14 +1001,17 @@ impl DataDiffService {
                 .map(|k| (k.clone(), row_map.get(k).cloned().unwrap_or(CellValue::Null)))
                 .collect();
             if pk_vals.iter().any(|(_, val)| val.is_null()) {
-                return Err(ZqlError::bad_request("比对键包含空值，无法安全生成同步 SQL。"));
+                return Err(ZqlError::bad_request(
+                    DiffTransferMsg::DataDiffNullKey.text(),
+                ));
             }
-            let pk_hash = serde_json::to_string(&pk_vals)
-                .map_err(|_| ZqlError::bad_request("无法序列化比对键。"))?;
+            let pk_hash = serde_json::to_string(&pk_vals).map_err(|_| {
+                ZqlError::bad_request(DiffTransferMsg::DataDiffSerializeKeyFailed.text())
+            })?;
             if map.contains_key(&pk_hash) {
                 return Err(ZqlError::conflict(
                     ErrorCode::DataDiffDuplicateKey,
-                    format!("表「{canonical_table}」存在重复主键值，无法执行主键哈希对比。"),
+                    i18n::format_data_diff_duplicate_key(canonical_table),
                 ));
             }
             map.insert(pk_hash, (pk_vals, row_map));

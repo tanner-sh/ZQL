@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::StoreMsg;
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
@@ -38,7 +39,7 @@ pub struct AccessPolicy {
 fn keep_admin(tx: &rusqlite::Transaction<'_>, id: i64, actor: Option<i64>) -> ZqlResult<()> {
     if actor == Some(id) {
         return Err(ZqlError::bad_request(
-            "不能删除、停用或降低当前登录账号的角色。",
+            StoreMsg::RbacCannotModifySelfRole.text(),
         ));
     }
     let last: bool = tx
@@ -50,7 +51,7 @@ fn keep_admin(tx: &rusqlite::Transaction<'_>, id: i64, actor: Option<i64>) -> Zq
         )
         .map_err(sqlite_err)?;
     if last {
-        return Err(ZqlError::bad_request("必须保留至少一个启用的管理员。"));
+        return Err(ZqlError::bad_request(StoreMsg::RbacMustKeepOneAdmin.text()));
     }
     Ok(())
 }
@@ -59,13 +60,13 @@ fn check_grantee(tx: &rusqlite::Transaction<'_>, kind: &str, id: i64) -> ZqlResu
     let sql = match kind {
         "USER" => "SELECT EXISTS(SELECT 1 FROM app_user WHERE id=?1)",
         "GROUP" => "SELECT EXISTS(SELECT 1 FROM app_user_group WHERE id=?1)",
-        _ => return Err(ZqlError::bad_request("授权对象必须为用户或用户组。")),
+        _ => return Err(ZqlError::bad_request(StoreMsg::RbacGranteeMustBeUserOrGroup.text())),
     };
     if !tx
         .query_row(sql, [id], |r| r.get::<_, bool>(0))
         .map_err(sqlite_err)?
     {
-        return Err(ZqlError::bad_request("授权对象不存在。"));
+        return Err(ZqlError::bad_request(StoreMsg::RbacGranteeNotFound.text()));
     }
     Ok(())
 }
@@ -89,14 +90,14 @@ impl Store {
             || name.chars().count() > 120
             || !matches!(role.as_str(), "ADMIN" | "OPERATOR" | "VIEWER")
         {
-            return Err(ZqlError::bad_request("账号名称、显示名或角色无效。"));
+            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidUserInput.text()));
         }
         let password = req.password.as_deref().filter(|s| !s.is_empty());
         if (id.is_none() && password.is_none())
             || password
                 .is_some_and(|p| p.trim().is_empty() || !(12..=1000).contains(&p.chars().count()))
         {
-            return Err(ZqlError::bad_request("密码长度应为 12 至 1000 个字符。"));
+            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidPasswordLength.text()));
         }
         let hash = password.map(hash_password_argon2).transpose()?;
         let now = Utc::now().to_rfc3339();
@@ -115,7 +116,9 @@ impl Store {
                     updated_at=?6 WHERE id=?7 AND provider='LOCAL'",
                     params![username,name,role,req.enabled,hash,now,id]).map_err(sqlite_err)?;
                 if n == 0 {
-                    return Err(ZqlError::bad_request("找不到可编辑的本地用户。"));
+                    return Err(ZqlError::bad_request(
+                        StoreMsg::RbacEditableLocalUserNotFound.text(),
+                    ));
                 }
                 id
             } else {
@@ -141,7 +144,9 @@ impl Store {
             .map_err(sqlite_err)?
             == 0
         {
-            return Err(ZqlError::bad_request("找不到可删除的本地用户。"));
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacDeletableLocalUserNotFound.text(),
+            ));
         }
         tx.execute(
             "DELETE FROM connection_access_grant WHERE grantee_type='USER' AND grantee_id=?1",
@@ -163,7 +168,7 @@ impl Store {
     ) -> ZqlResult<AppUserGroupRecord> {
         let name = req.name.trim();
         if name.is_empty() || name.chars().count() > 120 {
-            return Err(ZqlError::bad_request("用户组名称无效。"));
+            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidUserGroupName.text()));
         }
         let now = Utc::now().to_rfc3339();
         let group_id = {
@@ -193,7 +198,7 @@ impl Store {
         self.list_user_groups()?
             .into_iter()
             .find(|g| g.id == group_id)
-            .ok_or_else(|| ZqlError::bad_request("用户组不存在。"))
+            .ok_or_else(|| ZqlError::bad_request(StoreMsg::RbacUserGroupNotFound.text()))
     }
     pub fn delete_user_group(&self, id: i64) -> ZqlResult<()> {
         let mut conn = self.lock_conn()?;
@@ -252,7 +257,7 @@ impl Store {
         let mode = match req.access_mode.to_ascii_uppercase().as_str() {
             "SHARED" | "OPEN" => "OPEN",
             "RESTRICTED" => "RESTRICTED",
-            _ => return Err(ZqlError::bad_request("访问模式无效。")),
+            _ => return Err(ZqlError::bad_request(StoreMsg::RbacInvalidAccessMode.text())),
         };
         let now = Utc::now().to_rfc3339();
         self.get_connection(id)?;
@@ -293,13 +298,16 @@ impl Store {
             || (scope == "SELECTED" && ids.is_empty())
             || (scope == "ALL" && !ids.is_empty())
         {
-            return Err(ZqlError::bad_request("令牌授权范围与连接列表不符。"));
+            return Err(ZqlError::bad_request(StoreMsg::RbacTokenScopeMismatch.text()));
         }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;
         if tx.execute("UPDATE app_access_token SET connection_scope=?1 WHERE id=?2 AND user_id=?3 AND revoked_at IS NULL",
             params![scope,id,user]).map_err(sqlite_err)?==0{
-            return Err(ZqlError::forbidden(ErrorCode::AccessDenied,"只能修改本人尚未吊销的令牌。"))
+            return Err(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                StoreMsg::RbacOnlyModifyOwnActiveToken.text(),
+            ))
         }
         tx.execute(
             "DELETE FROM app_access_token_connection WHERE token_id=?1",

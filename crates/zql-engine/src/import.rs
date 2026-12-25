@@ -1,3 +1,10 @@
+use crate::i18n::ops::{
+    OpsMsg, format_csv_header_parse_failed, format_csv_row_column_mismatch,
+    format_csv_row_parse_failed, format_import_conflict_unsupported,
+    format_import_duplicate_header, format_import_empty_header, format_import_row_column_mismatch,
+    format_import_unknown_columns, format_json_element_not_object, format_json_import_parse_failed,
+    format_json_record_field_mismatch, format_xlsx_row_column_mismatch,
+};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::classify_sql_batch;
@@ -72,7 +79,7 @@ impl DataImportService {
 
         if req.format == ImportFormat::Sql {
             let text = String::from_utf8(req.payload.clone())
-                .map_err(|_| ZqlError::bad_request("SQL 导入文件不是有效的 UTF-8 文本。"))?;
+                .map_err(|_| ZqlError::bad_request(OpsMsg::SqlImportNotUtf8.text()))?;
             let spans = SqlSplitter::split(&text, profile.db_type, None);
             let stmts: Vec<String> = spans.into_iter().map(|s| s.sql).collect();
             let count = stmts.len();
@@ -92,11 +99,10 @@ impl DataImportService {
                 let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
                 for (row_idx, r) in tbl.rows.into_iter().enumerate() {
                     if r.len() != headers.len() {
-                        return Err(ZqlError::bad_request(format!(
-                            "XLSX 第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+                        return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
                             row_idx + 1,
                             r.len(),
-                            headers.len()
+                            headers.len(),
                         )));
                     }
                     rows.push(
@@ -123,10 +129,9 @@ impl DataImportService {
         let conflict = dialect
             .import_conflict_style(req.conflict_mode, &headers, &detail.primary_keys)
             .ok_or_else(|| {
-                ZqlError::bad_request(format!(
-                    "{} 不支持导入冲突策略 {:?}（或目标表缺少主键）。",
-                    profile.db_type.label(),
-                    req.conflict_mode
+                ZqlError::bad_request(format_import_conflict_unsupported(
+                    profile.db_type,
+                    req.conflict_mode,
                 ))
             })?;
 
@@ -281,14 +286,11 @@ fn validate_import_headers_and_rows(
     for (idx, h) in headers.iter().enumerate() {
         let trimmed = h.trim();
         if trimmed.is_empty() {
-            return Err(ZqlError::bad_request(format!(
-                "导入文件第 {} 列表头为空，请检查表头定义。",
-                idx + 1
-            )));
+            return Err(ZqlError::bad_request(format_import_empty_header(idx + 1)));
         }
         if !seen.insert(trimmed.to_ascii_lowercase()) {
-            return Err(ZqlError::bad_request(format!(
-                "导入文件包含重复表头列「{trimmed}」。"
+            return Err(ZqlError::bad_request(format_import_duplicate_header(
+                trimmed,
             )));
         }
     }
@@ -304,20 +306,18 @@ fn validate_import_headers_and_rows(
             .filter(|h| !valid_cols.contains(&h.trim().to_ascii_lowercase()))
             .collect();
         if !unknown.is_empty() {
-            return Err(ZqlError::bad_request(format!(
-                "导入文件包含目标表不存在的列：{}。",
-                unknown.join("、")
+            return Err(ZqlError::bad_request(format_import_unknown_columns(
+                &unknown,
             )));
         }
     }
 
     for (row_idx, row) in rows.iter().enumerate() {
         if row.len() != headers.len() {
-            return Err(ZqlError::bad_request(format!(
-                "导入文件第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+            return Err(ZqlError::bad_request(format_import_row_column_mismatch(
                 row_idx + 1,
                 row.len(),
-                headers.len()
+                headers.len(),
             )));
         }
     }
@@ -331,19 +331,19 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
     let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(slice);
     let headers: Vec<String> = rdr
         .headers()
-        .map_err(|e| ZqlError::bad_request(format!("解析 CSV 表头失败：{e}")))?
+        .map_err(|e| ZqlError::bad_request(format_csv_header_parse_failed(e)))?
         .iter()
         .map(|h| h.trim().to_string())
         .collect();
     let mut rows = Vec::new();
     for (idx, rec) in rdr.records().enumerate() {
-        let record = rec.map_err(|e| ZqlError::bad_request(format!("解析 CSV 第 {} 行失败：{e}", idx + 1)))?;
+        let record = rec
+            .map_err(|e| ZqlError::bad_request(format_csv_row_parse_failed(idx + 1, e)))?;
         if record.len() != headers.len() {
-            return Err(ZqlError::bad_request(format!(
-                "CSV 第 {} 数据行列数（{}）与表头列数（{}）不一致。",
+            return Err(ZqlError::bad_request(format_csv_row_column_mismatch(
                 idx + 1,
                 record.len(),
-                headers.len()
+                headers.len(),
             )));
         }
         let row: Vec<CellValue> = record
@@ -363,16 +363,15 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
 
 fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
     let parsed: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|e| ZqlError::bad_request(format!("解析 JSON 导入文件失败：{e}")))?;
+        .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
     let arr = parsed
         .as_array()
-        .ok_or_else(|| ZqlError::bad_request("JSON 导入必须是对象数组。"))?;
+        .ok_or_else(|| ZqlError::bad_request(OpsMsg::JsonImportMustBeObjectArray.text()))?;
     let mut headers = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
-            return Err(ZqlError::bad_request(format!(
-                "JSON 导入第 {} 条元素不是 JSON 对象。",
-                idx + 1
+            return Err(ZqlError::bad_request(format_json_element_not_object(
+                idx + 1,
             )));
         };
         for k in obj.keys() {
@@ -385,11 +384,10 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
     for (idx, item) in arr.iter().enumerate() {
         let obj = item.as_object().expect("validated above");
         if obj.len() != headers.len() {
-            return Err(ZqlError::bad_request(format!(
-                "JSON 导入第 {} 条记录字段数（{}）与表头列数（{}）不一致。",
+            return Err(ZqlError::bad_request(format_json_record_field_mismatch(
                 idx + 1,
                 obj.len(),
-                headers.len()
+                headers.len(),
             )));
         }
         let row = headers
@@ -441,12 +439,24 @@ mod tests {
 
     #[test]
     fn csv_and_json_parsers_reject_mismatched_column_counts() {
-        let bad_csv = b"id,name\n1,Alice,Extra\n";
-        let err = parse_csv_rows(bad_csv).unwrap_err();
-        assert!(err.message.contains("列数"), "err={}", err.message);
+        use zql_core::ErrorCode;
+        use zql_core::i18n::{Locale, contains_cjk, with_locale};
 
+        let bad_csv = b"id,name\n1,Alice,Extra\n";
         let bad_json = br#"[{"id":1,"name":"Alice"},{"id":2}]"#;
-        let err2 = parse_json_rows(bad_json).unwrap_err();
-        assert!(err2.message.contains("字段数"), "err={}", err2.message);
+        for &loc in Locale::ALL {
+            with_locale(loc, || {
+                let err = parse_csv_rows(bad_csv).unwrap_err();
+                assert_eq!(err.code, ErrorCode::BadRequest);
+                assert_eq!(err.message, format_csv_row_column_mismatch(1, 3, 2));
+                let err2 = parse_json_rows(bad_json).unwrap_err();
+                assert_eq!(err2.code, ErrorCode::BadRequest);
+                assert_eq!(err2.message, format_json_record_field_mismatch(2, 1, 2));
+                if loc == Locale::En {
+                    assert!(!contains_cjk(&err.message));
+                    assert!(!contains_cjk(&err2.message));
+                }
+            });
+        }
     }
 }

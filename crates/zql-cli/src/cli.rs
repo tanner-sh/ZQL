@@ -1,4 +1,7 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use zql_core::i18n::Locale;
+
+use crate::i18n::CliMsg;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -20,6 +23,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FORMAT")]
     pub format: Option<String>,
 
+    /// Display language: zh-CN | zh-TW | en | system (also supports ZQL_LANG and BCP-47 aliases)
+    #[arg(long, global = true, value_name = "LANG")]
+    pub lang: Option<String>,
+
     /// HTTP request timeout in seconds
     #[arg(long, global = true, value_name = "SECONDS", default_value_t = 60)]
     pub timeout: u64,
@@ -34,6 +41,91 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+/// Build the root `clap::Command` with trilingual help descriptions while keeping every
+/// subcommand name, flag name, and value placeholder strictly in English.
+pub fn localized_command(locale: Locale) -> clap::Command {
+    Cli::command()
+        .about(CliMsg::CliAbout.get(locale))
+        .mut_arg("profile", |a| a.help(CliMsg::ArgProfileHelp.get(locale)))
+        .mut_arg("server", |a| a.help(CliMsg::ArgServerHelp.get(locale)))
+        .mut_arg("format", |a| a.help(CliMsg::ArgFormatHelp.get(locale)))
+        .mut_arg("lang", |a| a.help(CliMsg::ArgLangHelp.get(locale)))
+        .mut_arg("timeout", |a| a.help(CliMsg::ArgTimeoutHelp.get(locale)))
+        .mut_arg("quiet", |a| a.help(CliMsg::ArgQuietHelp.get(locale)))
+        .mut_arg("no_color", |a| a.help(CliMsg::ArgNoColorHelp.get(locale)))
+        .mut_subcommand("repl", |c| c.about(CliMsg::CmdReplAbout.get(locale)))
+        .mut_subcommand("status", |c| c.about(CliMsg::CmdStatusAbout.get(locale)))
+        .mut_subcommand("login", |c| c.about(CliMsg::CmdLoginAbout.get(locale)))
+        .mut_subcommand("logout", |c| c.about(CliMsg::CmdLogoutAbout.get(locale)))
+        .mut_subcommand("profile", |c| {
+            c.about(CliMsg::CmdProfileAbout.get(locale))
+                .mut_subcommand("ls", |s| s.about(CliMsg::CmdProfileLsAbout.get(locale)))
+                .mut_subcommand("use", |s| s.about(CliMsg::CmdProfileUseAbout.get(locale)))
+                .mut_subcommand("rm", |s| s.about(CliMsg::CmdProfileRmAbout.get(locale)))
+                .mut_subcommand("set", |s| s.about(CliMsg::CmdProfileSetAbout.get(locale)))
+        })
+        .mut_subcommand("conn", |c| {
+            c.about(CliMsg::CmdConnAbout.get(locale))
+                .mut_subcommand("ls", |s| s.about(CliMsg::CmdConnLsAbout.get(locale)))
+                .mut_subcommand("info", |s| s.about(CliMsg::CmdConnInfoAbout.get(locale)))
+                .mut_subcommand("test", |s| s.about(CliMsg::CmdConnTestAbout.get(locale)))
+        })
+        .mut_subcommand("sql", |c| {
+            c.about(CliMsg::CmdSqlAbout.get(locale))
+                .mut_subcommand("query", |s| s.about(CliMsg::CmdSqlQueryAbout.get(locale)))
+                .mut_subcommand("exec", |s| s.about(CliMsg::CmdSqlExecAbout.get(locale)))
+                .mut_subcommand("explain", |s| s.about(CliMsg::CmdSqlExplainAbout.get(locale)))
+                .mut_subcommand("tx", |s| {
+                    s.about(CliMsg::CmdSqlTxAbout.get(locale))
+                        .mut_subcommand("begin", |t| {
+                            t.about(CliMsg::CmdSqlTxBeginAbout.get(locale))
+                        })
+                        .mut_subcommand("status", |t| {
+                            t.about(CliMsg::CmdSqlTxStatusAbout.get(locale))
+                        })
+                        .mut_subcommand("exec", |t| {
+                            t.about(CliMsg::CmdSqlTxExecAbout.get(locale))
+                        })
+                        .mut_subcommand("commit", |t| {
+                            t.about(CliMsg::CmdSqlTxCommitAbout.get(locale))
+                        })
+                        .mut_subcommand("rollback", |t| {
+                            t.about(CliMsg::CmdSqlTxRollbackAbout.get(locale))
+                        })
+                })
+                .mut_subcommand("script", |s| {
+                    s.about(CliMsg::CmdSqlScriptAbout.get(locale))
+                        .mut_subcommand("submit", |t| {
+                            t.about(CliMsg::CmdSqlScriptSubmitAbout.get(locale))
+                        })
+                        .mut_subcommand("status", |t| {
+                            t.about(CliMsg::CmdSqlScriptStatusAbout.get(locale))
+                        })
+                        .mut_subcommand("cancel", |t| {
+                            t.about(CliMsg::CmdSqlScriptCancelAbout.get(locale))
+                        })
+                })
+        })
+        .mut_subcommand("meta", |c| {
+            c.about(CliMsg::CmdMetaAbout.get(locale))
+                .mut_subcommand("namespaces", |s| {
+                    s.about(CliMsg::CmdMetaNamespacesAbout.get(locale))
+                })
+                .mut_subcommand("objects", |s| {
+                    s.about(CliMsg::CmdMetaObjectsAbout.get(locale))
+                })
+                .mut_subcommand("describe", |s| {
+                    s.about(CliMsg::CmdMetaDescribeAbout.get(locale))
+                })
+                .mut_subcommand("ddl", |s| s.about(CliMsg::CmdMetaDdlAbout.get(locale)))
+                .mut_subcommand("search", |s| {
+                    s.about(CliMsg::CmdMetaSearchAbout.get(locale))
+                })
+        })
+        .mut_subcommand("export", |c| c.about(CliMsg::CmdExportAbout.get(locale)))
+        .mut_subcommand("api", |c| c.about(CliMsg::CmdApiAbout.get(locale)))
 }
 
 #[derive(Subcommand, Debug)]

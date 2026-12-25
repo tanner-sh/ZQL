@@ -1,4 +1,12 @@
 use crate::drawer::MGMT_NAV_WIDTH;
+use crate::i18n::connections::{
+    ConnectionsMsg, format_cloned_connection_name, format_component_count, format_connection_count,
+    format_connection_deleted, format_connection_saved, format_copied_dir_path,
+    format_delete_connection_description, format_delete_connection_title, format_driver_jar_list,
+    format_driver_missing_companions, format_driver_missing_primary, format_edit_connection_header,
+    format_imported_jdbc_driver, format_install_jdbc_driver_task, format_native_builtin_pill,
+    is_driver_or_501_diagnostic_message,
+};
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
@@ -24,6 +32,7 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview, Environment,
     PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
@@ -38,12 +47,12 @@ use zql_ui_shell::{
     AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG,
     ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET,
     SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
-    SegmentedTone, SettingsSection, ThemeMode, ThemeTokens, action_bar, centered_content,
-    connection_avatar, connection_avatar_with_dot, connection_env_badge, control_well_bg,
-    db_type_badge, db_type_icon, db_type_monogram, field_label, flat_row, form_row, form_section,
-    inline_feedback_banner, is_staging_tags, labeled_field, labeled_field_with_action,
-    matched_text, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge, settings_card,
-    tinted_badge, zql_icon_button,
+    SegmentedTone, SettingsSection, ThemeMode, ThemeTokens, WorkbenchEvent, action_bar,
+    centered_content, connection_avatar, connection_avatar_with_dot, connection_env_badge,
+    control_well_bg, db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row,
+    form_cell, form_row, form_section, inline_feedback_banner, is_staging_tags, labeled_field,
+    labeled_field_with_action, matched_text, mono_code_badge, neutral_badge, panel_toolbar,
+    readonly_badge_for, settings_card, tinted_badge, zql_icon_button,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -331,16 +340,7 @@ pub fn jdbc_url_has_tls(jdbc_url: &str) -> bool {
 /// Classify whether a failed connection test message represents an HTTP `501` capability boundary
 /// or missing on-demand external JDBC driver / runtime component.
 pub fn is_driver_or_501_diagnostic(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("501")
-        || lower.contains("jdbc")
-        || lower.contains("jar")
-        || lower.contains("java")
-        || lower.contains("agent")
-        || message.contains("驱动")
-        || message.contains("未安装")
-        || message.contains("未就绪")
-        || message.contains("外置")
+    is_driver_or_501_diagnostic_message(message)
 }
 
 /// Filter connections by search keyword, optional environment, and optional group/tag filter.
@@ -376,14 +376,15 @@ pub fn filter_connections<'a>(
 #[derive(Clone, Debug)]
 struct DbTypeSelectItem {
     db_type: DbType,
+    locale: Locale,
 }
 
 impl DbTypeSelectItem {
-    fn all() -> Vec<Self> {
+    fn all(locale: Locale) -> Vec<Self> {
         DbType::ALL
             .iter()
             .copied()
-            .map(|db_type| Self { db_type })
+            .map(|db_type| Self { db_type, locale })
             .collect()
     }
 
@@ -399,7 +400,7 @@ impl SearchableListItem for DbTypeSelectItem {
     type Value = DbType;
 
     fn title(&self) -> SharedString {
-        self.db_type.label().into()
+        self.db_type.label_for(self.locale).into()
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -418,7 +419,7 @@ impl SearchableListItem for DbTypeSelectItem {
                 div()
                     .text_size(px(FONT_MD))
                     .text_color(cx.theme().foreground)
-                    .child(self.db_type.label()),
+                    .child(self.db_type.label_for(self.locale)),
             )
     }
 
@@ -429,7 +430,11 @@ impl SearchableListItem for DbTypeSelectItem {
     fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         q.is_empty()
-            || self.db_type.label().to_lowercase().contains(&q)
+            || self
+                .db_type
+                .label_for(self.locale)
+                .to_lowercase()
+                .contains(&q)
             || self.db_type.code().to_lowercase().contains(&q)
             || db_type_monogram(self.db_type).to_lowercase().contains(&q)
     }
@@ -438,14 +443,15 @@ impl SearchableListItem for DbTypeSelectItem {
 #[derive(Clone, Debug)]
 struct DriverModeSelectItem {
     mode: DriverMode,
+    locale: Locale,
 }
 
 impl DriverModeSelectItem {
-    fn all() -> Vec<Self> {
+    fn all(locale: Locale) -> Vec<Self> {
         DriverMode::ALL
             .iter()
             .copied()
-            .map(|mode| Self { mode })
+            .map(|mode| Self { mode, locale })
             .collect()
     }
 
@@ -456,12 +462,12 @@ impl DriverModeSelectItem {
             .unwrap_or(0)
     }
 
-    fn description(mode: DriverMode) -> &'static str {
+    fn description(mode: DriverMode, locale: Locale) -> &'static str {
         match mode {
-            DriverMode::Auto => "内置原生优先，按需自动路由外置代理",
-            DriverMode::Native => "仅使用纯 Rust 内置驱动，不启动外部进程",
-            DriverMode::ExternalAgent => "强制使用独立原生二进制代理插件",
-            DriverMode::JdbcAgent => "强制经隔离 JVM 代理加载厂商 JDBC JAR",
+            DriverMode::Auto => ConnectionsMsg::DriverModeDescAuto.get(locale),
+            DriverMode::Native => ConnectionsMsg::DriverModeDescNative.get(locale),
+            DriverMode::ExternalAgent => ConnectionsMsg::DriverModeDescExternalAgent.get(locale),
+            DriverMode::JdbcAgent => ConnectionsMsg::DriverModeDescJdbcAgent.get(locale),
         }
     }
 }
@@ -470,7 +476,7 @@ impl SearchableListItem for DriverModeSelectItem {
     type Value = DriverMode;
 
     fn title(&self) -> SharedString {
-        self.mode.label().into()
+        self.mode.label_for(self.locale).into()
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -492,7 +498,7 @@ impl SearchableListItem for DriverModeSelectItem {
                     .flex_shrink_0()
                     .text_size(px(FONT_MD))
                     .text_color(cx.theme().foreground)
-                    .child(self.mode.label()),
+                    .child(self.mode.label_for(self.locale)),
             )
             .child(
                 div()
@@ -500,7 +506,7 @@ impl SearchableListItem for DriverModeSelectItem {
                     .truncate()
                     .text_size(px(FONT_SM))
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(Self::description(self.mode)),
+                    .child(Self::description(self.mode, self.locale)),
             )
     }
 
@@ -591,26 +597,21 @@ impl ConnectionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let locale = app_state.read(cx).locale();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索名称 / URL / 标签…")
+                .placeholder(ConnectionsMsg::SearchPlaceholder.get(locale))
                 .clean_on_escape()
         });
         let group_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("分组或标签筛选…")
+                .placeholder(ConnectionsMsg::GroupFilterPlaceholder.get(locale))
                 .clean_on_escape()
         });
 
-        let env_filter_items = vec![
-            PlainSelectItem::new(None, "全部环境"),
-            PlainSelectItem::new(Some(Environment::Dev), "开发环境 (DEV)"),
-            PlainSelectItem::new(Some(Environment::Test), "测试环境 (TEST)"),
-            PlainSelectItem::new(Some(Environment::Prod), "生产环境 (PROD)"),
-        ];
         let env_filter_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(env_filter_items),
+                SearchableVec::new(build_env_filter_items(locale)),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -631,7 +632,7 @@ impl ConnectionsPanelView {
         let initial_db_ix = DbTypeSelectItem::index_of(initial_db_type);
         let db_type_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(DbTypeSelectItem::all()),
+                SearchableVec::new(DbTypeSelectItem::all(locale)),
                 Some(IndexPath::new(initial_db_ix)),
                 window,
                 cx,
@@ -641,7 +642,7 @@ impl ConnectionsPanelView {
         let initial_driver_mode = DriverMode::Auto;
         let driver_mode_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(DriverModeSelectItem::all()),
+                SearchableVec::new(DriverModeSelectItem::all(locale)),
                 Some(IndexPath::new(DriverModeSelectItem::index_of(
                     initial_driver_mode,
                 ))),
@@ -658,17 +659,17 @@ impl ConnectionsPanelView {
 
         let host_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("主机地址，如 localhost")
+                .placeholder(ConnectionsMsg::HostPlaceholder.get(locale))
                 .default_value(initial_host.clone())
         });
         let port_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("端口")
+                .placeholder(ConnectionsMsg::PortPlaceholder.get(locale))
                 .default_value(initial_port.clone())
         });
         let db_name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("数据库名称或文件路径")
+                .placeholder(ConnectionsMsg::DatabasePlaceholder.get(locale))
                 .default_value(initial_db.clone())
         });
         let jdbc_url_input = cx.new(|cx| {
@@ -779,6 +780,16 @@ impl ConnectionsPanelView {
                 }
             },
         );
+        let sub_lang = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.sync_localized_controls(*locale, window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
 
         let view = Self {
@@ -809,42 +820,79 @@ impl ConnectionsPanelView {
             last_synced_port: initial_port,
             last_synced_db: initial_db,
             last_synced_url: initial_url,
-            name_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 prod-orders-pg")),
+            name_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(ConnectionsMsg::NamePlaceholder.get(locale))
+            }),
             host_input,
             port_input,
             db_name_input,
             jdbc_url_input,
-            username_input: cx.new(|cx| InputState::new(window, cx).placeholder("数据库用户名")),
+            username_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::UsernamePlaceholder.get(locale))
+            }),
             password_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("密码（编辑留空不修改）")
+                    .placeholder(ConnectionsMsg::PasswordPlaceholder.get(locale))
                     .masked(true)
             }),
-            group_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 核心交易（可选）")),
-            tags_input: cx.new(|cx| InputState::new(window, cx).placeholder("英文逗号分隔，如 orders, core")),
-            default_schema_input: cx.new(|cx| InputState::new(window, cx).placeholder("例如 public（可选）")),
+            group_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::GroupPlaceholder.get(locale))
+            }),
+            tags_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(ConnectionsMsg::TagsPlaceholder.get(locale))
+            }),
+            default_schema_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::DefaultSchemaPlaceholder.get(locale))
+            }),
             init_sql_editor: cx.new(|cx| {
                 zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
                     .line_number(false)
                     .soft_wrap(true)
                     .default_value("")
             }),
-            desc_input: cx.new(|cx| InputState::new(window, cx).placeholder("用途或责任团队说明（可选）")),
+            desc_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::DescriptionPlaceholder.get(locale))
+            }),
             ssh_expanded: false,
             ssh_enabled: false,
             ssh_auth_mode: SshAuthMode::Password,
             ssh_skip_host_key: false,
-            ssh_host_input: cx.new(|cx| InputState::new(window, cx).placeholder("跳板机主机地址")),
-            ssh_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("22").default_value("22")),
-            ssh_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 登录用户名")),
-            ssh_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 密码").masked(true)),
+            ssh_host_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::SshHostPlaceholder.get(locale))
+            }),
+            ssh_port_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("22")
+                    .default_value("22")
+            }),
+            ssh_user_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::SshUserPlaceholder.get(locale))
+            }),
+            ssh_pass_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::SshPasswordPlaceholder.get(locale))
+                    .masked(true)
+            }),
             ssh_key_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("PEM / OpenSSH 私钥内容（编辑留空保留原值）")
+                    .placeholder(ConnectionsMsg::SshPrivateKeyPlaceholder.get(locale))
                     .rows(3)
             }),
-            ssh_passphrase_input: cx.new(|cx| InputState::new(window, cx).placeholder("私钥口令（可选）").masked(true)),
-            ssh_fingerprint_input: cx.new(|cx| InputState::new(window, cx).placeholder("SHA256:...（可选）")),
+            ssh_passphrase_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::SshPassphrasePlaceholder.get(locale))
+                    .masked(true)
+            }),
+            ssh_fingerprint_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ConnectionsMsg::SshFingerprintPlaceholder.get(locale))
+            }),
             pooled_conn_ids: HashSet::new(),
             busy: false,
             status_msg: None,
@@ -859,11 +907,79 @@ impl ConnectionsPanelView {
                 sub_port,
                 sub_db,
                 sub_url,
+                sub_lang,
                 sub_app_state,
             ],
         };
         view.refresh_pool_status(window, cx);
         view
+    }
+
+    fn sync_localized_controls(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, msg) in [
+            (&self.search_input, ConnectionsMsg::SearchPlaceholder),
+            (&self.group_filter_input, ConnectionsMsg::GroupFilterPlaceholder),
+            (&self.name_input, ConnectionsMsg::NamePlaceholder),
+            (&self.host_input, ConnectionsMsg::HostPlaceholder),
+            (&self.port_input, ConnectionsMsg::PortPlaceholder),
+            (&self.db_name_input, ConnectionsMsg::DatabasePlaceholder),
+            (&self.username_input, ConnectionsMsg::UsernamePlaceholder),
+            (&self.password_input, ConnectionsMsg::PasswordPlaceholder),
+            (&self.group_input, ConnectionsMsg::GroupPlaceholder),
+            (&self.tags_input, ConnectionsMsg::TagsPlaceholder),
+            (&self.default_schema_input, ConnectionsMsg::DefaultSchemaPlaceholder),
+            (&self.desc_input, ConnectionsMsg::DescriptionPlaceholder),
+            (&self.ssh_host_input, ConnectionsMsg::SshHostPlaceholder),
+            (&self.ssh_user_input, ConnectionsMsg::SshUserPlaceholder),
+            (&self.ssh_pass_input, ConnectionsMsg::SshPasswordPlaceholder),
+            (&self.ssh_passphrase_input, ConnectionsMsg::SshPassphrasePlaceholder),
+            (&self.ssh_fingerprint_input, ConnectionsMsg::SshFingerprintPlaceholder),
+        ] {
+            let placeholder = msg.get(locale);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+
+        let ssh_key_placeholder = ConnectionsMsg::SshPrivateKeyPlaceholder.get(locale);
+        self.ssh_key_input.update(cx, |state, cx| {
+            state.set_placeholder(ssh_key_placeholder, window, cx);
+        });
+
+        let current_env_filter = self.env_filter;
+        self.env_filter_select.update(cx, |select, cx| {
+            select.set_items(
+                SearchableVec::new(build_env_filter_items(locale)),
+                window,
+                cx,
+            );
+            select.set_selected_value(&current_env_filter, window, cx);
+        });
+
+        let current_db_type = self.db_type;
+        self.db_type_select.update(cx, |select, cx| {
+            select.set_items(
+                SearchableVec::new(DbTypeSelectItem::all(locale)),
+                window,
+                cx,
+            );
+            select.set_selected_value(&current_db_type, window, cx);
+        });
+
+        let current_driver_mode = self.driver_mode;
+        self.driver_mode_select.update(cx, |select, cx| {
+            select.set_items(
+                SearchableVec::new(DriverModeSelectItem::all(locale)),
+                window,
+                cx,
+            );
+            select.set_selected_value(&current_driver_mode, window, cx);
+        });
     }
 
     fn set_structured_fields_programmatically(
@@ -1007,9 +1123,12 @@ impl ConnectionsPanelView {
         if self.driver_busy() {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         self.driver_feedback = None;
         self.driver_errors.remove(&db);
-        let (tx, mut rx) = tokio::sync::watch::channel("正在检查组件…".to_owned());
+        let (tx, mut rx) = tokio::sync::watch::channel(
+            ConnectionsMsg::DriverCheckingComponents.get(locale).to_owned(),
+        );
         self.driver_install = Some((db, rx.borrow().clone()));
         cx.notify();
 
@@ -1023,14 +1142,16 @@ impl ConnectionsPanelView {
                     format!("driver-{}", db.code()),
                     zql_ops::OperationKind::DriverInstall,
                     None,
-                    format!("安装 {} JDBC 驱动", db.label()),
+                    format_install_jdbc_driver_task(db.label_for(locale), locale),
                     0,
                 )
                 .await?;
             let cancel = guard.cancel_token();
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(zql_core::ZqlError::bad_request("已取消安装")),
+                _ = cancel.cancelled() => Err(zql_core::ZqlError::bad_request(
+                    ConnectionsMsg::DriverInstallCancelled.get(locale),
+                )),
                 result = services.engine.install_jdbc_driver(db, &tx) => result.map(|_| ()),
             }
         });
@@ -1042,9 +1163,11 @@ impl ConnectionsPanelView {
                     cx.notify();
                 });
             }
-            let result = job
-                .await
-                .unwrap_or_else(|_| Err(zql_core::ZqlError::internal("安装任务意外中断")));
+            let result = job.await.unwrap_or_else(|_| {
+                Err(zql_core::ZqlError::internal(
+                    ConnectionsMsg::DriverInstallInterrupted.get(locale),
+                ))
+            });
             update_weak(&weak, cx, |this, window, cx| {
                 this.driver_install = None;
                 if let Err(err) = result {
@@ -1060,6 +1183,7 @@ impl ConnectionsPanelView {
         if self.driver_busy() {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         self.driver_importing = true;
         self.driver_feedback = None;
         cx.notify();
@@ -1067,7 +1191,7 @@ impl ConnectionsPanelView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 JDBC 驱动 JAR".into()),
+            prompt: Some(ConnectionsMsg::SelectJdbcDriverJarPrompt.get(locale).into()),
         });
         let root = self.services.store.home().drivers_dir();
         let weak = cx.entity().downgrade();
@@ -1077,15 +1201,20 @@ impl ConnectionsPanelView {
                     Some(run_on_tokio(async move { import_local_driver(&paths[0], &root) }).await)
                 }
                 Ok(Ok(_)) => None,
-                _ => Some(Err(zql_core::ZqlError::internal("无法打开文件选择器"))),
+                _ => Some(Err(zql_core::ZqlError::internal(
+                    ConnectionsMsg::FilePickerUnavailable.get(locale),
+                ))),
             };
             update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
                 this.driver_importing = false;
                 match result {
                     Some(Ok(db)) => {
                         this.driver_errors.remove(&db);
-                        this.driver_feedback =
-                            Some((true, format!("已导入 {} JDBC 驱动", db.label())));
+                        this.driver_feedback = Some((
+                            true,
+                            format_imported_jdbc_driver(db.label_for(cur_locale), cur_locale),
+                        ));
                         this.refresh_driver_overview(window, cx);
                     }
                     Some(Err(err)) => this.driver_feedback = Some((false, err.message)),
@@ -1196,8 +1325,9 @@ impl ConnectionsPanelView {
         self.ssh_skip_host_key = conn.ssh.skip_host_key_check;
         self.status_msg = None;
 
+        let locale = self.app_state.read(cx).locale();
         let name = if as_clone {
-            format!("{} (副本)", conn.name)
+            format_cloned_connection_name(&conn.name, locale)
         } else {
             conn.name.clone()
         };
@@ -1311,13 +1441,14 @@ impl ConnectionsPanelView {
     }
 
     fn build_connection_request(&self, cx: &Context<Self>) -> Result<ConnectionRequest, String> {
+        let locale = self.app_state.read(cx).locale();
         let name = self.name_input.read(cx).value().trim().to_string();
         let jdbc_url = self.jdbc_url_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            return Err("连接名称不能为空。".into());
+            return Err(ConnectionsMsg::ValidationNameRequired.get(locale).into());
         }
         if jdbc_url.is_empty() {
-            return Err("连接 URL 不能为空。".into());
+            return Err(ConnectionsMsg::ValidationUrlRequired.get(locale).into());
         }
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
@@ -1428,13 +1559,13 @@ impl ConnectionsPanelView {
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok(profile) => {
                         this.editing_id = Some(profile.id);
                         this.refresh_connections_in_state(cx);
-                        this.status_msg =
-                            Some((true, format!("已保存连接「{}」", profile.name)));
+                        this.status_msg = Some((true, format_connection_saved(&profile.name, locale)));
                         this.sub_tab = ConnPanelTab::List;
                     }
                     Err(err) => {
@@ -1544,6 +1675,7 @@ impl ConnectionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let services = self.services.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
@@ -1551,10 +1683,8 @@ impl ConnectionsPanelView {
             let confirmed = request_confirmation(
                 app_state,
                 ConfirmationPrompt::DangerAction {
-                    title: format!("删除连接 — {name}"),
-                    description: format!(
-                        "删除连接「{name}」将同时关闭其连接池。请输入连接名称确认："
-                    ),
+                    title: format_delete_connection_title(&name, locale),
+                    description: format_delete_connection_description(&name, locale),
                     confirm_text: name.clone(),
                 },
                 cx,
@@ -1569,11 +1699,12 @@ impl ConnectionsPanelView {
             .await;
             update_weak(&weak, cx, |this, window, cx| match res {
                 Ok(_) => {
+                    let cur_locale = this.app_state.read(cx).locale();
                     if this.editing_id == Some(id) {
                         this.start_new_connection(window, cx);
                     }
                     this.refresh_connections_in_state(cx);
-                    this.status_msg = Some((true, format!("已删除连接「{name}」")));
+                    this.status_msg = Some((true, format_connection_deleted(&name, cur_locale)));
                     cx.notify();
                 }
                 Err(err) => {
@@ -1599,6 +1730,7 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let locale = self.app_state.read(cx).locale();
         let cid = conn.id;
         let c_select = conn.clone();
         let c_menu_edit = conn.clone();
@@ -1609,7 +1741,10 @@ impl ConnectionsPanelView {
 
         let has_tls = jdbc_url_has_tls(&conn.jdbc_url);
         let endpoint_summary = summarize_connection_endpoint(conn.db_type, &conn.jdbc_url);
-        let mut second_parts = vec![conn.db_type.label().to_string(), endpoint_summary];
+        let mut second_parts = vec![
+            conn.db_type.label_for(locale).to_string(),
+            endpoint_summary,
+        ];
         if !compact_pane && !conn.username.trim().is_empty() {
             second_parts.push(conn.username.trim().to_string());
         }
@@ -1622,7 +1757,7 @@ impl ConnectionsPanelView {
         let second_line = second_parts.join(" · ");
 
         let more_menu = zql_icon_button(("conn-row-more", cid as usize), IconName::Ellipsis)
-            .tooltip("更多操作")
+            .tooltip(ConnectionsMsg::MoreActionsTooltip.get(locale))
             .dropdown_menu(move |menu: PopupMenu, _, _| {
                 let e_use = entity.clone();
                 let e_test = entity.clone();
@@ -1633,9 +1768,9 @@ impl ConnectionsPanelView {
                 let clone_profile = c_menu_clone.clone();
                 let del_name = c_del_name.clone();
 
-                menu.min_w(px(168.0))
+                menu.min_w(px(200.0))
                     .item(
-                        PopupMenuItem::new("切换并打开连接")
+                        PopupMenuItem::new(ConnectionsMsg::MenuSwitchAndConnect.get(locale))
                             .icon(IconName::Play)
                             .disabled(is_active)
                             .on_click(move |_, _, cx| {
@@ -1646,7 +1781,7 @@ impl ConnectionsPanelView {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("测试连接")
+                        PopupMenuItem::new(ConnectionsMsg::MenuTestConnection.get(locale))
                             .icon(IconName::Plug)
                             .disabled(busy)
                             .on_click(move |_, window, cx| {
@@ -1656,7 +1791,7 @@ impl ConnectionsPanelView {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("编辑连接")
+                        PopupMenuItem::new(ConnectionsMsg::MenuEditConnection.get(locale))
                             .icon(IconName::Pencil)
                             .on_click(move |_, window, cx| {
                                 let p = edit_profile.clone();
@@ -1666,7 +1801,7 @@ impl ConnectionsPanelView {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("复制连接")
+                        PopupMenuItem::new(ConnectionsMsg::MenuDuplicateConnection.get(locale))
                             .icon(IconName::Copy)
                             .on_click(move |_, window, cx| {
                                 let p = clone_profile.clone();
@@ -1677,7 +1812,7 @@ impl ConnectionsPanelView {
                     )
                     .separator()
                     .item(
-                        PopupMenuItem::new("删除连接…")
+                        PopupMenuItem::new(ConnectionsMsg::MenuDeleteConnection.get(locale))
                             .icon(IconName::Trash)
                             .danger()
                             .on_click(move |_, window, cx| {
@@ -1779,7 +1914,11 @@ impl ConnectionsPanelView {
                             .gap(px(SPACE_XS))
                             .flex_shrink_0()
                             .when(is_active, |d| {
-                                d.child(tinted_badge("当前", tokens.primary, tokens))
+                                d.child(tinted_badge(
+                                    ConnectionsMsg::BadgeCurrent.get(locale),
+                                    tokens.primary,
+                                    tokens,
+                                ))
                             })
                             .when(
                                 conn.environment != Environment::Dev
@@ -1792,7 +1931,9 @@ impl ConnectionsPanelView {
                                     ))
                                 },
                             )
-                            .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
+                            .when(conn.readonly, |d| {
+                                d.child(readonly_badge_for(locale, tokens))
+                            })
                             .when(!compact_pane, |d| {
                                 d.when_some(conn.group_name.clone(), |d2, g| {
                                     d2.child(neutral_badge(g, tokens))
@@ -1832,7 +1973,11 @@ impl ConnectionsPanelView {
                                     } else {
                                         tokens.text_muted
                                     }))
-                                    .tooltip(if is_fav { "取消收藏" } else { "收藏连接" })
+                                    .tooltip(if is_fav {
+                                        ConnectionsMsg::RemoveFavoriteTooltip.get(locale)
+                                    } else {
+                                        ConnectionsMsg::AddFavoriteTooltip.get(locale)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.app_state.update(cx, |s, cx| {
@@ -1846,7 +1991,7 @@ impl ConnectionsPanelView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Plug)
-                                        .label("测试")
+                                        .label(ConnectionsMsg::BtnTestShort.get(locale))
                                         .disabled(busy)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -1861,11 +2006,14 @@ impl ConnectionsPanelView {
                                     .when(compact_pane, |b| {
                                         b.compact()
                                             .icon(IconName::Play)
-                                            .tooltip("切换并打开此连接")
+                                            .tooltip(ConnectionsMsg::TooltipSwitchAndOpen.get(locale))
                                     })
                                     .when(!compact_pane, |b| {
-                                        b.icon(IconName::Play)
-                                            .label(if is_active { "已激活" } else { "连接" })
+                                        b.icon(IconName::Play).label(if is_active {
+                                            ConnectionsMsg::BtnActive.get(locale)
+                                        } else {
+                                            ConnectionsMsg::BtnConnect.get(locale)
+                                        })
                                     })
                                     .disabled(is_active)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1922,6 +2070,7 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let locale = self.app_state.read(cx).locale();
         let (filtered, total, active_id, favs, kw) = self.sorted_filtered_connections(cx);
 
         let rows: Vec<_> = filtered
@@ -1971,12 +2120,12 @@ impl ConnectionsPanelView {
                             Select::new(&self.env_filter_select)
                                 .id("conn-env-filter")
                                 .small()
-                                .menu_width(px(156.0)),
+                                .menu_width(px(188.0)),
                         ),
                     )
                     .child(
                         div()
-                            .w(px(136.0))
+                            .w(px(144.0))
                             .flex_shrink_0()
                             .child(Input::new(&self.group_filter_input).small().cleanable(true)),
                     )
@@ -1984,7 +2133,7 @@ impl ConnectionsPanelView {
                         Button::new("conn-fav-only")
                             .small()
                             .icon(IconName::Star)
-                            .label("收藏")
+                            .label(ConnectionsMsg::BtnFavorites.get(locale))
                             .when(self.favorites_only, |b| b.secondary())
                             .when(!self.favorites_only, |b| b.outline())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1994,7 +2143,7 @@ impl ConnectionsPanelView {
                     )
                     .child(
                         zql_icon_button("conn-refresh-list", IconName::RefreshCw)
-                            .tooltip("刷新连接列表")
+                            .tooltip(ConnectionsMsg::TooltipRefreshList.get(locale))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_connections_in_state(cx);
                                 cx.notify();
@@ -2007,8 +2156,8 @@ impl ConnectionsPanelView {
             .child(if total == 0 {
                 PanelEmpty::render(
                     IconName::Database,
-                    "尚未配置数据库连接",
-                    Some("点击右上角「新建连接」添加第一个数据库连接。".into()),
+                    ConnectionsMsg::EmptyListTitle.get(locale),
+                    Some(ConnectionsMsg::EmptyListHint.get(locale).into()),
                     tokens,
                 )
                 .into_any_element()
@@ -2038,10 +2187,11 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let locale = self.app_state.read(cx).locale();
         let is_embedded = is_embedded_path_db(self.db_type);
         let active_conn_id = self.app_state.read(cx).active_connection_id;
 
-        // 1. 基本 section: [连接名称 * | 数据库类型 Select] + 驱动模式 Select
+        // 1. General section: [Connection Name * | Database Type Select] + Driver Mode Select
         let db_type_control = div()
             .w_full()
             .min_w_0()
@@ -2061,24 +2211,29 @@ impl ConnectionsPanelView {
             .id("cf-driver-mode-select")
             .into_any_element();
 
-        let basic_section = form_section("基本", None, tokens)
+        let basic_section = form_section(ConnectionsMsg::SectionBasic.get(locale), None, tokens)
             .child(
                 form_row()
                     .child(labeled_field(
-                        "连接名称 *",
+                        ConnectionsMsg::FieldConnectionName.get(locale),
                         Input::new(&self.name_input).into_any_element(),
                         None,
                         tokens,
                     ))
-                    .child(labeled_field("数据库类型", db_type_control, None, tokens)),
+                    .child(labeled_field(
+                        ConnectionsMsg::FieldDbType.get(locale),
+                        db_type_control,
+                        None,
+                        tokens,
+                    )),
             )
             .child(labeled_field_with_action(
-                "驱动模式",
+                ConnectionsMsg::FieldDriverMode.get(locale),
                 Button::new("cf-open-driver-runtime")
                     .ghost()
                     .small()
                     .icon(IconName::Layers)
-                    .label("管理驱动")
+                    .label(ConnectionsMsg::BtnManageDrivers.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_drivers(window, cx);
                     }))
@@ -2088,7 +2243,7 @@ impl ConnectionsPanelView {
                 tokens,
             ));
 
-        // 2. 连接 section: [主机 | 端口] + [数据库/文件路径 | 默认 Schema] + URL (with 手动编辑 URL Switch)
+        // 2. Connection section: [Host | Port] + [Database / File Path | Default Schema] + URL
         let db_field_control: AnyElement = if self.db_type == DbType::Sqlite {
             div()
                 .w_full()
@@ -2101,13 +2256,18 @@ impl ConnectionsPanelView {
                     Button::new("cf-browse-sqlite")
                         .outline()
                         .icon(IconName::FolderOpen)
-                        .label("浏览…")
-                        .on_click(cx.listener(|_this, _, window, cx| {
+                        .label(ConnectionsMsg::BtnBrowse.get(locale))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let cur_locale = this.app_state.read(cx).locale();
                             let rx = cx.prompt_for_paths(PathPromptOptions {
                                 files: true,
                                 directories: false,
                                 multiple: false,
-                                prompt: Some("选择 SQLite 数据库文件".into()),
+                                prompt: Some(
+                                    ConnectionsMsg::SelectSqliteFilePrompt
+                                        .get(cur_locale)
+                                        .into(),
+                                ),
                             });
                             let weak = cx.entity().downgrade();
                             cx.spawn_in(window, async move |_, cx| {
@@ -2136,7 +2296,7 @@ impl ConnectionsPanelView {
 
         let manual_url_switch = Switch::new("cf-manual-url-switch")
             .checked(self.manual_url)
-            .label("手动编辑 URL")
+            .label(ConnectionsMsg::SwitchManualUrl.get(locale))
             .on_change(cx.listener(|this, checked: &bool, window, cx| {
                 this.manual_url = *checked;
                 if !this.manual_url {
@@ -2148,77 +2308,78 @@ impl ConnectionsPanelView {
 
         let url_hint = if self.manual_url {
             (
-                SharedString::from("已开启手动编辑：修改上方主机/端口/数据库不会覆盖当前自定义 URL"),
+                SharedString::from(ConnectionsMsg::HintManualUrlEnabled.get(locale)),
                 tokens.text_muted,
             )
         } else {
             (
-                SharedString::from("修改主机、端口或数据库时自动同步生成 JDBC URL；直接编辑输入框将自动转为手动模式"),
+                SharedString::from(ConnectionsMsg::HintManualUrlAuto.get(locale)),
                 tokens.text_muted,
             )
         };
 
-        let connection_section = form_section("连接", None, tokens)
-            .when(!is_embedded, |d| {
-                d.child(
+        let connection_section =
+            form_section(ConnectionsMsg::SectionConnection.get(locale), None, tokens)
+                .when(!is_embedded, |d| {
+                    d.child(
+                        form_row()
+                            .child(labeled_field(
+                                ConnectionsMsg::FieldHost.get(locale),
+                                Input::new(&self.host_input).into_any_element(),
+                                None,
+                                tokens,
+                            ))
+                            .child(labeled_field(
+                                ConnectionsMsg::FieldPort.get(locale),
+                                Input::new(&self.port_input).into_any_element(),
+                                None,
+                                tokens,
+                            )),
+                    )
+                })
+                .child(
                     form_row()
                         .child(labeled_field(
-                            "主机 Host",
-                            Input::new(&self.host_input).into_any_element(),
+                            if self.db_type == DbType::Sqlite {
+                                ConnectionsMsg::FieldSqlitePath.get(locale)
+                            } else if self.db_type == DbType::H2 {
+                                ConnectionsMsg::FieldH2Target.get(locale)
+                            } else {
+                                ConnectionsMsg::FieldDatabaseOrService.get(locale)
+                            },
+                            db_field_control,
                             None,
                             tokens,
                         ))
                         .child(labeled_field(
-                            "端口 Port",
-                            Input::new(&self.port_input).into_any_element(),
+                            ConnectionsMsg::FieldDefaultSchema.get(locale),
+                            Input::new(&self.default_schema_input).into_any_element(),
                             None,
                             tokens,
                         )),
                 )
-            })
-            .child(
-                form_row()
-                    .child(labeled_field(
-                        if self.db_type == DbType::Sqlite {
-                            "数据库文件路径"
-                        } else if self.db_type == DbType::H2 {
-                            "H2 目标标识 / 路径"
-                        } else {
-                            "数据库 / 服务名"
-                        },
-                        db_field_control,
-                        None,
-                        tokens,
-                    ))
-                    .child(labeled_field(
-                        "默认 Schema",
-                        Input::new(&self.default_schema_input).into_any_element(),
-                        None,
-                        tokens,
-                    )),
-            )
-            .child(labeled_field_with_action(
-                "连接 URL (JDBC URI) *",
-                manual_url_switch.into_any_element(),
-                Input::new(&self.jdbc_url_input).into_any_element(),
-                Some(url_hint),
-                tokens,
-            ));
+                .child(labeled_field_with_action(
+                    ConnectionsMsg::FieldJdbcUrl.get(locale),
+                    manual_url_switch.into_any_element(),
+                    Input::new(&self.jdbc_url_input).into_any_element(),
+                    Some(url_hint),
+                    tokens,
+                ));
 
-        // 3. 认证 section: [用户名 | 密码]
-        let auth_section = form_section("认证", None, tokens).child(
+        // 3. Authentication section: [Username | Password]
+        let auth_section = form_section(ConnectionsMsg::SectionAuth.get(locale), None, tokens).child(
             form_row()
                 .child(labeled_field(
-                    "用户名",
+                    ConnectionsMsg::FieldUsername.get(locale),
                     Input::new(&self.username_input).into_any_element(),
                     None,
                     tokens,
                 ))
                 .child(labeled_field(
-                    "密码",
+                    ConnectionsMsg::FieldPassword.get(locale),
                     Input::new(&self.password_input).into_any_element(),
                     if self.editing_id.is_some() {
-                        Some("编辑已有连接时留空或保留掩码即不修改原密码".into())
+                        Some(ConnectionsMsg::HintPasswordKeep.get(locale).into())
                     } else {
                         None
                     },
@@ -2226,16 +2387,28 @@ impl ConnectionsPanelView {
                 )),
         );
 
-        // 4. 安全 section (`M8`): 运行环境 semantic 3-tone segmented control + 只读连接 explicit Switch
+        // 4. Security section (`M8`): Environment semantic 3-tone segmented control + Read-only Switch
         let ent_env = cx.entity();
         let env_trough = SegmentedControl::new("cf-env-seg-ctrl")
             .md()
             .full_width()
             .items(
                 [
-                    (Environment::Dev, "开发 (DEV)", tokens.success),
-                    (Environment::Test, "测试 (TEST)", tokens.env_test),
-                    (Environment::Prod, "生产 (PROD)", tokens.danger),
+                    (
+                        Environment::Dev,
+                        ConnectionsMsg::EnvSegmentDev.get(locale),
+                        tokens.success,
+                    ),
+                    (
+                        Environment::Test,
+                        ConnectionsMsg::EnvSegmentTest.get(locale),
+                        tokens.env_test,
+                    ),
+                    (
+                        Environment::Prod,
+                        ConnectionsMsg::EnvSegmentProd.get(locale),
+                        tokens.danger,
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -2286,85 +2459,93 @@ impl ConnectionsPanelView {
                     .checked(self.readonly)
                     .color(ThemeTokens::color(tokens.readonly_accent))
                     .label(if self.readonly {
-                        "已启用只读保护"
+                        ConnectionsMsg::SwitchReadonlyEnabled.get(locale)
                     } else {
-                        "未启用（允许写入）"
+                        ConnectionsMsg::SwitchReadonlyDisabled.get(locale)
                     })
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.readonly = *checked;
                         cx.notify();
                     })),
             )
-            .when(self.readonly, |d| d.child(readonly_badge(tokens)));
+            .when(self.readonly, |d| {
+                d.child(readonly_badge_for(locale, tokens))
+            });
 
-        let security_section = form_section("安全", None, tokens).child(
-            form_row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_XS))
-                        .child(field_label("运行环境", tokens))
-                        .child(env_trough)
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(env_hint_color))
-                                .child("生产环境执行写操作或 DDL 时需输入完整连接名二次确认"),
-                        ),
-                )
-                .child(labeled_field(
-                    "只读连接",
-                    readonly_control.into_any_element(),
-                    Some("开启后由 ExecutionGuard 拦截一切写入与 DDL".into()),
-                    tokens,
-                )),
-        );
-
-        // 5. 组织 section: [分组 | 标签] + 备注描述 + 初始化 SQL
-        let org_section = form_section("组织", None, tokens)
-            .child(
+        let security_section =
+            form_section(ConnectionsMsg::SectionSecurity.get(locale), None, tokens).child(
                 form_row()
+                    .child(
+                        form_cell()
+                            .child(field_label(
+                                ConnectionsMsg::FieldEnvironment.get(locale),
+                                tokens,
+                            ))
+                            .child(env_trough)
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(env_hint_color))
+                                    .child(ConnectionsMsg::HintProdConfirmation.get(locale)),
+                            ),
+                    )
                     .child(labeled_field(
-                        "分组",
-                        Input::new(&self.group_input).into_any_element(),
-                        None,
-                        tokens,
-                    ))
-                    .child(labeled_field(
-                        "标签",
-                        Input::new(&self.tags_input).into_any_element(),
-                        None,
+                        ConnectionsMsg::FieldReadonly.get(locale),
+                        readonly_control.into_any_element(),
+                        Some(ConnectionsMsg::HintReadonlyGuard.get(locale).into()),
                         tokens,
                     )),
-            )
-            .child(labeled_field(
-                "备注描述",
-                Input::new(&self.desc_input).into_any_element(),
-                None,
-                tokens,
-            ))
-            .child(labeled_field(
-                "初始化 SQL（新建物理连接时自动执行，可选）",
-                div()
-                    .h(px(68.0))
-                    .child(Editor::new(&self.init_sql_editor).h_full().bordered(true))
-                    .into_any_element(),
-                None,
-                tokens,
-            ));
+            );
 
-        // 6. SSH 隧道（可折叠） section — backed by `gpui-kit` `Collapsible`
+        // 5. Organization section: [Group | Tags] + Description + Init SQL
+        let org_section =
+            form_section(ConnectionsMsg::SectionOrganization.get(locale), None, tokens)
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldGroup.get(locale),
+                            Input::new(&self.group_input).into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldTags.get(locale),
+                            Input::new(&self.tags_input).into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                )
+                .child(labeled_field(
+                    ConnectionsMsg::FieldDescription.get(locale),
+                    Input::new(&self.desc_input).into_any_element(),
+                    None,
+                    tokens,
+                ))
+                .child(labeled_field(
+                    ConnectionsMsg::FieldInitSql.get(locale),
+                    div()
+                        .h(px(68.0))
+                        .child(Editor::new(&self.init_sql_editor).h_full().bordered(true))
+                        .into_any_element(),
+                    None,
+                    tokens,
+                ));
+
+        // 6. SSH Tunnel (collapsible) section — backed by `gpui-kit` `Collapsible`
         let ent_ssh_auth = cx.entity();
         let ssh_auth_trough = SegmentedControl::new("cf-ssh-auth-ctrl")
             .md()
             .full_width()
             .items(
                 [
-                    (SshAuthMode::Password, "密码认证"),
-                    (SshAuthMode::PrivateKey, "私钥认证"),
+                    (
+                        SshAuthMode::Password,
+                        ConnectionsMsg::SshAuthPassword.get(locale),
+                    ),
+                    (
+                        SshAuthMode::PrivateKey,
+                        ConnectionsMsg::SshAuthPrivateKey.get(locale),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -2426,16 +2607,20 @@ impl ConnectionsPanelView {
                             .text_size(px(FONT_LG))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
-                            .child("SSH 隧道"),
+                            .child(ConnectionsMsg::SectionSshTunnel.get(locale)),
                     )
                     .when(self.ssh_enabled, |d| {
-                        d.child(tinted_badge("安全通道已启用", tokens.primary, tokens))
+                        d.child(tinted_badge(
+                            ConnectionsMsg::PillSshActive.get(locale),
+                            tokens.primary,
+                            tokens,
+                        ))
                     }),
             )
             .child(
                 Switch::new("cf-ssh-enable-switch")
                     .checked(self.ssh_enabled)
-                    .label("启用 SSH 跳板隧道")
+                    .label(ConnectionsMsg::SwitchEnableSsh.get(locale))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.ssh_enabled = *checked;
                         if *checked {
@@ -2456,13 +2641,13 @@ impl ConnectionsPanelView {
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("开启右上角「启用 SSH 跳板隧道」后，连接将通过 SSH 端口转发建立。"),
+                        .child(ConnectionsMsg::HintSshEnable.get(locale)),
                 )
             })
             .child(
                 form_row()
                     .child(labeled_field(
-                        "SSH 主机",
+                        ConnectionsMsg::FieldSshHost.get(locale),
                         Input::new(&self.ssh_host_input)
                             .disabled(!self.ssh_enabled)
                             .into_any_element(),
@@ -2470,7 +2655,7 @@ impl ConnectionsPanelView {
                         tokens,
                     ))
                     .child(labeled_field(
-                        "SSH 端口",
+                        ConnectionsMsg::FieldSshPort.get(locale),
                         Input::new(&self.ssh_port_input)
                             .disabled(!self.ssh_enabled)
                             .into_any_element(),
@@ -2481,7 +2666,7 @@ impl ConnectionsPanelView {
             .child(
                 form_row()
                     .child(labeled_field(
-                        "SSH 用户名",
+                        ConnectionsMsg::FieldSshUsername.get(locale),
                         Input::new(&self.ssh_user_input)
                             .disabled(!self.ssh_enabled)
                             .into_any_element(),
@@ -2489,7 +2674,7 @@ impl ConnectionsPanelView {
                         tokens,
                     ))
                     .child(labeled_field(
-                        "SSH 认证方式",
+                        ConnectionsMsg::FieldSshAuthMode.get(locale),
                         ssh_auth_trough.into_any_element(),
                         None,
                         tokens,
@@ -2499,7 +2684,7 @@ impl ConnectionsPanelView {
                 d2.child(
                     form_row()
                         .child(labeled_field(
-                            "SSH 密码",
+                            ConnectionsMsg::FieldSshPassword.get(locale),
                             Input::new(&self.ssh_pass_input)
                                 .disabled(!self.ssh_enabled)
                                 .into_any_element(),
@@ -2507,7 +2692,7 @@ impl ConnectionsPanelView {
                             tokens,
                         ))
                         .child(labeled_field(
-                            "预期服务器指纹 (SHA256)",
+                            ConnectionsMsg::FieldSshFingerprint.get(locale),
                             Input::new(&self.ssh_fingerprint_input)
                                 .disabled(!self.ssh_enabled)
                                 .into_any_element(),
@@ -2518,7 +2703,7 @@ impl ConnectionsPanelView {
             })
             .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |d2| {
                 d2.child(labeled_field(
-                    "PEM / OpenSSH 私钥内容",
+                    ConnectionsMsg::FieldSshPrivateKey.get(locale),
                     Textarea::new(&self.ssh_key_input)
                         .h(px(76.0))
                         .disabled(!self.ssh_enabled)
@@ -2529,7 +2714,7 @@ impl ConnectionsPanelView {
                 .child(
                     form_row()
                         .child(labeled_field(
-                            "私钥口令 (Passphrase)",
+                            ConnectionsMsg::FieldSshPassphrase.get(locale),
                             Input::new(&self.ssh_passphrase_input)
                                 .disabled(!self.ssh_enabled)
                                 .into_any_element(),
@@ -2537,7 +2722,7 @@ impl ConnectionsPanelView {
                             tokens,
                         ))
                         .child(labeled_field(
-                            "预期服务器指纹 (SHA256)",
+                            ConnectionsMsg::FieldSshFingerprint.get(locale),
                             Input::new(&self.ssh_fingerprint_input)
                                 .disabled(!self.ssh_enabled)
                                 .into_any_element(),
@@ -2551,7 +2736,7 @@ impl ConnectionsPanelView {
                     .disabled(!self.ssh_enabled)
                     .checked(self.ssh_skip_host_key)
                     .color(ThemeTokens::color(tokens.warning))
-                    .label("跳过 SSH 主机指纹校验（仅限受信任内网环境）")
+                    .label(ConnectionsMsg::SwitchSshSkipHostKey.get(locale))
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                         this.ssh_skip_host_key = *checked;
                         cx.notify();
@@ -2562,7 +2747,7 @@ impl ConnectionsPanelView {
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.warning))
-                        .child("⚠ 已关闭 SSH 主机指纹核验：存在中间人攻击风险，生产跳板机建议填写 SHA256 指纹。"),
+                        .child(ConnectionsMsg::WarningSshSkipHostKey.get(locale)),
                 )
             });
 
@@ -2604,12 +2789,16 @@ impl ConnectionsPanelView {
                 Some(_) => {
                     let cur_name = self.name_input.read(cx).value();
                     if cur_name.trim().is_empty() {
-                        "编辑数据库连接".to_string()
+                        ConnectionsMsg::FormTitleEditDatabase
+                            .get(locale)
+                            .to_string()
                     } else {
-                        format!("编辑连接 · {cur_name}")
+                        format_edit_connection_header(&cur_name, locale)
                     }
                 }
-                None => "新建数据库连接".to_string(),
+                None => ConnectionsMsg::FormTitleNewDatabase
+                    .get(locale)
+                    .to_string(),
             };
             div()
                 .w_full()
@@ -2636,9 +2825,11 @@ impl ConnectionsPanelView {
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(title),
                         )
-                        .child(db_type_badge(self.db_type, tokens))
+                        .child(db_type_badge_for(self.db_type, locale, tokens))
                         .child(connection_env_badge(self.environment, &draft_tags, tokens))
-                        .when(self.readonly, |d| d.child(readonly_badge(tokens)))
+                        .when(self.readonly, |d| {
+                            d.child(readonly_badge_for(locale, tokens))
+                        })
                         .when(self.ssh_enabled, |d| {
                             d.child(tinted_badge("SSH", tokens.primary, tokens))
                         })
@@ -2654,7 +2845,7 @@ impl ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Play)
-                                .label("切入工作台")
+                                .label(ConnectionsMsg::BtnOpenInWorkbench.get(locale))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.app_state
                                         .update(cx, |s, cx| s.select_connection(eid, cx));
@@ -2665,11 +2856,11 @@ impl ConnectionsPanelView {
         });
 
         let cancel_label = if !use_master_detail {
-            "取消"
+            ConnectionsMsg::BtnCancel.get(locale)
         } else if self.editing_id.is_some() {
-            "还原修改"
+            ConnectionsMsg::BtnRevertChanges.get(locale)
         } else {
-            "重置"
+            ConnectionsMsg::BtnReset.get(locale)
         };
 
         div()
@@ -2727,7 +2918,7 @@ impl ConnectionsPanelView {
                         Button::new("cf-test-draft")
                             .outline()
                             .icon(IconName::Plug)
-                            .label("测试连接")
+                            .label(ConnectionsMsg::BtnTestConnection.get(locale))
                             .loading(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.test_draft(window, cx);
@@ -2751,7 +2942,7 @@ impl ConnectionsPanelView {
                                 Button::new("cf-save")
                                     .primary()
                                     .icon(IconName::Save)
-                                    .label("保存连接")
+                                    .label(ConnectionsMsg::BtnSaveConnection.get(locale))
                                     .loading(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_form(window, cx);
@@ -2766,13 +2957,15 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let locale = self.app_state.read(cx).locale();
         let Some(ov) = &self.driver_overview else {
-            return PanelLoading::render("正在检测本地驱动运行时…", tokens).into_any_element();
+            return PanelLoading::render(ConnectionsMsg::DriversLoading.get(locale), tokens)
+                .into_any_element();
         };
         let java = ov
             .java_version
             .as_deref()
-            .unwrap_or("首次安装外置 JDBC 驱动时自动按需下载 Java 17");
+            .unwrap_or_else(|| ConnectionsMsg::JavaAutoDownloadHint.get(locale));
         let agent_missing = ov.jdbc_agent_jar.is_none();
         let busy = self.driver_busy();
         let jdbc_rows = ov.entries.iter().enumerate().filter_map(|(i, entry)| {
@@ -2801,23 +2994,23 @@ impl ConnectionsPanelView {
                 .map(|(_, phase)| phase.clone());
             let error = self.driver_errors.get(&db);
             let label = if db == DbType::SqlServer {
-                "SQL Server（可选 JDBC）".to_owned()
+                ConnectionsMsg::SqlServerOptionalJdbc.get(locale)
             } else {
-                entry.label.clone()
+                db.label_for(locale)
             };
             let detail = if installed {
-                entry.matched_jdbc_jars.join("、")
+                format_driver_jar_list(&entry.matched_jdbc_jars, locale)
             } else if has_primary && !missing_companions.is_empty() {
-                format!(
-                    "{}（缺少字符集扩展 {}）",
-                    entry.matched_jdbc_jars.join("、"),
-                    missing_companions.join("、")
+                format_driver_missing_companions(
+                    &entry.matched_jdbc_jars,
+                    &missing_companions,
+                    locale,
                 )
             } else if !entry.matched_jdbc_jars.is_empty() {
-                format!(
-                    "{}（缺少主驱动 {}）",
-                    entry.matched_jdbc_jars.join("、"),
-                    artifact.artifact_id
+                format_driver_missing_primary(
+                    &entry.matched_jdbc_jars,
+                    &artifact.artifact_id,
+                    locale,
                 )
             } else if !companions.is_empty() {
                 let names = std::iter::once(artifact.artifact_id.as_str())
@@ -2880,7 +3073,7 @@ impl ConnectionsPanelView {
                     Button::new(("drv-cancel", i))
                         .ghost()
                         .small()
-                        .label("取消")
+                        .label(ConnectionsMsg::BtnCancel.get(locale))
                         .on_click(cx.listener(move |this, _, _, _| {
                             let coordinator = this.services.ops.coordinator.clone();
                             crate::runtime::tokio_handle().spawn(async move {
@@ -2889,18 +3082,25 @@ impl ConnectionsPanelView {
                         })),
                 );
             } else if ready {
-                row = row.child(tinted_badge("已就绪", tokens.success, tokens));
+                row = row.child(tinted_badge(
+                    ConnectionsMsg::PillDriverReady.get(locale),
+                    tokens.success,
+                    tokens,
+                ));
             } else if agent_missing {
-                row = row.child(neutral_badge("代理不可用", tokens));
+                row = row.child(neutral_badge(
+                    ConnectionsMsg::PillAgentUnavailable.get(locale),
+                    tokens,
+                ));
             } else {
                 let action = if error.is_some() {
-                    "重试安装"
+                    ConnectionsMsg::BtnRetryInstall.get(locale)
                 } else if installed {
-                    "安装 Java 运行时"
+                    ConnectionsMsg::BtnInstallJavaRuntime.get(locale)
                 } else if has_primary && !missing_companions.is_empty() {
-                    "补全组件"
+                    ConnectionsMsg::BtnCompleteComponents.get(locale)
                 } else {
-                    "下载并安装"
+                    ConnectionsMsg::BtnDownloadInstall.get(locale)
                 };
                 row = row.child(
                     Button::new(("drv-prepare", i))
@@ -2937,52 +3137,63 @@ impl ConnectionsPanelView {
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(fg)
                     .child(db_type_icon(entry.db_type, 13.0, fg))
-                    .child(format!("{} 纯 Rust 内置", entry.label))
+                    .child(format_native_builtin_pill(
+                        entry.db_type.label_for(locale),
+                        locale,
+                    ))
             });
 
-        let mut env_section = form_section("运行环境与组件目录", None, tokens)
-            .child(
-                flat_row(tokens)
-                    .child(
-                        div()
-                            .text_size(px(FONT_MD))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(tokens.text))
-                            .child("Java 运行时"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(java.to_string()),
-                    ),
-            )
-            .when(!agent_missing, |d| {
-                d.child(
+        let mut env_section =
+            form_section(ConnectionsMsg::SectionRuntimeAndDirs.get(locale), None, tokens)
+                .child(
                     flat_row(tokens)
                         .child(
                             div()
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text))
-                                .child("隔离 JDBC 代理 (zql-jdbc-agent)"),
+                                .child(ConnectionsMsg::RowJavaRuntime.get(locale)),
                         )
-                        .child(tinted_badge("随应用内置", tokens.success, tokens)),
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(java.to_string()),
+                        ),
                 )
-            });
+                .when(!agent_missing, |d| {
+                    d.child(
+                        flat_row(tokens)
+                            .child(
+                                div()
+                                    .text_size(px(FONT_MD))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(ConnectionsMsg::RowIsolatedJdbcAgent.get(locale)),
+                            )
+                            .child(tinted_badge(
+                                ConnectionsMsg::PillBundledWithApp.get(locale),
+                                tokens.success,
+                                tokens,
+                            )),
+                    )
+                });
 
-        for (title, path, count) in [
+        for (btn_id, title_msg, path, count) in [
             (
-                "JDBC 驱动目录",
+                "drv-copy-jdbc-dir",
+                ConnectionsMsg::DirJdbcDrivers,
                 ov.jdbc_drivers_dir.clone(),
                 ov.installed_jdbc_jars.len(),
             ),
             (
-                "独立原生 Agent 目录",
+                "drv-copy-agents-dir",
+                ConnectionsMsg::DirExternalAgents,
                 ov.agents_dir.clone(),
                 ov.installed_external_agents.len(),
             ),
         ] {
+            let title = title_msg.get(locale);
             let path_display = path.clone();
             env_section = env_section.child(
                 flat_row(tokens)
@@ -3006,7 +3217,10 @@ impl ConnectionsPanelView {
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child(title),
                                     )
-                                    .child(neutral_badge(format!("{count} 个组件"), tokens)),
+                                    .child(neutral_badge(
+                                        format_component_count(count, locale),
+                                        tokens,
+                                    )),
                             )
                             .child(
                                 div()
@@ -3019,15 +3233,18 @@ impl ConnectionsPanelView {
                             ),
                     )
                     .child(
-                        Button::new(title)
+                        Button::new(btn_id)
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
-                            .label("复制路径")
+                            .label(ConnectionsMsg::BtnCopyPath.get(locale))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let cur_locale = this.app_state.read(cx).locale();
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                                this.driver_feedback =
-                                    Some((true, format!("已复制{title}路径")));
+                                this.driver_feedback = Some((
+                                    true,
+                                    format_copied_dir_path(title_msg.get(cur_locale), cur_locale),
+                                ));
                                 cx.notify();
                             })),
                     ),
@@ -3049,17 +3266,18 @@ impl ConnectionsPanelView {
                     })
                     .child(
                         form_section(
-                            "纯 Rust 内置驱动",
-                            Some("零外部依赖开箱即用，默认优先路由至内置原生驱动。".into()),
+                            ConnectionsMsg::SectionNativeDrivers.get(locale),
+                            Some(ConnectionsMsg::SectionNativeDriversSubtitle.get(locale).into()),
                             tokens,
                         )
                         .child(div().flex().flex_wrap().gap(px(SPACE_SM)).children(native_pills)),
                     )
                     .child(
                         form_section(
-                            "按需外置 JDBC 驱动",
+                            ConnectionsMsg::SectionExternalJdbcDrivers.get(locale),
                             Some(
-                                "首次连接时自动下载所需组件，也可提前从 Maven Central 安装或从右上角导入本地 JAR。"
+                                ConnectionsMsg::SectionExternalJdbcDriversSubtitle
+                                    .get(locale)
                                     .into(),
                             ),
                             tokens,
@@ -3067,7 +3285,7 @@ impl ConnectionsPanelView {
                         .when(agent_missing, |d| {
                             d.child(inline_feedback_banner(
                                 false,
-                                "缺少内置 JDBC 代理，请重新安装 ZQL。",
+                                ConnectionsMsg::ErrMissingBundledJdbcAgent.get(locale),
                                 tokens,
                             ))
                         })
@@ -3083,6 +3301,7 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let locale = self.app_state.read(cx).locale();
         let (filtered, total, active_conn_id, fav_ids, kw) = self.sorted_filtered_connections(cx);
 
         let mut list_items = div()
@@ -3133,14 +3352,14 @@ impl ConnectionsPanelView {
                                     Select::new(&self.env_filter_select)
                                         .id("conn-md-env-filter")
                                         .small()
-                                        .menu_width(px(156.0)),
+                                        .menu_width(px(188.0)),
                                 ),
                             )
                             .child(
                                 Button::new("conn-md-fav-only")
                                     .small()
                                     .icon(IconName::Star)
-                                    .label("收藏")
+                                    .label(ConnectionsMsg::BtnFavorites.get(locale))
                                     .when(self.favorites_only, |b| b.secondary())
                                     .when(!self.favorites_only, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3151,7 +3370,7 @@ impl ConnectionsPanelView {
                             .child(div().flex_1())
                             .child(
                                 zql_icon_button("conn-md-refresh", IconName::RefreshCw)
-                                    .tooltip("刷新连接列表与连接池状态")
+                                    .tooltip(ConnectionsMsg::TooltipRefreshListAndPool.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_connections_in_state(cx);
                                         this.refresh_pool_status(window, cx);
@@ -3163,8 +3382,8 @@ impl ConnectionsPanelView {
             .child(if total == 0 {
                 PanelEmpty::render(
                     IconName::Database,
-                    "暂无连接",
-                    Some("在右侧填写并保存第一个数据库连接".into()),
+                    ConnectionsMsg::EmptyMasterTitle.get(locale),
+                    Some(ConnectionsMsg::EmptyMasterHint.get(locale).into()),
                     tokens,
                 )
                 .into_any_element()
@@ -3208,6 +3427,7 @@ impl ConnectionsPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
+        let locale = self.app_state.read(cx).locale();
         let is_diag = !ok && is_driver_or_501_diagnostic(&message);
         let accent = if ok {
             tokens.success
@@ -3257,7 +3477,11 @@ impl ConnectionsPanelView {
                             .text_color(fg),
                     )
                     .when(is_diag, |d| {
-                        d.child(tinted_badge("501 / 驱动诊断", tokens.warning, tokens))
+                        d.child(tinted_badge(
+                            ConnectionsMsg::PillDriverDiagnostic.get(locale),
+                            tokens.warning,
+                            tokens,
+                        ))
                     })
                     .child(
                         div()
@@ -3280,7 +3504,7 @@ impl ConnectionsPanelView {
                     .secondary()
                     .small()
                     .icon(IconName::Layers)
-                    .label("前往驱动管理")
+                    .label(ConnectionsMsg::BtnGoToDrivers.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_drivers(window, cx);
                     })),
@@ -3288,7 +3512,7 @@ impl ConnectionsPanelView {
         } else if !ok {
             right = right.child(
                 zql_icon_button("cf-feedback-copy", IconName::Copy)
-                    .tooltip("复制错误详情")
+                    .tooltip(ConnectionsMsg::TooltipCopyError.get(locale))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(msg_copy.clone()));
                     }),
@@ -3301,10 +3525,11 @@ impl ConnectionsPanelView {
 
 impl Render for ConnectionsPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, conn_count, explorer_collapsed, explorer_width) = {
+        let (tokens, locale, conn_count, explorer_collapsed, explorer_width) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
+                st.locale(),
                 st.connections.len(),
                 st.explorer_collapsed,
                 st.explorer_width,
@@ -3321,7 +3546,7 @@ impl Render for ConnectionsPanelView {
             viewport_w >= 1100.0 && panel_avail_w >= MASTER_DETAIL_MIN_PANEL_WIDTH;
 
         // Top `panel_toolbar` (`M2`): removes redundant instructional text; keeps single `.primary()`
-        // per viewport (in master-detail, bottom `保存连接` is the sole `.primary()`, so `+ 新建连接`
+        // per viewport (in master-detail, bottom save button is the sole `.primary()`, so new button
         // uses `.secondary()`).
         let top_toolbar = match self.sub_tab {
             ConnPanelTab::List | ConnPanelTab::Form if use_master_detail => panel_toolbar()
@@ -3335,7 +3560,10 @@ impl Render for ConnectionsPanelView {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .min_w_0()
-                        .child(neutral_badge(format!("共 {conn_count} 个连接"), &tokens)),
+                        .child(neutral_badge(
+                            format_connection_count(conn_count, locale),
+                            &tokens,
+                        )),
                 )
                 .child(
                     div()
@@ -3348,7 +3576,7 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Layers)
-                                .label("驱动管理")
+                                .label(ConnectionsMsg::BtnDrivers.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_drivers(window, cx);
                                 })),
@@ -3358,8 +3586,8 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::HardDrive)
-                                .label("配置归档")
-                                .tooltip("前往「系统设置 → 配置与归档」导出或导入加密配置")
+                                .label(ConnectionsMsg::BtnConfigArchive.get(locale))
+                                .tooltip(ConnectionsMsg::TooltipOpenConfigArchive.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.app_state.update(cx, |s, cx| {
                                         s.open_settings(Some(SettingsSection::ConfigArchive), cx);
@@ -3371,7 +3599,7 @@ impl Render for ConnectionsPanelView {
                                 .secondary()
                                 .small()
                                 .icon(IconName::Plus)
-                                .label("新建连接")
+                                .label(ConnectionsMsg::BtnNewConnection.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_new_connection(window, cx);
                                 })),
@@ -3382,7 +3610,10 @@ impl Render for ConnectionsPanelView {
                 .py(px(SPACE_SM))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .child(neutral_badge(format!("共 {conn_count} 个连接"), &tokens))
+                .child(neutral_badge(
+                    format_connection_count(conn_count, locale),
+                    &tokens,
+                ))
                 .child(
                     div()
                         .flex()
@@ -3394,7 +3625,7 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Layers)
-                                .label("驱动管理")
+                                .label(ConnectionsMsg::BtnDrivers.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_drivers(window, cx);
                                 })),
@@ -3404,8 +3635,8 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::HardDrive)
-                                .label("配置归档")
-                                .tooltip("前往「系统设置 → 配置与归档」导出或导入加密配置")
+                                .label(ConnectionsMsg::BtnConfigArchive.get(locale))
+                                .tooltip(ConnectionsMsg::TooltipOpenConfigArchive.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.app_state.update(cx, |s, cx| {
                                         s.open_settings(Some(SettingsSection::ConfigArchive), cx);
@@ -3417,7 +3648,7 @@ impl Render for ConnectionsPanelView {
                                 .primary()
                                 .small()
                                 .icon(IconName::Plus)
-                                .label("新建连接")
+                                .label(ConnectionsMsg::BtnNewConnection.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_new_connection(window, cx);
                                 })),
@@ -3438,7 +3669,7 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::ChevronLeft)
-                                .label("返回连接列表")
+                                .label(ConnectionsMsg::BtnBackToConnectionsList.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sub_tab = ConnPanelTab::List;
                                     cx.notify();
@@ -3450,9 +3681,9 @@ impl Render for ConnectionsPanelView {
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child(if self.editing_id.is_some() {
-                                    "编辑连接"
+                                    ConnectionsMsg::TitleEditConnection.get(locale)
                                 } else {
-                                    "新建连接"
+                                    ConnectionsMsg::BtnNewConnection.get(locale)
                                 }),
                         ),
                 ),
@@ -3471,11 +3702,15 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::ChevronLeft)
-                                .label(if self.driver_return_tab == ConnPanelTab::Form && !use_master_detail {
-                                    "返回连接编辑"
-                                } else {
-                                    "返回连接管理"
-                                })
+                                .label(
+                                    if self.driver_return_tab == ConnPanelTab::Form
+                                        && !use_master_detail
+                                    {
+                                        ConnectionsMsg::BtnBackToEditor.get(locale)
+                                    } else {
+                                        ConnectionsMsg::BtnBackToConnections.get(locale)
+                                    },
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sub_tab = this.driver_return_tab;
                                     cx.notify();
@@ -3486,7 +3721,7 @@ impl Render for ConnectionsPanelView {
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.text))
-                                .child("驱动运行时管理"),
+                                .child(ConnectionsMsg::TitleDriverRuntime.get(locale)),
                         ),
                 )
                 .child(
@@ -3499,7 +3734,7 @@ impl Render for ConnectionsPanelView {
                                 .secondary()
                                 .small()
                                 .icon(IconName::Upload)
-                                .label("导入本地 JAR")
+                                .label(ConnectionsMsg::BtnImportLocalJar.get(locale))
                                 .loading(self.driver_importing)
                                 .disabled(self.driver_busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3511,7 +3746,7 @@ impl Render for ConnectionsPanelView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::RefreshCw)
-                                .label("刷新检测")
+                                .label(ConnectionsMsg::BtnRefreshDetection.get(locale))
                                 .loading(self.driver_refreshing)
                                 .disabled(self.driver_busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3553,13 +3788,32 @@ impl Render for ConnectionsPanelView {
     }
 }
 
-/// Format connection card subtitle without a trailing `· 用户:` when username is blank (e.g. SQLite).
+fn build_env_filter_items(locale: Locale) -> Vec<PlainSelectItem<Option<Environment>>> {
+    vec![
+        PlainSelectItem::new(None, ConnectionsMsg::EnvFilterAll.get(locale)),
+        PlainSelectItem::new(
+            Some(Environment::Dev),
+            ConnectionsMsg::EnvDevWithCode.get(locale),
+        ),
+        PlainSelectItem::new(
+            Some(Environment::Test),
+            ConnectionsMsg::EnvTestWithCode.get(locale),
+        ),
+        PlainSelectItem::new(
+            Some(Environment::Prod),
+            ConnectionsMsg::EnvProdWithCode.get(locale),
+        ),
+    ]
+}
+
+/// Format connection card subtitle in `locale` without a trailing user label when username is blank (e.g. SQLite).
+pub fn format_connection_subtitle_for(jdbc_url: &str, username: &str, locale: Locale) -> String {
+    crate::i18n::connections::format_connection_subtitle(jdbc_url, username, locale)
+}
+
+/// Format connection card subtitle without a trailing user label when username is blank (e.g. SQLite).
 pub fn format_connection_subtitle(jdbc_url: &str, username: &str) -> String {
-    if username.trim().is_empty() {
-        jdbc_url.to_string()
-    } else {
-        format!("{jdbc_url}  ·  用户: {username}")
-    }
+    format_connection_subtitle_for(jdbc_url, username, current_locale())
 }
 
 #[cfg(test)]
@@ -3675,18 +3929,46 @@ mod tests {
 
     #[test]
     fn connection_subtitle_omits_empty_username() {
+        for &loc in Locale::ALL {
+            assert_eq!(
+                format_connection_subtitle_for("jdbc:sqlite:/tmp/demo.db", "", loc),
+                "jdbc:sqlite:/tmp/demo.db"
+            );
+            assert_eq!(
+                format_connection_subtitle_for("jdbc:sqlite:/tmp/demo.db", "   ", loc),
+                "jdbc:sqlite:/tmp/demo.db"
+            );
+        }
         assert_eq!(
-            format_connection_subtitle("jdbc:sqlite:/tmp/demo.db", ""),
-            "jdbc:sqlite:/tmp/demo.db"
-        );
-        assert_eq!(
-            format_connection_subtitle("jdbc:sqlite:/tmp/demo.db", "   "),
-            "jdbc:sqlite:/tmp/demo.db"
-        );
-        assert_eq!(
-            format_connection_subtitle("jdbc:postgresql://localhost:5432/app", "postgres"),
+            format_connection_subtitle_for(
+                "jdbc:postgresql://localhost:5432/app",
+                "postgres",
+                Locale::ZhCn
+            ),
             "jdbc:postgresql://localhost:5432/app  ·  用户: postgres"
         );
+        assert_eq!(
+            format_connection_subtitle_for(
+                "jdbc:postgresql://localhost:5432/app",
+                "postgres",
+                Locale::ZhTw
+            ),
+            "jdbc:postgresql://localhost:5432/app  ·  使用者: postgres"
+        );
+        assert_eq!(
+            format_connection_subtitle_for(
+                "jdbc:postgresql://localhost:5432/app",
+                "postgres",
+                Locale::En
+            ),
+            "jdbc:postgresql://localhost:5432/app  ·  User: postgres"
+        );
+        zql_core::i18n::with_locale(Locale::En, || {
+            assert_eq!(
+                format_connection_subtitle("jdbc:postgresql://localhost:5432/app", "postgres"),
+                "jdbc:postgresql://localhost:5432/app  ·  User: postgres"
+            );
+        });
     }
 
     #[test]
@@ -3699,8 +3981,63 @@ mod tests {
         ));
         assert!(!jdbc_url_has_tls("jdbc:postgresql://localhost:5432/demo"));
 
+        // HTTP 501 & structured machine codes
+        assert!(is_driver_or_501_diagnostic("HTTP 501: not implemented"));
+        assert!(is_driver_or_501_diagnostic(
+            "not_implemented: dialect requires external runtime"
+        ));
+        assert!(is_driver_or_501_diagnostic("driver_missing: ojdbc11"));
+        assert!(is_driver_or_501_diagnostic("jdbc_agent failed to start"));
+
+        // English diagnostics
+        assert!(is_driver_or_501_diagnostic(
+            "External Oracle driver is not installed"
+        ));
+        assert!(is_driver_or_501_diagnostic("Driver not ready"));
+
+        // Simplified Chinese diagnostics
         assert!(is_driver_or_501_diagnostic("HTTP 501: 外置 JDBC 驱动未安装"));
         assert!(is_driver_or_501_diagnostic("缺少 Oracle JDBC 驱动 JAR"));
+        assert!(is_driver_or_501_diagnostic("驱动未就绪"));
+
+        // Traditional Chinese diagnostics
+        assert!(is_driver_or_501_diagnostic("外部驅動尚未安裝"));
+        assert!(is_driver_or_501_diagnostic("驅動未就緒"));
+        assert!(is_driver_or_501_diagnostic("未安裝廠商驅動"));
+
+        // Negative cases across all three locales
         assert!(!is_driver_or_501_diagnostic("密码认证失败 (28P01)"));
+        assert!(!is_driver_or_501_diagnostic("密碼驗證失敗 (28P01)"));
+        assert!(!is_driver_or_501_diagnostic("Authentication failed (28P01)"));
+        assert!(!is_driver_or_501_diagnostic("Connection refused"));
+    }
+
+    #[test]
+    fn env_filter_select_items_are_trilingual_and_preserve_order() {
+        use zql_core::i18n::contains_cjk;
+
+        for &loc in Locale::ALL {
+            let items = build_env_filter_items(loc);
+            let values: Vec<Option<Environment>> = items.iter().map(|i| i.value).collect();
+            assert_eq!(
+                values,
+                vec![
+                    None,
+                    Some(Environment::Dev),
+                    Some(Environment::Test),
+                    Some(Environment::Prod),
+                ]
+            );
+            for item in &items {
+                assert!(!item.label.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(
+                        !contains_cjk(item.label.as_ref()),
+                        "English env filter item contains CJK: {:?}",
+                        item.label
+                    );
+                }
+            }
+        }
     }
 }

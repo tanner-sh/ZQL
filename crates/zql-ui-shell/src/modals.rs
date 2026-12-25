@@ -1,4 +1,12 @@
 use crate::{
+    i18n::{
+        ModalMsg,
+        modals::{
+            format_cell_viewer_stats, format_cell_viewer_title, format_confirm_high_risk_count,
+            format_confirm_prod_description, format_confirm_prod_title,
+            format_confirm_unscoped_title, format_invalid_json_error,
+        },
+    },
     overlays::ModalShell,
     primitives::{
         OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, animate_modal_card, tinted_badge,
@@ -103,8 +111,11 @@ impl TypedConfirmationModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let confirm_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("请输入确认文本"));
+        let initial_locale = app_state.read(cx).locale();
+        let confirm_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(ModalMsg::ConfirmInputPlaceholder.get(initial_locale))
+        });
         let input_sub = cx.subscribe_in(
             &confirm_input,
             window,
@@ -116,13 +127,29 @@ impl TypedConfirmationModal {
                 }
             },
         );
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.confirm_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            ModalMsg::ConfirmInputPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,
             confirm_input,
             focus_handle: cx.focus_handle(),
             last_prompt_key: String::new(),
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
 
@@ -198,9 +225,9 @@ impl TypedConfirmationModal {
 
 impl Render for TypedConfirmationModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, pending) = {
+        let (tokens, locale, pending) = {
             let state = self.app_state.read(cx);
-            (state.tokens(), state.pending_confirmation.clone())
+            (state.tokens(), state.locale(), state.pending_confirmation.clone())
         };
         let Some(pending) = pending else {
             self.last_prompt_key.clear();
@@ -237,7 +264,7 @@ impl Render for TypedConfirmationModal {
                 action_label,
                 detail,
             } => (
-                format!("生产环境安全确认 — {action_label}"),
+                format_confirm_prod_title(action_label, locale),
                 div()
                     .h(px(BADGE_HEIGHT))
                     .px(px(SPACE_SM))
@@ -250,14 +277,12 @@ impl Render for TypedConfirmationModal {
                     .items_center()
                     .flex_shrink_0()
                     .child("PROD"),
-                detail.clone().unwrap_or_else(|| {
-                    format!(
-                        "目标连接「{connection_name}」为生产环境，请输入完整连接名称以继续执行。"
-                    )
-                }),
+                detail
+                    .clone()
+                    .unwrap_or_else(|| format_confirm_prod_description(connection_name, locale)),
                 Vec::new(),
                 Some(connection_name.clone()),
-                "确认执行".to_string(),
+                ModalMsg::ConfirmExecuteButton.get(locale).to_string(),
                 true,
                 tokens.danger,
             ),
@@ -265,13 +290,12 @@ impl Render for TypedConfirmationModal {
                 connection_name,
                 statements,
             } => (
-                format!("无 WHERE 条件变更确认 — {connection_name}"),
+                format_confirm_unscoped_title(connection_name, locale),
                 tinted_badge("NO WHERE", tokens.warning, &tokens),
-                "检测到缺少 WHERE 条件的 UPDATE/DELETE 语句，可能影响整张表数据。请核对以下语句后确认执行："
-                    .to_string(),
+                ModalMsg::ConfirmUnscopedDescription.get(locale).to_string(),
                 statements.clone(),
                 None,
-                "确认执行".to_string(),
+                ModalMsg::ConfirmExecuteButton.get(locale).to_string(),
                 true,
                 tokens.danger,
             ),
@@ -285,7 +309,7 @@ impl Render for TypedConfirmationModal {
                 description.clone(),
                 Vec::new(),
                 Some(confirm_text.clone()),
-                "确认执行".to_string(),
+                ModalMsg::ConfirmExecuteButton.get(locale).to_string(),
                 true,
                 tokens.danger,
             ),
@@ -302,7 +326,15 @@ impl Render for TypedConfirmationModal {
                 };
                 (
                     title.clone(),
-                    tinted_badge(if *danger { "确认" } else { "提示" }, tone, &tokens),
+                    tinted_badge(
+                        if *danger {
+                            ModalMsg::NoticeBadgeDanger.get(locale)
+                        } else {
+                            ModalMsg::NoticeBadgeInfo.get(locale)
+                        },
+                        tone,
+                        &tokens,
+                    ),
                     description.clone(),
                     Vec::new(),
                     None,
@@ -350,19 +382,23 @@ impl Render for TypedConfirmationModal {
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(format!(
-                                                "待确认高危语句 ({} 条)",
-                                                statements.len()
+                                            .child(format_confirm_high_risk_count(
+                                                statements.len(),
+                                                locale,
                                             )),
                                     )
-                                    .child(tinted_badge("全表扫描写入风险", tokens.danger, &tokens)),
+                                    .child(tinted_badge(
+                                        ModalMsg::FullTableWriteRiskBadge.get(locale),
+                                        tokens.danger,
+                                        &tokens,
+                                    )),
                             )
                             .child(
                                 Button::new("confirm-copy-sql")
                                     .ghost()
                                     .small()
                                     .icon(IconName::Copy)
-                                    .label("复制 SQL")
+                                    .label(ModalMsg::CopySqlButton.get(locale))
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             full_sql_copy.clone(),
@@ -432,7 +468,7 @@ impl Render for TypedConfirmationModal {
 
         if let Some(expected) = required_label {
             let status_pill = if can_submit {
-                tinted_badge("已匹配 ✓", tokens.success, &tokens)
+                tinted_badge(ModalMsg::ConfirmMatchedBadge.get(locale), tokens.success, &tokens)
             } else {
                 div()
                     .h(px(BADGE_HEIGHT))
@@ -447,7 +483,7 @@ impl Render for TypedConfirmationModal {
                     .text_size(px(FONT_XS))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child("待核对")
+                    .child(ModalMsg::ConfirmPendingBadge.get(locale))
             };
             let input_ring_border = if can_submit {
                 ThemeTokens::color(tokens.success)
@@ -484,7 +520,7 @@ impl Render for TypedConfirmationModal {
                                             .flex_shrink_0()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child("请输入精确确认词"),
+                                            .child(ModalMsg::ConfirmExactWordPrompt.get(locale)),
                                     )
                                     .child(
                                         div()
@@ -625,7 +661,7 @@ impl Render for TypedConfirmationModal {
                             )
                             .child(
                                 zql_icon_button("confirm-close-x", ComponentIconName::Close)
-                                    .tooltip("取消 (Esc)")
+                                    .tooltip(ModalMsg::CancelEscTooltip.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             ),
                     )
@@ -645,7 +681,7 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 Button::new("confirm-cancel-btn")
                                     .ghost()
-                                    .label("取消")
+                                    .label(ModalMsg::CancelButton.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             )
                             .child(ok_btn),
@@ -770,9 +806,9 @@ pub fn compute_cell_viewer_dimensions(
 
 impl Render for CellViewerModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, req) = {
+        let (tokens, locale, req) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.cell_viewer.clone())
+            (st.tokens(), st.locale(), st.cell_viewer.clone())
         };
         self.sync_request(req, window, cx);
         let (Some(req), Some(editor)) = (self.active_req.clone(), self.editor.clone()) else {
@@ -803,11 +839,11 @@ impl Render for CellViewerModal {
             .ghost()
             .small()
             .icon(IconName::FileText)
-            .label("自动换行")
+            .label(ModalMsg::CellWrapButton.get(locale))
             .tooltip(if soft_wrap {
-                "点击关闭自动换行"
+                ModalMsg::CellWrapDisableTooltip.get(locale)
             } else {
-                "点击开启自动换行"
+                ModalMsg::CellWrapEnableTooltip.get(locale)
             })
             .bg(if soft_wrap {
                 ThemeTokens::color(tokens.surface_active)
@@ -839,8 +875,9 @@ impl Render for CellViewerModal {
             .ghost()
             .small()
             .icon(IconName::Sparkles)
-            .label("格式化 JSON")
+            .label(ModalMsg::CellFormatJsonButton.get(locale))
             .on_click(cx.listener(|this, _, window, cx| {
+                let loc = this.app_state.read(cx).locale();
                 if let Some(ref ed) = this.editor {
                     let raw = ed.read(cx).value().to_string();
                     match serde_json::from_str::<serde_json::Value>(&raw)
@@ -853,7 +890,7 @@ impl Render for CellViewerModal {
                             });
                         }
                         Err(e) => {
-                            this.json_error = Some(format!("非合法 JSON：{e}"));
+                            this.json_error = Some(format_invalid_json_error(&e.to_string(), loc));
                         }
                     }
                     cx.notify();
@@ -887,7 +924,7 @@ impl Render for CellViewerModal {
                 Button::new("res-cv-copy-raw")
                     .ghost()
                     .icon(IconName::Copy)
-                    .label("复制原值")
+                    .label(ModalMsg::CellCopyRawButton.get(locale))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
                     }),
@@ -896,7 +933,7 @@ impl Render for CellViewerModal {
                 Button::new("res-cv-copy-formatted")
                     .primary()
                     .icon(IconName::Copy)
-                    .label("复制当前文本")
+                    .label(ModalMsg::CellCopyFormattedButton.get(locale))
                     .on_click(move |_, _, cx| {
                         let txt = editor_copy.read(cx).value().to_string();
                         cx.write_to_clipboard(ClipboardItem::new_string(txt));
@@ -907,13 +944,14 @@ impl Render for CellViewerModal {
         let mut shell = ModalShell::new(
             "res-cell-viewer",
             IconName::Braces,
-            format!("{} · 第 {} 行", req.col_label, req.row_num),
+            format_cell_viewer_title(&req.col_label, req.row_num, locale),
         )
+        .locale(locale)
         .priority(OVERLAY_ROOT_PRIORITY)
         .width(card_w)
         .height(card_h)
         .header_badge(tinted_badge(
-            format!("{line_count} 行 · {char_count} 字符"),
+            format_cell_viewer_stats(line_count, char_count, locale),
             tokens.text_secondary,
             &tokens,
         ))

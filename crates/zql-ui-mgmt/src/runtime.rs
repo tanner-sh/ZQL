@@ -1,3 +1,4 @@
+use crate::i18n::settings::SettingsMsg;
 use chrono::Utc;
 use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
 use zql_core::{ConnectionPermission, ConnectionProfile, Environment, ZqlError, ZqlResult};
@@ -71,9 +72,12 @@ pub async fn ensure_production_confirmation(
         action_label: action_label.into(),
         detail,
     };
+    let locale = app_state.read_with(cx, |s, _| s.locale());
     match request_confirmation(app_state, prompt, cx).await {
         Some(res) => Ok(Some(res.typed_text)),
-        None => Err(ZqlError::bad_request("已取消生产环境操作。")),
+        None => Err(ZqlError::bad_request(
+            SettingsMsg::RuntimeProdCancelled.get(locale),
+        )),
     }
 }
 
@@ -363,7 +367,9 @@ pub fn reset_local_user_password(
     new_password: &str,
 ) -> ZqlResult<()> {
     if new_password.len() < 8 {
-        return Err(ZqlError::bad_request("新密码长度至少需要 8 位字符。"));
+        return Err(ZqlError::bad_request(
+            SettingsMsg::RuntimePasswordMinLen.text(),
+        ));
     }
     let hash = hash_password_argon2(new_password)?;
     let now = Utc::now().to_rfc3339();

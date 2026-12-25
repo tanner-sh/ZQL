@@ -1,4 +1,5 @@
 use crate::drivers::RawObjectSummary;
+use crate::i18n::ops::{OpsMsg, format_oracle_table_storage_not_found};
 use crate::pool::PoolRegistry;
 use zql_core::{
     CellValue, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
@@ -553,7 +554,11 @@ impl MetadataCacheService {
             .await
             .map_err(|e| {
                 if e.code == zql_core::ErrorCode::SqlTimeout {
-                    ZqlError::new(408, zql_core::ErrorCode::RowCountTimeout, "统计表行数超时，大表请改用估算值。")
+                    ZqlError::new(
+                        408,
+                        zql_core::ErrorCode::RowCountTimeout,
+                        OpsMsg::RowCountTimeout.text(),
+                    )
                 } else {
                     e
                 }
@@ -579,7 +584,9 @@ impl MetadataCacheService {
     ) -> ZqlResult<MySqlTableProperties> {
         let profile = self.store.get_connection(connection_id)?;
         if !profile.db_type.is_mysql_compatible() {
-            return Err(ZqlError::bad_request("表属性管理仅支持 MySQL / MariaDB / OceanBase(MySQL) 连接。"));
+            return Err(ZqlError::bad_request(
+                OpsMsg::MysqlPropertiesConnectionOnly.text(),
+            ));
         }
         let pooled = self.pools.borrow(connection_id).await?;
         let ns_param = schema.map(|s| zql_core::CellValue::String(s.to_string())).unwrap_or(zql_core::CellValue::Null);
@@ -617,16 +624,14 @@ impl MetadataCacheService {
     ) -> ZqlResult<OracleTableStorage> {
         let profile = self.store.get_connection(connection_id)?;
         if !profile.db_type.is_oracle_family() {
-            return Err(ZqlError::bad_request(
-                "存储与分区面板仅支持 Oracle / 达梦 / OceanBase(Oracle) 连接。",
-            ));
+            return Err(ZqlError::bad_request(OpsMsg::OracleStoragePanelOnly.text()));
         }
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let storage_sql = dialect.oracle_table_storage_sql().ok_or_else(|| {
             ZqlError::new(
                 501,
                 ErrorCode::SchemaObjectOperationUnsupported,
-                "当前方言暂不支持表存储与分区检查。",
+                OpsMsg::DialectStoragePartitionUnsupported.text(),
             )
         })?;
 
@@ -647,7 +652,7 @@ impl MetadataCacheService {
         let row = raw.rows.first().ok_or_else(|| {
             ZqlError::not_found(
                 ErrorCode::SchemaObjectNotFound,
-                format!("未找到表「{table}」的存储元数据，请确认表名与当前账号的 ALL_TABLES 权限。"),
+                format_oracle_table_storage_not_found(table),
             )
         })?;
 

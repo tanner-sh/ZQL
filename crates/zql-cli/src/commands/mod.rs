@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
+use zql_core::i18n::Locale;
 
 use crate::client::{ApiClient, RequestOptions};
 use crate::errors::{CliError, CliResult};
+use crate::i18n::{self, CliMsg};
 use crate::types::{ConnectionDto, OutputFormat};
 
 #[derive(Clone)]
@@ -24,26 +26,32 @@ pub struct CommandContext {
     pub env: HashMap<String, String>,
 }
 
+impl CommandContext {
+    pub fn locale(&self) -> Locale {
+        self.client.locale
+    }
+}
+
 /// Resolve connection reference when both positional `<conn>` and `--connection` are supported.
 pub fn resolve_conn_arg(positional: Option<&str>, flag: Option<&str>) -> CliResult<String> {
     match (positional, flag) {
         (Some(_), Some(_)) => Err(CliError::usage(
             "CONFLICTING_CONNECTION",
-            "Specify either positional <conn> or --connection <conn>, not both.",
+            CliMsg::ConflictingConnection.text(),
         )),
         (Some(c), None) | (None, Some(c)) => {
             let trimmed = c.trim();
             if trimmed.is_empty() {
                 return Err(CliError::usage(
                     "MISSING_CONNECTION",
-                    "Connection name or ID cannot be empty.",
+                    CliMsg::EmptyConnectionRef.text(),
                 ));
             }
             Ok(trimmed.to_string())
         }
         (None, None) => Err(CliError::usage(
             "MISSING_CONNECTION",
-            "Missing connection name or ID (pass <conn> or --connection <conn>).",
+            CliMsg::MissingConnectionArg.text(),
         )),
     }
 }
@@ -59,9 +67,7 @@ pub fn resolve_conn_and_target(
         if second.is_some() {
             return Err(CliError::usage(
                 "CONFLICTING_CONNECTION",
-                format!(
-                    "Do not pass positional <conn> when --connection is specified (expected only <{target_label}>)."
-                ),
+                i18n::format_conflicting_conn_with_target(target_label),
             ));
         }
         return Ok((conn.trim().to_string(), first.to_string()));
@@ -70,18 +76,19 @@ pub fn resolve_conn_and_target(
         Some(target) => Ok((first.trim().to_string(), target.to_string())),
         None => Err(CliError::usage(
             "MISSING_ARGUMENT",
-            format!("Expected <conn> <{target_label}> (or --connection <conn> <{target_label}>)."),
+            i18n::format_missing_conn_and_target(target_label),
         )),
     }
 }
 
 /// Look up a connection by numeric ID, exact name, or `name:<name>` prefix.
 pub async fn resolve_connection(client: &ApiClient, conn_ref: &str) -> CliResult<ConnectionDto> {
+    let locale = client.locale;
     let trimmed = conn_ref.trim();
     if trimmed.is_empty() {
         return Err(CliError::usage(
             "MISSING_CONNECTION",
-            "Specify a connection name or numeric ID.",
+            CliMsg::SpecifyConnectionRef.get(locale),
         ));
     }
 
@@ -107,7 +114,7 @@ pub async fn resolve_connection(client: &ApiClient, conn_ref: &str) -> CliResult
         1 => Ok(matches.into_iter().next().unwrap()),
         0 => Err(CliError::execution(
             "CONNECTION_NOT_FOUND",
-            format!("Connection '{trimmed}' not found. Run `zql conn ls` to inspect available connections."),
+            i18n::format_connection_not_found(trimmed, locale),
         )),
         _ => {
             let list = matches
@@ -117,7 +124,7 @@ pub async fn resolve_connection(client: &ApiClient, conn_ref: &str) -> CliResult
                 .join("\n");
             Err(CliError::usage(
                 "AMBIGUOUS_CONNECTION",
-                format!("Multiple connections match '{trimmed}'; specify a numeric ID instead:\n{list}"),
+                i18n::format_ambiguous_connection(trimmed, &list, locale),
             ))
         }
     }
@@ -132,13 +139,13 @@ pub fn read_sql_input(
     if sql.is_some() && file.is_some() {
         return Err(CliError::usage(
             "CONFLICTING_SQL_INPUT",
-            "Cannot specify both -c/--sql and -f/--file.",
+            CliMsg::ConflictingSqlInput.text(),
         ));
     }
     if let Some(inline) = sql {
         let trimmed = inline.trim();
         if trimmed.is_empty() {
-            return Err(CliError::usage("EMPTY_SQL", "SQL statement cannot be empty."));
+            return Err(CliError::usage("EMPTY_SQL", CliMsg::EmptySql.text()));
         }
         return Ok(trimmed.to_string());
     }
@@ -146,14 +153,14 @@ pub fn read_sql_input(
         let content = fs::read_to_string(path).map_err(|err| {
             CliError::usage(
                 "FILE_READ_FAILED",
-                format!("Failed to read SQL file '{path}': {err}"),
+                i18n::format_sql_file_read_failed(path, err),
             )
         })?;
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(CliError::usage(
                 "EMPTY_SQL",
-                format!("SQL file is empty: '{path}'."),
+                i18n::format_sql_file_empty(path),
             ));
         }
         return Ok(trimmed.to_string());
@@ -163,7 +170,7 @@ pub fn read_sql_input(
         std::io::stdin().read_to_string(&mut buf).map_err(|err| {
             CliError::usage(
                 "STDIN_READ_FAILED",
-                format!("Failed to read SQL from stdin: {err}"),
+                i18n::format_stdin_sql_read_failed(err),
             )
         })?;
         let trimmed = buf.trim();
@@ -173,7 +180,7 @@ pub fn read_sql_input(
     }
     Err(CliError::usage(
         "MISSING_SQL",
-        "Provide SQL via -c/--sql <SQL>, -f/--file <FILE>, or piped stdin.",
+        CliMsg::MissingSqlInput.text(),
     ))
 }
 
@@ -184,7 +191,7 @@ pub fn parse_sql_params(raw_params: &[String]) -> CliResult<BTreeMap<String, Str
         let Some(eq) = pair.find('=') else {
             return Err(CliError::usage(
                 "INVALID_PARAM",
-                format!("Parameter must be formatted as key=value: '{pair}'."),
+                i18n::format_invalid_param_pair(pair),
             ));
         };
         let key = pair[..eq].trim();
@@ -196,7 +203,7 @@ pub fn parse_sql_params(raw_params: &[String]) -> CliResult<BTreeMap<String, Str
         {
             return Err(CliError::usage(
                 "INVALID_PARAM",
-                format!("Invalid parameter name '{key}' (allowed: A-Za-z0-9_)."),
+                i18n::format_invalid_param_name(key),
             ));
         }
         map.insert(key.to_string(), val.to_string());

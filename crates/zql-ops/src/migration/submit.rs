@@ -11,7 +11,7 @@ impl MigrationEngine {
     pub async fn submit(self: &Arc<Self>, task: MigrationTask) -> ZqlResult<MigrationJobRecord> {
         let service = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
+        let worker = crate::i18n::spawn_with_current_locale(async move {
             match task {
                 MigrationTask::Direct(req) => {
                     service.start_direct_migration_run(req, Some(tx)).await
@@ -24,7 +24,7 @@ impl MigrationEngine {
             Ok(job) => Ok(job),
             Err(_) => worker
                 .await
-                .map_err(|_| ZqlError::internal("迁移任务启动失败。"))?
+                .map_err(|_| ZqlError::internal(MigrationMsg::SubmitStartFailed.text()))?
                 .map(|r| r.job),
         }
     }

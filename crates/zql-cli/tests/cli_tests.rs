@@ -1784,3 +1784,576 @@ async fn cli_ctrl_c_and_timeout_send_server_cancel_and_preserve_exit_codes() {
 
     server_task.abort();
 }
+
+// ===========================================================================
+// 9. Trilingual i18n, `--lang` Priority, `X-Zql-Lang` Headers & Guard Tests
+// ===========================================================================
+
+#[test]
+fn i18n_cli_lang_flag_and_localized_command() {
+    use zql_cli::cli::localized_command;
+    use zql_core::i18n::{Locale, contains_cjk};
+
+    let parsed = Cli::try_parse_from(["zql", "--lang", "zh-TW", "status"]).unwrap();
+    assert_eq!(parsed.lang.as_deref(), Some("zh-TW"));
+    assert!(matches!(parsed.command, Some(Command::Status)));
+
+    let trailing = Cli::try_parse_from(["zql", "conn", "ls", "--lang", "en"]).unwrap();
+    assert_eq!(trailing.lang.as_deref(), Some("en"));
+    assert!(matches!(
+        trailing.command,
+        Some(Command::Conn {
+            action: ConnCommand::Ls
+        })
+    ));
+
+    for &loc in Locale::ALL {
+        let mut cmd = localized_command(loc);
+        let help = cmd.render_help().to_string();
+        // Machine contract: subcommands and flags remain strictly English
+        for token in [
+            "--lang", "repl", "status", "login", "logout", "profile", "conn", "sql", "meta",
+            "export", "api",
+        ] {
+            assert!(help.contains(token), "missing CLI token {token} in {loc} help");
+        }
+        match loc {
+            Locale::ZhCn => {
+                assert!(help.contains("命令行工具"), "expected zh-CN help: {help}");
+                assert!(help.contains("显示语言"), "expected zh-CN --lang help: {help}");
+            }
+            Locale::ZhTw => {
+                assert!(help.contains("命令列工具"), "expected zh-TW help: {help}");
+                assert!(help.contains("資料庫連線"), "expected zh-TW terminology: {help}");
+                assert!(help.contains("顯示語言"), "expected zh-TW --lang help: {help}");
+            }
+            Locale::En => {
+                assert!(
+                    !contains_cjk(&help),
+                    "English help must not contain CJK characters: {help}"
+                );
+                assert!(help.contains("Display language"), "expected en --lang help: {help}");
+            }
+        }
+    }
+}
+
+#[test]
+fn i18n_locale_resolution_priority_and_validation() {
+    use std::ffi::OsString;
+    use zql_cli::i18n::{prescan_locale_for_clap, resolve_cli_locale_with};
+    use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
+    let empty_env = HashMap::new();
+    let zh_tw_env = HashMap::from([("ZQL_LANG".into(), "zh-TW".into())]);
+    let zh_cn_env = HashMap::from([("ZQL_LANG".into(), "zh_CN.UTF-8".into())]);
+    let bad_env = HashMap::from([("ZQL_LANG".into(), "ja-JP".into())]);
+    let blank_env = HashMap::from([("ZQL_LANG".into(), "   ".into())]);
+
+    // 1. --lang wins over ZQL_LANG and system locales
+    assert_eq!(
+        resolve_cli_locale_with(Some("en"), &zh_tw_env, ["zh-CN"]).unwrap(),
+        Locale::En
+    );
+    assert_eq!(
+        resolve_cli_locale_with(Some("zh-Hant"), &empty_env, ["en-US"]).unwrap(),
+        Locale::ZhTw
+    );
+    assert_eq!(
+        resolve_cli_locale_with(Some("zh-HK"), &empty_env, ["en-US"]).unwrap(),
+        Locale::ZhTw
+    );
+    assert_eq!(
+        resolve_cli_locale_with(Some("zh_CN.UTF-8"), &empty_env, ["en-US"]).unwrap(),
+        Locale::ZhCn
+    );
+    assert_eq!(
+        resolve_cli_locale_with(Some("en-GB"), &bad_env, ["zh-CN"]).unwrap(),
+        Locale::En
+    );
+
+    // 2. --lang system overrides ZQL_LANG and resolves from OS locales (non-zh/en -> En)
+    assert_eq!(
+        resolve_cli_locale_with(Some("system"), &zh_tw_env, ["zh-CN"]).unwrap(),
+        Locale::ZhCn
+    );
+    assert_eq!(
+        resolve_cli_locale_with(Some("auto"), &zh_tw_env, ["ja-JP", "de-DE"]).unwrap(),
+        Locale::En
+    );
+
+    // 3. ZQL_LANG wins over system locales; blank ZQL_LANG falls through
+    assert_eq!(
+        resolve_cli_locale_with(None, &zh_tw_env, ["en-US"]).unwrap(),
+        Locale::ZhTw
+    );
+    assert_eq!(
+        resolve_cli_locale_with(None, &zh_cn_env, ["en-US"]).unwrap(),
+        Locale::ZhCn
+    );
+    assert_eq!(
+        resolve_cli_locale_with(None, &blank_env, ["zh-Hant-TW"]).unwrap(),
+        Locale::ZhTw
+    );
+
+    // 4. System fallback: non-Chinese/English or empty OS locale defaults to English
+    assert_eq!(
+        resolve_cli_locale_with(None, &empty_env, ["ja-JP", "fr-FR"]).unwrap(),
+        Locale::En
+    );
+    assert_eq!(
+        resolve_cli_locale_with(None, &empty_env, std::iter::empty::<&str>()).unwrap(),
+        Locale::En
+    );
+    assert_eq!(
+        resolve_cli_locale_with(None, &empty_env, ["C", "zh_TW.UTF-8"]).unwrap(),
+        Locale::ZhTw
+    );
+
+    // 5. Invalid --lang or invalid ZQL_LANG returns explicit UsageError in active locale
+    for &loc in Locale::ALL {
+        with_locale(loc, || {
+            let flag_err =
+                resolve_cli_locale_with(Some("invalid"), &empty_env, ["en-US"]).unwrap_err();
+            assert_eq!(flag_err.code, "INVALID_LOCALE");
+            assert_eq!(flag_err.exit_code, ExitCode::UsageError);
+            if loc == Locale::En {
+                assert!(!contains_cjk(&flag_err.message), "{}", flag_err.message);
+            }
+
+            let env_err = resolve_cli_locale_with(None, &bad_env, ["en-US"]).unwrap_err();
+            assert_eq!(env_err.code, "INVALID_LOCALE");
+            assert_eq!(env_err.exit_code, ExitCode::UsageError);
+            if loc == Locale::En {
+                assert!(!contains_cjk(&env_err.message), "{}", env_err.message);
+            }
+        });
+    }
+
+    // 6. Clap pre-scanner respects `--lang`, `--lang=`, `--` terminator, and ZQL_LANG fallback
+    let args = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+    assert_eq!(
+        prescan_locale_for_clap(&args(&["zql", "--lang", "zh-TW", "--help"]), &empty_env, ["en"]),
+        Locale::ZhTw
+    );
+    assert_eq!(
+        prescan_locale_for_clap(&args(&["zql", "--lang=zh-CN", "--help"]), &empty_env, ["en"]),
+        Locale::ZhCn
+    );
+    assert_eq!(
+        prescan_locale_for_clap(&args(&["zql", "--", "--lang", "zh-CN"]), &empty_env, ["en-US"]),
+        Locale::En
+    );
+    assert_eq!(
+        prescan_locale_for_clap(&args(&["zql", "--lang", "invalid", "--help"]), &zh_tw_env, ["en"]),
+        Locale::ZhTw
+    );
+}
+
+#[test]
+fn i18n_api_client_headers_carry_x_zql_lang_and_accept_language() {
+    use zql_core::i18n::{Locale, with_locale};
+
+    let instance = ResolvedInstance {
+        label: "mock".into(),
+        url: "https://db.example.com".into(),
+        token: Some("zql_pat_langtest".into()),
+        headers: BTreeMap::new(),
+        basic_auth: None,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
+        source: InstanceSource::Profile,
+    };
+
+    for &loc in Locale::ALL {
+        let client = ApiClient::new_with_locale(
+            instance.clone(),
+            Duration::from_secs(10),
+            true,
+            HashMap::new(),
+            loc,
+        )
+        .unwrap();
+        assert_eq!(client.locale, loc);
+
+        for opts in [
+            RequestOptions {
+                method: Method::GET,
+                include_auth: false,
+                ..Default::default()
+            },
+            RequestOptions::get(),
+            RequestOptions::post(),
+        ] {
+            let hdrs = client.build_headers(&opts).unwrap();
+            assert_eq!(
+                hdrs.get("x-zql-lang").and_then(|v| v.to_str().ok()),
+                Some(loc.code()),
+                "X-Zql-Lang mismatch for {loc}"
+            );
+            assert_eq!(
+                hdrs.get("accept-language").and_then(|v| v.to_str().ok()),
+                Some(loc.code()),
+                "Accept-Language mismatch for {loc}"
+            );
+        }
+
+        // ApiClient::new captures thread-local locale automatically
+        let scoped_client = with_locale(loc, || {
+            ApiClient::new(instance.clone(), Duration::from_secs(10), true, HashMap::new()).unwrap()
+        });
+        assert_eq!(scoped_client.locale, loc);
+        let hdrs = scoped_client.build_headers(&RequestOptions::get()).unwrap();
+        assert_eq!(hdrs.get("x-zql-lang").unwrap(), loc.code());
+        assert_eq!(hdrs.get("accept-language").unwrap(), loc.code());
+    }
+}
+
+#[tokio::test]
+async fn i18n_e2e_wire_requests_carry_lang_headers_and_avoid_mixed_language_errors() {
+    use zql_core::i18n::{Locale, contains_cjk};
+
+    for &loc in Locale::ALL {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_code = loc.code().to_string();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req_low = req.to_ascii_lowercase();
+                let code_low = expected_code.to_ascii_lowercase();
+
+                assert!(
+                    req_low.contains(&format!("x-zql-lang: {code_low}")),
+                    "missing X-Zql-Lang: {expected_code} in request:\n{req}"
+                );
+                assert!(
+                    req_low.contains(&format!("accept-language: {code_low}")),
+                    "missing Accept-Language: {expected_code} in request:\n{req}"
+                );
+
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/system/info ") {
+                    (
+                        "200 OK",
+                        r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"LOCAL"}"#
+                            .to_string(),
+                    )
+                } else {
+                    let server_msg = match loc {
+                        Locale::ZhCn => {
+                            "当前连接「prod-db」属于生产环境，请输入完整连接名确认后再执行。"
+                        }
+                        Locale::ZhTw => {
+                            "目前連線「prod-db」屬於正式環境，請輸入完整連線名稱確認後再執行。"
+                        }
+                        Locale::En => {
+                            "Connection \"prod-db\" is a production environment; enter the exact connection name to confirm before executing."
+                        }
+                    };
+                    (
+                        "409 Conflict",
+                        json!({
+                            "code": "PRODUCTION_CONFIRMATION_REQUIRED",
+                            "message": server_msg,
+                            "confirmationText": "prod-db"
+                        })
+                        .to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let instance = ResolvedInstance {
+            label: "mock".into(),
+            url: format!("http://{addr}"),
+            token: Some("zql_pat_live".into()),
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        };
+        let client =
+            ApiClient::new_with_locale(instance, Duration::from_secs(5), true, HashMap::new(), loc)
+                .unwrap();
+
+        let err = client
+            .request_json::<Value>("/api/sql/execute", &RequestOptions::post())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "PRODUCTION_CONFIRMATION_REQUIRED");
+        assert!(err.message.contains("--confirm-prod prod-db"));
+        match loc {
+            Locale::ZhCn => {
+                assert!(err.message.contains("生产环境"), "{}", err.message);
+                assert!(err.message.contains("请添加 --confirm-prod prod-db"), "{}", err.message);
+                assert!(!err.message.contains("Re-run with"), "mixed language: {}", err.message);
+            }
+            Locale::ZhTw => {
+                assert!(err.message.contains("正式環境"), "{}", err.message);
+                assert!(err.message.contains("請加上 --confirm-prod prod-db"), "{}", err.message);
+                assert!(!err.message.contains("Re-run with"), "mixed language: {}", err.message);
+            }
+            Locale::En => {
+                assert!(err.message.contains("Re-run with --confirm-prod prod-db"), "{}", err.message);
+                assert!(!contains_cjk(&err.message), "CJK leaked into English: {}", err.message);
+            }
+        }
+
+        server_task.await.unwrap();
+    }
+}
+
+#[test]
+fn i18n_map_error_response_all_hints_strictly_same_language() {
+    use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
+    for &loc in Locale::ALL {
+        with_locale(loc, || {
+            // 1. UNSCOPED_MUTATION_CONFIRMATION_REQUIRED
+            let unscoped_msg = match loc {
+                Locale::ZhCn => "检测到 1 条不含顶层 WHERE 条件的 UPDATE/DELETE 语句，请确认后再执行。",
+                Locale::ZhTw => "偵測到 1 條不含頂層 WHERE 條件的 UPDATE/DELETE 陳述式，請確認後再執行。",
+                Locale::En => "Detected 1 UPDATE/DELETE statement without a top-level WHERE clause; confirm before executing.",
+            };
+            let unscoped = map_error_response(
+                StatusCode::CONFLICT,
+                json!({
+                    "code": "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED",
+                    "message": unscoped_msg
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            assert_eq!(unscoped.exit_code, ExitCode::UsageError);
+            assert!(unscoped.message.contains("--confirm-unscoped"));
+
+            // 2. PRODUCTION_CONFIRMATION_REQUIRED
+            let prod_msg = match loc {
+                Locale::ZhCn => "当前连接「prod-db」属于生产环境，请输入完整连接名确认后再执行。",
+                Locale::ZhTw => "目前連線「prod-db」屬於正式環境，請輸入完整連線名稱確認後再執行。",
+                Locale::En => "Connection \"prod-db\" is a production environment; enter the exact connection name to confirm before executing.",
+            };
+            let prod = map_error_response(
+                StatusCode::CONFLICT,
+                json!({
+                    "code": "PRODUCTION_CONFIRMATION_REQUIRED",
+                    "message": prod_msg,
+                    "confirmationText": "prod-db"
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            assert_eq!(prod.exit_code, ExitCode::ExecutionFailed);
+            assert!(prod.message.contains("--confirm-prod prod-db"));
+
+            // 3. SCRIPT_DELIMITER_DETECTED
+            let delim_msg = match loc {
+                Locale::ZhCn => "检测到脚本分隔符。",
+                Locale::ZhTw => "偵測到指令碼分隔符號。",
+                Locale::En => "Detected script delimiter.",
+            };
+            let delim = map_error_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "code": "SCRIPT_DELIMITER_DETECTED", "message": delim_msg })
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert_eq!(delim.exit_code, ExitCode::UsageError);
+            assert!(delim.message.contains("--delimiter"));
+
+            // 4. LARGE_SCRIPT_CONFIRMATION_REQUIRED
+            let large_msg = match loc {
+                Locale::ZhCn => "脚本较大，需要确认。",
+                Locale::ZhTw => "指令碼較大，需要確認。",
+                Locale::En => "Large script requires confirmation.",
+            };
+            let large = map_error_response(
+                StatusCode::CONFLICT,
+                json!({ "code": "LARGE_SCRIPT_CONFIRMATION_REQUIRED", "message": large_msg })
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert_eq!(large.exit_code, ExitCode::UsageError);
+            assert!(large.message.contains("--allow-large-script"));
+            assert!(large.message.contains("zql sql script submit"));
+
+            // 5. SQL_EXPORT_TARGET_REQUIRED
+            let export_msg = match loc {
+                Locale::ZhCn => "导出为 SQL 时必须指定目标表名。",
+                Locale::ZhTw => "匯出為 SQL 時必須指定目標資料表名稱。",
+                Locale::En => "A target table name is required when exporting as SQL.",
+            };
+            let export_err = map_error_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "code": "SQL_EXPORT_TARGET_REQUIRED", "message": export_msg })
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert_eq!(export_err.exit_code, ExitCode::UsageError);
+            assert!(export_err.message.contains("--target-table <table>"));
+
+            // 6. Empty body HTTP 500 fallback
+            let empty_err = map_error_response(StatusCode::INTERNAL_SERVER_ERROR, b"");
+            assert_eq!(empty_err.code, "HTTP_500");
+
+            for err in [&unscoped, &prod, &delim, &large, &export_err, &empty_err] {
+                match loc {
+                    Locale::ZhCn => {
+                        assert!(!err.message.contains("Re-run with"), "{}", err.message);
+                        assert!(!err.message.contains("Specify "), "{}", err.message);
+                        assert!(!err.message.contains("Request failed"), "{}", err.message);
+                    }
+                    Locale::ZhTw => {
+                        assert!(!err.message.contains("Re-run with"), "{}", err.message);
+                        assert!(!err.message.contains("Specify "), "{}", err.message);
+                        assert!(!err.message.contains("Request failed"), "{}", err.message);
+                    }
+                    Locale::En => {
+                        assert!(
+                            !contains_cjk(&err.message),
+                            "English error leaked CJK: {}",
+                            err.message
+                        );
+                    }
+                }
+            }
+
+            // Spot-check zh-TW Taiwan technical vocabulary
+            if loc == Locale::ZhTw {
+                assert!(delim.message.contains("指令碼"), "{}", delim.message);
+                assert!(export_err.message.contains("資料表"), "{}", export_err.message);
+                assert!(export_err.message.contains("匯出"), "{}", export_err.message);
+            }
+        });
+    }
+}
+
+#[test]
+fn i18n_dictionary_integrity_and_trilingual_repl_and_cli_errors() {
+    use zql_cli::i18n::{CliMsg, format_repl_help};
+    use zql_core::i18n::{Locale, assert_messages_valid, contains_cjk, with_locale};
+
+    // Exhaustive dictionary completeness & zero-CJK-in-English guard
+    assert_messages_valid(CliMsg::ALL, CliMsg::get);
+
+    for &loc in Locale::ALL {
+        with_locale(loc, || {
+            let help = format_repl_help(loc);
+            // REPL meta-command names stay strictly English
+            for cmd in [
+                "\\conn", "\\schema", "\\tables", "\\describe", "\\d", "\\ddl", "\\search",
+                "\\format", "\\tx", "\\status", "sql query|exec|explain", "\\q | exit",
+            ] {
+                assert!(help.contains(cmd), "missing REPL meta-command {cmd} in {loc}");
+            }
+
+            let e_repl = parse_repl_command("\\bogus").unwrap_err();
+            assert_eq!(e_repl.code, "UNKNOWN_COMMAND");
+            let e_fmt = OutputFormat::parse("yaml").unwrap_err();
+            assert_eq!(e_fmt.code, "INVALID_FORMAT");
+            let e_exp = CliExportFormat::parse("parquet").unwrap_err();
+            assert_eq!(e_exp.code, "INVALID_EXPORT_FORMAT");
+            let e_inst = resolve_instance_with(
+                &TargetOptions::default(),
+                &HashMap::new(),
+                None,
+                Some(&ProfilesFile::default()),
+                || None,
+            )
+            .unwrap_err();
+            assert_eq!(e_inst.code, "DESKTOP_NOT_RUNNING");
+            let e_hdr = expand_header_value("env:MISSING_TEST_VAR", &HashMap::new()).unwrap_err();
+            assert_eq!(e_hdr.code, "MISSING_ENV_VAR");
+            let e_api = validate_relative_api_path("/health").unwrap_err();
+            assert_eq!(e_api.code, "INVALID_API_PATH");
+
+            match loc {
+                Locale::ZhCn => {
+                    assert!(help.contains("交互式 REPL 命令"), "{help}");
+                    assert!(e_inst.message.contains("桌面端"), "{}", e_inst.message);
+                }
+                Locale::ZhTw => {
+                    assert!(help.contains("互動式 REPL 命令"), "{help}");
+                    assert!(help.contains("資料表"), "{help}");
+                    assert!(help.contains("互動式交易"), "{help}");
+                    assert!(e_inst.message.contains("桌面版"), "{}", e_inst.message);
+                }
+                Locale::En => {
+                    assert!(!contains_cjk(&help), "CJK leaked in en REPL help: {help}");
+                    for e in [&e_repl, &e_fmt, &e_exp, &e_inst, &e_hdr, &e_api] {
+                        assert!(
+                            !contains_cjk(&e.message),
+                            "CJK leaked in en error [{}]: {}",
+                            e.code,
+                            e.message
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn i18n_binary_subprocess_lang_priority_and_invalid_locale_exit_code() {
+    use std::process::Command as ProcessCommand;
+    use zql_core::i18n::contains_cjk;
+
+    let bin = env!("CARGO_BIN_EXE_zql");
+
+    // 1. --lang zh-CN --help
+    let out_cn = ProcessCommand::new(bin)
+        .args(["--lang", "zh-CN", "--help"])
+        .env_remove("ZQL_LANG")
+        .output()
+        .unwrap();
+    assert!(out_cn.status.success());
+    let help_cn = String::from_utf8_lossy(&out_cn.stdout);
+    assert!(help_cn.contains("命令行工具"), "{help_cn}");
+
+    // 2. ZQL_LANG=zh-TW --help
+    let out_tw = ProcessCommand::new(bin)
+        .args(["--help"])
+        .env("ZQL_LANG", "zh-TW")
+        .output()
+        .unwrap();
+    assert!(out_tw.status.success());
+    let help_tw = String::from_utf8_lossy(&out_tw.stdout);
+    assert!(help_tw.contains("命令列工具"), "{help_tw}");
+    assert!(help_tw.contains("資料庫連線"), "{help_tw}");
+
+    // 3. --lang en overrides ZQL_LANG=zh-TW
+    let out_en = ProcessCommand::new(bin)
+        .args(["--lang", "en", "--help"])
+        .env("ZQL_LANG", "zh-TW")
+        .output()
+        .unwrap();
+    assert!(out_en.status.success());
+    let help_en = String::from_utf8_lossy(&out_en.stdout);
+    assert!(help_en.contains("ZQL companion CLI"), "{help_en}");
+    assert!(!contains_cjk(&help_en), "CJK leaked in en --help: {help_en}");
+
+    // 4. Invalid --lang returns ExitCode::UsageError (2) with [INVALID_LOCALE]
+    let out_bad = ProcessCommand::new(bin)
+        .args(["--lang", "xx-INVALID", "status"])
+        .env("ZQL_LANG", "en")
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(ExitCode::UsageError.as_i32()));
+    let stderr = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(stderr.contains("INVALID_LOCALE"), "unexpected stderr: {stderr}");
+}

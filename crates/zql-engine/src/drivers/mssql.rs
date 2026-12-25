@@ -1,3 +1,7 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_mssql_exec_failed, format_mssql_parse_url_failed, format_mssql_tcp_failed,
+    format_mssql_tds_handshake_failed, format_sql_timeout,
+};
 use super::{
     parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
@@ -57,7 +61,7 @@ pub struct MsSqlSession {
 impl MsSqlSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("无法解析 SQL Server 连接地址：{}", params.jdbc_url))
+            ZqlError::bad_request(format_mssql_parse_url_failed(&params.jdbc_url))
         })?;
         let trust_cert = ep
             .params
@@ -83,8 +87,20 @@ impl MsSqlSession {
             TcpStream::connect(config.get_addr()),
         )
         .await
-        .map_err(|_| ZqlError::new(504, ErrorCode::ConnectionTestFailed, "SQL Server 连接超时。"))?
-        .map_err(|e| ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("SQL Server TCP 连接失败：{e}")))?;
+        .map_err(|_| {
+            ZqlError::new(
+                504,
+                ErrorCode::ConnectionTestFailed,
+                DriverMsg::MsSqlConnectTimeout.text(),
+            )
+        })?
+        .map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::ConnectionTestFailed,
+                format_mssql_tcp_failed(e),
+            )
+        })?;
         tcp.set_nodelay(true).ok();
 
         let mut client = Client::connect(config, tcp.compat_write())
@@ -93,9 +109,7 @@ impl MsSqlSession {
                 ZqlError::new(
                     502,
                     ErrorCode::ConnectionTestFailed,
-                    format!(
-                        "SQL Server TDS 握手失败：{e}（若目标为旧版 TLS/域认证实例，可在连接设置中将驱动模式切换为「通用 JDBC Agent」并放入 mssql-jdbc 或 jTDS JAR）"
-                    ),
+                    format_mssql_tds_handshake_failed(e),
                 )
             })?;
 
@@ -252,7 +266,7 @@ pub fn translate_question_marks_to_mssql(sql: &str) -> String {
 }
 
 fn mssql_err(e: tiberius::error::Error) -> ZqlError {
-    ZqlError::bad_request(format!("SQL Server 执行失败：{e}"))
+    ZqlError::bad_request(format_mssql_exec_failed(e))
 }
 
 /// Detect T-SQL DDL statements that SQL Server requires to be the first statement of a batch
@@ -655,12 +669,12 @@ impl DbSession for MsSqlSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")));
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
             }
         };
 
@@ -728,12 +742,12 @@ impl DbSession for MsSqlSession {
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
+                Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()))
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)))
             }
         }
     }
@@ -782,7 +796,9 @@ impl DbSession for MsSqlSession {
         if self.current_namespace().await?.as_deref() == Some(namespace) {
             return Ok(());
         }
-        Err(ZqlError::bad_request("SQL Server 不支持切换当前用户的默认 Schema，请使用限定表名。"))
+        Err(ZqlError::bad_request(
+            DriverMsg::MsSqlSwitchSchemaUnsupported.text(),
+        ))
     }
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
         let res = self

@@ -1,15 +1,23 @@
 use crate::{
     connections::{encrypt_new_secret, resolve_secret_update},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
+    i18n::StoreMsg,
 };
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
+use zql_core::i18n::Locale;
 
-/// 进程异常重启后恢复僵尸任务时写入的统一失败原因。
-pub const INTERRUPTED_JOB_RECOVERY_MESSAGE: &str = "进程异常重启，任务已中断恢复";
+/// 进程异常重启后恢复僵尸任务时写入的统一失败原因（默认简体中文常量，兼容既有引用）。
+pub const INTERRUPTED_JOB_RECOVERY_MESSAGE: &str =
+    StoreMsg::InterruptedJobRecovery.get(Locale::ZhCn);
+
+/// 返回当前生效语种下的僵尸任务中断恢复原因。
+pub fn interrupted_job_recovery_message() -> &'static str {
+    StoreMsg::InterruptedJobRecovery.text()
+}
 
 /// 异常重启后的僵尸任务恢复统计及关联残留文件路径清单。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -617,7 +625,9 @@ impl Store {
                 ],
             ).map_err(sqlite_err)?;
             if changed != 1 {
-                return Err(ZqlError::bad_request("任务不存在或所属连接已改变。"));
+                return Err(ZqlError::bad_request(
+                    StoreMsg::TaskNotFoundOrConnectionChanged.text(),
+                ));
             }
             let task_id = existing.unwrap_or_else(|| tx.last_insert_rowid());
             if existing.is_some() {
@@ -692,8 +702,8 @@ impl Store {
     pub fn backup_uploaded(&self, id: i64, remote: &str) -> ZqlResult<BackupHistoryRecord> {
         self.lock_conn()?.execute(
             "UPDATE backup_history SET remote_path=?1, file_path=NULL, staging_file_path=NULL,
-             upload_status='UPLOADED', message='远端上传完成' WHERE id=?2 AND upload_status='FAILED'",
-            params![remote,id],
+             upload_status='UPLOADED', message=?3 WHERE id=?2 AND upload_status='FAILED'",
+            params![remote, id, StoreMsg::RemoteUploadCompleted.text()],
         ).map_err(sqlite_err)?;
         self.get_backup_history(id)
     }
@@ -731,7 +741,7 @@ impl Store {
                     rec.id, rec.task_id, rec.connection_id],
             ).map_err(sqlite_err)?;
             if updated != 1 {
-                return Err(ZqlError::bad_request("未找到正在执行的备份记录。"));
+                return Err(ZqlError::bad_request(StoreMsg::NoRunningBackupRecord.text()));
             }
             rec.id
         } else {
@@ -785,7 +795,7 @@ impl Store {
 
     pub fn get_backup_history(&self, id: i64) -> ZqlResult<BackupHistoryRecord> {
         self.backup_history_rows(None, Some(id), None, 1, 0)?.pop()
-            .ok_or_else(|| ZqlError::bad_request("找不到该备份历史。"))
+            .ok_or_else(|| ZqlError::bad_request(StoreMsg::BackupHistoryNotFound.text()))
     }
 
     pub fn backup_history_rows(
@@ -931,7 +941,10 @@ impl Store {
             params![job.status,job.progress_current,job.progress_total,job.message,job.cancel_requested,job.finished_at,job.id]
         ).map_err(sqlite_err)?;
         if changed!=1 {
-            return Err(ZqlError::conflict(ErrorCode::RestoreAlreadyRunning,"恢复任务状态已变化。"));
+            return Err(ZqlError::conflict(
+                ErrorCode::RestoreAlreadyRunning,
+                StoreMsg::RestoreJobStatusChanged.text(),
+            ));
         }
         Ok(())
     }
@@ -1080,7 +1093,7 @@ impl Store {
              captured_by, captured_at, last_seen_at FROM schema_snapshot WHERE id=?1",
             [id], map_snapshot_row,
         ).optional().map_err(sqlite_err)?
-            .ok_or_else(|| ZqlError::not_found(ErrorCode::SchemaSnapshotNotFound, "快照不存在。"))
+            .ok_or_else(|| ZqlError::not_found(ErrorCode::SchemaSnapshotNotFound, StoreMsg::SnapshotNotFound.text()))
     }
 
     /// 按时间保留最新 `keep_count` 条结构快照，删除该连接与 schema 下多余的旧快照，返回删除条数。
@@ -1122,7 +1135,7 @@ impl Store {
         if affected == 0 {
             return Err(ZqlError::not_found(
                 ErrorCode::SchemaSnapshotNotFound,
-                "快照不存在。",
+                StoreMsg::SnapshotNotFound.text(),
             ));
         }
         Ok(())
@@ -1140,7 +1153,10 @@ impl Store {
             .optional()
             .map_err(sqlite_err)?
             .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::SchemaSnapshotTargetNotFound, "快照计划不存在。")
+                ZqlError::not_found(
+                    ErrorCode::SchemaSnapshotTargetNotFound,
+                    StoreMsg::SnapshotScheduleNotFound.text(),
+                )
             })
     }
 
@@ -1178,7 +1194,7 @@ impl Store {
         if affected == 0 {
             return Err(ZqlError::not_found(
                 ErrorCode::SchemaSnapshotTargetNotFound,
-                "快照计划不存在。",
+                StoreMsg::SnapshotScheduleNotFound.text(),
             ));
         }
         self.bump_schedule_revision();
@@ -1204,7 +1220,7 @@ impl Store {
         if affected == 0 {
             return Err(ZqlError::not_found(
                 ErrorCode::SchemaSnapshotTargetNotFound,
-                "快照计划不存在。",
+                StoreMsg::SnapshotScheduleNotFound.text(),
             ));
         }
         self.bump_schedule_revision();
@@ -1225,7 +1241,12 @@ impl Store {
     pub fn snapshot_target_connection(&self, id: i64) -> ZqlResult<i64> {
         self.lock_conn()?.query_row("SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
             [id], |r|r.get(0)).optional().map_err(sqlite_err)?
-            .ok_or_else(||ZqlError::not_found(ErrorCode::SchemaSnapshotTargetNotFound,"快照计划不存在。"))
+            .ok_or_else(|| {
+                ZqlError::not_found(
+                    ErrorCode::SchemaSnapshotTargetNotFound,
+                    StoreMsg::SnapshotScheduleNotFound.text(),
+                )
+            })
     }
 
     pub fn delete_snapshot_target(&self, id: i64, connection_id: i64) -> ZqlResult<()> {
@@ -1344,7 +1365,9 @@ impl Store {
                 task.enabled, task.production_confirmed, Utc::now().to_rfc3339(), task.id, task.connection_id],
         ).map_err(sqlite_err)?;
         if changed == 0 {
-            return Err(ZqlError::bad_request("定时任务不存在或连接已改变。"));
+            return Err(ZqlError::bad_request(
+                StoreMsg::ScheduledQueryNotFoundOrConnectionChanged.text(),
+            ));
         }
         self.bump_schedule_revision();
         self.get_scheduled_query(task.id)
@@ -1363,7 +1386,7 @@ impl Store {
              AND status='SUCCESS' AND file_name IS NOT NULL",
             params![task_id,run_id,connection_id], |r| r.get(0),
         ).optional().map_err(sqlite_err)?
-            .ok_or_else(|| ZqlError::not_found(ErrorCode::ExportRunNotFound, "找不到该任务的成功导出记录。"))
+            .ok_or_else(|| ZqlError::not_found(ErrorCode::ExportRunNotFound, StoreMsg::ExportRunNotFound.text()))
     }
 
     pub fn insert_scheduled_query_run(
@@ -1644,7 +1667,7 @@ impl Store {
     /// 写入统一失败原因与 `finished_at`，并返回各表恢复计数及关联残留文件路径清单供上层清理。
     pub fn recover_interrupted_jobs(&self) -> ZqlResult<InterruptedRecoveryReport> {
         let now = Utc::now().to_rfc3339();
-        let msg = INTERRUPTED_JOB_RECOVERY_MESSAGE;
+        let msg = interrupted_job_recovery_message();
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;
 

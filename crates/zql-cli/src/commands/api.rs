@@ -8,15 +8,17 @@ use crate::client::RequestOptions;
 use crate::commands::CommandContext;
 use crate::config::profiles::parse_header_spec;
 use crate::errors::{CliError, CliResult};
+use crate::i18n::{self, CliMsg};
 
 pub async fn handle_api(ctx: &CommandContext, args: &ApiArgs) -> CliResult<()> {
+    let locale = ctx.locale();
     let method = parse_allowed_method(&args.method)?;
     validate_relative_api_path(&args.path)?;
 
     if args.data.is_some() && !args.fields.is_empty() {
         return Err(CliError::usage(
             "CONFLICTING_API_BODY",
-            "Cannot specify both --data and -f/--field.",
+            CliMsg::ConflictingApiBody.get(locale),
         ));
     }
 
@@ -31,7 +33,7 @@ pub async fn handle_api(ctx: &CommandContext, args: &ApiArgs) -> CliResult<()> {
             fs::read_to_string(path).map_err(|err| {
                 CliError::usage(
                     "FILE_READ_FAILED",
-                    format!("Failed to read --data file '{path}': {err}"),
+                    i18n::format_data_file_read_failed(path, err, locale),
                 )
             })?
         } else {
@@ -47,14 +49,14 @@ pub async fn handle_api(ctx: &CommandContext, args: &ApiArgs) -> CliResult<()> {
             let Some(eq) = pair.find('=') else {
                 return Err(CliError::usage(
                     "INVALID_FIELD",
-                    format!("Field must be formatted as key=value: '{pair}'."),
+                    i18n::format_invalid_field_pair(pair, locale),
                 ));
             };
             let key = pair[..eq].trim();
             if key.is_empty() {
                 return Err(CliError::usage(
                     "INVALID_FIELD",
-                    format!("Field name cannot be empty: '{pair}'."),
+                    i18n::format_empty_field_name(pair, locale),
                 ));
             }
             let val = parse_typed_field_value(&pair[eq + 1..]);
@@ -64,7 +66,10 @@ pub async fn handle_api(ctx: &CommandContext, args: &ApiArgs) -> CliResult<()> {
             .entry("Content-Type".to_string())
             .or_insert_with(|| "application/json".to_string());
         let encoded = serde_json::to_vec(&Value::Object(obj)).map_err(|err| {
-            CliError::execution("JSON_ENCODE_FAILED", format!("Failed to encode fields: {err}"))
+            CliError::execution(
+                "JSON_ENCODE_FAILED",
+                i18n::format_encode_fields_failed(err, locale),
+            )
         })?;
         Some(encoded)
     } else {
@@ -104,7 +109,7 @@ pub fn parse_allowed_method(raw: &str) -> CliResult<Method> {
         "HEAD" => Ok(Method::HEAD),
         other => Err(CliError::usage(
             "INVALID_HTTP_METHOD",
-            format!("Unsupported HTTP method '{other}' (expected GET, POST, PUT, PATCH, DELETE, HEAD)."),
+            i18n::format_invalid_http_method(other),
         )),
     }
 }
@@ -116,19 +121,19 @@ pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
     if trimmed.starts_with("//") || has_uri_scheme(trimmed) {
         return Err(CliError::usage(
             "INVALID_API_PATH",
-            format!("`zql api` only accepts relative /api/ paths, not full URLs: '{api_path}'."),
+            i18n::format_api_path_no_full_url(api_path),
         ));
     }
     if !trimmed.starts_with("/api/") {
         return Err(CliError::usage(
             "INVALID_API_PATH",
-            format!("`zql api` path must start with '/api/': '{api_path}'."),
+            i18n::format_api_path_prefix(api_path),
         ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(CliError::usage(
             "INVALID_API_PATH",
-            format!("`zql api` path contains invalid whitespace or control characters: '{api_path}'."),
+            i18n::format_api_path_control_chars(api_path),
         ));
     }
     let path_only = trimmed
@@ -138,7 +143,7 @@ pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
     if path_only.contains('\\') {
         return Err(CliError::usage(
             "INVALID_API_PATH",
-            format!("`zql api` path must not contain backslashes: '{api_path}'."),
+            i18n::format_api_path_backslash(api_path),
         ));
     }
     for segment in path_only.split('/') {
@@ -151,7 +156,7 @@ pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
         {
             return Err(CliError::usage(
                 "INVALID_API_PATH",
-                format!("`zql api` path must not contain path traversal segments ('..'): '{api_path}'."),
+                i18n::format_api_path_traversal(api_path),
             ));
         }
     }

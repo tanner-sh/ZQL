@@ -42,29 +42,29 @@ impl Parameter {
             "INTEGER" => value
                 .parse()
                 .map(CellValue::Int)
-                .map_err(|_| "整数参数无效"),
+                .map_err(|_| ApiMsg::SqlParamInvalidInt.text()),
             "BOOLEAN" => match value.to_ascii_lowercase().as_str() {
                 "true" | "1" => Ok(CellValue::Bool(true)),
                 "false" | "0" => Ok(CellValue::Bool(false)),
-                _ => Err("布尔参数无效"),
+                _ => Err(ApiMsg::SqlParamInvalidBool.text()),
             },
             "DECIMAL" => {
                 if !value.parse::<f64>().is_ok_and(|v| v.is_finite()) {
-                    return Err("小数参数无效");
+                    return Err(ApiMsg::SqlParamInvalidDecimal.text());
                 }
                 // 保留十进制原文，避免在 HTTP 层舍入高精度值。
                 Ok(CellValue::String(value))
             }
             "DATE" => chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d")
                 .map(|_| CellValue::String(value))
-                .map_err(|_| "日期参数无效"),
+                .map_err(|_| ApiMsg::SqlParamInvalidDate.text()),
             "TIMESTAMP" => chrono::NaiveDateTime::parse_from_str(
                 &value.replace('T', " "),
                 "%Y-%m-%d %H:%M:%S%.f",
             )
             .map(|_| CellValue::String(value))
-            .map_err(|_| "时间参数无效"),
-            _ => Err("不支持的 SQL 参数类型"),
+            .map_err(|_| ApiMsg::SqlParamInvalidTimestamp.text()),
+            _ => Err(ApiMsg::SqlParamUnsupportedType.text()),
         }
     }
 }
@@ -76,7 +76,7 @@ pub(super) fn decode_parameters<'de, D: serde::Deserializer<'de>>(
     input
         .map(|params| {
             if params.len() > 100 {
-                return Err(serde::de::Error::custom("参数数量不能超过 100"));
+                return Err(serde::de::Error::custom(ApiMsg::SqlParamTooMany.text()));
             }
             params
                 .into_iter()
@@ -110,7 +110,7 @@ pub(super) async fn query_page(
         {
             "ASC" => SortDirection::Asc,
             "DESC" => SortDirection::Desc,
-            _ => return Err(ZqlError::bad_request("无效的排序方向。").into()),
+            _ => return Err(ZqlError::bad_request(ApiMsg::InvalidSortDirection.text()).into()),
         };
         query.sorts.push(TableSortRule { column, direction });
     }
@@ -122,7 +122,7 @@ pub(super) async fn query_page(
             "notequals" | "ne" => Op::Ne,
             "contains" => Op::Contains,
             "notcontains" => Op::NotContains,
-            _ => return Err(ZqlError::bad_request("无效的筛选操作。").into()),
+            _ => return Err(ZqlError::bad_request(ApiMsg::InvalidFilterOperator.text()).into()),
         };
         query.filters.push(TableFilterRule {
             column: rule.column,
@@ -161,7 +161,7 @@ impl HistoryQuery {
                 Ok(None)
             }
             "mine" => Ok(ctx.user.as_ref().map(|_| ctx.actor.clone())),
-            _ => Err(ZqlError::bad_request("历史范围须为 mine 或 all。").into()),
+            _ => Err(ZqlError::bad_request(ApiMsg::InvalidHistoryScope.text()).into()),
         }
     }
 }
@@ -239,7 +239,7 @@ impl SnippetBody {
             || self.sql.trim().is_empty()
             || self.name.trim().is_empty()
         {
-            return Err(ZqlError::bad_request("请检查片段名、SQL 及可见范围。").into());
+            return Err(ZqlError::bad_request(ApiMsg::SnippetInvalidFields.text()).into());
         }
         Ok(SqlSnippetRequest {
             name: self.name,
@@ -285,7 +285,7 @@ fn check_snippet(state: &ServerState, ctx: &AuthContext, id: i64, write: bool) -
     let s = state.services.store.get_sql_snippet(id)?;
     if !editable(ctx, &s) && (write || s.visibility != "SHARED") {
         return Err(
-            ZqlError::forbidden(ErrorCode::AccessDenied, "没有权限访问该 SQL 片段。").into(),
+            ZqlError::forbidden(ErrorCode::AccessDenied, ApiMsg::SnippetAccessDenied.text()).into(),
         );
     }
     Ok(())

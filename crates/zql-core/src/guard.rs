@@ -1,5 +1,6 @@
 use crate::enums::{Environment, StatementKind};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
+use crate::i18n::messages;
 use crate::models::ConnectionProfile;
 
 /// Unified safety gate enforcing read-only, production confirmation, and unscoped mutation rules.
@@ -25,7 +26,7 @@ impl ExecutionGuard {
         if connection.readonly && kind != StatementKind::Query {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyConnection,
-                format!("连接「{}」为只读连接，已拒绝写入或结构变更操作。", connection.name),
+                messages::format_guard_readonly(&connection.name),
             ));
         }
         Ok(())
@@ -43,10 +44,7 @@ impl ExecutionGuard {
             if !confirmed {
                 return Err(ZqlError::conflict(
                     ErrorCode::ProductionConfirmationRequired,
-                    format!(
-                        "当前连接「{}」属于生产环境，请输入完整连接名确认后再执行。",
-                        connection.name
-                    ),
+                    messages::format_guard_production(&connection.name),
                 )
                 .with_confirmation_text(&connection.name));
             }
@@ -62,10 +60,7 @@ impl ExecutionGuard {
         if !unscoped_statements.is_empty() && !unscoped_confirmed {
             return Err(ZqlError::conflict(
                 ErrorCode::UnscopedMutationConfirmationRequired,
-                format!(
-                    "检测到 {} 条不含顶层 WHERE 条件的 UPDATE/DELETE 语句，请确认后再执行。",
-                    unscoped_statements.len()
-                ),
+                messages::format_guard_unscoped_mutations(unscoped_statements.len()),
             )
             .with_statements(unscoped_statements.to_vec()));
         }
@@ -131,5 +126,54 @@ mod tests {
         assert_eq!(err.statements, stmts);
 
         assert!(ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &stmts, true).is_ok());
+    }
+
+    #[test]
+    fn guard_messages_localize_without_altering_codes_or_confirmation_text() {
+        use crate::i18n::{Locale, contains_cjk, with_locale};
+
+        let ro_conn = sample_conn(Environment::Dev, true);
+        let prod_conn = sample_conn(Environment::Prod, false);
+        let dev_conn = sample_conn(Environment::Dev, false);
+
+        for &locale in Locale::ALL {
+            with_locale(locale, || {
+                let err = ExecutionGuard::check_readonly(&ro_conn, StatementKind::Mutation).unwrap_err();
+                assert_eq!(err.code, ErrorCode::ReadonlyConnection);
+                assert_eq!(err.status, 403);
+                assert!(err.message.contains("prod-orders"));
+                if locale == Locale::En {
+                    assert!(!contains_cjk(&err.message));
+                }
+
+                let err = ExecutionGuard::check_production(&prod_conn, Some("wrong")).unwrap_err();
+                assert_eq!(err.code, ErrorCode::ProductionConfirmationRequired);
+                assert_eq!(err.status, 409);
+                assert_eq!(err.confirmation_text.as_deref(), Some("prod-orders"));
+                assert!(err.message.contains("prod-orders"));
+                if locale == Locale::En {
+                    assert!(!contains_cjk(&err.message));
+                }
+                assert!(ExecutionGuard::check_production(&prod_conn, Some("prod-orders")).is_ok());
+
+                let one = vec!["DELETE FROM orders".to_string()];
+                let err1 = ExecutionGuard::check_unscoped_mutations(&one, false).unwrap_err();
+                assert_eq!(err1.code, ErrorCode::UnscopedMutationConfirmationRequired);
+                assert_eq!(err1.statements, one);
+                if locale == Locale::En {
+                    assert!(err1.message.contains("1 UPDATE/DELETE statement without"));
+                    assert!(!contains_cjk(&err1.message));
+                }
+
+                let two = vec!["DELETE FROM orders".to_string(), "UPDATE orders SET x=1".to_string()];
+                let err2 = ExecutionGuard::check_unscoped_mutations(&two, false).unwrap_err();
+                assert_eq!(err2.code, ErrorCode::UnscopedMutationConfirmationRequired);
+                if locale == Locale::En {
+                    assert!(err2.message.contains("2 UPDATE/DELETE statements without"));
+                    assert!(!contains_cjk(&err2.message));
+                }
+                assert!(ExecutionGuard::check_execution(&dev_conn, StatementKind::Mutation, None, &two, true).is_ok());
+            });
+        }
     }
 }

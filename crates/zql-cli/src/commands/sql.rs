@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 use uuid::Uuid;
+use zql_core::i18n::Locale;
 
 use crate::cli::{
     ScriptCommand, ScriptSubmitArgs, ScriptTxModeArg, SqlCommand, SqlExecArgs, SqlExplainArgs,
@@ -16,6 +17,7 @@ use crate::commands::{
 };
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
+use crate::i18n::{self, CliMsg};
 use crate::types::{
     ActiveTransactionResponseDto, OutputFormat, SqlFileTaskDto, SqlResultDto, SqlScriptResultDto,
     SqlTransactionDto,
@@ -77,17 +79,14 @@ where
             cancel_server_execution(client, execution_id).await;
             Err(CliError::interrupted(
                 "INTERRUPTED",
-                "Operation interrupted by Ctrl-C; cancel request sent to server.",
+                CliMsg::InterruptedByCtrlC.get(client.locale),
             ))
         }
         _ = tokio::time::sleep(effective_timeout) => {
             cancel_server_execution(client, execution_id).await;
             Err(CliError::unreachable(
                 "REQUEST_TIMEOUT",
-                format!(
-                    "Request timed out after {}s; cancel request sent to server.",
-                    effective_timeout.as_secs()
-                ),
+                i18n::format_request_timeout_cancelled(effective_timeout.as_secs(), client.locale),
             ))
         }
     }
@@ -193,10 +192,11 @@ async fn execute_sql_query_with_params(
 }
 
 pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliResult<()> {
+    let locale = ctx.locale();
     if args.file.is_none() && (args.delimiter.is_some() || args.allow_large_script) {
         return Err(CliError::usage(
             "SQL_FILE_REQUIRED",
-            "--delimiter and --allow-large-script require -f/--file.",
+            CliMsg::SqlFileRequiredForFlags.get(locale),
         ));
     }
     let conn_ref = resolve_conn_arg(args.conn.as_deref(), args.connection.as_deref())?;
@@ -206,7 +206,7 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
     if args.file.is_none() && is_bare_tx_control(&raw_sql) {
         return Err(CliError::usage(
             "TRANSACTION_ID_REQUIRED",
-            "Use `zql sql tx begin`, `zql sql tx exec`, and `zql sql tx commit|rollback` for manual transactions.",
+            CliMsg::TxManualHintCli.get(locale),
         ));
     }
 
@@ -278,7 +278,7 @@ pub async fn execute_sql_exec_inline(
     if is_bare_tx_control(sql) {
         return Err(CliError::usage(
             "TRANSACTION_ID_REQUIRED",
-            "Use `\\tx begin|commit|rollback` for interactive transactions.",
+            CliMsg::TxManualHintRepl.get(ctx.locale()),
         ));
     }
     let connection = resolve_connection(&ctx.client, conn_ref).await?;
@@ -439,7 +439,7 @@ pub async fn tx_exec(
     max_rows: Option<usize>,
     confirm_unscoped: bool,
 ) -> CliResult<()> {
-    let path = format!("{}/execute", validate_tx_path(id)?);
+    let path = format!("{}/execute", validate_tx_path(id, ctx.locale())?);
     let mut body = Map::new();
     body.insert("sql".into(), json!(sql));
     body.insert("unscopedMutationConfirmed".into(), json!(confirm_unscoped));
@@ -453,29 +453,30 @@ pub async fn tx_exec(
 }
 
 pub async fn tx_commit(ctx: &CommandContext, id: &str) -> CliResult<SqlTransactionDto> {
-    let path = format!("{}/commit", validate_tx_path(id)?);
+    let path = format!("{}/commit", validate_tx_path(id, ctx.locale())?);
     ctx.client.request_json(&path, &RequestOptions::post()).await
 }
 
 pub async fn tx_rollback(ctx: &CommandContext, id: &str) -> CliResult<SqlTransactionDto> {
-    let path = format!("{}/rollback", validate_tx_path(id)?);
+    let path = format!("{}/rollback", validate_tx_path(id, ctx.locale())?);
     ctx.client.request_json(&path, &RequestOptions::post()).await
 }
 
-fn validate_tx_path(id: &str) -> CliResult<String> {
+fn validate_tx_path(id: &str, locale: Locale) -> CliResult<String> {
     if Uuid::parse_str(id).is_err() {
         return Err(CliError::usage(
             "INVALID_TRANSACTION_ID",
-            format!("Invalid transaction UUID '{id}' (use the ID returned by `zql sql tx begin`)."),
+            i18n::format_invalid_tx_uuid(id, locale),
         ));
     }
     Ok(format!("/api/sql/transactions/{id}"))
 }
 
 fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
+    let locale = ctx.locale();
     let Some(t) = tx else {
         if ctx.format == OutputFormat::Table {
-            println!("No active transaction.");
+            println!("{}", CliMsg::NoActiveTransaction.get(locale));
         } else {
             let raw = json!({ "transaction": null });
             println!("{}", format_key_value(ctx.format, &[], Some(&raw)));
@@ -483,14 +484,26 @@ fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
         return;
     };
 
+    let is_table = ctx.format == OutputFormat::Table;
+    let key = |msg: CliMsg, machine: &str| -> String {
+        if is_table {
+            msg.get(locale).to_string()
+        } else {
+            machine.to_string()
+        }
+    };
+
     let entries = vec![
-        ("id".into(), json!(t.id)),
-        ("connectionId".into(), json!(t.connection_id)),
-        ("schemaName".into(), json!(t.schema_name)),
-        ("startedAt".into(), json!(t.started_at)),
-        ("lastUsedAt".into(), json!(t.last_used_at)),
-        ("statementCount".into(), json!(t.statement_count)),
-        ("idleTimeoutSeconds".into(), json!(t.idle_timeout_seconds)),
+        (key(CliMsg::ColTxId, "id"), json!(t.id)),
+        (key(CliMsg::ColConnectionId, "connectionId"), json!(t.connection_id)),
+        (key(CliMsg::ColSchema, "schemaName"), json!(t.schema_name)),
+        (key(CliMsg::ColStartedAt, "startedAt"), json!(t.started_at)),
+        (key(CliMsg::ColLastUsedAt, "lastUsedAt"), json!(t.last_used_at)),
+        (key(CliMsg::ColStatementCount, "statementCount"), json!(t.statement_count)),
+        (
+            key(CliMsg::ColIdleTimeoutSeconds, "idleTimeoutSeconds"),
+            json!(t.idle_timeout_seconds),
+        ),
     ];
     let raw = serde_json::to_value(t).ok();
     println!("{}", format_key_value(ctx.format, &entries, raw.as_ref()));
@@ -501,6 +514,7 @@ fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
 // ---------------------------------------------------------------------------
 
 pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand) -> CliResult<()> {
+    let locale = ctx.locale();
     match action {
         ScriptCommand::Submit(args) => handle_script_submit(ctx, args).await,
         ScriptCommand::Status {
@@ -508,7 +522,7 @@ pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand)
             wait,
             poll_interval_ms,
         } => {
-            validate_script_task_id(id)?;
+            validate_script_task_id(id, locale)?;
             let mut task: SqlFileTaskDto = ctx
                 .client
                 .request_json(
@@ -524,13 +538,13 @@ pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand)
                 return Err(CliError::execution(
                     "SCRIPT_EXECUTION_FAILED",
                     task.message
-                        .unwrap_or_else(|| format!("Script ended with status {}.", task.status)),
+                        .unwrap_or_else(|| i18n::format_script_ended_status(&task.status, locale)),
                 ));
             }
             Ok(())
         }
         ScriptCommand::Cancel { id } => {
-            validate_script_task_id(id)?;
+            validate_script_task_id(id, locale)?;
             let task: SqlFileTaskDto = ctx
                 .client
                 .request_json(
@@ -545,10 +559,11 @@ pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand)
 }
 
 async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> CliResult<()> {
+    let locale = ctx.locale();
     if args.end_of_file.is_some() && args.tx_mode != Some(ScriptTxModeArg::Script) {
         return Err(CliError::usage(
             "SCRIPT_MODE_REQUIRED",
-            "--end-of-file requires --tx-mode script.",
+            CliMsg::ScriptModeRequiredForEof.get(locale),
         ));
     }
 
@@ -595,7 +610,7 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
         return Err(CliError::execution(
             "SCRIPT_SUBMIT_FAILED",
             task.message
-                .unwrap_or_else(|| format!("Background script failed (status={}).", task.status)),
+                .unwrap_or_else(|| i18n::format_bg_script_failed(&task.status, locale)),
         ));
     }
     Ok(())
@@ -620,27 +635,40 @@ async fn poll_script_until_done(
     Ok(task)
 }
 
-fn validate_script_task_id(id: &str) -> CliResult<()> {
+fn validate_script_task_id(id: &str, locale: Locale) -> CliResult<()> {
     let valid = id.parse::<u64>().is_ok_and(|n| n > 0) && id.chars().all(|c| c.is_ascii_digit());
     if !valid {
         return Err(CliError::usage(
             "INVALID_SCRIPT_TASK_ID",
-            format!("Invalid script task ID '{id}' (expected positive integer)."),
+            i18n::format_invalid_script_task_id(id, locale),
         ));
     }
     Ok(())
 }
 
 fn render_script_task(ctx: &CommandContext, task: &SqlFileTaskDto) {
+    let locale = ctx.locale();
+    let is_table = ctx.format == OutputFormat::Table;
+    let key = |msg: CliMsg, machine: &str| -> String {
+        if is_table {
+            msg.get(locale).to_string()
+        } else {
+            machine.to_string()
+        }
+    };
+
     let entries = vec![
-        ("id".into(), json!(task.id)),
-        ("status".into(), json!(task.status)),
-        ("phase".into(), json!(task.phase)),
-        ("statementTotal".into(), json!(task.statement_total)),
-        ("statementCurrent".into(), json!(task.statement_current)),
-        ("successCount".into(), json!(task.success_count)),
-        ("failedCount".into(), json!(task.failed_count)),
-        ("message".into(), json!(task.message)),
+        (key(CliMsg::ColId, "id"), json!(task.id)),
+        (key(CliMsg::ColStatus, "status"), json!(task.status)),
+        (key(CliMsg::ColPhase, "phase"), json!(task.phase)),
+        (key(CliMsg::ColStatementTotal, "statementTotal"), json!(task.statement_total)),
+        (
+            key(CliMsg::ColStatementCurrent, "statementCurrent"),
+            json!(task.statement_current),
+        ),
+        (key(CliMsg::ColSuccessCount, "successCount"), json!(task.success_count)),
+        (key(CliMsg::ColFailedCount, "failedCount"), json!(task.failed_count)),
+        (key(CliMsg::ColMessage, "message"), json!(task.message)),
     ];
     let raw = serde_json::to_value(task).ok();
     println!("{}", format_key_value(ctx.format, &entries, raw.as_ref()));
@@ -651,6 +679,7 @@ fn render_script_task(ctx: &CommandContext, task: &SqlFileTaskDto) {
 // ---------------------------------------------------------------------------
 
 pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
+    let locale = ctx.locale();
     if ctx.format == OutputFormat::Json {
         println!(
             "{}",
@@ -678,8 +707,8 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
             }
             OutputFormat::Table => {
                 println!(
-                    "OK: {} row(s) affected ({}ms)",
-                    result.affected_rows, result.elapsed_ms
+                    "{}",
+                    i18n::format_sql_affected_rows(result.affected_rows, result.elapsed_ms, locale)
                 );
             }
             OutputFormat::Json => unreachable!(),
@@ -697,7 +726,7 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
     if ctx.format == OutputFormat::Table
         && let Some(insights) = result.insights.as_ref().filter(|v| !v.is_empty())
     {
-        println!("\nInsights:");
+        println!("\n{}", CliMsg::SqlInsightsHeading.get(locale));
         for ins in insights {
             let sev = if ins.severity.is_empty() {
                 "INFO".to_string()
@@ -713,10 +742,13 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
     }
 
     if result.is_truncated() && !ctx.quiet {
-        eprintln!("Warning: query result was truncated.");
+        eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
     }
     if ctx.format == OutputFormat::Table && !ctx.quiet {
-        eprintln!("({} row(s), {}ms)", result.rows.len(), result.elapsed_ms);
+        eprintln!(
+            "{}",
+            i18n::format_sql_row_count(result.rows.len(), result.elapsed_ms, locale)
+        );
     }
 }
 
@@ -725,6 +757,7 @@ pub fn render_sql_script_result(
     script: &SqlScriptResultDto,
     unwrap_single_result: bool,
 ) -> CliResult<()> {
+    let locale = ctx.locale();
     if !ctx.quiet {
         for notice in &script.notices {
             eprintln!("{notice}");
@@ -780,7 +813,7 @@ pub fn render_sql_script_result(
         OutputFormat::Table => {
             for stmt in script.results.iter().filter(|s| s.status == "SUCCESS") {
                 if script.results.len() > 1 {
-                    println!("Statement #{}", stmt.index);
+                    println!("{}", i18n::format_statement_index(stmt.index, locale));
                 }
                 render_sql_result(ctx, &stmt.result);
             }
@@ -790,13 +823,15 @@ pub fn render_sql_script_result(
     if script.status != "SUCCESS" {
         let failed = script.results.iter().find(|s| s.status == "FAILED");
         let msg = if let Some(f) = failed {
-            format!(
-                "Statement #{} failed: {}",
+            i18n::format_statement_failed(
                 f.index,
-                f.error_message.as_deref().unwrap_or("unknown error")
+                f.error_message
+                    .as_deref()
+                    .unwrap_or_else(|| CliMsg::UnknownError.get(locale)),
+                locale,
             )
         } else {
-            format!("SQL script ended with status {}.", script.status)
+            i18n::format_sql_script_ended_status(&script.status, locale)
         };
         return Err(CliError::execution("SQL_SCRIPT_FAILED", msg));
     }

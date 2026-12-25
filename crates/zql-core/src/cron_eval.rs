@@ -1,4 +1,5 @@
 use crate::error::{ZqlError, ZqlResult};
+use crate::i18n::messages;
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
@@ -50,7 +51,7 @@ fn parse_days(raw: &str, dow: bool, spring: bool) -> ZqlResult<(Vec<u32>, Vec<Ca
     let mut values = vec![];
     let mut rules = vec![];
     for part in raw.to_ascii_uppercase().split(',') {
-        let invalid = || ZqlError::bad_request(format!("无效的 cron 日期：{part}"));
+        let invalid = || ZqlError::bad_request(messages::format_cron_invalid_date(part));
         let positive = |s: &str, max| {
             s.parse::<u32>()
                 .ok()
@@ -139,9 +140,7 @@ impl CronSchedule {
             5 => ("0", parts[0], parts[1], parts[2], parts[3], parts[4]),
             6 => (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]),
             _ => {
-                return Err(ZqlError::bad_request(format!(
-                    "cron 表达式不合法（需 5 或 6 个字段）：{expr}"
-                )));
+                return Err(ZqlError::bad_request(messages::format_cron_invalid_expr(expr)));
             }
         };
 
@@ -290,7 +289,7 @@ pub fn parse_timezone(zone: Option<&str>) -> ZqlResult<Tz> {
             .unwrap_or(Tz::UTC)),
         Some(s) => s
             .parse::<Tz>()
-            .map_err(|_| ZqlError::bad_request(format!("无法识别的时区：{s}"))),
+            .map_err(|_| ZqlError::bad_request(messages::format_cron_unknown_timezone(s))),
     }
 }
 
@@ -320,7 +319,7 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
     for segment in field.split(',') {
         let seg = segment.trim();
         if seg.is_empty() {
-            return Err(ZqlError::bad_request(format!("无效的 cron 字段：{field}")));
+            return Err(ZqlError::bad_request(messages::format_cron_invalid_field(field)));
         }
         let (range_part, step) = match seg.split_once('/') {
             Some((r, s)) => {
@@ -328,7 +327,7 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
                     .parse::<u32>()
                     .ok()
                     .filter(|&v| v > 0)
-                    .ok_or_else(|| ZqlError::bad_request(format!("无效的 cron 步长：{seg}")))?;
+                    .ok_or_else(|| ZqlError::bad_request(messages::format_cron_invalid_step(seg)))?;
                 (r, st)
             }
             None => (seg, 1),
@@ -348,13 +347,13 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
             let sa = if is_dow && spring && sa == 7 { 0 } else { sa };
             let sb = atom(b)?;
             if sa > sb || sa < min || sb > max {
-                return Err(ZqlError::bad_request(format!("无效的 cron 范围：{seg}")));
+                return Err(ZqlError::bad_request(messages::format_cron_invalid_range(seg)));
             }
             (sa, sb)
         } else {
             let v = atom(range_part)?;
             if v < min || v > max {
-                return Err(ZqlError::bad_request(format!("cron 字段越界：{seg}")));
+                return Err(ZqlError::bad_request(messages::format_cron_out_of_range(seg)));
             }
             if seg.contains('/') {
                 (v, upper)
@@ -376,7 +375,7 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
     values.sort_unstable();
     values.dedup();
     if values.is_empty() {
-        return Err(ZqlError::bad_request(format!("空的 cron 字段：{field}")));
+        return Err(ZqlError::bad_request(messages::format_cron_empty_field(field)));
     }
     Ok(values)
 }
@@ -395,7 +394,7 @@ fn parse_atom(raw: &str, is_dow: bool) -> ZqlResult<u32> {
         }
     }
     raw.parse::<u32>()
-        .map_err(|_| ZqlError::bad_request(format!("无效的 cron 数值：{raw}")))
+        .map_err(|_| ZqlError::bad_request(messages::format_cron_invalid_number(raw)))
 }
 
 #[cfg(test)]

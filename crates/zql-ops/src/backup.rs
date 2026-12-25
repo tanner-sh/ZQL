@@ -1,4 +1,6 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::i18n::backup_restore as i18n;
+use crate::i18n::backup_restore::BackupRestoreMsg;
 use crate::native_tools::{
     NativeToolKind, NativeToolLocator, OracleParfile, open_native_ssh_tunnel,
     parse_and_validate_extra_args, redact_secrets,
@@ -102,12 +104,16 @@ impl BackupService {
 
     pub fn save_task(&self, existing: Option<i64>, req: &BackupTaskRequest, actor: &str) -> ZqlResult<BackupTask> {
         if req.name.trim().is_empty() {
-            return Err(ZqlError::bad_request("备份任务名称不能为空。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::BackupNameEmpty.text(),
+            ));
         }
         if matches!(req.scope.to_ascii_uppercase().as_str(), "TABLE" | "TABLES")
             && req.table_names.is_empty() && req.table_name.as_deref().is_none_or(|n| n.trim().is_empty())
         {
-            return Err(ZqlError::bad_request("按表备份必须选择数据表。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::BackupTableRequired.text(),
+            ));
         }
         if let Some(c) = req.cron.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             CronSchedule::parse(c)?;
@@ -157,9 +163,13 @@ impl BackupService {
         let run = self.prepare_run(task_id).await?;
         let service = self.clone();
         let history = run.history.clone();
-        tokio::spawn(async move {
+        crate::i18n::spawn_with_current_locale(async move {
             if let Err(error) = service.execute_run(run, &actor).await {
-                tracing::error!(task_id, "写入备份结果失败：{}", error.message);
+                tracing::error!(
+                    task_id,
+                    "Failed to persist backup execution result: {}",
+                    error.message
+                );
             }
         });
         Ok(history)
@@ -217,7 +227,7 @@ impl BackupService {
         history.file_path = Some(local_path.display().to_string());
         let run_res: ZqlResult<(u64, String)> = async {
             std::fs::create_dir_all(&backup_dir)
-                .map_err(|e| ZqlError::internal(format!("创建备份目录失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_backup_create_dir_failed(e)))?;
             if task.backup_method.eq_ignore_ascii_case("SQL")
                 || task.backup_method.eq_ignore_ascii_case("LOGICAL")
                 || task.backup_method.is_empty()
@@ -236,7 +246,7 @@ impl BackupService {
                 history.file_size = Some(size as i64);
                 history.checksum_sha256 = Some(sha256);
                 history.status = "SUCCESS".into();
-                history.message = Some("备份完成".into());
+                history.message = Some(BackupRestoreMsg::BackupCompleted.text().into());
 
                 // Optional remote storage upload (local-first atomic rename + remote size verify; retain staging on failure)
                 if let Some(sp_id) = task.storage_profile_id {
@@ -255,9 +265,7 @@ impl BackupService {
                             return Err(ZqlError::new(
                                 502,
                                 ErrorCode::StorageConnectionFailed,
-                                format!(
-                                    "远端备份大小校验失败（期望 {size} 字节，远端实际 {remote_size} 字节）。"
-                                ),
+                                i18n::format_backup_remote_size_mismatch(size, remote_size),
                             ));
                         }
                         Ok((remote_path, reused))
@@ -274,9 +282,8 @@ impl BackupService {
                         Err(up_err) => {
                             history.upload_status = Some("FAILED".into());
                             history.staging_file_path = Some(local_path.display().to_string());
-                            history.message = Some(format!(
-                                "本地备份成功，但远端上传失败（已保留暂存文件供重试）：{}",
-                                up_err.message
+                            history.message = Some(i18n::format_backup_local_ok_upload_failed(
+                                &up_err.message,
                             ));
                             let _ = self.store.append_audit_log(&NewAuditEvent {
                                 actor: actor.into(),
@@ -352,14 +359,14 @@ impl BackupService {
         };
 
         let mut file = std::fs::File::create(dest)
-            .map_err(|e| ZqlError::internal(format!("创建备份文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_backup_create_file_failed(e)))?;
         let mut hasher = Sha256::new();
         let mut total_bytes = 0u64;
 
         let mut write_chunk = |s: &str| -> ZqlResult<()> {
             let bytes = s.as_bytes();
             file.write_all(bytes)
-                .map_err(|e| ZqlError::internal(format!("写入备份文件失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_backup_write_file_failed(e)))?;
             hasher.update(bytes);
             total_bytes += bytes.len() as u64;
             Ok(())
@@ -376,7 +383,11 @@ impl BackupService {
         let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
         for (idx, table) in tables.iter().enumerate() {
             if cancel.is_cancelled() {
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "备份任务已取消。"));
+                return Err(ZqlError::new(
+                    409,
+                    ErrorCode::SqlCancelled,
+                    BackupRestoreMsg::BackupCancelled.text(),
+                ));
             }
             self.coordinator
                 .update_progress(op_id, Some(&format!("BACKUP {table}")), idx as u64, Some(tables.len().max(1) as u64))
@@ -427,7 +438,11 @@ impl BackupService {
                         .map(|r| {
                             let vals = raw.columns.iter().enumerate()
                                 .map(|(i, col)| {
-                                    let value = r.get(i).ok_or_else(|| ZqlError::internal("备份行缺少列值。"))?;
+                                    let value = r.get(i).ok_or_else(|| {
+                                        ZqlError::internal(
+                                            BackupRestoreMsg::BackupRowMissingColumn.text(),
+                                        )
+                                    })?;
                                     backup_literal(profile.db_type, col.type_name.as_deref(), value, &*dialect)
                                 })
                                 .collect::<ZqlResult<Vec<_>>>()?
@@ -445,7 +460,8 @@ impl BackupService {
         }
 
         write_chunk("-- End of ZQL Logical Backup\n")?;
-        file.flush().map_err(|e| ZqlError::internal(format!("刷新备份文件失败：{e}")))?;
+        file.flush()
+            .map_err(|e| ZqlError::internal(i18n::format_backup_flush_file_failed(e)))?;
         Ok((total_bytes, format!("{:x}", hasher.finalize())))
     }
 
@@ -460,7 +476,11 @@ impl BackupService {
             "MYSQLDUMP" => NativeToolKind::Mysqldump,
             "PG_DUMP" => NativeToolKind::PgDump,
             "ORACLE_EXP" => NativeToolKind::OracleExp,
-            other => return Err(ZqlError::bad_request(format!("不支持的原生备份方式：{other}"))),
+            other => {
+                return Err(ZqlError::bad_request(
+                    i18n::format_backup_unsupported_native_method(other),
+                ));
+            }
         };
         let extra_args = parse_and_validate_extra_args(kind, task.extra_args.as_deref())?;
         let bin = self
@@ -468,10 +488,7 @@ impl BackupService {
             .resolve_or_err(kind, task.tool_path.as_deref())
             .await?;
         let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!(
-                "无法解析原生备份连接地址：{}",
-                profile.jdbc_url
-            ))
+            ZqlError::bad_request(i18n::format_backup_parse_endpoint_failed(&profile.jdbc_url))
         })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
@@ -519,7 +536,7 @@ impl BackupService {
                     cmd.arg(t);
                 }
                 let out_file = std::fs::File::create(dest)
-                    .map_err(|e| ZqlError::internal(format!("创建原生备份文件失败：{e}")))?;
+                    .map_err(|e| ZqlError::internal(i18n::format_backup_create_native_file_failed(e)))?;
                 cmd.stdout(std::process::Stdio::from(out_file));
             }
             NativeToolKind::PgDump => {
@@ -590,31 +607,43 @@ impl BackupService {
                 _oracle_parfile = Some(parfile);
             }
             _ => {
-                return Err(ZqlError::bad_request(format!(
-                    "不支持的原生备份工具类型：{}",
-                    kind.display_name()
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_backup_unsupported_native_tool(kind.display_name()),
+                ));
             }
         }
 
         self.engine.pools.ensure_current(profile)?;
         let mut child = cmd.spawn().map_err(|e| {
-            ZqlError::internal(format!("启动原生工具 {} 失败：{e}", kind.display_name()))
+            ZqlError::internal(i18n::format_backup_spawn_native_failed(
+                kind.display_name(),
+                e,
+            ))
         })?;
         let stderr_handle = child.stderr.take();
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
-                return Err(ZqlError::new(409, zql_core::ErrorCode::SqlCancelled, "原生备份任务已被取消。"));
+                return Err(ZqlError::new(
+                    409,
+                    zql_core::ErrorCode::SqlCancelled,
+                    BackupRestoreMsg::NativeBackupCancelled.text(),
+                ));
             }
             res = tokio::time::timeout(std::time::Duration::from_secs(3600), child.wait()) => {
                 match res {
                     Ok(Ok(st)) => st,
-                    Ok(Err(e)) => return Err(ZqlError::internal(format!("等待原生工具进程失败：{e}"))),
+                    Ok(Err(e)) => {
+                        return Err(ZqlError::internal(i18n::format_backup_wait_native_failed(e)));
+                    }
                     Err(_) => {
                         let _ = child.kill().await;
-                        return Err(ZqlError::new(408, zql_core::ErrorCode::SqlTimeout, "原生备份执行超时（超过 1 小时）。"));
+                        return Err(ZqlError::new(
+                            408,
+                            zql_core::ErrorCode::SqlTimeout,
+                            BackupRestoreMsg::NativeBackupTimeout.text(),
+                        ));
                     }
                 }
             }
@@ -636,11 +665,10 @@ impl BackupService {
             .filter(|s| !s.is_empty())
             .collect();
             let detail = redact_secrets(err_text.trim(), &secret_refs);
-            return Err(ZqlError::internal(format!(
-                "原生备份工具 {} 退出失败（exit={:?}）：{}",
+            return Err(ZqlError::internal(i18n::format_backup_native_exit_failed(
                 kind.display_name(),
                 status.code(),
-                if detail.is_empty() { "无错误输出" } else { &detail }
+                &detail,
             )));
         }
 
@@ -653,20 +681,31 @@ impl BackupService {
     pub async fn materialize(&self, history: &BackupHistoryRecord) -> ZqlResult<BackupFile> {
         let root = self.store.home().backups_dir();
         if let Some(lp) = history.file_path.as_deref().or(history.staging_file_path.as_deref()) {
-            let path = std::fs::canonicalize(lp).map_err(|_| ZqlError::not_found(
-                ErrorCode::ArtifactFileMissing, "备份文件已清理或不可访问。"))?;
+            let path = std::fs::canonicalize(lp).map_err(|_| {
+                ZqlError::not_found(
+                    ErrorCode::ArtifactFileMissing,
+                    BackupRestoreMsg::BackupFileMissing.text(),
+                )
+            })?;
             if !path.is_file() || path.parent() != root.canonicalize().ok().as_deref() {
-                return Err(ZqlError::forbidden(ErrorCode::AccessDenied, "备份文件超出允许范围。"));
+                return Err(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    BackupRestoreMsg::BackupFileOutOfScope.text(),
+                ));
             }
             return Ok(BackupFile {path, temporary:false});
         }
         let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref()) else {
-            return Err(ZqlError::bad_request("备份历史没有可用文件。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::BackupHistoryNoFile.text(),
+            ));
         };
         let storage = BackupStorageRegistry::for_profile(
             self.store.get_storage_profile(sp_id)?, self.store.get_storage_profile_secrets(sp_id)?,
         )?;
-        std::fs::create_dir_all(&root).map_err(|_| ZqlError::internal("创建备份暂存目录失败。"))?;
+        std::fs::create_dir_all(&root).map_err(|_| {
+            ZqlError::internal(BackupRestoreMsg::BackupCreateStagingDirFailed.text())
+        })?;
         let ext = Path::new(rp)
             .extension()
             .and_then(|e| e.to_str())
@@ -682,16 +721,20 @@ impl BackupService {
 
     pub async fn retry_upload(&self, history: &BackupHistoryRecord, actor: &str) -> ZqlResult<BackupHistoryRecord> {
         let profile = history.storage_profile_id.filter(|_|history.upload_status.as_deref()==Some("FAILED"))
-            .ok_or_else(||ZqlError::bad_request("只能重试上传失败的备份。"))?;
+            .ok_or_else(||ZqlError::bad_request(BackupRestoreMsg::BackupRetryOnlyFailed.text()))?;
         let file = self.materialize(history).await?;
         let verified = self.verify_history(history, actor).await?;
         if !verified.valid {
-            return Err(ZqlError::bad_request("暂存文件完整性校验失败。"));
+            return Err(ZqlError::bad_request(
+                BackupRestoreMsg::BackupStagingVerifyFailed.text(),
+            ));
         }
         let storage = BackupStorageRegistry::for_profile(
             self.store.get_storage_profile(profile)?, self.store.get_storage_profile_secrets(profile)?,
         )?;
-        let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(||ZqlError::bad_request("备份文件名无效。"))?;
+        let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(|| {
+            ZqlError::bad_request(BackupRestoreMsg::BackupInvalidFileName.text())
+        })?;
         let remote = storage.upload_atomic(&file.path, name).await?;
         let reused = storage.reuses_staging(&file.path, &remote);
         let remote_size = storage.size(&remote).await?;
@@ -702,10 +745,7 @@ impl BackupService {
             return Err(ZqlError::new(
                 502,
                 ErrorCode::StorageConnectionFailed,
-                format!(
-                    "远端备份大小校验失败（期望 {} 字节，远端实际 {remote_size} 字节）。",
-                    verified.actual_size
-                ),
+                i18n::format_backup_remote_size_mismatch(verified.actual_size, remote_size),
             ));
         }
         let result = self.store.backup_uploaded(history.id, &remote)?;
@@ -738,9 +778,9 @@ impl BackupService {
 
         let valid = size_ok && hash_ok;
         let message = if valid {
-            "文件级校验通过：文件可读、大小与 SHA-256 校验和完全一致（注意：此校验并非恢复演练）。".into()
+            BackupRestoreMsg::BackupVerifyPassed.text().into()
         } else {
-            "文件级校验失败：备份文件大小或 SHA-256 校验和与记录不一致，文件可能已损坏或被截断！".into()
+            BackupRestoreMsg::BackupVerifyFailed.text().into()
         };
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -827,7 +867,7 @@ impl BackupService {
                 tracing::warn!(
                     task_id,
                     history_id = old.id,
-                    "保留策略清理远端备份文件失败：{}",
+                    "Retention cleanup failed to delete remote backup file: {}",
                     err.message
                 );
             }
@@ -867,7 +907,9 @@ fn backup_literal(
     };
     let hex = binary
         .filter(|s| s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| ZqlError::bad_request("无法生成可还原的二进制字面量，已中止备份。"))?;
+        .ok_or_else(|| {
+            ZqlError::bad_request(BackupRestoreMsg::BackupBinaryLiteralFailed.text())
+        })?;
     Ok(format!("X'{hex}'"))
 }
 
@@ -917,7 +959,7 @@ fn backup_file_extension(method: &str, extra_args: Option<&str>) -> &'static str
 
 fn detect_backup_tail_hint(path: &Path, head: &[u8], tail: &[u8]) -> String {
     if head.starts_with(b"PGDMP") {
-        return "检测到 PostgreSQL Custom Dump (PGDMP) 二进制归档格式（仅作提示，不作判据）".into();
+        return BackupRestoreMsg::TailHintPgCustom.text().into();
     }
     let ext = path
         .extension()
@@ -926,20 +968,20 @@ fn detect_backup_tail_hint(path: &Path, head: &[u8], tail: &[u8]) -> String {
         .unwrap_or_default();
     let head_str = String::from_utf8_lossy(head);
     if ext == "dmp" || head_str.contains("EXPORT:") {
-        return "检测到 Oracle Export (.dmp) 二进制导出格式（仅作提示，不作判据）".into();
+        return BackupRestoreMsg::TailHintOracleDmp.text().into();
     }
     if ext == "dump" {
-        return "检测到原生二进制备份文件（.dump，仅作提示，不作判据）".into();
+        return BackupRestoreMsg::TailHintNativeDump.text().into();
     }
     let tail_str = String::from_utf8_lossy(tail);
     if tail_str.contains("-- End of ZQL Logical Backup") {
-        "尾部包含完整逻辑备份结束标记".into()
+        BackupRestoreMsg::TailHintLogicalEnd.text().into()
     } else if tail_str.contains("Dump completed")
         || tail_str.contains("PostgreSQL database dump complete")
     {
-        "尾部包含原生 SQL 导出结束标记".into()
+        BackupRestoreMsg::TailHintNativeSqlEnd.text().into()
     } else {
-        "未检测到标准逻辑备份尾部标记（仅作提示，不作判据）".into()
+        BackupRestoreMsg::TailHintNoMarker.text().into()
     }
 }
 
@@ -958,7 +1000,7 @@ async fn stream_file_sha256_head_and_tail(path: &Path) -> ZqlResult<(u64, String
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| ZqlError::bad_request(format!("备份文件不存在或无法读取：{e}")))?;
+        .map_err(|e| ZqlError::bad_request(i18n::format_backup_file_open_failed(e)))?;
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut total_size = 0u64;
@@ -969,7 +1011,7 @@ async fn stream_file_sha256_head_and_tail(path: &Path) -> ZqlResult<(u64, String
         let n = reader
             .read(&mut buf)
             .await
-            .map_err(|e| ZqlError::bad_request(format!("读取备份文件失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_backup_file_read_failed(e)))?;
         if n == 0 {
             break;
         }

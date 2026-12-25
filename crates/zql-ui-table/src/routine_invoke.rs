@@ -1,4 +1,13 @@
 use crate::{
+    i18n::{
+        CommonMsg, RoutineInvokeMsg,
+        routine_invoke::{
+            format_cmd_window_title, format_console_output_heading, format_dispatched_bg_status,
+            format_invoke_done_badge, format_invoke_done_status, format_modal_title,
+            format_param_list_heading, format_prod_invoke_action, format_result_set_tab,
+            format_warnings_heading,
+        },
+    },
     runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
     style::{accent_sub_tab_pill, constraint_toggle_pill},
 };
@@ -22,7 +31,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use zql_core::{
     CellValue, DbType, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, SqlResult,
-    StatusKind, WorkspaceStatus,
+    StatusKind, WorkspaceStatus, i18n::Locale,
 };
 use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
@@ -31,9 +40,9 @@ use zql_ui_shell::{
     AppState, CONTROL_SM, DocumentTab, DocumentTabId, FONT_GRID, FONT_SM, FONT_XS, ICON_SM,
     MODAL_WIDE_WIDTH, ModalShell, ROW_GRID, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
-    active_mono_font, db_type_badge, group_header, inline_feedback_banner, null_pill,
-    object_type_badge, status_dot, table_head_strip, tinted_badge, type_chip, zql_icon_button,
-    zql_tool_button,
+    WorkbenchEvent, active_mono_font, db_type_badge_for, group_header, inline_feedback_banner,
+    null_pill, object_type_badge, status_dot, table_head_strip, tinted_badge, type_chip,
+    zql_icon_button, zql_tool_button,
 };
 
 /// Directional label and semantic accent for `IN` (cobalt), `OUT` (emerald), and `INOUT` (violet) parameters.
@@ -286,6 +295,7 @@ pub struct RoutineInvokeModal {
     response: Option<RoutineInvokeResponse>,
     active_result_tab: usize,
     _app_state_sub: Option<Subscription>,
+    _lang_sub: Option<Subscription>,
 }
 
 impl RoutineInvokeModal {
@@ -313,12 +323,48 @@ impl RoutineInvokeModal {
             response: None,
             active_result_tab: 0,
             _app_state_sub: None,
+            _lang_sub: None,
         }
     }
 
     pub(crate) fn ensure_app_state_observed(&mut self, cx: &mut Context<Self>) {
         if self._app_state_sub.is_none() {
             self._app_state_sub = Some(cx.observe(&self.app_state, |_, _, cx| cx.notify()));
+        }
+    }
+
+    fn ensure_lang_subscribed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._lang_sub.is_none() {
+            self._lang_sub = Some(cx.subscribe_in(
+                &self.app_state,
+                window,
+                |this, _, ev: &WorkbenchEvent, window, cx| {
+                    if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                        this.refresh_input_placeholders(*locale, window, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+    }
+
+    fn refresh_input_placeholders(
+        &self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for p in &self.params {
+            p.name_input.update(cx, |inp, cx| {
+                inp.set_placeholder(RoutineInvokeMsg::ParamNamePlaceholder.get(locale), window, cx);
+            });
+            p.value_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    RoutineInvokeMsg::ParamValuePlaceholder.get(locale),
+                    window,
+                    cx,
+                );
+            });
         }
     }
 
@@ -346,6 +392,8 @@ impl RoutineInvokeModal {
         cx: &mut Context<Self>,
     ) {
         self.ensure_app_state_observed(cx);
+        self.ensure_lang_subscribed(window, cx);
+        let locale = self.app_state.read(cx).locale();
         self.schema_name = schema_name;
         self.kind = kind;
         self.routine_name = routine_name;
@@ -363,12 +411,13 @@ impl RoutineInvokeModal {
             let id = self.alloc_id();
             let name_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("参数名")
+                    .placeholder(RoutineInvokeMsg::ParamNamePlaceholder.get(locale))
                     .default_value(parsed.name)
             });
             let default_val = parsed.default_value.clone();
             let value_input = cx.new(|cx| {
-                let mut st = InputState::new(window, cx).placeholder("输入参数值...");
+                let mut st = InputState::new(window, cx)
+                    .placeholder(RoutineInvokeMsg::ParamValuePlaceholder.get(locale));
                 if let Some(dv) = default_val {
                     st = st.default_value(dv);
                 }
@@ -398,14 +447,18 @@ impl RoutineInvokeModal {
     }
 
     fn add_param(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let id = self.alloc_id();
         let idx = self.params.len() + 1;
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("参数名")
+                .placeholder(RoutineInvokeMsg::ParamNamePlaceholder.get(locale))
                 .default_value(format!("p_{idx}"))
         });
-        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入参数值..."));
+        let value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(RoutineInvokeMsg::ParamValuePlaceholder.get(locale))
+        });
         self.params.push(ParamRowState {
             id,
             name_input,
@@ -449,6 +502,7 @@ impl RoutineInvokeModal {
         self.active_result_tab = 0;
         cx.notify();
 
+        let locale = self.app_state.read(cx).locale();
         let profile = self
             .app_state
             .read(cx)
@@ -466,7 +520,7 @@ impl RoutineInvokeModal {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("调用{} ({name})", kind.label()),
+                format_prod_invoke_action(kind.label_for(locale), &name, locale),
                 None,
                 cx,
             )
@@ -506,13 +560,15 @@ impl RoutineInvokeModal {
                 this.active_execution_id = None;
                 match res {
                     Ok(resp) => {
+                        let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!(
-                                        "{}调用完成（{} ms）",
-                                        this.routine_name, resp.elapsed_ms
+                                    text: format_invoke_done_status(
+                                        &this.routine_name,
+                                        resp.elapsed_ms,
+                                        status_locale,
                                     ),
                                     detail: None,
                                 },
@@ -561,9 +617,10 @@ impl RoutineInvokeModal {
             &self.routine_name,
             &params,
         );
+        let locale = self.app_state.read(cx).locale();
         let tab = DocumentTab {
             id: DocumentTabId::CommandWindow(format!("cmd-routine-{}", Uuid::new_v4().simple())),
-            title: format!("命令窗口: {}", self.routine_name),
+            title: format_cmd_window_title(&self.routine_name, locale),
             connection_id: self.connection_id,
             execution_schema: self.schema_name.clone(),
             dirty: false,
@@ -574,7 +631,7 @@ impl RoutineInvokeModal {
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: format!("已派发 {} 至后台命令窗口执行", self.routine_name),
+                    text: format_dispatched_bg_status(&self.routine_name, locale),
                     detail: None,
                 },
                 cx,
@@ -734,7 +791,11 @@ impl Render for RoutineInvokeModal {
             self.was_open = true;
             window.focus(&fh, cx);
         }
-        let tokens = self.app_state.read(cx).tokens();
+        self.ensure_lang_subscribed(window, cx);
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
 
         let db_type = self
             .app_state
@@ -756,11 +817,41 @@ impl Render for RoutineInvokeModal {
             table_head_strip(&tokens)
                 .px(px(SPACE_SM))
                 .gap(px(SPACE_SM))
-                .child(div().w(px(140.0)).flex_shrink_0().child("参数名"))
-                .child(div().w(px(180.0)).flex_shrink_0().child("参数方向"))
-                .child(div().w(px(110.0)).flex_shrink_0().child("数据类型"))
-                .child(div().flex_1().min_w_0().child("参数值"))
-                .child(div().w(px(58.0)).flex_shrink_0().child("置空"))
+                .child(
+                    div()
+                        .w(px(140.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(RoutineInvokeMsg::ColHeaderParamName.get(locale)),
+                )
+                .child(
+                    div()
+                        .w(px(180.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(RoutineInvokeMsg::ColHeaderDirection.get(locale)),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(RoutineInvokeMsg::ColHeaderType.get(locale)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(RoutineInvokeMsg::ColHeaderValue.get(locale)),
+                )
+                .child(
+                    div()
+                        .w(px(58.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(RoutineInvokeMsg::ColHeaderNull.get(locale)),
+                )
                 .child(div().w(px(28.0)).flex_shrink_0())
         });
 
@@ -769,7 +860,7 @@ impl Render for RoutineInvokeModal {
                 .py(px(SPACE_MD))
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("当前例程无入参签名，可直接调用，或点击右上角「添加参数」手动添加。")
+                .child(RoutineInvokeMsg::EmptyParamsHint.get(locale))
         });
 
         let param_rows = self.params.iter().map(|p| {
@@ -795,7 +886,7 @@ impl Render for RoutineInvokeModal {
                     .italic()
                     .text_size(px(FONT_SM))
                     .text_color(out_fg)
-                    .child("← 执行后捕获 OUT 返回值")
+                    .child(RoutineInvokeMsg::OutValueCaptureHint.get(locale))
                     .into_any_element()
             } else if is_null {
                 div()
@@ -815,7 +906,7 @@ impl Render for RoutineInvokeModal {
                             .truncate()
                             .text_size(px(FONT_XS))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("已显式绑定 SQL NULL"),
+                            .child(RoutineInvokeMsg::ExplicitNullHint.get(locale)),
                     )
                     .into_any_element()
             } else {
@@ -946,7 +1037,7 @@ impl Render for RoutineInvokeModal {
                 .child(
                     div().w(px(28.0)).flex_shrink_0().child(
                         zql_icon_button(("ri-del", pid), IconName::Trash)
-                            .tooltip("移除参数")
+                            .tooltip(RoutineInvokeMsg::RemoveParamTooltip.get(locale))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.params.retain(|r| r.id != pid);
                                 cx.notify();
@@ -988,7 +1079,7 @@ impl Render for RoutineInvokeModal {
                     .items_center()
                     .gap(px(SPACE_SM))
                     .overflow_hidden()
-                    .child(db_type_badge(db_type, &tokens))
+                    .child(db_type_badge_for(db_type, locale, &tokens))
                     .child(
                         div()
                             .min_w_0()
@@ -1001,12 +1092,14 @@ impl Render for RoutineInvokeModal {
                     ),
             )
             .child(
-                zql_tool_button("ri-copy-call-sql", IconName::Copy, Some("复制 SQL".into()))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            live_call_sql_copy.clone(),
-                        ));
-                    }),
+                zql_tool_button(
+                    "ri-copy-call-sql",
+                    IconName::Copy,
+                    Some(RoutineInvokeMsg::BtnCopySql.get(locale).into()),
+                )
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(live_call_sql_copy.clone()));
+                }),
             );
 
         let response_section = self.response.as_ref().map(|resp| {
@@ -1040,7 +1133,7 @@ impl Render for RoutineInvokeModal {
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(ThemeTokens::color(tokens.success))
                                 .child(status_dot(tokens.success))
-                                .child(format!("调用完成 · {} ms", resp.elapsed_ms)),
+                                .child(format_invoke_done_badge(resp.elapsed_ms, locale)),
                         )
                         .when_some(resp.return_value.clone(), |d, rv| {
                             d.child(tinted_badge(
@@ -1084,7 +1177,10 @@ impl Render for RoutineInvokeModal {
                                             .text_size(px(FONT_SM))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.warning))
-                                            .child(format!("执行警告 ({})", resp.warnings.len())),
+                                            .child(format_warnings_heading(
+                                                resp.warnings.len(),
+                                                locale,
+                                            )),
                                     ),
                             )
                             .children(resp.warnings.iter().map(|w| {
@@ -1170,7 +1266,7 @@ impl Render for RoutineInvokeModal {
                             accent_sub_tab_pill(
                                 ("routine-rs-tab", i),
                                 Some(IconName::Table2),
-                                format!("结果集 {}", i + 1),
+                                format_result_set_tab(i + 1, locale),
                                 row_cnt,
                                 false,
                                 active,
@@ -1207,9 +1303,9 @@ impl Render for RoutineInvokeModal {
                                         .text_size(px(FONT_SM))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "控制台输出 / SQLWarning / DBMS_OUTPUT ({})",
-                                            resp.output_lines.len()
+                                        .child(format_console_output_heading(
+                                            resp.output_lines.len(),
+                                            locale,
                                         )),
                                 )
                                 .when(!console_text.is_empty(), |d| {
@@ -1218,7 +1314,7 @@ impl Render for RoutineInvokeModal {
                                         zql_tool_button(
                                             "ri-copy-out",
                                             IconName::Copy,
-                                            Some("复制输出".into()),
+                                            Some(RoutineInvokeMsg::BtnCopyOutput.get(locale).into()),
                                         )
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1247,7 +1343,7 @@ impl Render for RoutineInvokeModal {
                                     tokens.text
                                 }))
                                 .child(if console_text.is_empty() {
-                                    "（无警告或 DBMS_OUTPUT 输出）".to_string()
+                                    RoutineInvokeMsg::EmptyConsoleOutput.get(locale).to_string()
                                 } else {
                                     console_text
                                 }),
@@ -1272,7 +1368,7 @@ impl Render for RoutineInvokeModal {
                             .flex()
                             .flex_col()
                             .child(group_header(
-                                format!("参数列表 ({})", self.params.len()),
+                                format_param_list_heading(self.params.len(), locale),
                                 None,
                                 Some(
                                     div()
@@ -1281,14 +1377,14 @@ impl Render for RoutineInvokeModal {
                                         .gap(px(SPACE_SM))
                                         .child(object_type_badge(
                                             Some(self.kind),
-                                            self.kind.label(),
+                                            self.kind.label_for(locale),
                                             &tokens,
                                         ))
                                         .child(tinted_badge(
                                             if self.params_from_introspection {
-                                                "服务端自省"
+                                                RoutineInvokeMsg::SourceIntrospected.get(locale)
                                             } else {
-                                                "DDL 解析"
+                                                RoutineInvokeMsg::SourceDdlFallback.get(locale)
                                             },
                                             if self.params_from_introspection {
                                                 tokens.success
@@ -1301,7 +1397,7 @@ impl Render for RoutineInvokeModal {
                                             zql_tool_button(
                                                 "ri-add-param",
                                                 IconName::Plus,
-                                                Some("添加参数".into()),
+                                                Some(RoutineInvokeMsg::BtnAddParam.get(locale).into()),
                                             )
                                             .disabled(self.running)
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1326,7 +1422,7 @@ impl Render for RoutineInvokeModal {
         let footer_left = Button::new("ri-bg-invoke")
             .outline()
             .icon(IconName::Terminal)
-            .label("后台调用（派发至命令窗口）")
+            .label(RoutineInvokeMsg::BtnBgInvoke.get(locale))
             .disabled(self.running)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.invoke_background(cx);
@@ -1342,7 +1438,7 @@ impl Render for RoutineInvokeModal {
                     Button::new("ri-cancel-exec")
                         .danger()
                         .icon(IconName::Square)
-                        .label("取消执行")
+                        .label(RoutineInvokeMsg::BtnCancelExec.get(locale))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_foreground(window, cx);
                         })),
@@ -1351,7 +1447,7 @@ impl Render for RoutineInvokeModal {
             .child(
                 Button::new("ri-close-btn")
                     .ghost()
-                    .label("关闭")
+                    .label(CommonMsg::Close.get(locale))
                     .disabled(self.running)
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
@@ -1359,7 +1455,7 @@ impl Render for RoutineInvokeModal {
                 Button::new("ri-fg-invoke")
                     .primary()
                     .icon(IconName::Play)
-                    .label("前台立即调用")
+                    .label(RoutineInvokeMsg::BtnFgInvoke.get(locale))
                     .loading(self.running)
                     .disabled(self.running)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1372,8 +1468,9 @@ impl Render for RoutineInvokeModal {
         ModalShell::new(
             "routine-invoke",
             IconName::Play,
-            format!("调用{} — {}", self.kind.label(), self.routine_name),
+            format_modal_title(self.kind.label_for(locale), &self.routine_name, locale),
         )
+        .locale(locale)
         .width(MODAL_WIDE_WIDTH)
         .max_height(680.0)
         .focus_handle(fh)

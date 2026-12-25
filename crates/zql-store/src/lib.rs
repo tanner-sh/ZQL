@@ -6,6 +6,7 @@ pub mod connections;
 pub mod crypto;
 pub mod db;
 pub mod home;
+pub mod i18n;
 pub mod mcp_repo;
 pub mod migrations;
 pub mod ops_repo;
@@ -37,6 +38,7 @@ pub use ops_repo::{
     RestoreJobRecord, RestoreUploadRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
     SchemaSnapshotCaptureResult, SchemaSnapshotRecord, SchemaSnapshotTargetRecord,
     StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
+    interrupted_job_recovery_message,
 };
 pub use preferences::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
@@ -1224,45 +1226,51 @@ mod tests {
         assert_eq!(import_skip.imported, 0);
         assert_eq!(import_skip.mcp_agents_skipped, 1);
 
-        // Re-import with Rename twice -> generates （导入） and （导入 2） without overwriting originals
-        let import_rename1 = dst
-            .import_config_archive_with_options(
-                &archive,
-                "strong-archive-pass-2026",
-                &ConfigArchiveImportOptions {
-                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
-                    include_mcp: true,
-                    actor: Some("renamer".into()),
-                },
-            )
-            .unwrap();
-        assert_eq!(import_rename1.imported, 2);
-        assert_eq!(import_rename1.renamed, 2);
-        let renamed_c1 = dst
-            .get_connection_by_name("core-pg（导入）")
-            .unwrap()
-            .expect("renamed connection should exist");
-        let renamed_agent = dst.get_mcp_agent("claude-ops（导入）").unwrap();
-        assert!(
-            renamed_agent
-                .connections
-                .iter()
-                .any(|g| g.connection_id == renamed_c1.id)
-        );
+        // Re-import with Rename twice -> generates localized rename suffixes without overwriting originals
+        let import_locale = zql_core::i18n::Locale::ZhCn;
+        zql_core::i18n::with_locale(import_locale, || {
+            let import_rename1 = dst
+                .import_config_archive_with_options(
+                    &archive,
+                    "strong-archive-pass-2026",
+                    &ConfigArchiveImportOptions {
+                        conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                        include_mcp: true,
+                        actor: Some("renamer".into()),
+                    },
+                )
+                .unwrap();
+            assert_eq!(import_rename1.imported, 2);
+            assert_eq!(import_rename1.renamed, 2);
+            let expected_c1 = crate::i18n::format_import_rename("core-pg", 1, import_locale);
+            let expected_agent = crate::i18n::format_import_rename("claude-ops", 1, import_locale);
+            let renamed_c1 = dst
+                .get_connection_by_name(&expected_c1)
+                .unwrap()
+                .expect("renamed connection should exist");
+            let renamed_agent = dst.get_mcp_agent(&expected_agent).unwrap();
+            assert!(
+                renamed_agent
+                    .connections
+                    .iter()
+                    .any(|g| g.connection_id == renamed_c1.id)
+            );
 
-        let import_rename2 = dst
-            .import_config_archive_with_options(
-                &archive,
-                "strong-archive-pass-2026",
-                &ConfigArchiveImportOptions {
-                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
-                    include_mcp: false,
-                    actor: Some("renamer".into()),
-                },
-            )
-            .unwrap();
-        assert_eq!(import_rename2.renamed, 2);
-        assert!(dst.get_connection_by_name("core-pg（导入 2）").unwrap().is_some());
+            let import_rename2 = dst
+                .import_config_archive_with_options(
+                    &archive,
+                    "strong-archive-pass-2026",
+                    &ConfigArchiveImportOptions {
+                        conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                        include_mcp: false,
+                        actor: Some("renamer".into()),
+                    },
+                )
+                .unwrap();
+            assert_eq!(import_rename2.renamed, 2);
+            let expected_c2 = crate::i18n::format_import_rename("core-pg", 2, import_locale);
+            assert!(dst.get_connection_by_name(&expected_c2).unwrap().is_some());
+        });
 
         // Re-import with Overwrite -> updates existing connections and logs per-connection audits
         let import_overwrite = dst
@@ -2076,5 +2084,179 @@ mod tests {
         assert_eq!(sq_upd.sql_text, "SELECT 2");
         assert_eq!(sq_upd.export_format, "json");
         assert!(!sq_upd.enabled);
+    }
+
+    #[test]
+    fn preferences_language_normalization_supports_zh_tw_and_bcp47_aliases() {
+        use zql_core::i18n::LanguagePreference;
+
+        let dir = std::env::temp_dir().join(format!("zql-prefs-i18n-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+
+        for (raw, expected_str, expected_pref) in [
+            ("zh-TW", "zh-TW", LanguagePreference::ZhTw),
+            ("zh-Hant", "zh-TW", LanguagePreference::ZhTw),
+            ("zh-HK", "zh-TW", LanguagePreference::ZhTw),
+            ("zh_MO.UTF-8", "zh-TW", LanguagePreference::ZhTw),
+            ("zh-CN", "zh-CN", LanguagePreference::ZhCn),
+            ("zh-Hans", "zh-CN", LanguagePreference::ZhCn),
+            ("zh_cn", "zh-CN", LanguagePreference::ZhCn),
+            ("en", "en", LanguagePreference::En),
+            ("en-US", "en", LanguagePreference::En),
+            ("en_GB.UTF-8", "en", LanguagePreference::En),
+            ("system", "system", LanguagePreference::System),
+            ("ja-JP", "system", LanguagePreference::System),
+            ("invalid-locale", "system", LanguagePreference::System),
+        ] {
+            std::fs::write(
+                store.path(),
+                format!(r#"{{"version":3,"language":"{raw}"}}"#),
+            )
+            .unwrap();
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.version, 3);
+            assert_eq!(loaded.language, expected_str, "raw={raw}");
+            assert_eq!(loaded.language_preference(), expected_pref, "raw={raw}");
+
+            store.save(&loaded).unwrap();
+            let persisted_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+            assert_eq!(persisted_json["version"], 3);
+            assert_eq!(persisted_json["language"], expected_str);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_chain_11_field_hash_is_locale_invariant_and_verification_messages_localize() {
+        use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
+        let hash_cn = with_locale(Locale::ZhCn, || {
+            AuditChain::compute_event_hash(
+                Some("prev-hash-001"),
+                "alice",
+                "SQL_EXECUTE",
+                Some(42),
+                Some("public.orders"),
+                Some("rows=5"),
+                Some("127.0.0.1"),
+                None,
+                Some("ZQL-Desktop"),
+                Some("req-123"),
+                1_700_000_000_000,
+            )
+        });
+        let hash_tw = with_locale(Locale::ZhTw, || {
+            AuditChain::compute_event_hash(
+                Some("prev-hash-001"),
+                "alice",
+                "SQL_EXECUTE",
+                Some(42),
+                Some("public.orders"),
+                Some("rows=5"),
+                Some("127.0.0.1"),
+                None,
+                Some("ZQL-Desktop"),
+                Some("req-123"),
+                1_700_000_000_000,
+            )
+        });
+        let hash_en = with_locale(Locale::En, || {
+            AuditChain::compute_event_hash(
+                Some("prev-hash-001"),
+                "alice",
+                "SQL_EXECUTE",
+                Some(42),
+                Some("public.orders"),
+                Some("rows=5"),
+                Some("127.0.0.1"),
+                None,
+                Some("ZQL-Desktop"),
+                Some("req-123"),
+                1_700_000_000_000,
+            )
+        });
+        assert_eq!(hash_cn, hash_tw);
+        assert_eq!(hash_cn, hash_en);
+
+        let store = Store::open_in_memory("audit-trilingual-key").unwrap();
+        for &loc in Locale::ALL {
+            with_locale(loc, || {
+                store
+                    .append_audit_log(&NewAuditEvent {
+                        actor: "alice".into(),
+                        action: "SQL_QUERY".into(),
+                        connection_id: Some(1),
+                        detail: Some(format!("step={}", loc.code())),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            });
+        }
+
+        let v_cn = with_locale(Locale::ZhCn, || store.verify_audit_chain().unwrap());
+        let v_tw = with_locale(Locale::ZhTw, || store.verify_audit_chain().unwrap());
+        let v_en = with_locale(Locale::En, || store.verify_audit_chain().unwrap());
+        assert_eq!(v_cn.status, AuditChainStatus::Valid);
+        assert_eq!(v_tw.status, AuditChainStatus::Valid);
+        assert_eq!(v_en.status, AuditChainStatus::Valid);
+        assert_eq!(v_cn.anchor_hash, v_tw.anchor_hash);
+        assert_eq!(v_cn.anchor_hash, v_en.anchor_hash);
+        assert!(v_cn.message.contains("3 条"));
+        assert!(v_tw.message.contains("3 筆"));
+        assert!(v_en.message.contains("Verified 3 chained audit events"));
+        assert!(!contains_cjk(&v_en.message));
+    }
+
+    #[test]
+    fn import_rename_persists_name_without_mutating_on_locale_switch() {
+        use zql_core::i18n::{Locale, with_locale};
+
+        let src = Store::open_in_memory("rename-src-key").unwrap();
+        src.create_connection(&sample_conn_req("prod-orders")).unwrap();
+        let archive = src
+            .export_config_archive_with_options(
+                "strong-archive-pass-2026",
+                &ConfigArchiveExportOptions {
+                    connection_ids: None,
+                    include_mcp: false,
+                    actor: Some("exporter".into()),
+                },
+            )
+            .unwrap();
+
+        let dst = Store::open_in_memory("rename-dst-key").unwrap();
+        dst.create_connection(&sample_conn_req("prod-orders")).unwrap();
+
+        with_locale(Locale::En, || {
+            dst.import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                    include_mcp: false,
+                    actor: Some("importer".into()),
+                },
+            )
+            .unwrap();
+            dst.import_config_archive_with_options(
+                &archive,
+                "strong-archive-pass-2026",
+                &ConfigArchiveImportOptions {
+                    conflict_strategy: ConfigArchiveConflictStrategy::Rename,
+                    include_mcp: false,
+                    actor: Some("importer".into()),
+                },
+            )
+            .unwrap();
+        });
+
+        // Switching locale afterwards must never alter already persisted connection names
+        with_locale(Locale::ZhTw, || {
+            assert!(dst.get_connection_by_name("prod-orders (Imported)").unwrap().is_some());
+            assert!(dst.get_connection_by_name("prod-orders (Imported 2)").unwrap().is_some());
+        });
     }
 }

@@ -1,6 +1,7 @@
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use std::path::Path;
+use zql_core::i18n::Locale;
 
 use crate::cli::ReplArgs;
 use crate::commands::conn::{handle_conn_info, handle_conn_ls, handle_conn_test};
@@ -17,6 +18,7 @@ use crate::commands::{CommandContext, match_dollar_tag, resolve_connection};
 use crate::config::profiles::resolve_history_path_with;
 use crate::errors::{CliError, CliResult};
 use crate::format::format_error_output;
+use crate::i18n::{self, CliMsg};
 use crate::types::{ConnectionDto, InstanceSource, OutputFormat, SqlTransactionDto};
 
 #[derive(Clone, Debug)]
@@ -150,7 +152,7 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
                 "ls" | "list" => Ok(ReplCommand::ConnLs),
                 "use" => {
                     let target = tokens.get(2).ok_or_else(|| {
-                        CliError::usage("MISSING_CONNECTION", "Usage: \\conn use <name|id>")
+                        CliError::usage("MISSING_CONNECTION", CliMsg::ReplUsageConnUse.text())
                     })?;
                     Ok(ReplCommand::ConnUse(target.clone()))
                 }
@@ -159,7 +161,7 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
                 _ if cmd == "\\conn" => Ok(ReplCommand::ConnUse(sub.clone())),
                 other => Err(CliError::usage(
                     "UNKNOWN_SUBCOMMAND",
-                    format!("Unknown conn subcommand '{other}' (expected: ls, use, info, test)."),
+                    i18n::format_repl_unknown_conn_sub(other),
                 )),
             }
         }
@@ -179,7 +181,7 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
 
         "\\describe" | "\\d" => {
             let target = tokens.get(1).ok_or_else(|| {
-                CliError::usage("MISSING_OBJECT", "Usage: \\describe <object>")
+                CliError::usage("MISSING_OBJECT", CliMsg::ReplUsageDescribe.text())
             })?;
             Ok(ReplCommand::Describe(target.clone()))
         }
@@ -187,14 +189,14 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
         "\\ddl" => {
             let target = tokens
                 .get(1)
-                .ok_or_else(|| CliError::usage("MISSING_OBJECT", "Usage: \\ddl <object>"))?;
+                .ok_or_else(|| CliError::usage("MISSING_OBJECT", CliMsg::ReplUsageDdl.text()))?;
             Ok(ReplCommand::Ddl(target.clone()))
         }
 
         "\\search" => {
             let kw = tokens
                 .get(1)
-                .ok_or_else(|| CliError::usage("MISSING_KEYWORD", "Usage: \\search <keyword>"))?;
+                .ok_or_else(|| CliError::usage("MISSING_KEYWORD", CliMsg::ReplUsageSearch.text()))?;
             Ok(ReplCommand::Search(kw.clone()))
         }
 
@@ -210,7 +212,7 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
             Some("rollback" | "abort") => Ok(ReplCommand::TxRollback),
             Some(other) => Err(CliError::usage(
                 "UNKNOWN_SUBCOMMAND",
-                format!("Unknown \\tx subcommand '{other}' (expected: begin, status, commit, rollback)."),
+                i18n::format_repl_unknown_tx_sub(other),
             )),
         },
 
@@ -227,25 +229,25 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
                 }),
                 "describe" => {
                     let target = tokens.get(2).ok_or_else(|| {
-                        CliError::usage("MISSING_OBJECT", "Usage: meta describe <object>")
+                        CliError::usage("MISSING_OBJECT", CliMsg::ReplUsageMetaDescribe.text())
                     })?;
                     Ok(ReplCommand::Describe(target.clone()))
                 }
                 "ddl" => {
                     let target = tokens.get(2).ok_or_else(|| {
-                        CliError::usage("MISSING_OBJECT", "Usage: meta ddl <object>")
+                        CliError::usage("MISSING_OBJECT", CliMsg::ReplUsageMetaDdl.text())
                     })?;
                     Ok(ReplCommand::Ddl(target.clone()))
                 }
                 "search" => {
                     let kw = tokens.get(2).ok_or_else(|| {
-                        CliError::usage("MISSING_KEYWORD", "Usage: meta search <keyword>")
+                        CliError::usage("MISSING_KEYWORD", CliMsg::ReplUsageMetaSearch.text())
                     })?;
                     Ok(ReplCommand::Search(kw.clone()))
                 }
                 other => Err(CliError::usage(
                     "UNKNOWN_SUBCOMMAND",
-                    format!("Unknown meta subcommand '{other}'."),
+                    i18n::format_repl_unknown_meta_sub(other),
                 )),
             }
         }
@@ -257,7 +259,7 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
                 .unwrap_or_default();
             let rest = strip_two_word_prefix(line);
             if rest.is_empty() {
-                return Err(CliError::usage("EMPTY_SQL", "SQL statement cannot be empty."));
+                return Err(CliError::usage("EMPTY_SQL", CliMsg::EmptySql.text()));
             }
             match sub.as_str() {
                 "query" => Ok(ReplCommand::SqlQuery(rest)),
@@ -265,14 +267,14 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
                 "explain" => Ok(ReplCommand::SqlExplain(rest)),
                 other => Err(CliError::usage(
                     "UNKNOWN_SUBCOMMAND",
-                    format!("Unknown sql subcommand '{other}' (expected: query, exec, explain)."),
+                    i18n::format_repl_unknown_sql_sub(other),
                 )),
             }
         }
 
         other if other.starts_with('\\') => Err(CliError::usage(
             "UNKNOWN_COMMAND",
-            format!("Unknown meta-command '{other}'. Type \\help for available commands."),
+            i18n::format_repl_unknown_meta_command(other),
         )),
 
         _ => Ok(ReplCommand::RawSql(line.to_string())),
@@ -700,19 +702,24 @@ pub async fn run_repl(base_ctx: &CommandContext, args: &ReplArgs) -> CliResult<(
         state.schema = Some(s.clone());
     }
 
+    let locale = ctx.locale();
     if !ctx.quiet {
         let target = if ctx.client.instance.source == InstanceSource::Desktop {
-            format!("Desktop ({})", ctx.client.instance.url)
+            format!(
+                "{} ({})",
+                CliMsg::ReplDesktopLabel.get(locale),
+                ctx.client.instance.url
+            )
         } else {
             format!("{} ({})", ctx.client.instance.label, ctx.client.instance.url)
         };
         println!("ZQL {} · {target}", info.version);
-        println!("Type \\help for commands, end SQL statements with ';', \\q to exit.");
+        println!("{}", CliMsg::ReplBannerHint.get(locale));
     }
 
     let history_path = resolve_history_path_with(&ctx.env, None);
     let mut editor = DefaultEditor::new().map_err(|err| {
-        CliError::execution("REPL_INIT_FAILED", format!("Failed to initialize REPL: {err}"))
+        CliError::execution("REPL_INIT_FAILED", i18n::format_repl_init_failed(err, locale))
     })?;
     let _ = editor.load_history(&history_path);
 
@@ -768,7 +775,7 @@ pub async fn run_repl(base_ctx: &CommandContext, args: &ReplArgs) -> CliResult<(
             Err(ReadlineError::Interrupted) => {
                 if !state.buffer.is_empty() {
                     state.buffer.clear();
-                    eprintln!("^C (buffer cleared)");
+                    eprintln!("{}", CliMsg::ReplBufferCleared.get(locale));
                 } else {
                     break;
                 }
@@ -819,29 +826,12 @@ async fn dispatch_repl_command(
     state: &mut ReplState,
     cmd: ReplCommand,
 ) -> CliResult<bool> {
+    let locale = ctx.locale();
     match cmd {
         ReplCommand::Empty => Ok(true),
         ReplCommand::Quit => Ok(false),
         ReplCommand::Help => {
-            println!(
-                "{}",
-                [
-                    "Interactive REPL commands:",
-                    "  \\conn [ls | use <conn> | info [conn] | test [conn]]  Manage active connection",
-                    "  \\schema [name | ls | clear]                          Show, list, set, or clear active schema",
-                    "  \\tables [schema] [keyword]                           List tables/objects",
-                    "  \\describe <object>   (\\d <object>)                   Describe table/view structure",
-                    "  \\ddl <object>                                        Show object DDL",
-                    "  \\search <keyword>                                    Search database objects",
-                    "  \\format [table|json|ndjson|csv]                      Get or set output format",
-                    "  \\tx [begin | status | commit | rollback]             Manage interactive transaction",
-                    "  \\status                                              Show instance & identity status",
-                    "  sql query|exec|explain <SQL>                         Run explicit SQL subcommand",
-                    "  <SQL ...;>                                           Multi-line SQL terminated with ';'",
-                    "  \\q | exit                                            Quit REPL",
-                ]
-                .join("\n")
-            );
+            println!("{}", i18n::format_repl_help(locale));
             Ok(true)
         }
         ReplCommand::Status => {
@@ -857,95 +847,104 @@ async fn dispatch_repl_command(
             state.schema = conn.default_schema.clone();
             state.active_tx = tx_status(ctx, &conn.id.to_string()).await.ok().flatten();
             println!(
-                "Selected connection: {} (#{}, {}, {})",
-                conn.name, conn.id, conn.db_type, conn.environment
+                "{}",
+                i18n::format_repl_selected_conn(
+                    &conn.name,
+                    conn.id,
+                    &conn.db_type,
+                    &conn.environment,
+                    locale,
+                )
             );
             state.connection = Some(conn);
             Ok(true)
         }
         ReplCommand::ConnInfo(target) => {
-            let conn_ref = require_conn_or(state, target.as_deref())?;
+            let conn_ref = require_conn_or(state, target.as_deref(), locale)?;
             handle_conn_info(ctx, &conn_ref).await?;
             Ok(true)
         }
         ReplCommand::ConnTest(target) => {
-            let conn_ref = require_conn_or(state, target.as_deref())?;
+            let conn_ref = require_conn_or(state, target.as_deref(), locale)?;
             handle_conn_test(ctx, &conn_ref).await?;
             Ok(true)
         }
         ReplCommand::SchemaShow => {
             match &state.schema {
-                Some(s) => println!("Active schema: {s}"),
-                None => println!("Active schema: (default)"),
+                Some(s) => println!("{}", i18n::format_repl_active_schema(s, locale)),
+                None => println!("{}", CliMsg::ReplSchemaDefault.get(locale)),
             }
             Ok(true)
         }
         ReplCommand::SchemaList => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             handle_meta_namespaces(ctx, &conn_ref).await?;
             Ok(true)
         }
         ReplCommand::SchemaSet(name) => {
             state.schema = Some(name.clone());
-            println!("Active schema set to '{name}'.");
+            println!("{}", i18n::format_repl_schema_set(&name, locale));
             Ok(true)
         }
         ReplCommand::SchemaClear => {
             state.schema = None;
-            println!("Cleared active schema.");
+            println!("{}", CliMsg::ReplSchemaCleared.get(locale));
             Ok(true)
         }
         ReplCommand::Tables { schema, keyword } => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             let eff_schema = schema.as_deref().or(state.schema.as_deref());
             handle_meta_objects(ctx, &conn_ref, eff_schema, None, keyword.as_deref(), None, None)
                 .await?;
             Ok(true)
         }
         ReplCommand::Describe(obj) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             handle_meta_describe(ctx, &conn_ref, &obj, state.schema.as_deref()).await?;
             Ok(true)
         }
         ReplCommand::Ddl(obj) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             handle_meta_ddl(ctx, &conn_ref, &obj, state.schema.as_deref()).await?;
             Ok(true)
         }
         ReplCommand::Search(kw) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             handle_meta_search(ctx, &conn_ref, &kw, state.schema.as_deref(), None).await?;
             Ok(true)
         }
         ReplCommand::FormatShow => {
-            println!("Output format: {}", state.format);
+            println!("{}", i18n::format_repl_output_format(state.format, locale));
             Ok(true)
         }
         ReplCommand::FormatSet(fmt) => {
             state.format = fmt;
             ctx.format = fmt;
-            println!("Output format set to '{fmt}'.");
+            println!("{}", i18n::format_repl_output_format_set(fmt, locale));
             Ok(true)
         }
         ReplCommand::TxBegin => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             let tx = tx_begin(ctx, &conn_ref, state.schema.as_deref(), None).await?;
-            println!("Transaction started: {}", tx.id);
+            println!("{}", i18n::format_repl_tx_started(&tx.id, locale));
             state.active_tx = Some(tx);
             Ok(true)
         }
         ReplCommand::TxStatus => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             let tx = tx_status(ctx, &conn_ref).await?;
             state.active_tx = tx.clone();
             match tx {
                 Some(t) => println!(
-                    "Active transaction: {} (statements: {}, schema: {})",
-                    t.id,
-                    t.statement_count,
-                    t.schema_name.as_deref().unwrap_or("-")
+                    "{}",
+                    i18n::format_repl_tx_active(
+                        &t.id,
+                        t.statement_count,
+                        t.schema_name.as_deref().unwrap_or("-"),
+                        locale,
+                    )
                 ),
-                None => println!("No active transaction."),
+                None => println!("{}", CliMsg::NoActiveTransaction.get(locale)),
             }
             Ok(true)
         }
@@ -955,11 +954,14 @@ async fn dispatch_repl_command(
                 .as_ref()
                 .map(|t| t.id.clone())
                 .ok_or_else(|| {
-                    CliError::usage("NO_ACTIVE_TRANSACTION", "No active transaction to commit.")
+                    CliError::usage(
+                        "NO_ACTIVE_TRANSACTION",
+                        CliMsg::NoActiveTransactionToCommit.get(locale),
+                    )
                 })?;
             tx_commit(ctx, &tx_id).await?;
             state.active_tx = None;
-            println!("Transaction {tx_id} committed.");
+            println!("{}", i18n::format_repl_tx_committed(&tx_id, locale));
             Ok(true)
         }
         ReplCommand::TxRollback => {
@@ -968,15 +970,18 @@ async fn dispatch_repl_command(
                 .as_ref()
                 .map(|t| t.id.clone())
                 .ok_or_else(|| {
-                    CliError::usage("NO_ACTIVE_TRANSACTION", "No active transaction to roll back.")
+                    CliError::usage(
+                        "NO_ACTIVE_TRANSACTION",
+                        CliMsg::NoActiveTransactionToRollback.get(locale),
+                    )
                 })?;
             tx_rollback(ctx, &tx_id).await?;
             state.active_tx = None;
-            println!("Transaction {tx_id} rolled back.");
+            println!("{}", i18n::format_repl_tx_rolled_back(&tx_id, locale));
             Ok(true)
         }
         ReplCommand::SqlQuery(sql) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             execute_sql_query_inner(
                 ctx,
                 &conn_ref,
@@ -991,13 +996,13 @@ async fn dispatch_repl_command(
             Ok(true)
         }
         ReplCommand::SqlExec(sql) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             execute_sql_exec_inline(ctx, &conn_ref, &sql, state.schema.as_deref(), None, false)
                 .await?;
             Ok(true)
         }
         ReplCommand::SqlExplain(sql) => {
-            let conn_ref = require_conn(state)?;
+            let conn_ref = require_conn(state, locale)?;
             execute_sql_explain_inner(ctx, &conn_ref, &sql, state.schema.as_deref(), None).await?;
             Ok(true)
         }
@@ -1009,7 +1014,7 @@ async fn dispatch_repl_command(
 }
 
 async fn execute_raw_sql(ctx: &CommandContext, state: &ReplState, raw: &str) -> CliResult<()> {
-    let conn_ref = require_conn(state)?;
+    let conn_ref = require_conn(state, ctx.locale())?;
     let trimmed = raw.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -1033,7 +1038,7 @@ async fn execute_raw_sql(ctx: &CommandContext, state: &ReplState, raw: &str) -> 
     }
 }
 
-fn require_conn(state: &ReplState) -> CliResult<String> {
+fn require_conn(state: &ReplState, locale: Locale) -> CliResult<String> {
     state
         .connection
         .as_ref()
@@ -1041,14 +1046,18 @@ fn require_conn(state: &ReplState) -> CliResult<String> {
         .ok_or_else(|| {
             CliError::usage(
                 "MISSING_CONNECTION",
-                "No connection selected. Run `\\conn use <name|id>` first.",
+                CliMsg::ReplNoConnSelected.get(locale),
             )
         })
 }
 
-fn require_conn_or(state: &ReplState, explicit: Option<&str>) -> CliResult<String> {
+fn require_conn_or(
+    state: &ReplState,
+    explicit: Option<&str>,
+    locale: Locale,
+) -> CliResult<String> {
     if let Some(target) = explicit {
         return Ok(target.to_string());
     }
-    require_conn(state)
+    require_conn(state, locale)
 }

@@ -1,4 +1,5 @@
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
+use crate::i18n::{CoreMsg, messages};
 use crate::models::CellValue;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -11,28 +12,28 @@ type HmacSha256 = Hmac<Sha256>;
 fn verify_and_decode<T: for<'de> Deserialize<'de>>(
     token: &str,
     key: &[u8; 32],
-    kind_label: &str,
+    kind: CoreMsg,
 ) -> ZqlResult<T> {
     let Some((payload_b64, sig_b64)) = token.split_once('.') else {
-        return Err(ZqlError::bad_request(format!("无效的{kind_label}令牌格式。")));
+        return Err(ZqlError::bad_request(messages::format_token_invalid_format(kind)));
     };
     let expected_sig = URL_SAFE_NO_PAD
         .decode(sig_b64)
-        .map_err(|_| ZqlError::bad_request(format!("{kind_label}令牌签名编码无效。")))?;
+        .map_err(|_| ZqlError::bad_request(messages::format_token_invalid_sig_encoding(kind)))?;
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
     mac.update(payload_b64.as_bytes());
     mac.verify_slice(&expected_sig)
-        .map_err(|_| ZqlError::forbidden(ErrorCode::AccessDenied, format!("{kind_label}令牌签名校验失败。")))?;
+        .map_err(|_| ZqlError::forbidden(ErrorCode::AccessDenied, messages::format_token_sig_verify_failed(kind)))?;
     let bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
-        .map_err(|_| ZqlError::bad_request(format!("{kind_label}令牌载荷解码失败。")))?;
+        .map_err(|_| ZqlError::bad_request(messages::format_token_payload_decode_failed(kind)))?;
     serde_json::from_slice(&bytes)
-        .map_err(|_| ZqlError::bad_request(format!("{kind_label}令牌载荷结构无效。")))
+        .map_err(|_| ZqlError::bad_request(messages::format_token_payload_invalid(kind)))
 }
 
 fn encode_signed<T: Serialize>(value: &T, key: &[u8; 32]) -> ZqlResult<String> {
     let json = serde_json::to_vec(value)
-        .map_err(|e| ZqlError::internal(format!("序列化令牌失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(messages::format_token_serialize_failed(e)))?;
     let payload_b64_len = json.len().div_ceil(3) * 4;
     // payload_b64 + '.' (1) + HMAC-SHA256 URL_SAFE_NO_PAD (43)
     let mut token = String::with_capacity(payload_b64_len + 44);
@@ -63,7 +64,7 @@ impl RowLocatorCodec {
     }
 
     pub fn decode(token: &str, key: &[u8; 32]) -> ZqlResult<RowLocatorPayload> {
-        verify_and_decode(token, key, "行定位")
+        verify_and_decode(token, key, CoreMsg::TokenKindRowLocator)
     }
 }
 
@@ -96,7 +97,7 @@ impl TableCursorCodec {
     }
 
     pub fn decode(token: &str, key: &[u8; 32]) -> ZqlResult<TableCursorPayload> {
-        verify_and_decode(token, key, "分页游标")
+        verify_and_decode(token, key, CoreMsg::TokenKindTableCursor)
     }
 }
 

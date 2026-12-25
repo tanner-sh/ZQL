@@ -116,9 +116,9 @@ impl FromStr for ConfigArchiveConflictStrategy {
             "skip" => Ok(Self::Skip),
             "rename" => Ok(Self::Rename),
             "overwrite" => Ok(Self::Overwrite),
-            other => Err(ZqlError::bad_request(format!(
-                "不支持的配置归档冲突策略：{other}（仅支持 skip / rename / overwrite）"
-            ))),
+            other => Err(ZqlError::bad_request(
+                crate::i18n::format_unsupported_archive_conflict(other),
+            )),
         }
     }
 }
@@ -1282,12 +1282,9 @@ fn insert_archived_connection(
 }
 
 fn next_import_connection_name(tx: &Transaction<'_>, base: &str) -> ZqlResult<String> {
+    let locale = zql_core::i18n::current_locale();
     for i in 1..=1000 {
-        let candidate = if i == 1 {
-            format!("{base}（导入）")
-        } else {
-            format!("{base}（导入 {i}）")
-        };
+        let candidate = crate::i18n::format_import_rename(base, i, locale);
         let exists: i64 = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM db_connection WHERE name = ?1)",
@@ -1299,16 +1296,17 @@ fn next_import_connection_name(tx: &Transaction<'_>, base: &str) -> ZqlResult<St
             return Ok(candidate);
         }
     }
-    Ok(format!("{base}（导入 {}）", uuid::Uuid::new_v4()))
+    Ok(crate::i18n::format_import_rename_uuid(
+        base,
+        uuid::Uuid::new_v4(),
+        locale,
+    ))
 }
 
 fn next_import_agent_id(tx: &Transaction<'_>, base: &str) -> ZqlResult<String> {
+    let locale = zql_core::i18n::current_locale();
     for i in 1..=1000 {
-        let candidate = if i == 1 {
-            format!("{base}（导入）")
-        } else {
-            format!("{base}（导入 {i}）")
-        };
+        let candidate = crate::i18n::format_import_rename(base, i, locale);
         let exists: i64 = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM mcp_agent WHERE agent_id = ?1)",
@@ -1320,7 +1318,11 @@ fn next_import_agent_id(tx: &Transaction<'_>, base: &str) -> ZqlResult<String> {
             return Ok(candidate);
         }
     }
-    Ok(format!("{base}（导入 {}）", uuid::Uuid::new_v4()))
+    Ok(crate::i18n::format_import_rename_uuid(
+        base,
+        uuid::Uuid::new_v4(),
+        locale,
+    ))
 }
 
 fn map_connection_row(row: &Row<'_>) -> rusqlite::Result<ConnectionProfile> {

@@ -1,6 +1,7 @@
 use crate::{
     crypto::{CryptoService, hex_encode},
     db::{Store, sqlite_err},
+    i18n::{self, StoreMsg},
 };
 use chrono::{DateTime, Utc};
 use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
@@ -282,9 +283,7 @@ impl Store {
                             unchained_count: 1,
                             first_invalid_id: Some(start_id),
                             anchor_hash,
-                            message: format!(
-                                "Audit row preceding #{start_id} is missing event_hash after chained rows"
-                            ),
+                            message: i18n::format_audit_preceding_missing_hash(start_id),
                         });
                     }
                 }
@@ -347,7 +346,7 @@ impl Store {
                         unchained_count: unchained_count + 1,
                         first_invalid_id: Some(id),
                         anchor_hash,
-                        message: format!("Audit row #{id} is missing event_hash after chained rows"),
+                        message: i18n::format_audit_row_missing_hash(id),
                     });
                 }
                 unchained_count += 1;
@@ -361,9 +360,7 @@ impl Store {
                     unchained_count,
                     first_invalid_id: Some(id),
                     anchor_hash,
-                    message: format!(
-                        "First chained audit row #{id} has non-null prev_hash (possible head deletion tampering)"
-                    ),
+                    message: i18n::format_audit_first_row_non_null_prev(id),
                 });
             }
 
@@ -374,7 +371,7 @@ impl Store {
                     unchained_count,
                     first_invalid_id: Some(id),
                     anchor_hash,
-                    message: format!("Audit row #{id} prev_hash does not match preceding event_hash"),
+                    message: i18n::format_audit_prev_hash_mismatch(id),
                 });
             }
 
@@ -398,7 +395,7 @@ impl Store {
                     unchained_count,
                     first_invalid_id: Some(id),
                     anchor_hash,
-                    message: format!("Audit row #{id} event_hash mismatch (tampering detected)"),
+                    message: i18n::format_audit_event_hash_mismatch(id),
                 });
             }
 
@@ -416,7 +413,7 @@ impl Store {
                 unchained_count,
                 first_invalid_id: None,
                 anchor_hash,
-                message: "Audit chain head does not match audit_chain_state.anchor_hash (possible tail truncation)".to_string(),
+                message: StoreMsg::AuditChainHeadAnchorMismatch.text().to_string(),
             });
         }
 
@@ -426,9 +423,9 @@ impl Store {
             AuditChainStatus::Valid
         };
         let message = match status {
-            AuditChainStatus::Valid => format!("Verified {checked_count} chained audit event(s)"),
+            AuditChainStatus::Valid => i18n::format_audit_verified_valid(checked_count),
             AuditChainStatus::Partial => {
-                format!("Verified {checked_count} chained event(s); {unchained_count} legacy unchained row(s) precede chain start")
+                i18n::format_audit_verified_partial(checked_count, unchained_count)
             }
             AuditChainStatus::Invalid => unreachable!(),
         };
@@ -458,7 +455,7 @@ impl Store {
         let conn = self.lock_conn()?;
         conn.query_row("SELECT COALESCE(detail, '') FROM audit_log WHERE id = ?1", [id], |r| r.get(0))
             .optional().map_err(sqlite_err)?
-            .ok_or_else(|| zql_core::ZqlError::not_found(zql_core::ErrorCode::NotFound, "审计记录不存在。"))
+            .ok_or_else(|| zql_core::ZqlError::not_found(zql_core::ErrorCode::NotFound, StoreMsg::AuditNotFound.text()))
     }
 
     pub fn query_audit_logs(&self, query: &AuditLogQuery) -> ZqlResult<Vec<AuditLogEntry>> {
@@ -734,34 +731,34 @@ impl AuditWebhookService {
     pub fn validate_webhook_url_with_options(raw_url: &str, allow_private: bool) -> ZqlResult<()> {
         let trimmed = raw_url.trim();
         let parsed = reqwest::Url::parse(trimmed)
-            .map_err(|e| ZqlError::bad_request(format!("无效的审计 Webhook URL：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_audit_webhook_invalid_url(e)))?;
         match parsed.scheme() {
             "http" | "https" => {}
             other => {
-                return Err(ZqlError::bad_request(format!(
-                    "审计 Webhook 仅允许 http/https 协议，已拒绝协议：{other}"
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_audit_webhook_scheme_rejected(other),
+                ));
             }
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(ZqlError::bad_request(
-                "审计 Webhook URL 不允许包含内嵌凭据。",
+                StoreMsg::AuditWebhookEmbeddedCredentials.text(),
             ));
         }
         let Some(host) = parsed.host_str() else {
-            return Err(ZqlError::bad_request("审计 Webhook URL 缺少主机名。"));
+            return Err(ZqlError::bad_request(StoreMsg::AuditWebhookMissingHost.text()));
         };
         let clean_host = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = clean_host.parse::<IpAddr>() {
             if is_forbidden_ssrf_ip(ip, allow_private) {
-                return Err(ZqlError::bad_request(format!(
-                    "审计 Webhook 目标地址被安全策略拒绝（禁止访问环回/内网/云元数据地址：{clean_host}）。"
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_audit_webhook_ip_blocked(clean_host),
+                ));
             }
         } else if is_forbidden_ssrf_hostname(clean_host, allow_private) {
-            return Err(ZqlError::bad_request(format!(
-                "审计 Webhook 目标主机名被安全策略拒绝：{clean_host}"
-            )));
+            return Err(ZqlError::bad_request(
+                i18n::format_audit_webhook_host_blocked(clean_host),
+            ));
         }
         Ok(())
     }
@@ -848,7 +845,7 @@ impl AuditWebhookService {
                         if let Err(err) = req.send().await.and_then(|r| r.error_for_status()) {
                             tracing::warn!(
                                 target: "zql_store::audit",
-                                "审计告警发送失败：{}",
+                                "Audit alert delivery failed: {}",
                                 err.without_url()
                             );
                         }

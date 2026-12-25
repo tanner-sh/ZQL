@@ -1,3 +1,9 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_clickhouse_http_failed, format_clickhouse_http_status,
+    format_clickhouse_missing_param, format_clickhouse_parse_json_failed,
+    format_clickhouse_parse_url_failed, format_clickhouse_read_failed,
+    format_clickhouse_read_timeout, format_clickhouse_sql_timeout, format_init_http_client_failed,
+};
 use super::{
     parse_endpoint, ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
@@ -37,14 +43,14 @@ impl ClickHouseSession {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format!("无法解析 ClickHouse 地址：{}", params.jdbc_url))
+            ZqlError::bad_request(format_clickhouse_parse_url_failed(&params.jdbc_url))
         })?;
         let proto = if ep.scheme == "https" || ep.port == 8443 { "https" } else { "http" };
         let base_url = format!("{proto}://{}:{}", ep.host, ep.port);
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(params.connect_timeout_secs.max(1)))
             .build()
-            .map_err(|e| ZqlError::internal(format!("初始化 HTTP 客户端失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(format_init_http_client_failed(e)))?;
 
         let db = if ep.database.is_empty() { "default".into() } else { ep.database };
         let session = Self {
@@ -104,15 +110,19 @@ impl ClickHouseSession {
                     ZqlError::new(
                         408,
                         ErrorCode::SqlTimeout,
-                        format!("ClickHouse SQL 执行超时（超过 {timeout_secs} 秒）。"),
+                        format_clickhouse_sql_timeout(timeout_secs),
                     )
                 } else {
-                    ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("ClickHouse HTTP 请求失败：{e}"))
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format_clickhouse_http_failed(e),
+                    )
                 }
             })?,
             _ = cancel.cancelled() => {
                 self.spawn_kill_query(query_id);
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
         };
         let status = resp.status();
@@ -123,19 +133,23 @@ impl ClickHouseSession {
                     ZqlError::new(
                         408,
                         ErrorCode::SqlTimeout,
-                        format!("ClickHouse 响应读取超时（超过 {timeout_secs} 秒）。"),
+                        format_clickhouse_read_timeout(timeout_secs),
                     )
                 } else {
-                    ZqlError::new(502, ErrorCode::ConnectionTestFailed, format!("读取 ClickHouse 响应失败：{e}"))
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format_clickhouse_read_failed(e),
+                    )
                 }
             })?,
             _ = cancel.cancelled() => {
                 self.spawn_kill_query(query_id);
-                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
             }
         };
         if !status.is_success() {
-            return Err(ZqlError::bad_request(format!("ClickHouse 返回 HTTP {status}：{body}")));
+            return Err(ZqlError::bad_request(format_clickhouse_http_status(status, &body)));
         }
         Ok(body)
     }
@@ -245,10 +259,9 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
         }
         if ch == b'?' {
             let Some(val) = params.get(p_idx) else {
-                return Err(ZqlError::bad_request(format!(
-                    "ClickHouse 参数数量不足：需要第 {} 个参数，仅提供 {} 个。",
+                return Err(ZqlError::bad_request(format_clickhouse_missing_param(
                     p_idx + 1,
-                    params.len()
+                    params.len(),
                 )));
             };
             p_idx += 1;
@@ -416,7 +429,7 @@ impl DbSession for ClickHouseSession {
         };
         let body = self.post_sql(&wrapped, timeout_secs, cancel).await?;
         let parsed: ChJsonCompact = serde_json::from_str(&body)
-            .map_err(|e| ZqlError::bad_request(format!("解析 ClickHouse JSONCompact 响应失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(format_clickhouse_parse_json_failed(e)))?;
         let columns: Vec<ResultColumn> = parsed
             .meta
             .into_iter()
@@ -462,7 +475,9 @@ impl DbSession for ClickHouseSession {
     }
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
-        Err(ZqlError::bad_request("ClickHouse HTTP 协议暂不支持跨语句手动事务。"))
+        Err(ZqlError::bad_request(
+            DriverMsg::ClickHouseManualTxUnsupported.text(),
+        ))
     }
     async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
     async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }

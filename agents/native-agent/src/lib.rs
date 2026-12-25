@@ -4,6 +4,7 @@
 
 pub mod dm_backend;
 pub mod h2_backend;
+pub mod i18n;
 pub mod oracle_backend;
 pub mod protocol;
 pub mod server;

@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use zql_core::i18n::{Locale, current_locale};
 
 use crate::config::desktop::resolve_user_home;
 use crate::errors::{CliError, CliResult};
+use crate::i18n;
 use crate::types::ProfilesFile;
 
 /// Resolve the profiles JSON path (`ZQL_CONFIG`, or `$XDG_CONFIG_HOME/zql/profiles.json`, or `~/.config/zql/profiles.json`).
@@ -57,14 +59,14 @@ pub fn load_profiles(path: &Path) -> CliResult<ProfilesFile> {
             serde_json::from_str::<ProfilesFile>(&raw).map_err(|err| {
                 CliError::execution(
                     "PROFILE_CONFIG_INVALID",
-                    format!("Failed to parse profile config {}: {err}", path.display()),
+                    i18n::format_profile_parse_failed(path.display(), err),
                 )
             })
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ProfilesFile::default()),
         Err(err) => Err(CliError::execution(
             "PROFILE_CONFIG_READ_FAILED",
-            format!("Failed to read profile config {}: {err}", path.display()),
+            i18n::format_profile_read_failed(path.display(), err),
         )),
     }
 }
@@ -75,7 +77,7 @@ pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
     fs::create_dir_all(parent).map_err(|err| {
         CliError::execution(
             "PROFILE_CONFIG_WRITE_FAILED",
-            format!("Failed to create config directory {}: {err}", parent.display()),
+            i18n::format_profile_create_dir_failed(parent.display(), err),
         )
     })?;
 
@@ -88,7 +90,7 @@ pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
     let serialized = serde_json::to_string_pretty(profiles).map_err(|err| {
         CliError::execution(
             "PROFILE_CONFIG_SERIALIZE_FAILED",
-            format!("Failed to serialize profiles: {err}"),
+            i18n::format_profile_serialize_failed(err),
         )
     })? + "\n";
 
@@ -123,7 +125,7 @@ pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(CliError::execution(
             "PROFILE_CONFIG_WRITE_FAILED",
-            format!("Failed to write profile config {}: {err}", path.display()),
+            i18n::format_profile_write_failed(path.display(), err),
         ));
     }
 
@@ -150,12 +152,21 @@ where
 /// Expand `env:VAR_NAME` header values using the supplied environment map.
 /// Returns an explicit error if the referenced environment variable is missing or empty.
 pub fn expand_header_value(raw: &str, env: &HashMap<String, String>) -> CliResult<String> {
+    expand_header_value_for(raw, env, current_locale())
+}
+
+/// Locale-explicit variant of [`expand_header_value`] for async callers.
+pub fn expand_header_value_for(
+    raw: &str,
+    env: &HashMap<String, String>,
+    locale: Locale,
+) -> CliResult<String> {
     if let Some(rest) = raw.strip_prefix("env:") {
         let var_name = rest.trim();
         if var_name.is_empty() {
             return Err(CliError::usage(
                 "INVALID_ENV_VAR",
-                format!("Header value '{raw}' must specify a non-empty environment variable name."),
+                i18n::format_empty_env_var_header(raw, locale),
             ));
         }
         return env
@@ -165,9 +176,7 @@ pub fn expand_header_value(raw: &str, env: &HashMap<String, String>) -> CliResul
             .ok_or_else(|| {
                 CliError::usage(
                     "MISSING_ENV_VAR",
-                    format!(
-                        "Environment variable '{var_name}' referenced by '{raw}' is not set or empty."
-                    ),
+                    i18n::format_missing_env_var_header(var_name, raw, locale),
                 )
             });
     }
@@ -185,7 +194,7 @@ pub fn validate_profile_name(raw: &str) -> CliResult<String> {
     {
         return Err(CliError::usage(
             "INVALID_PROFILE_NAME",
-            format!("Invalid profile name '{raw}' (allowed: 1-64 chars of A-Za-z0-9._-)."),
+            i18n::format_invalid_profile_name(raw),
         ));
     }
     Ok(trimmed.to_string())
@@ -233,7 +242,7 @@ pub fn parse_header_spec(raw: &str) -> CliResult<(String, String)> {
     let Some(idx) = split else {
         return Err(CliError::usage(
             "INVALID_HEADER",
-            format!("Header must be formatted as 'Name=Value' or 'Name: Value': {raw}"),
+            i18n::format_invalid_header_spec(raw),
         ));
     };
 
@@ -242,7 +251,7 @@ pub fn parse_header_spec(raw: &str) -> CliResult<(String, String)> {
     if key.is_empty() {
         return Err(CliError::usage(
             "INVALID_HEADER",
-            format!("Header name cannot be empty: {raw}"),
+            i18n::format_empty_header_name(raw),
         ));
     }
     Ok((key.to_string(), val.to_string()))

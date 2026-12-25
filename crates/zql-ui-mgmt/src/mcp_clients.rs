@@ -5,8 +5,16 @@
 //! 所有写盘操作均严格遵循「合并更新 zql 节点 → 备份 .zql.bak → 临时文件原子替换」，
 //! 绝不覆盖用户既有的其他 MCP Server 或无关配置项。
 
+use crate::i18n::mcp::{
+    McpMsg, format_detected_app, format_detected_config, format_detected_dir,
+    format_err_backup_config, format_err_create_config_dir, format_err_existing_json_invalid,
+    format_err_existing_json_invalid_aborted, format_err_json_key_not_object,
+    format_err_json_parse, format_err_read_existing_config, format_err_replace_config,
+    format_err_write_temp_config,
+};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
+use zql_core::i18n::{Locale, current_locale};
 
 const DSH_BEGIN_MARKER: &str = "# BEGIN ZQL MCP";
 const DSH_END_MARKER: &str = "# END ZQL MCP";
@@ -58,6 +66,10 @@ impl McpClientGuideKind {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
+    }
+
+    pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
             Self::CodexCli => "Codex CLI",
             Self::AntigravityDesktop => "Antigravity (AGY Desktop)",
@@ -69,7 +81,7 @@ impl McpClientGuideKind {
             Self::Windsurf => "Windsurf",
             Self::VsCode => "VS Code / Copilot",
             Self::GeminiCli => "Gemini CLI",
-            Self::GenericHttp => "通用 Streamable HTTP",
+            Self::GenericHttp => McpMsg::ClientGenericHttp.get(locale),
         }
     }
 
@@ -287,91 +299,109 @@ fn find_macos_app(app_names: &[&str], home: &Path) -> Option<PathBuf> {
     None
 }
 
-fn detect_installation(kind: McpClientGuideKind, home: &Path, config_path: &Path) -> Option<String> {
+fn detect_installation(
+    kind: McpClientGuideKind,
+    home: &Path,
+    config_path: &Path,
+    locale: Locale,
+) -> Option<String> {
     match kind {
         McpClientGuideKind::CodexCli => find_executable_in_path("codex", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
                 let dir = home.join(".codex");
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             }),
         McpClientGuideKind::AntigravityDesktop => {
             find_macos_app(&["Antigravity.app"], home)
-                .map(|p| format!("应用: {}", p.display()))
+                .map(|p| format_detected_app(&p.display().to_string(), locale))
                 .or_else(|| {
                     let dir = home.join(".gemini").join("antigravity");
-                    dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                    dir.is_dir()
+                        .then(|| format_detected_dir(&dir.display().to_string(), locale))
                 })
         }
         McpClientGuideKind::AntigravityCli => find_executable_in_path("agy", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
                 let dir = home.join(".gemini").join("antigravity-cli");
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             })
             .or_else(|| {
                 config_path
                     .is_file()
-                    .then(|| format!("配置: {}", config_path.display()))
+                    .then(|| format_detected_config(&config_path.display().to_string(), locale))
             }),
         McpClientGuideKind::Dsh => find_executable_in_path("dsh", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
                 find_macos_app(&["DeepSeek Harness.app"], home)
-                    .map(|p| format!("应用: {}", p.display()))
+                    .map(|p| format_detected_app(&p.display().to_string(), locale))
             })
             .or_else(|| {
                 let dir = dsh_home_dir(home);
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             }),
         McpClientGuideKind::ClaudeCode => find_executable_in_path("claude", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
                 let dir = home.join(".claude");
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             })
             .or_else(|| {
                 config_path
                     .is_file()
-                    .then(|| format!("配置: {}", config_path.display()))
+                    .then(|| format_detected_config(&config_path.display().to_string(), locale))
             }),
         McpClientGuideKind::ClaudeDesktop => find_macos_app(&["Claude.app"], home)
-            .map(|p| format!("应用: {}", p.display()))
+            .map(|p| format_detected_app(&p.display().to_string(), locale))
             .or_else(|| {
                 config_path
                     .parent()
                     .filter(|p| p.is_dir())
-                    .map(|p| format!("目录: {}", p.display()))
+                    .map(|p| format_detected_dir(&p.display().to_string(), locale))
             }),
         McpClientGuideKind::Cursor => find_macos_app(&["Cursor.app"], home)
-            .map(|p| format!("应用: {}", p.display()))
-            .or_else(|| find_executable_in_path("cursor", home).map(|p| format!("CLI: {}", p.display())))
+            .map(|p| format_detected_app(&p.display().to_string(), locale))
+            .or_else(|| {
+                find_executable_in_path("cursor", home).map(|p| format!("CLI: {}", p.display()))
+            })
             .or_else(|| {
                 let dir = home.join(".cursor");
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             }),
         McpClientGuideKind::Windsurf => find_macos_app(&["Windsurf.app"], home)
-            .map(|p| format!("应用: {}", p.display()))
-            .or_else(|| find_executable_in_path("windsurf", home).map(|p| format!("CLI: {}", p.display())))
+            .map(|p| format_detected_app(&p.display().to_string(), locale))
+            .or_else(|| {
+                find_executable_in_path("windsurf", home).map(|p| format!("CLI: {}", p.display()))
+            })
             .or_else(|| {
                 let dir = home.join(".codeium").join("windsurf");
-                dir.is_dir().then(|| format!("目录: {}", dir.display()))
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
             }),
         McpClientGuideKind::VsCode => find_macos_app(&["Visual Studio Code.app"], home)
-            .map(|p| format!("应用: {}", p.display()))
-            .or_else(|| find_executable_in_path("code", home).map(|p| format!("CLI: {}", p.display())))
+            .map(|p| format_detected_app(&p.display().to_string(), locale))
+            .or_else(|| {
+                find_executable_in_path("code", home).map(|p| format!("CLI: {}", p.display()))
+            })
             .or_else(|| {
                 config_path
                     .parent()
                     .filter(|p| p.is_dir())
-                    .map(|p| format!("目录: {}", p.display()))
+                    .map(|p| format_detected_dir(&p.display().to_string(), locale))
             }),
         McpClientGuideKind::GeminiCli => find_executable_in_path("gemini", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
                 config_path
                     .is_file()
-                    .then(|| format!("配置: {}", config_path.display()))
+                    .then(|| format_detected_config(&config_path.display().to_string(), locale))
             }),
         McpClientGuideKind::GenericHttp => None,
     }
@@ -456,11 +486,23 @@ pub fn inspect_client_config_status(
     config_path: &Path,
     expected_endpoint_url: &str,
 ) -> McpClientConfigStatus {
+    inspect_client_config_status_for(kind, config_path, expected_endpoint_url, current_locale())
+}
+
+/// 按指定语种解析配置文件中已有的 `zql` MCP 端点状态。
+pub fn inspect_client_config_status_for(
+    kind: McpClientGuideKind,
+    config_path: &Path,
+    expected_endpoint_url: &str,
+    locale: Locale,
+) -> McpClientConfigStatus {
     if !config_path.is_file() {
         return McpClientConfigStatus::NotConfigured;
     }
     let Ok(raw) = std::fs::read_to_string(config_path) else {
-        return McpClientConfigStatus::InvalidConfig("无法读取配置文件".into());
+        return McpClientConfigStatus::InvalidConfig(
+            McpMsg::ErrReadConfigFile.get(locale).to_string(),
+        );
     };
     if raw.trim().is_empty() {
         return McpClientConfigStatus::NotConfigured;
@@ -469,7 +511,7 @@ pub fn inspect_client_config_status(
         McpClientGuideKind::CodexCli => inspect_codex_toml_status(&raw, expected_endpoint_url),
         McpClientGuideKind::Dsh => inspect_dsh_yaml_status(&raw, expected_endpoint_url),
         McpClientGuideKind::GenericHttp => McpClientConfigStatus::NotConfigured,
-        _ => inspect_json_status(&raw, kind.json_root_key(), expected_endpoint_url),
+        _ => inspect_json_status(&raw, kind.json_root_key(), expected_endpoint_url, locale),
     }
 }
 
@@ -483,10 +525,20 @@ fn compare_url(found_url: Option<&str>, expected: &str) -> McpClientConfigStatus
     }
 }
 
-fn inspect_json_status(raw: &str, root_key: &str, expected: &str) -> McpClientConfigStatus {
+fn inspect_json_status(
+    raw: &str,
+    root_key: &str,
+    expected: &str,
+    locale: Locale,
+) -> McpClientConfigStatus {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
-        Err(e) => return McpClientConfigStatus::InvalidConfig(format!("JSON 解析失败：{e}")),
+        Err(e) => {
+            return McpClientConfigStatus::InvalidConfig(format_err_json_parse(
+                &e.to_string(),
+                locale,
+            ));
+        }
     };
     let Some(zql) = parsed
         .get(root_key)
@@ -577,18 +629,31 @@ fn inspect_dsh_yaml_status(raw: &str, expected: &str) -> McpClientConfigStatus {
 
 /// 探测本机全部可自动配置的 MCP Agent 客户端。
 pub fn detect_installed_clients(endpoint_url: &str) -> Vec<DetectedMcpClient> {
+    detect_installed_clients_for(endpoint_url, current_locale())
+}
+
+/// 按指定语种探测本机全部可自动配置的 MCP Agent 客户端。
+pub fn detect_installed_clients_for(endpoint_url: &str, locale: Locale) -> Vec<DetectedMcpClient> {
     let home = user_home_dir();
-    detect_installed_clients_in_home(&home, endpoint_url)
+    detect_installed_clients_in_home_for(&home, endpoint_url, locale)
 }
 
 pub fn detect_installed_clients_in_home(home: &Path, endpoint_url: &str) -> Vec<DetectedMcpClient> {
+    detect_installed_clients_in_home_for(home, endpoint_url, current_locale())
+}
+
+pub fn detect_installed_clients_in_home_for(
+    home: &Path,
+    endpoint_url: &str,
+    locale: Locale,
+) -> Vec<DetectedMcpClient> {
     let mut list: Vec<DetectedMcpClient> = McpClientGuideKind::AUTO_CONFIGURABLE
         .iter()
         .copied()
         .map(|kind| {
             let config_path = default_config_path_for_client(kind, home);
-            let detected_via = detect_installation(kind, home, &config_path);
-            let status = inspect_client_config_status(kind, &config_path, endpoint_url);
+            let detected_via = detect_installation(kind, home, &config_path, locale);
+            let status = inspect_client_config_status_for(kind, &config_path, endpoint_url, locale);
             let installed = detected_via.is_some()
                 || !matches!(status, McpClientConfigStatus::NotConfigured);
             DetectedMcpClient {
@@ -617,20 +682,31 @@ pub fn merge_json_mcp_config(
     root_key: &str,
     entry: Value,
 ) -> Result<String, String> {
+    merge_json_mcp_config_for(existing, root_key, entry, current_locale())
+}
+
+/// 按指定语种安全合并 JSON 配置文件（仅写入/更新 `<root_key>.zql`，保留所有其他字段）。
+pub fn merge_json_mcp_config_for(
+    existing: &str,
+    root_key: &str,
+    entry: Value,
+    locale: Locale,
+) -> Result<String, String> {
     let mut root: Value = if existing.trim().is_empty() {
         Value::Object(Map::new())
     } else {
-        serde_json::from_str(existing).map_err(|e| format!("现有 JSON 格式无效，已取消写入：{e}"))?
+        serde_json::from_str(existing)
+            .map_err(|e| format_err_existing_json_invalid_aborted(&e.to_string(), locale))?
     };
     let obj = root
         .as_object_mut()
-        .ok_or_else(|| "现有 JSON 根节点不是对象，已取消写入".to_string())?;
+        .ok_or_else(|| McpMsg::ErrJsonRootNotObject.get(locale).to_string())?;
     let servers = obj
         .entry(root_key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     let servers_obj = servers
         .as_object_mut()
-        .ok_or_else(|| format!("现有配置中的 `{root_key}` 不是 JSON 对象，已取消写入"))?;
+        .ok_or_else(|| format_err_json_key_not_object(root_key, locale))?;
     servers_obj.insert("zql".to_string(), entry);
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
@@ -639,11 +715,20 @@ pub fn merge_json_mcp_config(
 
 /// 安全移除 JSON 配置文件中的 `<root_key>.zql`（保留其他全部配置）。
 pub fn remove_json_mcp_config(existing: &str, root_key: &str) -> Result<String, String> {
+    remove_json_mcp_config_for(existing, root_key, current_locale())
+}
+
+/// 按指定语种安全移除 JSON 配置文件中的 `<root_key>.zql`（保留其他全部配置）。
+pub fn remove_json_mcp_config_for(
+    existing: &str,
+    root_key: &str,
+    locale: Locale,
+) -> Result<String, String> {
     if existing.trim().is_empty() {
         return Ok(String::new());
     }
-    let mut root: Value =
-        serde_json::from_str(existing).map_err(|e| format!("现有 JSON 格式无效：{e}"))?;
+    let mut root: Value = serde_json::from_str(existing)
+        .map_err(|e| format_err_existing_json_invalid(&e.to_string(), locale))?;
     if let Some(servers) = root
         .as_object_mut()
         .and_then(|o| o.get_mut(root_key))
@@ -739,16 +824,27 @@ pub fn write_config_atomically_with_backup(
     path: &Path,
     content: &str,
 ) -> Result<Option<PathBuf>, String> {
+    write_config_atomically_with_backup_for(path, content, current_locale())
+}
+
+/// 按指定语种执行带自动备份（`<file>.zql.bak`）的原子写盘（同目录临时文件 + rename）。
+pub fn write_config_atomically_with_backup_for(
+    path: &Path,
+    content: &str,
+    locale: Locale,
+) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建配置目录 {}：{e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format_err_create_config_dir(&parent.display().to_string(), &e.to_string(), locale)
+        })?;
     }
     let backup_path = if path.is_file() {
         let bak = PathBuf::from(format!("{}.zql.bak", path.display()));
-        std::fs::copy(path, &bak)
-            .map_err(|e| format!("备份原配置文件失败（{}）：{e}", bak.display()))?;
+        std::fs::copy(path, &bak).map_err(|e| {
+            format_err_backup_config(&bak.display().to_string(), &e.to_string(), locale)
+        })?;
         Some(bak)
     } else {
         None
@@ -760,10 +856,14 @@ pub fn write_config_atomically_with_backup(
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&tmp, content.as_bytes())
-        .map_err(|e| format!("写入临时配置文件失败：{e}"))?;
+        .map_err(|e| format_err_write_temp_config(&e.to_string(), locale))?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("替换目标配置文件失败（{}）：{e}", path.display()));
+        return Err(format_err_replace_config(
+            &path.display().to_string(),
+            &e.to_string(),
+            locale,
+        ));
     }
     Ok(backup_path)
 }
@@ -775,15 +875,31 @@ pub fn install_mcp_client_config(
     endpoint_url: &str,
     api_key: &str,
 ) -> Result<McpInstallReport, String> {
+    install_mcp_client_config_for(kind, config_path, endpoint_url, api_key, current_locale())
+}
+
+/// 按指定语种一键安装/更新指定客户端的 ZQL MCP 配置。
+pub fn install_mcp_client_config_for(
+    kind: McpClientGuideKind,
+    config_path: &Path,
+    endpoint_url: &str,
+    api_key: &str,
+    locale: Locale,
+) -> Result<McpInstallReport, String> {
     if !kind.supports_auto_config() {
-        return Err("通用 HTTP 模板不支持自动写入，请使用复制配置片段。".into());
+        return Err(McpMsg::ErrGenericHttpNoAutoWrite.get(locale).to_string());
     }
     if api_key.trim().is_empty() {
-        return Err("缺少有效的 Agent 访问密钥。".into());
+        return Err(McpMsg::ErrMissingApiKey.get(locale).to_string());
     }
     let existing = if config_path.is_file() {
-        std::fs::read_to_string(config_path)
-            .map_err(|e| format!("读取现有配置失败（{}）：{e}", config_path.display()))?
+        std::fs::read_to_string(config_path).map_err(|e| {
+            format_err_read_existing_config(
+                &config_path.display().to_string(),
+                &e.to_string(),
+                locale,
+            )
+        })?
     } else {
         String::new()
     };
@@ -795,11 +911,11 @@ pub fn install_mcp_client_config(
         McpClientGuideKind::Dsh => merge_dsh_yaml_mcp_config(&existing, endpoint_url, api_key),
         _ => {
             let entry = build_json_zql_entry(kind, endpoint_url, api_key);
-            merge_json_mcp_config(&existing, kind.json_root_key(), entry)?
+            merge_json_mcp_config_for(&existing, kind.json_root_key(), entry, locale)?
         }
     };
 
-    let backup_path = write_config_atomically_with_backup(config_path, &updated)?;
+    let backup_path = write_config_atomically_with_backup_for(config_path, &updated, locale)?;
     Ok(McpInstallReport {
         config_path: config_path.to_path_buf(),
         backup_path,
@@ -811,18 +927,32 @@ pub fn uninstall_mcp_client_config(
     kind: McpClientGuideKind,
     config_path: &Path,
 ) -> Result<Option<PathBuf>, String> {
+    uninstall_mcp_client_config_for(kind, config_path, current_locale())
+}
+
+/// 按指定语种一键从指定客户端配置文件安全移除 ZQL MCP 配置。
+pub fn uninstall_mcp_client_config_for(
+    kind: McpClientGuideKind,
+    config_path: &Path,
+    locale: Locale,
+) -> Result<Option<PathBuf>, String> {
     if !config_path.is_file() {
         return Ok(None);
     }
-    let existing = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("读取现有配置失败（{}）：{e}", config_path.display()))?;
+    let existing = std::fs::read_to_string(config_path).map_err(|e| {
+        format_err_read_existing_config(
+            &config_path.display().to_string(),
+            &e.to_string(),
+            locale,
+        )
+    })?;
     let updated = match kind {
         McpClientGuideKind::CodexCli => remove_codex_toml_mcp_config(&existing),
         McpClientGuideKind::Dsh => remove_dsh_yaml_mcp_config(&existing),
         McpClientGuideKind::GenericHttp => return Ok(None),
-        _ => remove_json_mcp_config(&existing, kind.json_root_key())?,
+        _ => remove_json_mcp_config_for(&existing, kind.json_root_key(), locale)?,
     };
-    write_config_atomically_with_backup(config_path, &updated)
+    write_config_atomically_with_backup_for(config_path, &updated, locale)
 }
 
 #[cfg(test)]
@@ -1014,5 +1144,39 @@ model = "o4-mini"
         let final_txt = std::fs::read_to_string(&cfg).unwrap();
         assert!(final_txt.contains("\"keep\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trilingual_client_labels_and_errors_respect_locale() {
+        use zql_core::i18n::contains_cjk;
+
+        for &loc in Locale::ALL {
+            let lbl = McpClientGuideKind::GenericHttp.label_for(loc);
+            assert!(!lbl.is_empty());
+            let err_generic = install_mcp_client_config_for(
+                McpClientGuideKind::GenericHttp,
+                Path::new("unused.json"),
+                "http://127.0.0.1:15173/mcp",
+                "k1",
+                loc,
+            )
+            .unwrap_err();
+            let err_key = install_mcp_client_config_for(
+                McpClientGuideKind::Cursor,
+                Path::new("unused.json"),
+                "http://127.0.0.1:15173/mcp",
+                "   ",
+                loc,
+            )
+            .unwrap_err();
+            let err_json = merge_json_mcp_config_for("{bad", "mcpServers", json!({}), loc)
+                .unwrap_err();
+            if loc == Locale::En {
+                assert!(!contains_cjk(lbl));
+                assert!(!contains_cjk(&err_generic));
+                assert!(!contains_cjk(&err_key));
+                assert!(!contains_cjk(&err_json));
+            }
+        }
     }
 }

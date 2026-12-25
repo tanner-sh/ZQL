@@ -61,7 +61,7 @@ pub struct UserPreferences {
     pub recent_commands: Vec<String>,
     #[serde(default)]
     pub last_export_dir: Option<String>,
-    /// UI language preference (`"system"` | `"zh-CN"` | `"en"`). Reserved for upcoming i18n.
+    /// UI language preference (`"system"` | `"zh-CN"` | `"zh-TW"` | `"en"`).
     #[serde(default = "default_language")]
     pub language: String,
     /// Optional custom SQL/code monospace font family (`None` = system default monospace).
@@ -161,9 +161,9 @@ impl UserPreferences {
         } else {
             default_editor_font_size()
         };
-        if !matches!(self.language.as_str(), "system" | "zh-CN" | "en") {
-            self.language = default_language();
-        }
+        self.language = zql_core::i18n::LanguagePreference::parse(&self.language)
+            .as_str()
+            .to_string();
         self.sql_page_size = if self.sql_page_size == 0 {
             default_sql_page_size()
         } else {
@@ -180,6 +180,11 @@ impl UserPreferences {
         self.recent_objects.truncate(MAX_RECENT_OBJECTS);
         self.recent_commands.truncate(MAX_RECENT_COMMANDS);
         self.recently_closed_tabs.truncate(MAX_RECENTLY_CLOSED_TABS);
+    }
+
+    /// Parse the stored language string as a strongly-typed [`zql_core::i18n::LanguagePreference`].
+    pub fn language_preference(&self) -> zql_core::i18n::LanguagePreference {
+        zql_core::i18n::LanguagePreference::parse(&self.language)
     }
 
     pub fn push_recent_object(&mut self, obj: ObjectRef) {

@@ -1,4 +1,8 @@
 use super::*;
+use crate::i18n::api::{
+    format_confirm_full_object_name, format_invoke_routine_title, format_routine_succeeded_detail,
+    format_routine_succeeded_summary,
+};
 use crate::mcp::parse_object_key;
 use zql_core::{
     ColumnDesign, IndexDesign, SchemaObjectKind as Kind, SchemaObjectOperation as Operation,
@@ -27,14 +31,14 @@ fn authorize(
 
 fn confirm(schema: Option<&str>, name: &str, input: Option<&str>, execute: bool) -> ZqlResult<()> {
     if name.trim().is_empty() || name.contains('\0') {
-        return Err(ZqlError::bad_request("对象名不能为空或包含空字符。"));
+        return Err(ZqlError::bad_request(ApiMsg::ObjectNameEmptyOrNullChar.text()));
     }
     let target = schema
         .filter(|s| !s.is_empty())
         .map_or_else(|| name.to_owned(), |s| format!("{s}.{name}"));
     if execute && input != Some(&target) {
-        return Err(ZqlError::bad_request(format!(
-            "请输入完整对象名确认：{target}"
+        return Err(ZqlError::bad_request(format_confirm_full_object_name(
+            &target,
         )));
     }
     Ok(())
@@ -42,11 +46,11 @@ fn confirm(schema: Option<&str>, name: &str, input: Option<&str>, execute: bool)
 
 fn ddl_response(sql: Vec<String>, executed: bool) -> Json<Value> {
     let message = if sql.is_empty() {
-        "没有检测到结构变更。"
+        ApiMsg::NoSchemaChangesDetected.text()
     } else if executed {
-        "已执行 DDL。"
+        ApiMsg::DdlExecuted.text()
     } else {
-        "已生成 DDL。"
+        ApiMsg::DdlGenerated.text()
     };
     Json(json!({"sql":sql,"message":message,"executed":executed,"compilationErrors":[]}))
 }
@@ -143,7 +147,7 @@ impl Design {
                     .as_deref()
                     .is_some_and(|v| v.contains(['\\', '\0']))
             {
-                return Err(ZqlError::bad_request("字段名、类型、默认值或注释不合法。"));
+                return Err(ZqlError::bad_request(ApiMsg::ColumnDesignInvalid.text()));
             }
             if let Some(size) = c.size.filter(|n| *n > 0)
                 && matches!(
@@ -193,7 +197,7 @@ impl Design {
                 .chain(indexes.iter().flat_map(|i| &i.columns))
                 .any(|name| !columns.iter().any(|c| c.name == *name))
         {
-            return Err(ZqlError::bad_request("请检查字段、主键和索引列。"));
+            return Err(ZqlError::bad_request(ApiMsg::CheckColumnsPkIndexes.text()));
         }
         Ok(TableDesignRequest {
             schema_name: self.schema_name,
@@ -227,9 +231,11 @@ pub(super) async fn change_design<const EXEC: bool>(
     if d.structure_version.as_deref() != Some(current.structure_version.as_str())
         || current.structure_version.is_empty()
     {
-        return Err(
-            ZqlError::conflict(ErrorCode::StaleTableDesign, "表结构已变化，请刷新。").into(),
-        );
+        return Err(ZqlError::conflict(
+            ErrorCode::StaleTableDesign,
+            ApiMsg::TableStructureChangedRefresh.text(),
+        )
+        .into());
     }
     // 方言层会删除未提供的列和索引，接口只接受显式删除。
     if current.columns.iter().any(|old| {
@@ -252,7 +258,9 @@ pub(super) async fn change_design<const EXEC: bool>(
             })
         })
     {
-        return Err(ZqlError::bad_request("设计稿缺少已有字段或索引，请明确标记删除。").into());
+        return Err(
+            ZqlError::bad_request(ApiMsg::DesignMissingExistingColumnsOrIndexes.text()).into(),
+        );
     }
     let req = d.into_request(&h)?;
     let service = &s.services.engine.design;
@@ -288,9 +296,11 @@ pub(super) async fn table_lifecycle<const EXEC: bool>(
             .as_deref()
             .is_none_or(|v| v.is_empty() || v != current.structure_version)
         {
-            return Err(
-                ZqlError::conflict(ErrorCode::StaleTableDesign, "表结构已变化，请刷新。").into(),
-            );
+            return Err(ZqlError::conflict(
+                ErrorCode::StaleTableDesign,
+                ApiMsg::TableStructureChangedRefresh.text(),
+            )
+            .into());
         }
     }
     let action = match op.as_str() {
@@ -307,9 +317,9 @@ pub(super) async fn table_lifecycle<const EXEC: bool>(
             new_table_name: d
                 .new_table_name
                 .filter(|n| !n.trim().is_empty())
-                .ok_or_else(|| ZqlError::bad_request("请填写新表名。"))?,
+                .ok_or_else(|| ZqlError::bad_request(ApiMsg::NewTableNameRequired.text()))?,
         },
-        _ => return Err(ZqlError::bad_request("不支持的表操作。").into()),
+        _ => return Err(ZqlError::bad_request(ApiMsg::UnsupportedTableOperation.text()).into()),
     };
     let service = &s.services.engine.design;
     let result = if EXEC {
@@ -362,9 +372,11 @@ pub(super) async fn change_properties<const EXEC: bool>(
             .inspect_mysql_table_properties(id, d.schema_name.as_deref(), &d.table_name)
             .await?;
         if expected != version(&json!(current)) {
-            return Err(
-                ZqlError::conflict(ErrorCode::StaleTableDesign, "表属性已变化，请刷新。").into(),
-            );
+            return Err(ZqlError::conflict(
+                ErrorCode::StaleTableDesign,
+                ApiMsg::TablePropertiesChangedRefresh.text(),
+            )
+            .into());
         }
     }
     let auto_increment = d
@@ -373,7 +385,7 @@ pub(super) async fn change_properties<const EXEC: bool>(
         .map(|v| {
             v.as_i64()
                 .or_else(|| v.as_str()?.parse().ok())
-                .ok_or_else(|| ZqlError::bad_request("自增值无效。"))
+                .ok_or_else(|| ZqlError::bad_request(ApiMsg::AutoIncrementInvalid.text()))
         })
         .transpose()?;
     let change = MySqlTablePropertiesChange {
@@ -412,7 +424,7 @@ pub(super) struct ObjectQuery {
 impl ObjectQuery {
     fn kind(&self) -> ZqlResult<Kind> {
         self.kind
-            .ok_or_else(|| ZqlError::bad_request("请指定对象类型。"))
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::ObjectKindRequired.text()))
     }
 }
 
@@ -467,7 +479,7 @@ async fn load_object(
         .detail(id, kind, schema.as_deref(), &name)
         .await?;
     if detail.source.is_empty() {
-        return Err(ZqlError::bad_request("对象不存在或无法获取对象定义。"));
+        return Err(ZqlError::bad_request(ApiMsg::ObjectNotFoundOrNoSource.text()));
     }
     Ok(detail)
 }
@@ -579,7 +591,7 @@ fn validate_source(d: &Definition, db: DbType) -> ZqlResult<()> {
         || sql.contains("/*!")
     {
         return Err(ZqlError::bad_request(
-            "请仅提交与对象类型、名称和命名空间一致的一条 CREATE 定义。",
+            ApiMsg::SingleMatchingCreateDefRequired.text(),
         ));
     }
     Ok(())
@@ -604,7 +616,7 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
         let key = d
             .object_key
             .as_deref()
-            .ok_or_else(|| ZqlError::bad_request("请提供原对象标识。"))?;
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::OriginalObjectKeyRequired.text()))?;
         let current = load_object(&s, id, key).await?;
         if current.kind != d.kind
             || current.schema_name != d.schema_name
@@ -613,7 +625,7 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
         {
             return Err(ZqlError::conflict(
                 ErrorCode::StaleTableDesign,
-                "对象标识或版本不符，请刷新。",
+                ApiMsg::ObjectIdentityOrVersionMismatch.text(),
             )
             .into());
         }
@@ -670,15 +682,19 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
     ExecutionGuard::check_execution(&profile, StatementKind::Unknown, prod.as_deref(), &[], true)?;
     let current = load_object(&s, id, &d.object_key).await?;
     if !matches!(current.kind, Kind::Procedure | Kind::Function) {
-        return Err(ZqlError::bad_request("只能调用函数或存储过程。").into());
+        return Err(ZqlError::bad_request(ApiMsg::OnlyFunctionOrProcedureInvocable.text()).into());
     }
     if d.structure_version != version(&json!(current.source)) {
-        return Err(ZqlError::conflict(ErrorCode::StaleTableDesign, "例程已变化，请刷新。").into());
+        return Err(ZqlError::conflict(
+            ErrorCode::StaleTableDesign,
+            ApiMsg::RoutineChangedRefresh.text(),
+        )
+        .into());
     }
     let mut args = d.arguments.unwrap_or_default();
     args.sort_by_key(|a| a.position);
     if args.len() > 256 || args.windows(2).any(|w| w[0].position == w[1].position) {
-        return Err(ZqlError::bad_request("参数过多或位置重复。").into());
+        return Err(ZqlError::bad_request(ApiMsg::RoutineArgsInvalid.text()).into());
     }
     let params = args
         .into_iter()
@@ -732,6 +748,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             "truncated": r.result_sets.iter().any(|v| v.has_more)
         })));
     }
+    let invoke_title = format_invoke_routine_title(&req.name);
     let op_id = format!("routine:{exec_id}");
     let guard = s
         .services
@@ -741,7 +758,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             &op_id,
             OperationKind::SqlFile,
             Some(id),
-            format!("调用 {}", req.name),
+            invoke_title.clone(),
             1,
         )
         .await?;
@@ -753,7 +770,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             connection_id: id,
             connection_name: profile.name,
             target_db_type: profile.db_type.code().into(),
-            file_name: format!("调用 {}", req.name),
+            file_name: invoke_title,
             status: "RUNNING".into(),
             phase: Some("EXECUTING".into()),
             actor,
@@ -767,7 +784,8 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         ids.insert(rec.id, op_id);
     }
     let resp = json!(ScriptTaskResponse::from(&rec));
-    tokio::spawn(async move {
+    let req_locale = current_locale();
+    tokio::spawn(with_locale_async(req_locale, async move {
         let cancel = guard.cancel_token();
         let invoke = s.services.engine.routines.invoke(&req);
         tokio::pin!(invoke);
@@ -857,18 +875,17 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
                     None,
                     None,
                     elapsed,
-                    &format!(
-                        "例程 {} 执行成功（{}ms，结果集 {} 个，输出 {} 行，警告 {} 条）",
-                        req.name,
+                    &format_routine_succeeded_detail(
+                        &req.name,
                         resp.elapsed_ms,
                         resp.result_sets.len(),
                         resp.output_lines.len(),
-                        resp.warnings.len()
+                        resp.warnings.len(),
                     ),
                 );
                 rec.status = "SUCCESS".into();
                 rec.statement_done = 1;
-                rec.message = Some(format!("例程 {} 执行成功（{}ms）", req.name, resp.elapsed_ms));
+                rec.message = Some(format_routine_succeeded_summary(&req.name, resp.elapsed_ms));
             }
             Err(err) => {
                 let _ = s.services.store.append_sql_command_log(
@@ -896,7 +913,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
             ids.remove(&rec.id);
         }
         guard.finish();
-    });
+    }));
     Ok(Json(resp))
 }
 
@@ -939,7 +956,7 @@ pub(super) async fn export_schema(
 ) -> ApiResult<Json<Value>> {
     let actor = authorize(&s, &h, id, true, &[Perm::ViewMetadata, Perm::Ddl])?;
     if !(1..=500).contains(&d.objects.len()) {
-        return Err(ZqlError::bad_request("一次请选择 1 至 500 个对象。").into());
+        return Err(ZqlError::bad_request(ApiMsg::SchemaExportCountRangeInvalid.text()).into());
     }
     let all = s
         .services
@@ -954,7 +971,7 @@ pub(super) async fn export_schema(
                 .iter()
                 .any(|o| o.name == obj.name && o.object_type.eq_ignore_ascii_case(&obj.kind))
         {
-            return Err(ZqlError::bad_request("对象不存在或类型不支持。").into());
+            return Err(ZqlError::bad_request(ApiMsg::SchemaExportObjectInvalid.text()).into());
         }
         names.push(obj.name);
     }
@@ -967,7 +984,7 @@ pub(super) async fn export_schema(
     if d.strip_definer.unwrap_or(true) && result.script.to_ascii_uppercase().contains("DEFINER=") {
         result
             .warnings
-            .push("导出脚本包含 DEFINER，请在执行前检查定义者。".into());
+            .push(ApiMsg::SchemaExportDefinerWarning.text().into());
     }
     Ok(Json(json!(result)))
 }

@@ -1,3 +1,9 @@
+use crate::i18n::sql::{
+    format_active_sessions_unsupported, format_blocking_analysis_unsupported,
+    format_invalid_session_id, format_kill_session_failed, format_kill_session_no_effect,
+    format_kill_session_unsupported, format_read_active_sessions_failed,
+    format_read_blocking_sessions_failed,
+};
 use crate::pool::PoolRegistry;
 use zql_core::blocking_chain::{analyze_blocking, BlockingAnalysis};
 use zql_core::{
@@ -48,7 +54,7 @@ impl DatabaseSessionService {
                 supported: false,
                 can_kill: false,
                 sessions: vec![],
-                message: Some(format!("{} 暂不支持查看活动会话。", profile.db_type.label())),
+                message: Some(format_active_sessions_unsupported(profile.db_type)),
                 blocking_supported: false,
                 blocks: vec![],
                 blocking_message: None,
@@ -72,10 +78,7 @@ impl DatabaseSessionService {
                     supported: true,
                     can_kill: false,
                     sessions: vec![],
-                    message: Some(format!(
-                        "未能读取活动会话（可能缺少系统视图查询权限）：{}",
-                        e.message
-                    )),
+                    message: Some(format_read_active_sessions_failed(&e.message)),
                     blocking_supported,
                     blocks: vec![],
                     blocking_message: None,
@@ -131,11 +134,14 @@ impl DatabaseSessionService {
                 }
                 Err(e) => (
                     vec![],
-                    Some(format!("未能读取锁阻塞关系（可能缺少视图权限）：{}", e.message)),
+                    Some(format_read_blocking_sessions_failed(&e.message)),
                 ),
             }
         } else {
-            (vec![], Some(format!("{} 暂不支持锁阻塞关系分析。", profile.db_type.label())))
+            (
+                vec![],
+                Some(format_blocking_analysis_unsupported(profile.db_type)),
+            )
         };
 
         let blocking = analyze_blocking(&sessions, &blocks);
@@ -171,11 +177,11 @@ impl DatabaseSessionService {
             return Err(ZqlError::new(
                 400,
                 ErrorCode::SessionKillUnsupported,
-                format!("{} 不支持终止会话。", profile.db_type.label()),
+                format_kill_session_unsupported(profile.db_type),
             ));
         }
         let kill_sql = dialect.kill_session_sql(session_id).ok_or_else(|| {
-            ZqlError::bad_request(format!("无效的会话标识：{session_id}"))
+            ZqlError::bad_request(format_invalid_session_id(session_id))
         })?;
 
         let pooled = self.pools.borrow(connection_id).await?;
@@ -190,7 +196,7 @@ impl DatabaseSessionService {
                     ZqlError::new(
                         500,
                         ErrorCode::SessionKillFailed,
-                        format!("终止会话 {session_id} 失败：{}", e.message),
+                        format_kill_session_failed(session_id, &e.message),
                     )
                 })?;
             let terminated = res
@@ -202,9 +208,7 @@ impl DatabaseSessionService {
                 return Err(ZqlError::new(
                     500,
                     ErrorCode::SessionKillFailed,
-                    format!(
-                        "终止会话 {session_id} 未生效：目标会话可能已结束或当前账号无权终止该会话。"
-                    ),
+                    format_kill_session_no_effect(session_id),
                 ));
             }
         } else {
@@ -216,7 +220,7 @@ impl DatabaseSessionService {
                     ZqlError::new(
                         500,
                         ErrorCode::SessionKillFailed,
-                        format!("终止会话 {session_id} 失败：{}", e.message),
+                        format_kill_session_failed(session_id, &e.message),
                     )
                 })?;
         }

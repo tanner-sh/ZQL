@@ -1,3 +1,10 @@
+use crate::i18n::ops::{
+    OpsMsg, format_binary_column_not_editable, format_commit_changes_exceeded,
+    format_filter_between_bounds, format_filter_in_requires_value, format_filter_parse_boolean,
+    format_filter_parse_decimal, format_filter_parse_float, format_filter_parse_integer,
+    format_unknown_column_in_change, format_update_conflict,
+};
+use crate::i18n::sql::SqlMsg;
 use crate::drivers::uses_postgres_wire_protocol;
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
@@ -259,14 +266,14 @@ impl DataEditService {
 
         use sha2::{Digest, Sha256};
         let query_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&req.query)
-            .map_err(|_| ZqlError::bad_request("无法序列化分页条件。"))?));
+            .map_err(|_| ZqlError::bad_request(OpsMsg::CannotSerializePagination.text()))?));
         let cursor = req.cursor.as_deref().map(|token| TableCursorCodec::decode(token, hmac_key)).transpose()?;
         if let Some(cur) = &cursor
             && (cur.connection_id != profile.id || cur.table_name != req.table_name
                 || cur.schema_name != req.schema_name
                 || cur.query_hash.as_ref().is_some_and(|hash| hash != &query_hash))
         {
-            return Err(ZqlError::bad_request("分页游标与当前表或查询条件不匹配。"));
+            return Err(ZqlError::bad_request(OpsMsg::CursorMismatch.text()));
         }
         let mut effective_query = req.query.clone();
         let by_pk = effective_query.sorts.is_empty() && !detail.primary_keys.is_empty();
@@ -274,7 +281,7 @@ impl DataEditService {
         let backwards = seek.is_some_and(|c| c.direction == CursorDirection::Prev);
         let effective_offset = cursor.as_ref().and_then(|c| c.offset).or(req.offset).unwrap_or(0);
         if seek.is_none() && effective_offset > 1_000_000 {
-            return Err(ZqlError::bad_request("分页偏移量不能超过 1000000。"));
+            return Err(ZqlError::bad_request(SqlMsg::PageOffsetExceeded.text()));
         }
         if by_pk {
             effective_query.sorts.extend(detail.primary_keys.iter().map(|pk| TableSortRule {
@@ -290,7 +297,7 @@ impl DataEditService {
             if !by_pk || cur.boundary_values.iter().map(|(name, _)| name).ne(detail.primary_keys.iter())
                 || cur.boundary_values.iter().any(|(_,v)| v.is_null())
             {
-                return Err(ZqlError::bad_request("分页主键已变化，请重新查询。"));
+                return Err(ZqlError::bad_request(OpsMsg::PaginationPrimaryKeyChanged.text()));
             }
             // 展开复合主键的字典序比较，兼容不支持元组比较的方言。
             let mut alternatives = Vec::new();
@@ -349,11 +356,11 @@ impl DataEditService {
         let has_prev = if backwards { extra } else { effective_offset > 0 || seek.is_some() };
 
         let (editable, edit_disabled_reason) = if profile.readonly {
-            (false, Some("只读连接不允许编辑表数据。".into()))
+            (false, Some(OpsMsg::EditDisabledReadonly.text().into()))
         } else if profile.db_type == DbType::ClickHouse {
-            (false, Some("ClickHouse 不支持事务性行内编辑，已禁用编辑。".into()))
+            (false, Some(OpsMsg::EditDisabledClickHouse.text().into()))
         } else if detail.primary_keys.is_empty() {
-            (false, Some("该表没有主键，无法安全定位行，已禁用编辑。".into()))
+            (false, Some(OpsMsg::EditDisabledNoPrimaryKey.text().into()))
         } else {
             (true, None)
         };
@@ -542,7 +549,9 @@ impl DataEditService {
             || !loc.table_name.eq_ignore_ascii_case(table_name)
             || !same_schema(loc.schema_name.as_deref(), schema_name)
         {
-            return Err(ZqlError::bad_request("行定位令牌与当前表不匹配。"));
+            return Err(ZqlError::bad_request(
+                OpsMsg::RowLocatorMismatchCurrentTable.text(),
+            ));
         }
 
         let qualified = dialect.qualified_name(schema_name, table_name);
@@ -689,9 +698,7 @@ impl DataEditService {
                     };
                     return Err(ZqlError::conflict(
                         ErrorCode::DataEditConflict,
-                        format!(
-                            "更新冲突：目标行已被其他会话修改或删除（影响行数 {affected}），请刷新后重试。"
-                        ),
+                        format_update_conflict(affected),
                     )
                     .with_conflict_target(Some(change_index), Some(upd.row_locator.clone()))
                     .with_data_edit_conflict(&detail));
@@ -732,7 +739,7 @@ impl DataEditService {
                     };
                     return Err(ZqlError::conflict(
                         ErrorCode::DataEditConflict,
-                        "删除冲突：目标行已不存在或已被修改。",
+                        OpsMsg::DeleteConflict.text(),
                     )
                     .with_conflict_target(Some(change_index), Some(del.row_locator.clone()))
                     .with_data_edit_conflict(&detail));
@@ -938,7 +945,7 @@ impl DataEditService {
         if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "导出仅接受单条只读查询语句。",
+                OpsMsg::ExportReadonlySingleQueryOnly.text(),
             ));
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -1040,7 +1047,7 @@ impl DataEditService {
         if stmt_count != 1 || !classified.readonly_safe {
             return Err(ZqlError::forbidden(
                 ErrorCode::ReadonlyQueryRequired,
-                "导出仅接受单条只读查询语句。",
+                OpsMsg::ExportReadonlySingleQueryOnly.text(),
             ));
         }
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
@@ -1075,7 +1082,11 @@ impl DataEditService {
         };
 
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "导出已取消。"));
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                OpsMsg::ExportCancelled.text(),
+            ));
         }
 
         if reject_if_truncated && raw.has_more {
@@ -1128,10 +1139,14 @@ impl DataEditService {
             || !loc.table_name.eq_ignore_ascii_case(&batch.table_name)
             || !same_schema(loc.schema_name.as_deref(), batch.schema_name.as_deref())
         {
-            return Err(ZqlError::bad_request("行定位令牌与目标表不匹配。"));
+            return Err(ZqlError::bad_request(
+                OpsMsg::RowLocatorMismatchTargetTable.text(),
+            ));
         }
         if loc.keys.is_empty() {
-            return Err(ZqlError::bad_request("行定位令牌缺少主键值。"));
+            return Err(ZqlError::bad_request(
+                OpsMsg::RowLocatorMissingPrimaryKey.text(),
+            ));
         }
         Ok(loc)
     }
@@ -1213,8 +1228,9 @@ pub(crate) fn is_non_editable_binary_type(type_name: &str) -> bool {
 fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> ZqlResult<()> {
     let total_changes = batch.inserts.len() + batch.updates.len() + batch.deletes.len();
     if total_changes > MAX_DATA_COMMIT_CHANGES {
-        return Err(ZqlError::bad_request(format!(
-            "单次提交变更总数（{total_changes}）超过上限 {MAX_DATA_COMMIT_CHANGES} 条，请分批提交。"
+        return Err(ZqlError::bad_request(format_commit_changes_exceeded(
+            total_changes,
+            MAX_DATA_COMMIT_CHANGES,
         )));
     }
     if columns.is_empty() {
@@ -1225,16 +1241,16 @@ fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> Zql
         .map(|c| (c.name.to_ascii_lowercase(), c))
         .collect();
 
-    let check_col = |col_name: &str, val: &CellValue, op: &str| -> ZqlResult<()> {
+    let check_col = |col_name: &str, val: &CellValue, op: OpsMsg| -> ZqlResult<()> {
         let Some(meta) = col_map.get(&col_name.to_ascii_lowercase()) else {
-            return Err(ZqlError::bad_request(format!(
-                "{op}包含目标表不存在的列名「{col_name}」。"
+            return Err(ZqlError::bad_request(format_unknown_column_in_change(
+                op, col_name,
             )));
         };
         if is_non_editable_binary_type(&meta.type_name) && !val.is_null() {
-            return Err(ZqlError::bad_request(format!(
-                "列「{}」类型为 {}（二进制/BLOB 列），不支持行内直接编辑。",
-                meta.name, meta.type_name
+            return Err(ZqlError::bad_request(format_binary_column_not_editable(
+                &meta.name,
+                &meta.type_name,
             )));
         }
         Ok(())
@@ -1242,12 +1258,12 @@ fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> Zql
 
     for ins in &batch.inserts {
         for (col, val) in ins {
-            check_col(col, val, "新增行")?;
+            check_col(col, val, OpsMsg::OpInsertRow)?;
         }
     }
     for upd in &batch.updates {
         for (col, val) in &upd.updates {
-            check_col(col, val, "更新行")?;
+            check_col(col, val, OpsMsg::OpUpdateRow)?;
         }
     }
     Ok(())
@@ -1262,28 +1278,28 @@ fn parse_typed_filter_value(
     let trimmed = raw.trim();
     match kind {
         ColumnFilterKind::Integer => {
-            let n = trimmed.parse::<i64>().map_err(|_| {
-                ZqlError::bad_request(format!(
-                    "列「{col_name}」为整数类型，无法将筛选值「{raw}」解析为整数。"
-                ))
-            })?;
+            let n = trimmed
+                .parse::<i64>()
+                .map_err(|_| ZqlError::bad_request(format_filter_parse_integer(col_name, raw)))?;
             Ok(Some(CellValue::Int(n)))
         }
         ColumnFilterKind::Float => {
-            let f = trimmed.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                ZqlError::bad_request(format!(
-                    "列「{col_name}」为浮点类型，无法将筛选值「{raw}」解析为数值。"
-                ))
-            })?;
+            let f = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| ZqlError::bad_request(format_filter_parse_float(col_name, raw)))?;
             Ok(Some(CellValue::Float(f)))
         }
         ColumnFilterKind::Decimal => {
             // Validate decimal syntax first
-            let parsed_f64 = trimmed.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
-                ZqlError::bad_request(format!(
-                    "列「{col_name}」为精确数值类型，无法将筛选值「{raw}」解析为有效数值。"
-                ))
-            })?;
+            let parsed_f64 = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    ZqlError::bad_request(format_filter_parse_decimal(col_name, raw))
+                })?;
             if numbered_pg {
                 // PostgreSQL driver's `adapt_pg_param` encodes `CellValue::String` directly as exact `PgNumeric`
                 Ok(Some(CellValue::String(trimmed.to_string())))
@@ -1296,8 +1312,8 @@ fn parse_typed_filter_value(
         ColumnFilterKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
             "true" | "t" | "1" | "yes" | "on" => Ok(Some(CellValue::Bool(true))),
             "false" | "f" | "0" | "no" | "off" => Ok(Some(CellValue::Bool(false))),
-            _ => Err(ZqlError::bad_request(format!(
-                "列「{col_name}」为布尔类型，无法将筛选值「{raw}」解析为布尔值（支持 true/false/1/0）。"
+            _ => Err(ZqlError::bad_request(format_filter_parse_boolean(
+                col_name, raw,
             ))),
         },
         ColumnFilterKind::Date | ColumnFilterKind::DateTime => {
@@ -1483,10 +1499,7 @@ pub(crate) fn build_typed_table_pushdown(
             }
             FilterOperator::Between => {
                 let v2 = rule.second_value.as_deref().ok_or_else(|| {
-                    ZqlError::bad_request(format!(
-                        "列「{}」的 BETWEEN 筛选需要两个边界值。",
-                        rule.column
-                    ))
+                    ZqlError::bad_request(format_filter_between_bounds(&rule.column))
                 })?;
                 let t1 = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?;
                 let t2 = parse_typed_filter_value(&rule.column, kind, v2, numbered_placeholders)?;
@@ -1513,9 +1526,8 @@ pub(crate) fn build_typed_table_pushdown(
                         .collect()
                 };
                 if items.is_empty() {
-                    return Err(ZqlError::bad_request(format!(
-                        "列「{}」的 IN 筛选至少需要一个值。",
-                        rule.column
+                    return Err(ZqlError::bad_request(format_filter_in_requires_value(
+                        &rule.column,
                     )));
                 }
                 let mut typed_items = Vec::with_capacity(items.len());

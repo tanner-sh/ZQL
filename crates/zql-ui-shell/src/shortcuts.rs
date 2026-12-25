@@ -1,6 +1,8 @@
+use crate::i18n::{ShortcutCategory, ShortcutMsg};
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use zql_core::i18n::{Locale, current_locale};
 
 gpui_kit::actions!(
     zql_shell,
@@ -38,8 +40,10 @@ gpui_kit::actions!(
 #[derive(Clone, Copy, Debug)]
 pub struct ShortcutDescriptor {
     pub id: &'static str,
+    pub category_kind: ShortcutCategory,
     pub category: &'static str,
     pub label: &'static str,
+    pub label_msg: ShortcutMsg,
     pub default_macos: &'static str,
     pub default_other: &'static str,
     pub context: Option<&'static str>,
@@ -57,246 +61,284 @@ impl ShortcutDescriptor {
             self.default_other
         }
     }
+
+    pub const fn category_for(&self, locale: Locale) -> &'static str {
+        self.category_kind.label_for(locale)
+    }
+
+    pub fn localized_category(&self) -> &'static str {
+        self.category_for(current_locale())
+    }
+
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
+        self.label_msg.get(locale)
+    }
+
+    pub fn localized_label(&self) -> &'static str {
+        self.label_for(current_locale())
+    }
+}
+
+const fn shortcut_desc(
+    id: &'static str,
+    category_kind: ShortcutCategory,
+    label_msg: ShortcutMsg,
+    default_macos: &'static str,
+    default_other: &'static str,
+    context: Option<&'static str>,
+    customizable: bool,
+) -> ShortcutDescriptor {
+    ShortcutDescriptor {
+        id,
+        category_kind,
+        category: category_kind.label_for(Locale::ZhCn),
+        label: label_msg.get(Locale::ZhCn),
+        label_msg,
+        default_macos,
+        default_other,
+        context,
+        customizable,
+    }
 }
 
 pub const ALL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
-    // SQL 编辑器
-    ShortcutDescriptor {
-        id: "sql.execute",
-        category: "SQL 编辑器",
-        label: "执行选中文本或光标所在语句",
-        default_macos: "cmd-enter",
-        default_other: "ctrl-enter",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "sql.execute_script",
-        category: "SQL 编辑器",
-        label: "执行整个 SQL 脚本",
-        default_macos: "cmd-shift-enter",
-        default_other: "ctrl-shift-enter",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "sql.format",
-        category: "SQL 编辑器",
-        label: "格式化当前 SQL",
-        default_macos: "cmd-shift-f",
-        default_other: "ctrl-shift-f",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "sql.completion",
-        category: "SQL 编辑器",
-        label: "触发智能补全浮层",
-        default_macos: "ctrl-space",
-        default_other: "ctrl-space",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "sql.goto_def",
-        category: "SQL 编辑器",
-        label: "跳转到光标处对象定义",
-        default_macos: "f12",
-        default_other: "f12",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "sql.save",
-        category: "SQL 编辑器",
-        label: "保存 SQL 草稿 / 提交表编辑",
-        default_macos: "cmd-s",
-        default_other: "ctrl-s",
-        context: None,
-        customizable: true,
-    },
-    // 表数据编辑
-    ShortcutDescriptor {
-        id: "table.undo",
-        category: "表数据编辑",
-        label: "撤销上一步暂存修改",
-        default_macos: "cmd-z",
-        default_other: "ctrl-z",
-        context: Some("EditableTable"),
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "table.redo",
-        category: "表数据编辑",
-        label: "重做暂存修改",
-        default_macos: "cmd-shift-z",
-        default_other: "ctrl-shift-z",
-        context: Some("EditableTable"),
-        customizable: true,
-    },
-    // 工作台导航
-    ShortcutDescriptor {
-        id: "view.command_palette",
-        category: "工作台导航",
-        label: "打开命令面板",
-        default_macos: "cmd-k",
-        default_other: "ctrl-k",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.object_search",
-        category: "工作台导航",
-        label: "快速跳转数据库对象",
-        default_macos: "cmd-p",
-        default_other: "ctrl-p",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.toggle_explorer",
-        category: "工作台导航",
-        label: "展开 / 收起左侧资源浏览器",
-        default_macos: "cmd-b",
-        default_other: "ctrl-b",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.new_sql_tab",
-        category: "工作台导航",
-        label: "新建 SQL 查询标签页",
-        default_macos: "alt-n",
-        default_other: "alt-n",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.close_tab",
-        category: "工作台导航",
-        label: "关闭当前标签页",
-        default_macos: "cmd-w",
-        default_other: "ctrl-w",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.settings",
-        category: "工作台导航",
-        label: "打开系统设置",
-        default_macos: "cmd-,",
-        default_other: "ctrl-,",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.toggle_theme",
-        category: "工作台导航",
-        label: "切换深色 / 浅色主题",
-        default_macos: "",
-        default_other: "",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.refresh_explorer",
-        category: "工作台导航",
-        label: "刷新侧栏元数据",
-        default_macos: "",
-        default_other: "",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_1",
-        category: "工作台导航",
-        label: "切换至第 1 个标签页",
-        default_macos: "alt-1",
-        default_other: "alt-1",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_2",
-        category: "工作台导航",
-        label: "切换至第 2 个标签页",
-        default_macos: "alt-2",
-        default_other: "alt-2",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_3",
-        category: "工作台导航",
-        label: "切换至第 3 个标签页",
-        default_macos: "alt-3",
-        default_other: "alt-3",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_4",
-        category: "工作台导航",
-        label: "切换至第 4 个标签页",
-        default_macos: "alt-4",
-        default_other: "alt-4",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_5",
-        category: "工作台导航",
-        label: "切换至第 5 个标签页",
-        default_macos: "alt-5",
-        default_other: "alt-5",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_6",
-        category: "工作台导航",
-        label: "切换至第 6 个标签页",
-        default_macos: "alt-6",
-        default_other: "alt-6",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_7",
-        category: "工作台导航",
-        label: "切换至第 7 个标签页",
-        default_macos: "alt-7",
-        default_other: "alt-7",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_8",
-        category: "工作台导航",
-        label: "切换至第 8 个标签页",
-        default_macos: "alt-8",
-        default_other: "alt-8",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.tab_9",
-        category: "工作台导航",
-        label: "切换至第 9 个标签页",
-        default_macos: "alt-9",
-        default_other: "alt-9",
-        context: None,
-        customizable: true,
-    },
-    ShortcutDescriptor {
-        id: "view.close_modal",
-        category: "工作台导航",
-        label: "关闭顶层弹窗或补全浮层",
-        default_macos: "escape",
-        default_other: "escape",
-        context: None,
-        customizable: false,
-    },
+    // SQL editor
+    shortcut_desc(
+        "sql.execute",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecute,
+        "cmd-enter",
+        "ctrl-enter",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "sql.execute_script",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecuteScript,
+        "cmd-shift-enter",
+        "ctrl-shift-enter",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "sql.format",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlFormat,
+        "cmd-shift-f",
+        "ctrl-shift-f",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "sql.completion",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlCompletion,
+        "ctrl-space",
+        "ctrl-space",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "sql.goto_def",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlGotoDef,
+        "f12",
+        "f12",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "sql.save",
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlSave,
+        "cmd-s",
+        "ctrl-s",
+        None,
+        true,
+    ),
+    // Table data editing
+    shortcut_desc(
+        "table.undo",
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableUndo,
+        "cmd-z",
+        "ctrl-z",
+        Some("EditableTable"),
+        true,
+    ),
+    shortcut_desc(
+        "table.redo",
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableRedo,
+        "cmd-shift-z",
+        "ctrl-shift-z",
+        Some("EditableTable"),
+        true,
+    ),
+    // Workbench navigation
+    shortcut_desc(
+        "view.command_palette",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCommandPalette,
+        "cmd-k",
+        "ctrl-k",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.object_search",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewObjectSearch,
+        "cmd-p",
+        "ctrl-p",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.toggle_explorer",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewToggleExplorer,
+        "cmd-b",
+        "ctrl-b",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.new_sql_tab",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewNewSqlTab,
+        "alt-n",
+        "alt-n",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.close_tab",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseTab,
+        "cmd-w",
+        "ctrl-w",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.settings",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewSettings,
+        "cmd-,",
+        "ctrl-,",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.toggle_theme",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewToggleTheme,
+        "",
+        "",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.refresh_explorer",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewRefreshExplorer,
+        "",
+        "",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_1",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab1,
+        "alt-1",
+        "alt-1",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_2",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab2,
+        "alt-2",
+        "alt-2",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_3",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab3,
+        "alt-3",
+        "alt-3",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_4",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab4,
+        "alt-4",
+        "alt-4",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_5",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab5,
+        "alt-5",
+        "alt-5",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_6",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab6,
+        "alt-6",
+        "alt-6",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_7",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab7,
+        "alt-7",
+        "alt-7",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_8",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab8,
+        "alt-8",
+        "alt-8",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.tab_9",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTab9,
+        "alt-9",
+        "alt-9",
+        None,
+        true,
+    ),
+    shortcut_desc(
+        "view.close_modal",
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseModal,
+        "escape",
+        "escape",
+        None,
+        false,
+    ),
 ];
 
 pub fn shortcut_descriptor(id: &str) -> Option<&'static ShortcutDescriptor> {
@@ -394,8 +436,9 @@ pub fn normalize_binding_str(raw: &str) -> String {
 }
 
 /// Convert a captured GPUI `Keystroke` from the shortcut recorder into a validated canonical
-/// GPUI binding string (requiring a modifier or function key so plain typing is never hijacked).
-pub fn keystroke_to_binding_str(ks: &Keystroke) -> Result<String, &'static str> {
+/// GPUI binding string (requiring a modifier or function key so plain typing is never hijacked),
+/// returning localized validation errors for the requested [`Locale`].
+pub fn keystroke_to_binding_str_for(ks: &Keystroke, locale: Locale) -> Result<String, &'static str> {
     let key = ks.key.trim().to_ascii_lowercase();
     if key.is_empty()
         || matches!(
@@ -403,17 +446,17 @@ pub fn keystroke_to_binding_str(ks: &Keystroke) -> Result<String, &'static str> 
             "shift" | "control" | "ctrl" | "alt" | "option" | "platform" | "cmd" | "super" | "meta" | "capslock"
         )
     {
-        return Err("请按下完整的快捷键组合");
+        return Err(ShortcutMsg::ErrIncompleteCombo.get(locale));
     }
     if key == "escape" {
-        return Err("Esc 保留用于关闭弹窗，无法作为自定义快捷键");
+        return Err(ShortcutMsg::ErrEscapeReserved.get(locale));
     }
     let is_fn_key = key.starts_with('f')
         && key.len() >= 2
         && key[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n));
     let has_primary_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
     if !has_primary_mod && !is_fn_key {
-        return Err("为避免影响输入，请包含 ⌘ / Ctrl / Alt 修饰键，或使用 F1–F12");
+        return Err(ShortcutMsg::ErrModifierRequired.get(locale));
     }
     let mut parts: Vec<&str> = Vec::new();
     if ks.modifiers.control {
@@ -430,6 +473,11 @@ pub fn keystroke_to_binding_str(ks: &Keystroke) -> Result<String, &'static str> 
     }
     parts.push(&key);
     Ok(parts.join("-"))
+}
+
+/// Convert a captured GPUI `Keystroke` into a canonical binding string using [`current_locale`].
+pub fn keystroke_to_binding_str(ks: &Keystroke) -> Result<String, &'static str> {
+    keystroke_to_binding_str_for(ks, current_locale())
 }
 
 /// Format a canonical GPUI binding string for crisp human-readable display in keycaps & tooltips.
@@ -517,13 +565,39 @@ pub fn find_shortcut_conflict(
     None
 }
 
+/// Returns `true` for non-customizable global fallback shortcuts (`view.close_modal` / `CloseModal`)
+/// that must be bound *before* `preserved` `gpui-component` bindings so `Select`/`PopupMenu` `Esc`
+/// handling takes precedence over closing workbench modals/settings.
+pub(crate) const fn is_fallback_shortcut(desc: &ShortcutDescriptor) -> bool {
+    matches!(desc.id.as_bytes(), b"view.close_modal")
+}
+
+/// Assemble the three keybinding priority layers in GPUI registration order (lowest -> highest):
+/// `fallback_bindings` -> `preserved` (gpui-component / zql_app) -> `shell_bindings`.
+pub(crate) fn merge_binding_layers<T>(
+    mut fallback: Vec<T>,
+    mut preserved: Vec<T>,
+    mut shell: Vec<T>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(fallback.len() + preserved.len() + shell.len());
+    out.append(&mut fallback);
+    out.append(&mut preserved);
+    out.append(&mut shell);
+    out
+}
+
 /// Register all global ZQL workbench keyboard shortcuts using defaults.
 pub fn register_keybindings(cx: &mut App) {
     register_keybindings_with_overrides(&BTreeMap::new(), cx);
 }
 
 /// Register (or hot-reload at runtime) all `zql_shell::*` keyboard shortcuts with user overrides,
-/// preserving every non-`zql_shell` binding (including `gpui-kit` editor keys and `zql_app` menus).
+/// preserving every non-`zql_shell` binding (including `gpui-kit` editor/select/popup keys and
+/// `zql_app` menus).
+///
+/// Global fallback `CloseModal` (`escape`) is bound *before* `preserved` so built-in `Select` /
+/// `PopupMenu` escape handlers dismiss open dropdowns first instead of closing the underlying
+/// settings/modal tab; all customizable `zql_shell::*` bindings remain *after* `preserved`.
 pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>, cx: &mut App) {
     let preserved: Vec<KeyBinding> = {
         let map = cx.key_bindings();
@@ -535,6 +609,7 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
             .collect()
     };
 
+    let mut fallback_bindings: Vec<KeyBinding> = Vec::with_capacity(1);
     let mut shell_bindings: Vec<KeyBinding> = Vec::with_capacity(ALL_SHORTCUT_DESCRIPTORS.len() + 1);
     for desc in ALL_SHORTCUT_DESCRIPTORS {
         let raw = effective_shortcut_raw(desc.id, overrides);
@@ -549,18 +624,21 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
             .and_then(|ctx| KeyBindingContextPredicate::parse(ctx).ok())
             .map(Rc::new);
         let use_key_equivalents = cfg!(target_os = "macos");
-        if let Ok(binding) = KeyBinding::load(
+        let loaded = KeyBinding::load(
             &raw,
             action,
             predicate.clone(),
             use_key_equivalents,
             None,
             cx,
-        ) {
-            shell_bindings.push(binding);
-        } else if !desc.default_binding().is_empty()
-            && let Some(fallback_action) = action_for_shortcut_id(desc.id)
-            && let Ok(binding) = KeyBinding::load(
+        )
+        .ok()
+        .or_else(|| {
+            if desc.default_binding().is_empty() {
+                return None;
+            }
+            let fallback_action = action_for_shortcut_id(desc.id)?;
+            KeyBinding::load(
                 desc.default_binding(),
                 fallback_action,
                 predicate,
@@ -568,8 +646,14 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
                 None,
                 cx,
             )
-        {
-            shell_bindings.push(binding);
+            .ok()
+        });
+        if let Some(binding) = loaded {
+            if is_fallback_shortcut(desc) {
+                fallback_bindings.push(binding);
+            } else {
+                shell_bindings.push(binding);
+            }
         }
     }
 
@@ -589,9 +673,9 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
         shell_bindings.push(b);
     }
 
+    let ordered = merge_binding_layers(fallback_bindings, preserved, shell_bindings);
     cx.clear_key_bindings();
-    if !preserved.is_empty() {
-        cx.bind_keys(preserved);
+    if !ordered.is_empty() {
+        cx.bind_keys(ordered);
     }
-    cx.bind_keys(shell_bindings);
 }

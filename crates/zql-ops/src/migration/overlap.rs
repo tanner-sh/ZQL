@@ -37,7 +37,7 @@ impl MigrationEngine {
         };
         if same {
             return Err(ZqlError::bad_request(
-                "迁移目标表与源表重叠，请选择其他目标数据库、Schema 或表名。",
+                MigrationMsg::OverlappingTables.text(),
             ));
         }
         Ok(())
@@ -69,7 +69,7 @@ impl MigrationEngine {
             }
         }
         Err(ZqlError::bad_request(
-            "无法确定 SQLite 迁移所使用的数据库文件。",
+            MigrationMsg::SqliteFileUndetermined.text(),
         ))
     }
 }

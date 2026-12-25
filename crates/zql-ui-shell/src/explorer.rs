@@ -1,5 +1,14 @@
 use crate::{
     header::{connection_switcher, favorite_connections_button},
+    i18n::{
+        ExplorerMsg,
+        explorer::{
+            format_explorer_columns_error, format_explorer_jump_label, format_explorer_load_more,
+            format_explorer_schema_tooltip, format_explorer_server_search,
+            format_table_query_tab_title, format_table_structure_tab_title,
+        },
+        shell::format_shortcut_tooltip,
+    },
     primitives::{
         ErrorBanner, PanelEmpty, PanelLoading, key_badge, matched_text, window_drag_area,
         zql_icon_button,
@@ -32,6 +41,7 @@ use gpui_kit::{
     px, uniform_list,
 };
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc};
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
@@ -65,16 +75,20 @@ impl ExplorerObjectKind {
         Self::Functions,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Tables => "表",
-            Self::Views => "视图",
-            Self::MaterializedViews => "物化视图",
-            Self::Sequences => "序列",
-            Self::Triggers => "触发器",
-            Self::Procedures => "存储过程",
-            Self::Functions => "函数",
+            Self::Tables => ExplorerMsg::KindTables.get(locale),
+            Self::Views => ExplorerMsg::KindViews.get(locale),
+            Self::MaterializedViews => ExplorerMsg::KindMaterializedViews.get(locale),
+            Self::Sequences => ExplorerMsg::KindSequences.get(locale),
+            Self::Triggers => ExplorerMsg::KindTriggers.get(locale),
+            Self::Procedures => ExplorerMsg::KindProcedures.get(locale),
+            Self::Functions => ExplorerMsg::KindFunctions.get(locale),
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(current_locale())
     }
 
     pub fn group_heading(self) -> &'static str {
@@ -113,34 +127,37 @@ impl ExplorerObjectKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExplorerWatchFingerprint {
-    theme_mode: ThemeMode,
-    collapsed: bool,
-    active_connection_id: Option<i64>,
-    connections_revision: u64,
-    explorer_schema: Option<String>,
-    catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
-    columns_revision: u64,
-    favorites_revision: u64,
-    active_object_tab: Option<(i64, Option<String>, String)>,
-    obj_search_shortcut: String,
+pub(crate) struct ExplorerWatchFingerprint {
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) locale: Locale,
+    pub(crate) collapsed: bool,
+    pub(crate) active_connection_id: Option<i64>,
+    pub(crate) connections_revision: u64,
+    pub(crate) explorer_schema: Option<String>,
+    pub(crate) catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
+    pub(crate) columns_revision: u64,
+    pub(crate) favorites_revision: u64,
+    pub(crate) active_object_tab: Option<(i64, Option<String>, String)>,
+    pub(crate) obj_search_shortcut: String,
+    pub(crate) toggle_explorer_shortcut: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExplorerTreeCacheKey {
-    connection_id: i64,
-    explorer_schema: Option<String>,
-    catalog_revision: u64,
-    catalog_page: usize,
-    catalog_total: usize,
-    catalog_has_more: bool,
-    catalog_loading_more: bool,
-    catalog_loaded_keyword: String,
-    columns_revision: u64,
-    favorites_revision: u64,
-    keyword: String,
-    favorites_only: bool,
-    local_tree_version: u64,
+pub(crate) struct ExplorerTreeCacheKey {
+    pub(crate) connection_id: i64,
+    pub(crate) locale: Locale,
+    pub(crate) explorer_schema: Option<String>,
+    pub(crate) catalog_revision: u64,
+    pub(crate) catalog_page: usize,
+    pub(crate) catalog_total: usize,
+    pub(crate) catalog_has_more: bool,
+    pub(crate) catalog_loading_more: bool,
+    pub(crate) catalog_loaded_keyword: String,
+    pub(crate) columns_revision: u64,
+    pub(crate) favorites_revision: u64,
+    pub(crate) keyword: String,
+    pub(crate) favorites_only: bool,
+    pub(crate) local_tree_version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +276,7 @@ pub struct ResourceExplorerView {
 }
 
 impl ResourceExplorerView {
-    fn compute_watch_fingerprint(state: &AppState) -> ExplorerWatchFingerprint {
+    pub(crate) fn compute_watch_fingerprint(state: &AppState) -> ExplorerWatchFingerprint {
         let catalog_state = state.active_catalog().map(|c| {
             (
                 c.revision,
@@ -272,6 +289,7 @@ impl ResourceExplorerView {
         });
         ExplorerWatchFingerprint {
             theme_mode: state.theme_mode,
+            locale: state.locale(),
             collapsed: state.explorer_collapsed,
             active_connection_id: state.active_connection_id,
             connections_revision: state.connections_revision,
@@ -281,6 +299,7 @@ impl ResourceExplorerView {
             favorites_revision: state.favorites_revision,
             active_object_tab: active_object_tab_key(state.active_tab_id.as_ref()),
             obj_search_shortcut: state.effective_shortcut_display("view.object_search"),
+            toggle_explorer_shortcut: state.effective_shortcut_display("view.toggle_explorer"),
         }
     }
 
@@ -289,9 +308,10 @@ impl ResourceExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("过滤对象...")
+                .placeholder(ExplorerMsg::FilterPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
         let input_sub = cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _, cx| {
@@ -321,6 +341,22 @@ impl ResourceExplorerView {
                 _ => {}
             }
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            ExplorerMsg::FilterPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let initial_watch = Self::compute_watch_fingerprint(app_state.read(cx));
         let app_obs = cx.observe(&app_state, |this, state, cx| {
             let next = Self::compute_watch_fingerprint(state.read(cx));
@@ -349,7 +385,7 @@ impl ResourceExplorerView {
             cached_rows: Vec::new(),
             cached_fav_empty: true,
             drag_armed: Rc::new(Cell::new(false)),
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
 
@@ -529,12 +565,14 @@ impl Render for ResourceExplorerView {
 impl ResourceExplorerView {
     /// Row 1 (`SIDEBAR_HEAD_HEIGHT`): traffic-light safe area + sidebar toggle + drag region + explorer actions.
     fn render_sidebar_head(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (active_conn_id, explorer_schema, obj_search_sc) = {
+        let (locale, active_conn_id, explorer_schema, obj_search_sc, toggle_sidebar_sc) = {
             let s = self.app_state.read(cx);
             (
+                s.locale(),
                 s.active_connection_id,
                 s.explorer_schema.clone(),
                 s.effective_shortcut_display("view.object_search"),
+                s.effective_shortcut_display("view.toggle_explorer"),
             )
         };
         let has_conn = active_conn_id.is_some();
@@ -543,11 +581,9 @@ impl ResourceExplorerView {
         let view_weak = cx.entity().downgrade();
         let favorites_only = self.favorites_only;
         let show_comments = self.show_comments;
-        let obj_search_label = if obj_search_sc.is_empty() {
-            "快速跳转对象…".to_string()
-        } else {
-            format!("快速跳转对象… ({obj_search_sc})")
-        };
+        let obj_search_label = format_explorer_jump_label(&obj_search_sc, locale);
+        let hide_sidebar_tip =
+            format_shortcut_tooltip(ExplorerMsg::HideSidebar.get(locale), &toggle_sidebar_sc);
 
         let actions = div()
             .flex()
@@ -556,7 +592,7 @@ impl ResourceExplorerView {
             .flex_shrink_0()
             .child(
                 zql_icon_button("sidebar-refresh", IconName::RefreshCw)
-                    .tooltip("刷新元数据")
+                    .tooltip(ExplorerMsg::RefreshMetadataTooltip.get(locale))
                     .disabled(!has_conn)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(cid) = active_conn_id {
@@ -572,16 +608,16 @@ impl ResourceExplorerView {
             )
             .child(
                 zql_icon_button("sidebar-more-menu", IconName::Ellipsis)
-                    .tooltip("对象树选项")
+                    .tooltip(ExplorerMsg::TreeOptionsTooltip.get(locale))
                     .dropdown_menu(move |menu: PopupMenu, _, _| {
                         let vw_exp = view_weak.clone();
                         let vw_col = view_weak.clone();
                         let vw_fav = view_weak.clone();
                         let vw_cmt = view_weak.clone();
                         let st_jump = state_for_more.clone();
-                        menu.min_w(px(196.0))
+                        menu.min_w(px(220.0))
                             .item(
-                                PopupMenuItem::new("展开全部分组")
+                                PopupMenuItem::new(ExplorerMsg::ExpandAllGroups.get(locale))
                                     .icon(IconName::ChevronsUpDown)
                                     .disabled(!has_conn)
                                     .on_click(move |_, _, cx| {
@@ -591,7 +627,7 @@ impl ResourceExplorerView {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("折叠全部节点")
+                                PopupMenuItem::new(ExplorerMsg::CollapseAllNodes.get(locale))
                                     .icon(IconName::ChevronsDownUp)
                                     .disabled(!has_conn)
                                     .on_click(move |_, _, cx| {
@@ -602,7 +638,7 @@ impl ResourceExplorerView {
                             )
                             .separator()
                             .item(
-                                PopupMenuItem::new("仅显示收藏对象")
+                                PopupMenuItem::new(ExplorerMsg::ShowFavoritesOnly.get(locale))
                                     .icon(IconName::Star)
                                     .checked(favorites_only)
                                     .disabled(!has_conn)
@@ -619,7 +655,7 @@ impl ResourceExplorerView {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("显示对象注释")
+                                PopupMenuItem::new(ExplorerMsg::ShowObjectComments.get(locale))
                                     .icon(IconName::FileText)
                                     .checked(show_comments)
                                     .disabled(!has_conn)
@@ -656,7 +692,7 @@ impl ResourceExplorerView {
             .gap(px(SPACE_SM))
             .child(
                 zql_icon_button("sidebar-toggle", IconName::PanelLeft)
-                    .tooltip("收起侧栏 (⌘B)")
+                    .tooltip(hide_sidebar_tip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
                     })),
@@ -695,10 +731,11 @@ impl ResourceExplorerView {
 
     /// Object-tree segment: filter + schema chip, virtualized collapsible tree.
     fn render_explorer_body(&mut self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
+        let (locale, active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
             let state = self.app_state.read(cx);
             let cat = state.active_catalog();
             (
+                state.locale(),
                 state.active_connection_id,
                 state.explorer_schema.clone(),
                 cat.is_some_and(|c| c.loading),
@@ -742,7 +779,7 @@ impl ResourceExplorerView {
                                 .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.text_muted)),
                         )
-                        .child(div().truncate().child("连接数据库")),
+                        .child(div().truncate().child(ExplorerMsg::ConnectDatabase.get(locale))),
                 )
                 .into_any_element();
         };
@@ -750,10 +787,8 @@ impl ResourceExplorerView {
         let keyword = self.search_input.read(cx).value().trim().to_lowercase();
         let schema_label = explorer_schema
             .clone()
-            .unwrap_or_else(|| "默认".to_string());
-        let schema_tip = format!(
-            "浏览 Schema：{schema_label}（切换侧栏对象树，不影响 SQL 执行 Schema）"
-        );
+            .unwrap_or_else(|| ExplorerMsg::SchemaDefault.get(locale).to_string());
+        let schema_tip = format_explorer_schema_tooltip(&schema_label, locale);
         let schema_is_system = explorer_schema.as_deref().is_some_and(is_system_schema);
         let cur_explorer_schema = explorer_schema.clone();
         let state_for_schema = self.app_state.clone();
@@ -803,7 +838,10 @@ impl ResourceExplorerView {
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                 menu = menu.min_w(px(210.0)).max_h(px(320.0)).scrollable(true);
                 if schemas.is_empty() {
-                    return menu.item(PopupMenuItem::new("暂无可用 Schema").disabled(true));
+                    return menu.item(
+                        PopupMenuItem::new(ExplorerMsg::NoSchemasAvailable.get(locale))
+                            .disabled(true),
+                    );
                 }
                 let (system, user): (Vec<&String>, Vec<&String>) =
                     schemas.iter().partition(|s| is_system_schema(s));
@@ -822,7 +860,9 @@ impl ResourceExplorerView {
                     );
                 }
                 if !system.is_empty() {
-                    menu = menu.separator().label("系统 Schema (SYS)");
+                    menu = menu
+                        .separator()
+                        .label(ExplorerMsg::SystemSchemasHeading.get(locale));
                     for sc in system {
                         let sc_val = sc.clone();
                         let st = state_for_schema.clone();
@@ -863,7 +903,10 @@ impl ResourceExplorerView {
             div()
                 .flex_1()
                 .min_h_0()
-                .child(PanelLoading::render("加载元数据...", tokens))
+                .child(PanelLoading::render(
+                    ExplorerMsg::LoadingMetadata.get(locale),
+                    tokens,
+                ))
                 .into_any_element()
         } else if let Some(err) = cat_error {
             let sc_retry = explorer_schema.clone();
@@ -871,7 +914,7 @@ impl ResourceExplorerView {
                 .flex_1()
                 .min_h_0()
                 .p(px(SPACE_MD))
-                .child(ErrorBanner::render(
+                .child(ErrorBanner::render_for(
                     "explorer-retry-load",
                     err,
                     Some(cx.listener(move |this, _, _, cx| {
@@ -883,11 +926,12 @@ impl ResourceExplorerView {
                             });
                         });
                     })),
+                    locale,
                     tokens,
                 ))
                 .into_any_element()
         } else {
-            self.render_virtual_tree(cid, explorer_schema, &keyword, tokens, cx)
+            self.render_virtual_tree(cid, explorer_schema, &keyword, locale, tokens, cx)
         };
 
         div()
@@ -904,18 +948,19 @@ impl ResourceExplorerView {
 }
 
 impl ResourceExplorerView {
-    fn rebuild_virtual_rows_if_needed(
-        &mut self,
+    pub(crate) fn build_tree_cache_key(
+        state: &AppState,
         connection_id: i64,
         explorer_schema: &Option<String>,
         keyword: &str,
-        cx: &gpui_kit::App,
-    ) {
-        let state = self.app_state.read(cx);
+        favorites_only: bool,
+        local_tree_version: u64,
+    ) -> ExplorerTreeCacheKey {
         let empty_cat = SchemaCatalog::default();
         let cat = state.catalogs.get(&connection_id).unwrap_or(&empty_cat);
-        let key = ExplorerTreeCacheKey {
+        ExplorerTreeCacheKey {
             connection_id,
+            locale: state.locale(),
             explorer_schema: explorer_schema.clone(),
             catalog_revision: cat.revision,
             catalog_page: cat.page,
@@ -926,9 +971,29 @@ impl ResourceExplorerView {
             columns_revision: state.explorer_columns_revision,
             favorites_revision: state.favorites_revision,
             keyword: keyword.to_string(),
-            favorites_only: self.favorites_only,
-            local_tree_version: self.local_tree_version,
-        };
+            favorites_only,
+            local_tree_version,
+        }
+    }
+
+    fn rebuild_virtual_rows_if_needed(
+        &mut self,
+        connection_id: i64,
+        explorer_schema: &Option<String>,
+        keyword: &str,
+        cx: &gpui_kit::App,
+    ) {
+        let state = self.app_state.read(cx);
+        let empty_cat = SchemaCatalog::default();
+        let cat = state.catalogs.get(&connection_id).unwrap_or(&empty_cat);
+        let key = Self::build_tree_cache_key(
+            state,
+            connection_id,
+            explorer_schema,
+            keyword,
+            self.favorites_only,
+            self.local_tree_version,
+        );
         if self.cached_tree_key.as_ref() == Some(&key) {
             return;
         }
@@ -1145,6 +1210,7 @@ impl ResourceExplorerView {
         connection_id: i64,
         explorer_schema: Option<String>,
         keyword: &str,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -1158,11 +1224,11 @@ impl ResourceExplorerView {
                 .child(PanelEmpty::render(
                     IconName::Star,
                     if searching {
-                        "未找到匹配的收藏对象"
+                        ExplorerMsg::NoMatchingFavorites.get(locale)
                     } else {
-                        "当前连接暂无收藏对象"
+                        ExplorerMsg::NoFavoritesForConnection.get(locale)
                     },
-                    Some("在对象行悬停或右键点击星标即可加入收藏".into()),
+                    Some(ExplorerMsg::FavoritesEmptyHint.get(locale).into()),
                     tokens,
                 ))
                 .into_any_element();
@@ -1181,9 +1247,9 @@ impl ResourceExplorerView {
                 .child(PanelEmpty::render(
                     IconName::Search,
                     if searching {
-                        "未找到匹配对象"
+                        ExplorerMsg::NoMatchingObjects.get(locale)
                     } else {
-                        "当前 Schema 暂无对象"
+                        ExplorerMsg::NoObjectsInSchema.get(locale)
                     },
                     None,
                     tokens,
@@ -1196,10 +1262,11 @@ impl ResourceExplorerView {
             "explorer-virtual-list",
             row_count,
             cx.processor(move |this, visible_range: Range<usize>, _window, cx| {
-                let (tokens, active_tab_id, raw_kw) = {
+                let (tokens, locale, active_tab_id, raw_kw) = {
                     let st = this.app_state.read(cx);
                     (
                         st.tokens(),
+                        st.locale(),
                         st.active_tab_id.clone(),
                         this.search_input.read(cx).value().trim().to_string(),
                     )
@@ -1211,6 +1278,7 @@ impl ResourceExplorerView {
                             vrow,
                             active_tab_id.as_ref(),
                             &raw_kw,
+                            locale,
                             &tokens,
                             cx,
                         ));
@@ -1239,6 +1307,7 @@ impl ResourceExplorerView {
         vrow: ExplorerVirtualRow,
         active_tab_id: Option<&DocumentTabId>,
         search_kw: &str,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -1254,6 +1323,8 @@ impl ResourceExplorerView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(SPACE_XS))
+                    .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active({
@@ -1270,6 +1341,9 @@ impl ResourceExplorerView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
                             .child(
                                 Icon::new(if expanded {
                                     IconName::ChevronDown
@@ -1277,23 +1351,28 @@ impl ResourceExplorerView {
                                     IconName::ChevronRight
                                 })
                                 .size(px(ICON_XS))
+                                .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.text_muted)),
                             )
                             .child(
                                 Icon::new(IconName::Star)
                                     .size(px(ICON_XS))
+                                    .flex_shrink_0()
                                     .text_color(ThemeTokens::color(tokens.warning)),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(FONT_SM))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("收藏"),
+                                    .child(ExplorerMsg::FavoritesGroupLabel.get(locale)),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(SPACE_XS))
                             .font_family(active_mono_font())
                             .text_size(px(FONT_XS))
@@ -1319,6 +1398,8 @@ impl ResourceExplorerView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(SPACE_XS))
+                    .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active({
@@ -1333,6 +1414,9 @@ impl ResourceExplorerView {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
                             .child(
                                 Icon::new(if expanded {
                                     IconName::ChevronDown
@@ -1340,11 +1424,13 @@ impl ResourceExplorerView {
                                     IconName::ChevronRight
                                 })
                                 .size(px(ICON_XS))
+                                .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.text_muted)),
                             )
                             .child(
                                 Icon::new(kind.icon())
                                     .size(px(ICON_XS))
+                                    .flex_shrink_0()
                                     .text_color(ThemeTokens::color_alpha(
                                         kind_icon_color(kind, tokens),
                                         0.82,
@@ -1352,14 +1438,17 @@ impl ResourceExplorerView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(FONT_SM))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(kind.label()),
+                                    .child(kind.label_for(locale)),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(SPACE_XS))
                             .font_family(active_mono_font())
                             .text_size(px(FONT_XS))
@@ -1375,9 +1464,9 @@ impl ResourceExplorerView {
                             let st_ref = st_tbl_grp.clone();
                             let sc_new = schema.clone();
                             let sc_ref = schema.clone();
-                            menu.min_w(px(168.0))
+                            menu.min_w(px(200.0))
                                 .item(
-                                    PopupMenuItem::new("新建表…")
+                                    PopupMenuItem::new(ExplorerMsg::NewTableMenuItem.get(locale))
                                         .icon(IconName::FolderPlus)
                                         .on_click(move |_, _, cx| {
                                             let sc = sc_new.clone();
@@ -1390,17 +1479,19 @@ impl ResourceExplorerView {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("刷新表列表")
-                                        .icon(IconName::RefreshCw)
-                                        .on_click(move |_, _, cx| {
-                                            let sc = sc_ref.clone();
-                                            st_ref.update(cx, |_, cx| {
-                                                cx.emit(WorkbenchEvent::MetadataInvalidated {
-                                                    connection_id,
-                                                    schema: sc,
-                                                });
+                                    PopupMenuItem::new(
+                                        ExplorerMsg::RefreshTablesMenuItem.get(locale),
+                                    )
+                                    .icon(IconName::RefreshCw)
+                                    .on_click(move |_, _, cx| {
+                                        let sc = sc_ref.clone();
+                                        st_ref.update(cx, |_, cx| {
+                                            cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                                connection_id,
+                                                schema: sc,
                                             });
-                                        }),
+                                        });
+                                    }),
                                 )
                         })
                         .into_any_element()
@@ -1416,7 +1507,7 @@ impl ResourceExplorerView {
                 .items_center()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_disabled))
-                .child("暂无对象")
+                .child(ExplorerMsg::EmptyGroupHint.get(locale))
                 .into_any_element(),
             ExplorerVirtualRow::ObjectItem {
                 seq,
@@ -1431,6 +1522,7 @@ impl ResourceExplorerView {
                     is_expanded,
                     active_tab_id,
                     search_kw,
+                    locale,
                     tokens,
                     cx,
                 )
@@ -1444,7 +1536,7 @@ impl ResourceExplorerView {
                 .items_center()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("正在加载字段…")
+                .child(ExplorerMsg::LoadingColumns.get(locale))
                 .into_any_element(),
             ExplorerVirtualRow::ColumnsError { seq, message } => div()
                 .id(("exp-col-error", seq))
@@ -1457,7 +1549,7 @@ impl ResourceExplorerView {
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.danger))
                 .truncate()
-                .child(format!("加载失败: {message}"))
+                .child(format_explorer_columns_error(&message, locale))
                 .into_any_element(),
             ExplorerVirtualRow::ColumnsEmpty { seq } => div()
                 .id(("exp-col-empty", seq))
@@ -1468,7 +1560,7 @@ impl ResourceExplorerView {
                 .items_center()
                 .text_size(px(FONT_SM))
                 .text_color(ThemeTokens::color(tokens.text_muted))
-                .child("无字段元数据")
+                .child(ExplorerMsg::NoColumnMetadata.get(locale))
                 .into_any_element(),
             ExplorerVirtualRow::ColumnItem {
                 obj_seq,
@@ -1476,7 +1568,7 @@ impl ResourceExplorerView {
                 table_name,
                 col,
             } => self
-                .render_virtual_column_row(obj_seq, col_ix, &table_name, col, tokens, cx)
+                .render_virtual_column_row(obj_seq, col_ix, &table_name, col, locale, tokens, cx)
                 .into_any_element(),
             ExplorerVirtualRow::LoadMore {
                 connection_id,
@@ -1486,13 +1578,7 @@ impl ResourceExplorerView {
                 remaining,
                 loading_more,
             } => {
-                let label = if loading_more {
-                    "正在加载更多对象…".to_string()
-                } else if remaining > 0 {
-                    format!("加载更多（剩余 {remaining} 个）")
-                } else {
-                    "加载更多".to_string()
-                };
+                let label = format_explorer_load_more(remaining, loading_more, locale);
                 let more_hover = ThemeTokens::color(tokens.surface_hover);
                 let mut load_more_row = div()
                     .id("explorer-load-more")
@@ -1587,7 +1673,7 @@ impl ResourceExplorerView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child(format!("在服务端检索「{kw_display}」")),
+                            .child(format_explorer_server_search(&kw_display, locale)),
                     )
                     .into_any_element()
             }
@@ -1603,6 +1689,7 @@ impl ResourceExplorerView {
         is_expanded: bool,
         active_tab_id: Option<&DocumentTabId>,
         search_kw: &str,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1796,7 +1883,7 @@ impl ResourceExplorerView {
             quick = quick
                 .child(
                     zql_icon_button(("explorer-row-struct", ix), IconName::Layers)
-                        .tooltip("打开表结构")
+                        .tooltip(ExplorerMsg::OpenTableStructureTooltip.get(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let tab = DocumentTab {
@@ -1806,7 +1893,10 @@ impl ResourceExplorerView {
                                     name: item_struct_quick.name.clone(),
                                     object_type: item_struct_quick.object_type.clone(),
                                 },
-                                title: format!("{} · 结构", item_struct_quick.name),
+                                title: format_table_structure_tab_title(
+                                    &item_struct_quick.name,
+                                    locale,
+                                ),
                                 connection_id: item_struct_quick.connection_id,
                                 execution_schema: item_struct_quick.schema.clone(),
                                 dirty: false,
@@ -1818,7 +1908,7 @@ impl ResourceExplorerView {
                 )
                 .child(
                     zql_icon_button(("explorer-row-sql", ix), IconName::FileCode)
-                        .tooltip("新建查询 SELECT")
+                        .tooltip(ExplorerMsg::NewSelectQueryTooltip.get(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let target = match item_sql_quick.schema.as_deref() {
@@ -1832,7 +1922,10 @@ impl ResourceExplorerView {
                                 s.open_new_sql_tab(
                                     item_sql_quick.connection_id,
                                     item_sql_quick.schema.clone(),
-                                    Some(format!("{} · 查询", item_sql_quick.name)),
+                                    Some(format_table_query_tab_title(
+                                        &item_sql_quick.name,
+                                        locale,
+                                    )),
                                     Some(sql),
                                     cx,
                                 );
@@ -1848,7 +1941,11 @@ impl ResourceExplorerView {
                 } else {
                     tokens.text_muted
                 }))
-                .tooltip(if is_fav { "取消收藏" } else { "加入收藏" })
+                .tooltip(if is_fav {
+                    ExplorerMsg::RemoveFavorite.get(locale)
+                } else {
+                    ExplorerMsg::AddFavorite.get(locale)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     let obj = ObjectRef {
@@ -1870,7 +1967,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("打开数据")
+                    PopupMenuItem::new(ExplorerMsg::CtxOpenData.get(locale))
                         .icon(IconName::Table2)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
@@ -1893,7 +1990,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("表结构 / 设计")
+                    PopupMenuItem::new(ExplorerMsg::CtxTableDesign.get(locale))
                         .icon(IconName::Layers)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
@@ -1903,7 +2000,7 @@ impl ResourceExplorerView {
                                     name: it.name.clone(),
                                     object_type: it.object_type.clone(),
                                 },
-                                title: format!("{} · 结构", it.name),
+                                title: format_table_structure_tab_title(&it.name, locale),
                                 connection_id: it.connection_id,
                                 execution_schema: it.schema.clone(),
                                 dirty: false,
@@ -1919,7 +2016,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("查看定义 / 源码")
+                    PopupMenuItem::new(ExplorerMsg::CtxViewSource.get(locale))
                         .icon(IconName::FileCode)
                         .on_click(move |_, _, cx| {
                             let tab = DocumentTab {
@@ -1943,7 +2040,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("生成 DDL")
+                    PopupMenuItem::new(ExplorerMsg::CtxGenerateDdl.get(locale))
                         .icon(IconName::FileCode)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |_, cx| {
@@ -1961,7 +2058,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("重命名表…")
+                    PopupMenuItem::new(ExplorerMsg::CtxRenameTable.get(locale))
                         .icon(IconName::Pencil)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |_, cx| {
@@ -1977,7 +2074,7 @@ impl ResourceExplorerView {
             {
                 let it = item_menu.clone();
                 menu = menu.separator().item(
-                    PopupMenuItem::new("复制名称")
+                    PopupMenuItem::new(ExplorerMsg::CtxCopyName.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(it.name.clone()));
@@ -1988,7 +2085,7 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("数据检索")
+                    PopupMenuItem::new(ExplorerMsg::CtxDataSearch.get(locale))
                         .icon(IconName::Search)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |_, cx| {
@@ -2005,24 +2102,28 @@ impl ResourceExplorerView {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.separator().item(
-                    PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" })
-                        .icon(IconName::Star)
-                        .on_click(move |_, _, cx| {
-                            let obj = ObjectRef {
-                                connection_id: it.connection_id,
-                                schema_name: it.schema.clone(),
-                                object_name: it.name.clone(),
-                                object_type: it.object_type.clone(),
-                            };
-                            st.update(cx, |s, cx| s.toggle_favorite_object(obj, cx));
-                        }),
+                    PopupMenuItem::new(if is_fav {
+                        ExplorerMsg::RemoveFavorite.get(locale)
+                    } else {
+                        ExplorerMsg::AddFavorite.get(locale)
+                    })
+                    .icon(IconName::Star)
+                    .on_click(move |_, _, cx| {
+                        let obj = ObjectRef {
+                            connection_id: it.connection_id,
+                            schema_name: it.schema.clone(),
+                            object_name: it.name.clone(),
+                            object_type: it.object_type.clone(),
+                        };
+                        st.update(cx, |s, cx| s.toggle_favorite_object(obj, cx));
+                    }),
                 );
             }
             if caps.can_manage_table {
                 let it = item_menu.clone();
                 let st = app_state_menu.clone();
                 menu = menu.separator().item(
-                    PopupMenuItem::new("删除表…")
+                    PopupMenuItem::new(ExplorerMsg::CtxDropTable.get(locale))
                         .icon(IconName::Trash)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |_, cx| {
@@ -2039,12 +2140,14 @@ impl ResourceExplorerView {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_virtual_column_row(
         &self,
         obj_seq: usize,
         col_ix: usize,
         table_name: &str,
         col: ExplorerColumnItem,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2131,9 +2234,9 @@ impl ResourceExplorerView {
             let c2 = format!("{tbl_name}.{col_copy}");
             let c3 = col_copy.clone();
             let st = st_col_menu.clone();
-            menu.min_w(px(180.0))
+            menu.min_w(px(220.0))
                 .item(
-                    PopupMenuItem::new("插入字段名到 SQL")
+                    PopupMenuItem::new(ExplorerMsg::CtxInsertColumnToSql.get(locale))
                         .icon(IconName::FileCode)
                         .on_click(move |_, _, cx| {
                             let txt = c3.clone();
@@ -2143,14 +2246,14 @@ impl ResourceExplorerView {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("复制字段名")
+                    PopupMenuItem::new(ExplorerMsg::CtxCopyColumnName.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(c1.clone()));
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("复制限定名 (表.字段)")
+                    PopupMenuItem::new(ExplorerMsg::CtxCopyQualifiedColumnName.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(c2.clone()));

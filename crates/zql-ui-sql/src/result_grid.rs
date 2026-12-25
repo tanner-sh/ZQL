@@ -1,5 +1,6 @@
 use crate::{
     explain::ExplainInsightsView,
+    i18n::{ResultGridMsg, result_grid as i18n_grid},
     style::guide_strip,
     workspace::ResultsPaneMode,
 };
@@ -23,6 +24,7 @@ use gpui_kit::{
     },
     div, px,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult, ResultColumn,
     SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
@@ -37,9 +39,10 @@ use zql_engine::{
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConflictCellDisplay, ConflictColumnRow,
     ConflictModalSpec, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG, FONT_SM, FONT_XS,
-    ICON_LG, ICON_SM, ICON_XS, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
-    SegmentedOption, SegmentedTone, ThemeTokens, classify_conflict_column, hairline_v, null_pill,
-    render_conflict_modal, status_dot, sub_toolbar, tinted_badge, workspace_footer_bar,
+    ICON_LG, ICON_SM, ICON_XS, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption,
+    SegmentedTone, ThemeTokens, WorkbenchEvent, classify_conflict_column, hairline_v, null_pill,
+    render_conflict_modal_for, status_dot, sub_toolbar, tinted_badge, workspace_footer_bar,
     zql_icon_button,
 };
 use std::borrow::Cow;
@@ -108,26 +111,34 @@ impl ResultCopyFormat {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
+    pub const fn short_label_for(self, locale: Locale) -> &'static str {
         match self {
             Self::Tsv => "TSV",
-            Self::Pipe => "管道 |",
-            Self::Markdown => "管道表 MD",
+            Self::Pipe => ResultGridMsg::CopyShortPipe.get(locale),
+            Self::Markdown => ResultGridMsg::CopyShortMarkdown.get(locale),
             Self::InsertSql => "INSERT",
             Self::Csv => "CSV",
             Self::Json => "JSON",
         }
     }
 
-    pub fn menu_label(self) -> &'static str {
+    pub fn short_label(self) -> &'static str {
+        self.short_label_for(current_locale())
+    }
+
+    pub const fn menu_label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Tsv => "TSV（制表符分隔）",
-            Self::Pipe => "管道风格（| 分隔）",
-            Self::Markdown => "管道表格（Markdown）",
-            Self::InsertSql => "SQL INSERT 语句",
-            Self::Csv => "CSV（含表头）",
-            Self::Json => "JSON 数组",
+            Self::Tsv => ResultGridMsg::CopyMenuTsv.get(locale),
+            Self::Pipe => ResultGridMsg::CopyMenuPipe.get(locale),
+            Self::Markdown => ResultGridMsg::CopyMenuMarkdown.get(locale),
+            Self::InsertSql => ResultGridMsg::CopyMenuInsertSql.get(locale),
+            Self::Csv => ResultGridMsg::CopyMenuCsv.get(locale),
+            Self::Json => ResultGridMsg::CopyMenuJson.get(locale),
         }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        self.menu_label_for(current_locale())
     }
 }
 
@@ -258,18 +269,25 @@ pub fn estimate_result_column_width(
 }
 
 /// 生成查询结果集列头悬停 Tooltip（包含字段名、真实数据类型、可空约束、物理来源表列与字段备注）。
-pub fn format_result_column_tooltip(col: &ResultColumn, result_editable: bool) -> String {
+pub fn format_result_column_tooltip_for(
+    col: &ResultColumn,
+    result_editable: bool,
+    locale: Locale,
+) -> String {
     let mut meta_parts = vec![col.label.clone()];
     if let Some(ty) = col.type_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        meta_parts.push(format!("类型: {ty}"));
+        meta_parts.push(i18n_grid::format_col_type(ty, locale));
     } else {
-        meta_parts.push("类型: 未声明".to_string());
+        meta_parts.push(ResultGridMsg::ColTypeUndeclared.get(locale).to_string());
     }
-    meta_parts.push(if col.nullable {
-        "可空 (NULL)".to_string()
-    } else {
-        "非空 (NOT NULL)".to_string()
-    });
+    meta_parts.push(
+        if col.nullable {
+            ResultGridMsg::ColNullable.get(locale)
+        } else {
+            ResultGridMsg::ColNotNull.get(locale)
+        }
+        .to_string(),
+    );
     if let Some(tbl) = col.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let src_col = col
             .source_column
@@ -277,17 +295,21 @@ pub fn format_result_column_tooltip(col: &ResultColumn, result_editable: bool) -
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&col.label);
-        meta_parts.push(format!("来源: {tbl}.{src_col}"));
+        meta_parts.push(i18n_grid::format_col_source(tbl, src_col, locale));
     }
     if result_editable && !col.editable {
-        meta_parts.push("只读/主键".to_string());
+        meta_parts.push(ResultGridMsg::ColReadonlyPk.get(locale).to_string());
     }
     let header_line = meta_parts.join(" · ");
     if let Some(rem) = col.remarks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        format!("{header_line}\n备注: {rem}")
+        i18n_grid::format_col_remarks(&header_line, rem, locale)
     } else {
         header_line
     }
+}
+
+pub fn format_result_column_tooltip(col: &ResultColumn, result_editable: bool) -> String {
+    format_result_column_tooltip_for(col, result_editable, current_locale())
 }
 
 /// Format one or more result rows using a column delimiter (`"\t"` for TSV, `"|"` for pipe-delimited).
@@ -311,27 +333,31 @@ pub fn format_rows_delimited(rows: &[Vec<CellValue>], sep: &str) -> String {
         .join("\n")
 }
 
-pub const RESULT_FILTER_OPERATORS: &[(FilterOperator, &str, bool)] = &[
-    (FilterOperator::Contains, "包含", true),
-    (FilterOperator::NotContains, "不包含", true),
-    (FilterOperator::Eq, "等于 (=)", true),
-    (FilterOperator::Ne, "不等于 (!=)", true),
-    (FilterOperator::Gt, "大于 (>)", true),
-    (FilterOperator::Gte, "大于等于 (>=)", true),
-    (FilterOperator::Lt, "小于 (<)", true),
-    (FilterOperator::Lte, "小于等于 (<=)", true),
-    (FilterOperator::StartsWith, "前缀匹配", true),
-    (FilterOperator::EndsWith, "后缀匹配", true),
-    (FilterOperator::IsNull, "为 NULL", false),
-    (FilterOperator::IsNotNull, "非 NULL", false),
+pub const RESULT_FILTER_OPERATOR_SPECS: &[(FilterOperator, ResultGridMsg, bool)] = &[
+    (FilterOperator::Contains, ResultGridMsg::OpContains, true),
+    (FilterOperator::NotContains, ResultGridMsg::OpNotContains, true),
+    (FilterOperator::Eq, ResultGridMsg::OpEq, true),
+    (FilterOperator::Ne, ResultGridMsg::OpNe, true),
+    (FilterOperator::Gt, ResultGridMsg::OpGt, true),
+    (FilterOperator::Gte, ResultGridMsg::OpGte, true),
+    (FilterOperator::Lt, ResultGridMsg::OpLt, true),
+    (FilterOperator::Lte, ResultGridMsg::OpLte, true),
+    (FilterOperator::StartsWith, ResultGridMsg::OpStartsWith, true),
+    (FilterOperator::EndsWith, ResultGridMsg::OpEndsWith, true),
+    (FilterOperator::IsNull, ResultGridMsg::OpIsNull, false),
+    (FilterOperator::IsNotNull, ResultGridMsg::OpIsNotNull, false),
 ];
 
-pub fn filter_operator_label(op: FilterOperator) -> &'static str {
-    RESULT_FILTER_OPERATORS
+pub fn filter_operator_label_for(op: FilterOperator, locale: Locale) -> &'static str {
+    RESULT_FILTER_OPERATOR_SPECS
         .iter()
         .find(|(o, _, _)| *o == op)
-        .map(|(_, l, _)| *l)
-        .unwrap_or("包含")
+        .map(|(_, msg, _)| msg.get(locale))
+        .unwrap_or_else(|| ResultGridMsg::OpContains.get(locale))
+}
+
+pub fn filter_operator_label(op: FilterOperator) -> &'static str {
+    filter_operator_label_for(op, current_locale())
 }
 
 pub fn filter_operator_takes_value(op: FilterOperator) -> bool {
@@ -668,6 +694,7 @@ pub struct SqlResultTableDelegate {
     pub on_toggle_all_rows: Option<ToggleAllRowsCallback>,
     pub on_cell_mouse_down: Option<CellMouseDownCallback>,
     pub tokens: ThemeTokens,
+    pub locale: Locale,
 }
 
 type InlineEdits = HashMap<(usize, usize), CellValue>;
@@ -716,6 +743,7 @@ impl SqlResultTableDelegate {
             on_toggle_all_rows: None,
             on_cell_mouse_down: None,
             tokens,
+            locale: current_locale(),
         }
     }
 
@@ -888,7 +916,7 @@ impl SqlResultTableDelegate {
                             CellValue::String(value) => scratch.clone_from(value),
                             _ => {
                                 scratch.clear();
-                                write!(scratch, "{cell}").expect("写入 String 不会失败");
+                                write!(scratch, "{cell}").expect("writing to String cannot fail");
                             }
                         }
                         scratch.make_ascii_lowercase();
@@ -1370,7 +1398,7 @@ impl TableDelegate for SqlResultTableDelegate {
         let label = col_meta.map(|c| c.label.clone()).unwrap_or_default();
         let is_readonly_col = self.editable && col_meta.is_some_and(|c| !c.editable);
         let tip_text = col_meta
-            .map(|c| format_result_column_tooltip(c, self.editable))
+            .map(|c| format_result_column_tooltip_for(c, self.editable, self.locale))
             .unwrap_or_else(|| label.clone());
 
         let mut th = div()
@@ -1736,11 +1764,12 @@ impl TableDelegate for SqlResultTableDelegate {
                     cx.notify();
                 });
                 let del = table_ent.read(cx).delegate();
+                let locale = del.locale;
                 let col_label = del
                     .columns
                     .get(data_col)
                     .map(|c| c.label.clone())
-                    .unwrap_or_else(|| format!("列 {}", data_col + 1));
+                    .unwrap_or_else(|| i18n_grid::format_fallback_col_name(data_col + 1, locale));
                 let row_vals: Vec<CellValue> = (0..del.columns.len())
                     .map(|ci| del.effective_cell(raw_row, ci))
                     .collect();
@@ -1781,8 +1810,9 @@ impl TableDelegate for SqlResultTableDelegate {
                 let t_col_copy = table_ent.clone();
 
                 let mut menu = menu
+                    .min_w(px(260.0))
                     .item(
-                        PopupMenuItem::new(format!("查看完整内容 / JSON ({col_label})"))
+                        PopupMenuItem::new(i18n_grid::format_ctx_view_cell(&col_label, locale))
                             .icon(IconName::Braces)
                             .on_click(move |_, window, cx| {
                                 if let Some(ref cb) = on_view {
@@ -1791,7 +1821,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new(format!("复制单元格原值 ({col_label})"))
+                        PopupMenuItem::new(i18n_grid::format_ctx_copy_cell(&col_label, locale))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1816,8 +1846,8 @@ impl TableDelegate for SqlResultTableDelegate {
                     menu = menu
                         .separator()
                         .item(
-                            PopupMenuItem::new(format!(
-                                "复制框选 {r_cnt}×{c_cnt} 格 (TSV)"
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_range_tsv(
+                                r_cnt, c_cnt, locale,
                             ))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
@@ -1833,8 +1863,8 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new(format!(
-                                "复制框选 {r_cnt}×{c_cnt} 格 (管道分隔 |)"
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_range_pipe(
+                                r_cnt, c_cnt, locale,
                             ))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
@@ -1850,8 +1880,8 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new(format!(
-                                "复制框选 {r_cnt}×{c_cnt} 格 (管道表格 MD)"
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_range_md(
+                                r_cnt, c_cnt, locale,
                             ))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
@@ -1867,8 +1897,8 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new(format!(
-                                "复制框选 {r_cnt}×{c_cnt} 格为 INSERT"
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_range_insert(
+                                r_cnt, c_cnt, locale,
                             ))
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
@@ -1888,7 +1918,7 @@ impl TableDelegate for SqlResultTableDelegate {
 
                 menu = menu
                     .item(
-                        PopupMenuItem::new("复制整行 (TSV)")
+                        PopupMenuItem::new(ResultGridMsg::CtxCopyRowTsv.get(locale))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
                                 let tsv =
@@ -1897,7 +1927,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("复制整行 (管道分隔 |)")
+                        PopupMenuItem::new(ResultGridMsg::CtxCopyRowPipe.get(locale))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
                                 let pipe =
@@ -1906,7 +1936,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("复制整行为 INSERT")
+                        PopupMenuItem::new(ResultGridMsg::CtxCopyRowInsert.get(locale))
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
                                 let sql = format_sql_inserts(
@@ -1930,26 +1960,30 @@ impl TableDelegate for SqlResultTableDelegate {
                     menu = menu
                         .separator()
                         .item(
-                            PopupMenuItem::new(format!("复制已选 {selected_count} 行 (TSV)"))
-                                .icon(IconName::Copy)
-                                .on_click(move |_, _, cx| {
-                                    let del = t_sel_tsv.read(cx).delegate();
-                                    let vals: Vec<Vec<CellValue>> = sel_rows_1
-                                        .iter()
-                                        .map(|&r| {
-                                            (0..del.columns.len())
-                                                .map(|ci| del.effective_cell(r, ci))
-                                                .collect()
-                                        })
-                                        .collect();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        format_rows_delimited(&vals, "\t"),
-                                    ));
-                                }),
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_selected_tsv(
+                                selected_count,
+                                locale,
+                            ))
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                let del = t_sel_tsv.read(cx).delegate();
+                                let vals: Vec<Vec<CellValue>> = sel_rows_1
+                                    .iter()
+                                    .map(|&r| {
+                                        (0..del.columns.len())
+                                            .map(|ci| del.effective_cell(r, ci))
+                                            .collect()
+                                    })
+                                    .collect();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_rows_delimited(&vals, "\t"),
+                                ));
+                            }),
                         )
                         .item(
-                            PopupMenuItem::new(format!(
-                                "复制已选 {selected_count} 行 (管道分隔 |)"
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_selected_pipe(
+                                selected_count,
+                                locale,
                             ))
                             .icon(IconName::Copy)
                             .on_click(move |_, _, cx| {
@@ -1968,27 +2002,30 @@ impl TableDelegate for SqlResultTableDelegate {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new(format!("复制已选 {selected_count} 行为 INSERT"))
-                                .icon(IconName::FileCode)
-                                .on_click(move |_, _, cx| {
-                                    let del = t_sel_sql.read(cx).delegate();
-                                    let vals: Vec<Vec<CellValue>> = sel_rows_3
-                                        .iter()
-                                        .map(|&r| {
-                                            (0..del.columns.len())
-                                                .map(|ci| del.effective_cell(r, ci))
-                                                .collect()
-                                        })
-                                        .collect();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        format_sql_inserts(&tbl_sel_ins, &cols_sel_ins, &vals),
-                                    ));
-                                }),
+                            PopupMenuItem::new(i18n_grid::format_ctx_copy_selected_insert(
+                                selected_count,
+                                locale,
+                            ))
+                            .icon(IconName::FileCode)
+                            .on_click(move |_, _, cx| {
+                                let del = t_sel_sql.read(cx).delegate();
+                                let vals: Vec<Vec<CellValue>> = sel_rows_3
+                                    .iter()
+                                    .map(|&r| {
+                                        (0..del.columns.len())
+                                            .map(|ci| del.effective_cell(r, ci))
+                                            .collect()
+                                    })
+                                    .collect();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    format_sql_inserts(&tbl_sel_ins, &cols_sel_ins, &vals),
+                                ));
+                            }),
                         );
                 }
 
                 menu = menu.item(
-                    PopupMenuItem::new(format!("复制列「{col_label}」全部值"))
+                    PopupMenuItem::new(i18n_grid::format_ctx_copy_column_all(&col_label, locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
                             let del = t_col_copy.read(cx).delegate();
@@ -2011,7 +2048,7 @@ impl TableDelegate for SqlResultTableDelegate {
 
                 if can_edit_row {
                     menu = menu.separator().item(
-                        PopupMenuItem::new("编辑此行")
+                        PopupMenuItem::new(ResultGridMsg::CtxEditRow.get(locale))
                             .icon(IconName::Pencil)
                             .on_click(move |_, window, cx| {
                                 if let Some(ref cb) = on_edit {
@@ -2024,7 +2061,7 @@ impl TableDelegate for SqlResultTableDelegate {
                 if can_edit_cell {
                     let t_null = table_ent.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("设为 NULL")
+                        PopupMenuItem::new(ResultGridMsg::CtxSetNull.get(locale))
                             .icon(IconName::CircleSlash)
                             .on_click(move |_, _, cx| {
                                 t_null.update(cx, |st, cx| {
@@ -2040,8 +2077,10 @@ impl TableDelegate for SqlResultTableDelegate {
                         let t_batch_null = table_ent.clone();
                         let batch_rows = selected_raw.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(format!(
-                                "将已选 {selected_count} 行「{col_label}」设为 NULL"
+                            PopupMenuItem::new(i18n_grid::format_ctx_batch_set_null(
+                                selected_count,
+                                &col_label,
+                                locale,
                             ))
                             .icon(IconName::CircleSlash)
                             .on_click(move |_, _, cx| {
@@ -2061,7 +2100,7 @@ impl TableDelegate for SqlResultTableDelegate {
 
                     let t_empty = table_ent.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("设为空字符串")
+                        PopupMenuItem::new(ResultGridMsg::CtxSetEmptyString.get(locale))
                             .icon(IconName::Minus)
                             .on_click(move |_, _, cx| {
                                 t_empty.update(cx, |st, cx| {
@@ -2077,7 +2116,7 @@ impl TableDelegate for SqlResultTableDelegate {
                     if has_pending_cell {
                         let t_undo = table_ent.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("撤销此单元格修改")
+                            PopupMenuItem::new(ResultGridMsg::CtxUndoCellEdit.get(locale))
                                 .icon(IconName::Undo2)
                                 .on_click(move |_, _, cx| {
                                     t_undo.update(cx, |st, cx| {
@@ -2149,11 +2188,21 @@ struct FilterOpSelectItem {
 }
 
 impl FilterOpSelectItem {
-    fn all() -> Vec<Self> {
-        RESULT_FILTER_OPERATORS
+    fn all(locale: Locale) -> Vec<Self> {
+        RESULT_FILTER_OPERATOR_SPECS
             .iter()
-            .map(|&(op, label, _)| Self { op, label })
+            .map(|&(op, msg, _)| Self {
+                op,
+                label: msg.get(locale),
+            })
             .collect()
+    }
+
+    fn index_of(op: FilterOperator) -> usize {
+        RESULT_FILTER_OPERATOR_SPECS
+            .iter()
+            .position(|(candidate, _, _)| *candidate == op)
+            .unwrap_or(0)
     }
 }
 
@@ -2251,10 +2300,14 @@ impl ResultGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let tokens = app_state.read(cx).tokens();
+        let (tokens, initial_locale, initial_page_size) = {
+            let s = app_state.read(cx);
+            (s.tokens(), s.locale(), s.sql_page_size.clamp(1, 10_000))
+        };
         let this_weak = cx.weak_entity();
         let table_state = cx.new(|cx| {
             let mut delegate = SqlResultTableDelegate::empty(tokens);
+            delegate.locale = initial_locale;
             let w_edit = this_weak.clone();
             delegate.on_request_edit_cell = Some(Rc::new(move |raw_row, data_col, window, cx| {
                 let _ = w_edit.update(cx, |this, cx| {
@@ -2313,21 +2366,20 @@ impl ResultGridView {
                 .cell_selectable(false)
                 .row_header(false)
         });
-        let initial_page_size = app_state.read(cx).sql_page_size.clamp(1, 10_000);
         let custom_page_size_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("1~10000")
+                .placeholder(ResultGridMsg::CustomPageSizePlaceholder.get(initial_locale))
                 .default_value(initial_page_size.to_string())
                 .clean_on_escape()
         });
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("筛选结果（回车查询）")
+                .placeholder(ResultGridMsg::QuickFilterPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
         let draft_filter_val_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入筛选值后按 Enter 添加...")
+                .placeholder(ResultGridMsg::DraftFilterValPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
         let draft_filter_col_select = cx.new(|cx| {
@@ -2336,7 +2388,7 @@ impl ResultGridView {
         });
         let draft_filter_op_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(FilterOpSelectItem::all()),
+                SearchableVec::new(FilterOpSelectItem::all(initial_locale)),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -2457,14 +2509,53 @@ impl ResultGridView {
                 _ => {}
             },
         );
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.filter_input.update(cx, |i, cx| {
+                        i.set_placeholder(ResultGridMsg::QuickFilterPlaceholder.get(loc), window, cx);
+                    });
+                    this.draft_filter_val_input.update(cx, |i, cx| {
+                        i.set_placeholder(
+                            ResultGridMsg::DraftFilterValPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    this.custom_page_size_input.update(cx, |i, cx| {
+                        i.set_placeholder(
+                            ResultGridMsg::CustomPageSizePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    let op_items = FilterOpSelectItem::all(loc);
+                    let op_ix = FilterOpSelectItem::index_of(this.draft_filter_op);
+                    this.draft_filter_op_select.update(cx, |s, cx| {
+                        s.set_items(SearchableVec::new(op_items), window, cx);
+                        s.set_selected_index(Some(IndexPath::new(op_ix)), window, cx);
+                    });
+                    this.table_state.update(cx, |st, cx| {
+                        st.delegate_mut().locale = loc;
+                        st.refresh(cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |this, state, cx| {
-            let (tokens, pref_psz) = {
+            let (tokens, locale, pref_psz) = {
                 let s = state.read(cx);
-                (s.tokens(), s.sql_page_size)
+                (s.tokens(), s.locale(), s.sql_page_size)
             };
             this.configured_page_size = pref_psz;
             this.table_state.update(cx, |st, cx| {
-                st.delegate_mut().tokens = tokens;
+                let del = st.delegate_mut();
+                del.tokens = tokens;
+                del.locale = locale;
                 cx.notify();
             });
             cx.notify();
@@ -2524,6 +2615,7 @@ impl ResultGridView {
                 draft_col_sub,
                 draft_op_sub,
                 custom_psz_sub,
+                lang_sub,
                 app_obs,
             ],
         }
@@ -2540,11 +2632,15 @@ impl ResultGridView {
             return true;
         }
         self.app_state.update(cx, |s, cx| {
-            s.set_status(WorkspaceStatus {
-                kind: StatusKind::Info,
-                text: "请先提交或放弃当前结果集的行内修改".into(),
-                detail: None,
-            }, cx);
+            let locale = s.locale();
+            s.set_status(
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: ResultGridMsg::PendingEditsWarning.get(locale).into(),
+                    detail: None,
+                },
+                cx,
+            );
         });
         false
     }
@@ -2663,14 +2759,15 @@ impl ResultGridView {
         let text = format_selection_for_copy(fmt, db_type, &target_table, &cols, &rows);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: format!(
-                        "已按 {} 复制 {} 行 × {} 列",
-                        fmt.short_label(),
+                    text: i18n_grid::format_copied_matrix_status(
+                        fmt.short_label_for(locale),
                         row_cnt,
-                        col_cnt
+                        col_cnt,
+                        locale,
                     ),
                     detail: None,
                 },
@@ -2986,6 +3083,8 @@ impl ResultGridView {
     fn render_page_size_control(
         &self,
         id: &'static str,
+        tooltip: &'static str,
+        locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3000,7 +3099,7 @@ impl ResultGridView {
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("每页"),
+                        .child(ResultGridMsg::FooterPerPagePrefix.get(locale)),
                 )
                 .child(
                     div()
@@ -3011,22 +3110,22 @@ impl ResultGridView {
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child("行"),
+                        .child(ResultGridMsg::FooterRowsSuffix.get(locale)),
                 )
                 .into_any_element()
         } else {
             Button::new(id)
                 .ghost()
                 .small()
-                .label(format!("每页 {cur_psz} 行"))
+                .label(i18n_grid::format_page_size_option(cur_psz, locale))
                 .dropdown_caret(true)
-                .tooltip("切换或自定义查询每页行数（1 ~ 10000）")
+                .tooltip(tooltip)
                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                    menu = menu.min_w(px(164.0));
+                    menu = menu.min_w(px(192.0));
                     for &sz in SQL_PAGE_SIZE_PRESETS {
                         let g = grid_ent.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(format!("每页 {sz} 行"))
+                            PopupMenuItem::new(i18n_grid::format_page_size_option(sz, locale))
                                 .checked(cur_psz == sz)
                                 .on_click(move |_, window, cx| {
                                     g.update(cx, |this, cx| {
@@ -3037,7 +3136,7 @@ impl ResultGridView {
                     }
                     let g_custom = grid_ent.clone();
                     menu.separator().item(
-                        PopupMenuItem::new("自定义每页行数…")
+                        PopupMenuItem::new(ResultGridMsg::CustomPageSizeItem.get(locale))
                             .icon(IconName::Pencil)
                             .on_click(move |_, window, cx| {
                                 g_custom.update(cx, |this, cx| {
@@ -3084,10 +3183,11 @@ impl ResultGridView {
         } else {
             self.editing_custom_page_size = false;
             self.app_state.update(cx, |s, cx| {
+                let locale = s.locale();
                 s.set_status(
                     WorkspaceStatus {
                         kind: StatusKind::Error,
-                        text: "请输入 1 ~ 10000 之间的有效每页行数".into(),
+                        text: ResultGridMsg::InvalidPageSizeError.get(locale).into(),
                         detail: None,
                     },
                     cx,
@@ -3106,10 +3206,11 @@ impl ResultGridView {
         let tsv = format_rows_delimited(&rows, "\t");
         cx.write_to_clipboard(ClipboardItem::new_string(tsv));
         self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: format!("已复制已选 {count} 行 (TSV)"),
+                    text: i18n_grid::format_copied_rows_tsv_status(count, locale),
                     detail: None,
                 },
                 cx,
@@ -3126,10 +3227,11 @@ impl ResultGridView {
         let piped = format_rows_delimited(&rows, "|");
         cx.write_to_clipboard(ClipboardItem::new_string(piped));
         self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: format!("已复制已选 {count} 行 (管道分隔 |)"),
+                    text: i18n_grid::format_copied_rows_pipe_status(count, locale),
                     detail: None,
                 },
                 cx,
@@ -3153,10 +3255,11 @@ impl ResultGridView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
         self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
             s.set_status(
                 WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: format!("已复制已选 {count} 行 INSERT 语句"),
+                    text: i18n_grid::format_copied_rows_insert_status(count, locale),
                     detail: None,
                 },
                 cx,
@@ -3276,13 +3379,14 @@ impl ResultGridView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = self.app_state.read(cx).locale();
         let (col_label, val) = {
             let del = self.table_state.read(cx).delegate();
             let lbl = del
                 .columns
                 .get(data_col)
                 .map(|c| c.label.clone())
-                .unwrap_or_else(|| format!("列 {}", data_col + 1));
+                .unwrap_or_else(|| i18n_grid::format_fallback_col_name(data_col + 1, locale));
             (lbl, del.effective_cell(raw_row, data_col))
         };
         let is_null = val.is_null();
@@ -3351,15 +3455,18 @@ impl ResultGridView {
         };
 
         if !can_edit_row || editable_cols.is_empty() {
-            let is_readonly = self
-                .app_state
-                .read(cx)
-                .connection_by_id(self.connection_id)
-                .is_some_and(|c| c.readonly);
+            let (locale, is_readonly) = {
+                let s = self.app_state.read(cx);
+                (
+                    s.locale(),
+                    s.connection_by_id(self.connection_id)
+                        .is_some_and(|c| c.readonly),
+                )
+            };
             let msg = if is_readonly {
-                "当前连接为只读模式，无法编辑查询结果"
+                ResultGridMsg::ReadonlyCannotEdit.get(locale)
             } else {
-                "当前查询结果不可编辑（仅支持包含主键的单表查询）"
+                ResultGridMsg::ResultNotEditable.get(locale)
             };
             self.app_state.update(cx, |s, cx| {
                 s.set_status(
@@ -3378,10 +3485,11 @@ impl ResultGridView {
             target_col
         } else {
             self.app_state.update(cx, |s, cx| {
+                let locale = s.locale();
                 s.set_status(
                     WorkspaceStatus {
                         kind: StatusKind::Info,
-                        text: "主键或只读列不可修改，已进入该行可编辑字段".into(),
+                        text: ResultGridMsg::ReadonlyColRedirected.get(locale).into(),
                         detail: None,
                     },
                     cx,
@@ -3774,17 +3882,18 @@ impl ResultGridView {
                 &res.edit_pk_columns,
             )
         };
+        let locale = self.app_state.read(cx).locale();
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
         for (&(row_ix, col_ix), val) in &pending {
             let Some(name) = res.columns.get(col_ix)
                 .filter(|col| col.editable)
                 .and_then(|col| col.source_column.clone())
             else {
-                self.set_error("列来源不明确，无法提交修改".into(), cx);
+                self.set_error(ResultGridMsg::UnknownColSourceError.get(locale).into(), cx);
                 return;
             };
             if resolve_locator(row_ix).is_none() {
-                self.set_error("缺少行定位信息，无法提交修改".into(), cx);
+                self.set_error(ResultGridMsg::MissingRowLocatorError.get(locale).into(), cx);
                 return;
             }
             by_row.entry(row_ix).or_default().insert(name, val.clone());
@@ -3887,10 +3996,14 @@ impl ResultGridView {
                             st.refresh(cx);
                         });
                         app_state.update(cx, |s, cx| {
+                            let cur_locale = s.locale();
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
-                                    text: format!("已提交行内修改 ({} 行受影响)", resp.updated),
+                                    text: i18n_grid::format_committed_inline_edits(
+                                        resp.updated,
+                                        cur_locale,
+                                    ),
                                     detail: None,
                                 },
                                 cx,
@@ -3900,16 +4013,19 @@ impl ResultGridView {
                     });
                 }
                 Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let prompt = ConfirmationPrompt::Production {
-                        connection_name: e
-                            .confirmation_text
-                            .clone()
-                            .unwrap_or_else(|| conn_name.clone()),
-                        action_label: "提交结果集行内修改".to_string(),
-                        detail: Some(e.message.clone()),
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |_, cx| {
+                        let cur_locale = app_state.read(cx).locale();
+                        let prompt = ConfirmationPrompt::Production {
+                            connection_name: e
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: ResultGridMsg::ConfirmCommitInlineEditsAction
+                                .get(cur_locale)
+                                .to_string(),
+                            detail: Some(e.message.clone()),
+                        };
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
                     });
                     if let Ok(Some(confirmed)) = rx.await {
@@ -4009,10 +4125,13 @@ impl ResultGridView {
                             this.set_error(format!("[{}] {}", e.code, e.message), cx);
                         }
                         app_state.update(cx, |s, cx| {
+                            let cur_locale = s.locale();
                             s.set_status(
                                 WorkspaceStatus {
                                     kind: StatusKind::Error,
-                                    text: format!("检测到并发修改冲突：{}", e.message),
+                                    text: i18n_grid::format_conflict_detected(
+                                        &e.message, cur_locale,
+                                    ),
                                     detail: None,
                                 },
                                 cx,
@@ -4028,7 +4147,11 @@ impl ResultGridView {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_error(format!("提交失败: {e}"), cx);
+                        let cur_locale = app_state.read(cx).locale();
+                        this.set_error(
+                            i18n_grid::format_commit_failed(&e.to_string(), cur_locale),
+                            cx,
+                        );
                     });
                 }
             }
@@ -4039,7 +4162,15 @@ impl ResultGridView {
 
 impl Render for ResultGridView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
+        if self.table_state.read(cx).delegate().locale != locale {
+            self.table_state.update(cx, |st, _| {
+                st.delegate_mut().locale = locale;
+            });
+        }
         let mono_font = cx.theme().mono_font_family.clone();
         let active_res = self.active_result();
         let (
@@ -4106,7 +4237,7 @@ impl Render for ResultGridView {
             .child(div().w(px(SPACE_2XS)))
             .child(
                 zql_icon_button("res-pane-collapse", IconName::ChevronDown)
-                    .tooltip("折叠结果区")
+                    .tooltip(ResultGridMsg::PaneCollapseTooltip.get(locale))
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_mode_1 {
                             cb(ResultsPaneMode::Collapsed, window, cx);
@@ -4115,7 +4246,7 @@ impl Render for ResultGridView {
             )
             .child(
                 zql_icon_button("res-pane-normal", IconName::PanelBottom)
-                    .tooltip("标准分屏")
+                    .tooltip(ResultGridMsg::PaneNormalTooltip.get(locale))
                     .bg(if cur_mode == ResultsPaneMode::Normal {
                         ThemeTokens::color(tokens.surface_active)
                     } else {
@@ -4137,9 +4268,9 @@ impl Render for ResultGridView {
                     },
                 )
                 .tooltip(if cur_mode == ResultsPaneMode::Maximized {
-                    "还原分屏"
+                    ResultGridMsg::PaneRestoreTooltip.get(locale)
                 } else {
-                    "最大化结果区"
+                    ResultGridMsg::PaneMaximizeTooltip.get(locale)
                 })
                 .bg(if cur_mode == ResultsPaneMode::Maximized {
                     ThemeTokens::color(tokens.surface_active)
@@ -4179,14 +4310,14 @@ impl Render for ResultGridView {
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
                     .child(status_dot(tokens.text_disabled))
-                    .child("执行结果"),
+                    .child(ResultGridMsg::ResultsHeading.get(locale)),
             );
         } else {
             let mut sub_tab_opts: Vec<SegmentedOption> = Vec::new();
             if self.results.is_empty() {
                 let weak_empty = cx.weak_entity();
                 sub_tab_opts.push(
-                    SegmentedOption::new("res-tab-empty", "结果")
+                    SegmentedOption::new("res-tab-empty", ResultGridMsg::TabResult.get(locale))
                         .icon(IconName::Table2)
                         .selected(self.sub_tab == ResultSubTab::Grid)
                         .on_select(move |_, cx| {
@@ -4206,8 +4337,10 @@ impl Render for ResultGridView {
                     let row_cnt = self.results[idx].rows.len();
                     let lbl = match custom_name {
                         Some(name) => format!("{name} ({row_cnt})"),
-                        None if self.results.len() == 1 => format!("结果 ({row_cnt})"),
-                        None => format!("结果 {} ({row_cnt})", idx + 1),
+                        None if self.results.len() == 1 => {
+                            i18n_grid::format_result_tab_single(row_cnt, locale)
+                        }
+                        None => i18n_grid::format_result_tab_numbered(idx + 1, row_cnt, locale),
                     };
                     let weak_res = cx.weak_entity();
                     sub_tab_opts.push(
@@ -4235,7 +4368,7 @@ impl Render for ResultGridView {
             if self.has_explain(cx) {
                 let weak_exp = cx.weak_entity();
                 sub_tab_opts.push(
-                    SegmentedOption::new("res-sub-explain", "执行计划")
+                    SegmentedOption::new("res-sub-explain", ResultGridMsg::TabExplain.get(locale))
                         .icon(IconName::Zap)
                         .selected(self.sub_tab == ResultSubTab::Explain)
                         .tone(SegmentedTone::Tinted(tokens.warning))
@@ -4251,9 +4384,9 @@ impl Render for ResultGridView {
                 let has_script_failure = self.script_log.iter().any(|s| s.error.is_some());
                 let weak_log = cx.weak_entity();
                 let log_label = if has_script_failure {
-                    format!("日志 ({} · 有失败)", self.script_log.len())
+                    i18n_grid::format_script_log_tab_with_failure(self.script_log.len(), locale)
                 } else {
-                    format!("日志 ({})", self.script_log.len())
+                    i18n_grid::format_script_log_tab(self.script_log.len(), locale)
                 };
                 sub_tab_opts.push(
                     SegmentedOption::new("res-sub-log", log_label)
@@ -4298,9 +4431,9 @@ impl Render for ResultGridView {
                     .child(Input::new(&self.filter_input).small().cleanable(true)),
             );
             let filter_tip = if col_filters.is_empty() {
-                "列筛选".to_string()
+                ResultGridMsg::ColFilterTooltip.get(locale).to_string()
             } else {
-                format!("列筛选（已启用 {} 条规则）", col_filters.len())
+                i18n_grid::format_col_filter_active_tooltip(col_filters.len(), locale)
             };
             let filter_active = self.show_filter_builder || !col_filters.is_empty();
             right_tools = right_tools.child(
@@ -4323,25 +4456,15 @@ impl Render for ResultGridView {
             );
 
             let grid_ent = cx.entity().clone();
-            let copy_btn_label = format!("复制: {}", active_copy_fmt.short_label());
+            let active_copy_short = active_copy_fmt.short_label_for(locale);
+            let active_copy_menu = active_copy_fmt.menu_label_for(locale);
+            let copy_btn_label = i18n_grid::format_copy_btn_label(active_copy_short, locale);
             let copy_tip = if selected_row_count > 0 {
-                format!(
-                    "默认复制格式：{}（当前已勾选 {} 行，按 ⌘C 立即复制）",
-                    active_copy_fmt.menu_label(),
-                    selected_row_count
-                )
+                i18n_grid::format_copy_tip_rows(active_copy_menu, selected_row_count, locale)
             } else if let Some((rc, cc)) = selected_cell_range_dims {
-                format!(
-                    "默认复制格式：{}（当前已选 {} 行 × {} 列，按 ⌘C 立即复制）",
-                    active_copy_fmt.menu_label(),
-                    rc,
-                    cc
-                )
+                i18n_grid::format_copy_tip_range(active_copy_menu, rc, cc, locale)
             } else {
-                format!(
-                    "切换 ⌘C 默认复制格式（当前：{}）",
-                    active_copy_fmt.menu_label()
-                )
+                i18n_grid::format_copy_tip_default(active_copy_menu, locale)
             };
             right_tools = right_tools.child(
                 Button::new("res-copy-format-menu")
@@ -4363,14 +4486,14 @@ impl Render for ResultGridView {
                     .dropdown_caret(true)
                     .tooltip(copy_tip)
                     .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                        menu = menu.min_w(px(232.0));
+                        menu = menu.min_w(px(268.0));
                         if has_any_copy_target {
                             let g_now = grid_ent.clone();
                             menu = menu
                                 .item(
-                                    PopupMenuItem::new(format!(
-                                        "立即复制当前选区 ({})  ⌘C",
-                                        active_copy_fmt.short_label()
+                                    PopupMenuItem::new(i18n_grid::format_copy_now_menu_item(
+                                        active_copy_short,
+                                        locale,
                                     ))
                                     .icon(IconName::Copy)
                                     .on_click(move |_, _, cx| {
@@ -4384,19 +4507,22 @@ impl Render for ResultGridView {
                         for &fmt in ResultCopyFormat::ALL {
                             let g_fmt = grid_ent.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(format!("默认格式：{}", fmt.menu_label()))
-                                    .checked(active_copy_fmt == fmt)
-                                    .on_click(move |_, _, cx| {
-                                        g_fmt.update(cx, |this, cx| {
-                                            this.set_active_copy_format(fmt, cx);
-                                        });
-                                    }),
+                                PopupMenuItem::new(i18n_grid::format_default_copy_format_item(
+                                    fmt.menu_label_for(locale),
+                                    locale,
+                                ))
+                                .checked(active_copy_fmt == fmt)
+                                .on_click(move |_, _, cx| {
+                                    g_fmt.update(cx, |this, cx| {
+                                        this.set_active_copy_format(fmt, cx);
+                                    });
+                                }),
                             );
                         }
                         if selected_row_count > 0 || selected_cell_range_dims.is_some() {
                             let g_clear = grid_ent.clone();
                             menu = menu.separator().item(
-                                PopupMenuItem::new("清空当前选区 (Esc)")
+                                PopupMenuItem::new(ResultGridMsg::ClearSelectionMenuItem.get(locale))
                                     .icon(ComponentIconName::Close)
                                     .on_click(move |_, _, cx| {
                                         g_clear.update(cx, |this, cx| this.clear_selected_rows(cx));
@@ -4412,7 +4538,7 @@ impl Render for ResultGridView {
             {
                 right_tools = right_tools.child(
                     zql_icon_button("res-inline-edit-btn", IconName::Pencil)
-                        .tooltip("编辑当前行")
+                        .tooltip(ResultGridMsg::EditCurrentRowTooltip.get(locale))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_row_edit(raw_row, data_col, window, cx);
                         })),
@@ -4423,7 +4549,10 @@ impl Render for ResultGridView {
                 right_tools = right_tools
                     .child(
                         zql_icon_button("res-inline-discard", IconName::Undo2)
-                            .tooltip(format!("放弃 {pending_edit_count} 处未提交修改"))
+                            .tooltip(i18n_grid::format_discard_pending_tooltip(
+                                pending_edit_count,
+                                locale,
+                            ))
                             .disabled(self.committing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_row_edit_state(cx);
@@ -4440,7 +4569,10 @@ impl Render for ResultGridView {
                             .small()
                             .compact()
                             .icon(IconName::Save)
-                            .tooltip(format!("提交 {pending_edit_count} 处行内修改"))
+                            .tooltip(i18n_grid::format_commit_pending_tooltip(
+                                pending_edit_count,
+                                locale,
+                            ))
                             .disabled(self.committing || self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
                     );
@@ -4449,7 +4581,7 @@ impl Render for ResultGridView {
             let on_export = self.on_export.clone();
             right_tools = right_tools.child(
                 zql_icon_button("res-export-btn", IconName::Download)
-                    .tooltip("导出查询结果")
+                    .tooltip(ResultGridMsg::ExportResultsTooltip.get(locale))
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_export {
                             cb(window, cx);
@@ -4459,6 +4591,8 @@ impl Render for ResultGridView {
         } else if is_empty_idle {
             right_tools = right_tools.child(self.render_page_size_control(
                 "res-idle-page-size",
+                ResultGridMsg::PageSizeIdleTooltip.get(locale),
+                locale,
                 &tokens,
                 cx,
             ));
@@ -4484,18 +4618,18 @@ impl Render for ResultGridView {
                 tokens.success
             };
             let elapsed_prefix = if self.active_result_is_shared_elapsed() {
-                "总耗时 "
+                ResultGridMsg::SharedElapsedPrefix.get(locale)
             } else {
                 ""
             };
             let range_text = if res.rows.is_empty() {
-                "0 行".to_string()
+                ResultGridMsg::ZeroRows.get(locale).to_string()
             } else {
-                format!(
-                    "第 {}–{} 行（本页 {} 行）",
+                i18n_grid::format_row_range(
                     res.offset + 1,
                     res.offset + res.rows.len(),
-                    res.rows.len()
+                    res.rows.len(),
+                    locale,
                 )
             };
 
@@ -4526,14 +4660,14 @@ impl Render for ResultGridView {
                 });
             if is_local_fallback {
                 left_meta = left_meta.child(tinted_badge(
-                    "本地筛选/排序",
+                    ResultGridMsg::LocalFilterSortBadge.get(locale),
                     tokens.warning,
                     &tokens,
                 ));
             }
             if selected_row_count > 0 {
                 left_meta = left_meta.child(tinted_badge(
-                    format!("已选 {selected_row_count} 行"),
+                    i18n_grid::format_selected_rows_badge(selected_row_count, locale),
                     tokens.primary,
                     &tokens,
                 ));
@@ -4541,7 +4675,7 @@ impl Render for ResultGridView {
                 && (r_cnt > 1 || c_cnt > 1)
             {
                 left_meta = left_meta.child(tinted_badge(
-                    format!("已选 {r_cnt} 行 × {c_cnt} 列"),
+                    i18n_grid::format_selected_range_badge(r_cnt, c_cnt, locale),
                     tokens.primary,
                     &tokens,
                 ));
@@ -4599,7 +4733,13 @@ impl Render for ResultGridView {
                 left_meta = left_meta.child(stat_pill);
             }
 
-            let page_size_ctrl = self.render_page_size_control("res-footer-page-size", &tokens, cx);
+            let page_size_ctrl = self.render_page_size_control(
+                "res-footer-page-size",
+                ResultGridMsg::PageSizeFooterTooltip.get(locale),
+                locale,
+                &tokens,
+                cx,
+            );
 
             let right_pager = div()
                 .flex()
@@ -4610,7 +4750,7 @@ impl Render for ResultGridView {
                 .child(hairline_v(12.0, &tokens))
                 .child(
                     zql_icon_button("res-page-prev", IconName::ChevronLeft)
-                        .tooltip("上一页")
+                        .tooltip(ResultGridMsg::PrevPageTooltip.get(locale))
                         .disabled(disable_prev)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(cb) = this.on_page.clone() {
@@ -4624,11 +4764,11 @@ impl Render for ResultGridView {
                         .px(px(SPACE_XS))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(format!("第 {page_num} 页")),
+                        .child(i18n_grid::format_page_number(page_num, locale)),
                 )
                 .child(
                     zql_icon_button("res-page-next", IconName::ChevronRight)
-                        .tooltip("下一页")
+                        .tooltip(ResultGridMsg::NextPageTooltip.get(locale))
                         .disabled(disable_next)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(cb) = this.on_page.clone() {
@@ -4658,16 +4798,11 @@ impl Render for ResultGridView {
                     .get(c)
                     .map(|col| col.label.clone())
             });
-            let heading = match col_hint {
-                Some(col_label) => format!(
-                    "编辑第 {} 行 · 字段「{col_label}」（Tab 切列 · Enter 完成 · Esc 取消）",
-                    raw_row + 1
-                ),
-                None => format!(
-                    "编辑第 {} 行（Tab 切列 · Enter 完成 · Esc 取消）",
-                    raw_row + 1
-                ),
-            };
+            let heading = i18n_grid::format_edit_bar_heading(
+                raw_row + 1,
+                col_hint.as_deref(),
+                locale,
+            );
             let edit_left = div()
                 .min_w_0()
                 .overflow_hidden()
@@ -4693,7 +4828,7 @@ impl Render for ResultGridView {
                     Button::new("res-row-edit-null")
                         .ghost()
                         .small()
-                        .label("设为 NULL")
+                        .label(ResultGridMsg::EditBarSetNull.get(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.apply_inline_row_edit(cx);
                             this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
@@ -4703,7 +4838,7 @@ impl Render for ResultGridView {
                     Button::new("res-row-edit-empty")
                         .ghost()
                         .small()
-                        .label("空字符串")
+                        .label(ResultGridMsg::EditBarEmptyStr.get(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.apply_inline_row_edit(cx);
                             this.stage_cell_value(
@@ -4718,7 +4853,7 @@ impl Render for ResultGridView {
                     Button::new("res-row-edit-cancel")
                         .ghost()
                         .small()
-                        .label("取消")
+                        .label(ResultGridMsg::EditBarCancel.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_inline_row_edit(cx);
                         })),
@@ -4727,7 +4862,7 @@ impl Render for ResultGridView {
                     Button::new("res-row-edit-apply")
                         .primary()
                         .small()
-                        .label("完成")
+                        .label(ResultGridMsg::EditBarApply.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.apply_inline_row_edit(cx);
                         })),
@@ -4744,21 +4879,23 @@ impl Render for ResultGridView {
         // Error overlay banner above stale results
         let error_strip = self.stale_error.clone().map(|err_msg| {
             let retry_cb = self.on_retry.clone();
-            div().p(px(SPACE_SM)).child(ErrorBanner::render_with_title(
+            div().p(px(SPACE_SM)).child(ErrorBanner::render_with_title_for(
                 "res-stale-retry",
-                "SQL 执行失败",
+                ResultGridMsg::SqlExecFailedTitle.get(locale),
                 err_msg,
                 retry_cb.map(|cb| {
                     move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                         cb(window, cx);
                     }
                 }),
+                locale,
                 &tokens,
             ))
         });
 
         let content = if self.loading {
-            PanelLoading::render("正在执行查询...", &tokens).into_any_element()
+            PanelLoading::render(ResultGridMsg::LoadingQuery.get(locale), &tokens)
+                .into_any_element()
         } else {
             match self.sub_tab {
                 ResultSubTab::Explain if self.has_explain(cx) => {
@@ -4902,7 +5039,7 @@ impl Render for ResultGridView {
                                         .text_size(px(FONT_LG))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(ThemeTokens::color(tokens.text))
-                                        .child("语句执行完成"),
+                                        .child(ResultGridMsg::StatementCompleted.get(locale)),
                                 )
                                 .child(
                                     div()
@@ -4910,12 +5047,18 @@ impl Render for ResultGridView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .child(tinted_badge(
-                                            format!("影响 {} 行", res.affected_rows),
+                                            i18n_grid::format_affected_rows_badge(
+                                                res.affected_rows,
+                                                locale,
+                                            ),
                                             tokens.success,
                                             &tokens,
                                         ))
                                         .child(tinted_badge(
-                                            format!("耗时 {} ms", res.elapsed_ms),
+                                            i18n_grid::format_elapsed_ms_badge(
+                                                res.elapsed_ms,
+                                                locale,
+                                            ),
                                             tokens.code_type,
                                             &tokens,
                                         )),
@@ -4980,8 +5123,8 @@ impl Render for ResultGridView {
                     } else {
                         guide_strip(
                             IconName::Table2,
-                            "尚无执行结果",
-                            "按 ⌘↵ 执行当前语句，或点击右上角「执行」运行查询",
+                            ResultGridMsg::EmptyResultsTitle.get(locale),
+                            ResultGridMsg::EmptyResultsHint.get(locale),
                             &tokens,
                         )
                     }
@@ -5038,7 +5181,7 @@ impl Render for ResultGridView {
                 Button::new("res-conflict-refresh")
                     .primary()
                     .icon(IconName::RefreshCw)
-                    .label("放弃修改并刷新最新行")
+                    .label(ResultGridMsg::ConflictDiscardAndRefresh.get(locale))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.conflict_modal = None;
                         this.conflict_focused = false;
@@ -5055,10 +5198,10 @@ impl Render for ResultGridView {
                     .into_any_element(),
             ];
 
-            Some(render_conflict_modal(
+            Some(render_conflict_modal_for(
                 ConflictModalSpec {
                     id: "res-conflict".into(),
-                    title: "行内编辑并发冲突".into(),
+                    title: ResultGridMsg::ConflictModalTitle.get(locale).into(),
                     message: conflict.message.clone().into(),
                     deleted_remotely,
                     rows,
@@ -5066,6 +5209,7 @@ impl Render for ResultGridView {
                     on_cancel,
                     footer_actions,
                 },
+                locale,
                 window,
                 &tokens,
             ))
@@ -5197,16 +5341,16 @@ impl Render for ResultGridView {
                             ),
                         )
                         .child(
-                            div().w(px(140.0)).child(
+                            div().w(px(164.0)).child(
                                 Select::new(&self.draft_filter_op_select)
                                     .id("res-cf-op-select")
                                     .small()
-                                    .menu_width(px(164.0)),
+                                    .menu_width(px(210.0)),
                             ),
                         )
                         .children(takes_val.then(|| {
                             div()
-                                .w(px(180.0))
+                                .w(px(210.0))
                                 .child(Input::new(&self.draft_filter_val_input).small())
                         }))
                         .child(
@@ -5214,7 +5358,7 @@ impl Render for ResultGridView {
                                 .primary()
                                 .small()
                                 .icon(IconName::Plus)
-                                .label("添加条件")
+                                .label(ResultGridMsg::FilterAddRule.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_column_filter_rule(window, cx);
                                 })),
@@ -5223,7 +5367,7 @@ impl Render for ResultGridView {
                             Button::new("res-cf-clear")
                                 .ghost()
                                 .small()
-                                .label("清空全部")
+                                .label(ResultGridMsg::FilterClearAll.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_column_filters(window, cx);
                                 }))
@@ -5242,13 +5386,13 @@ impl Render for ResultGridView {
                                 Some(v) => format!(
                                     "{} {} \"{}\"",
                                     rule.column,
-                                    filter_operator_label(rule.operator),
+                                    filter_operator_label_for(rule.operator, locale),
                                     v
                                 ),
                                 None => format!(
                                     "{} {}",
                                     rule.column,
-                                    filter_operator_label(rule.operator)
+                                    filter_operator_label_for(rule.operator, locale)
                                 ),
                             };
                             div()
@@ -5782,13 +5926,30 @@ mod multi_result_tests {
         let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
         del.load(&res, ThemeTokens::light());
 
-        // 自适应初始列宽保证长列名不被 148px 截断，且 Tooltip 包含真实类型与备注
+        // 自适应初始列宽保证长列名不被 148px 截断，且 Tooltip 包含真实类型与备注（显式覆盖三语）
         assert!(del.col_initial_widths[1] >= 150.0);
-        let tip = format_result_column_tooltip(&del.columns[2], false);
-        assert!(tip.contains("pay_amount"));
-        assert!(tip.contains("类型: decimal(10,2)"));
-        assert!(tip.contains("来源: bill_record.pay_amount"));
-        assert!(tip.contains("备注: 实付金额（元）"));
+        let tip_cn = format_result_column_tooltip_for(&del.columns[2], false, Locale::ZhCn);
+        assert!(tip_cn.contains("pay_amount"));
+        assert!(tip_cn.contains("类型: decimal(10,2)"));
+        assert!(tip_cn.contains("来源: bill_record.pay_amount"));
+        assert!(tip_cn.contains("备注: 实付金额（元）"));
+
+        let tip_tw = format_result_column_tooltip_for(&del.columns[2], false, Locale::ZhTw);
+        assert!(tip_tw.contains("pay_amount"));
+        assert!(tip_tw.contains("類型: decimal(10,2)"));
+        assert!(tip_tw.contains("來源: bill_record.pay_amount"));
+        assert!(tip_tw.contains("備註: 实付金额（元）"));
+
+        let tip_en = format_result_column_tooltip_for(&del.columns[2], false, Locale::En);
+        assert!(tip_en.contains("pay_amount"));
+        assert!(tip_en.contains("Type: decimal(10,2)"));
+        assert!(tip_en.contains("Source: bill_record.pay_amount"));
+        assert!(tip_en.contains("Comment: 实付金额（元）"));
+        // Verify label prefixes (without business remarks) contain zero CJK in English
+        let mut col_no_cjk_rem = del.columns[2].clone();
+        col_no_cjk_rem.remarks = Some("Paid amount (USD)".into());
+        let tip_en_pure = format_result_column_tooltip_for(&col_no_cjk_rem, true, Locale::En);
+        assert!(!zql_core::i18n::contains_cjk(&tip_en_pure));
 
         // 反向框选（从右下角第 1 行第 2 列 拖到 左上角第 0 行第 1 列 -> 2 行 × 2 列子矩阵）
         del.cell_range = Some(CellRangeSelection {

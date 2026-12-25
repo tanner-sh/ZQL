@@ -6,9 +6,10 @@
 //!   and guides DPI deployment or Tier 3 `DmJdbcDriver18.jar` JDBC Agent fallback.
 //! - With `--features dpi`, dynamically loads `libdmdpi` at runtime via `libloading`.
 
+use crate::i18n::{self, Locale};
 use crate::protocol::{OpenSessionRequest, RpcError, RpcResult};
 use crate::server::{AgentBackend, AgentSessionHandle};
-use crate::url::parse_dm_url;
+use crate::url::parse_dm_url_for;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -72,7 +73,7 @@ pub fn find_dm_dpi_library() -> Option<PathBuf> {
     None
 }
 
-async fn probe_tcp(host: &str, port: u16, timeout_secs: u64) -> String {
+async fn probe_tcp(host: &str, port: u16, timeout_secs: u64, locale: Locale) -> String {
     let addr = format!("{host}:{port}");
     match tokio::time::timeout(
         Duration::from_secs(timeout_secs.clamp(1, 5)),
@@ -80,9 +81,9 @@ async fn probe_tcp(host: &str, port: u16, timeout_secs: u64) -> String {
     )
     .await
     {
-        Ok(Ok(_)) => format!("TCP 端口 {addr} 可达"),
-        Ok(Err(e)) => format!("TCP 端口 {addr} 不可达：{e}"),
-        Err(_) => format!("TCP 探测 {addr} 超时"),
+        Ok(Ok(_)) => i18n::tcp_port_reachable(locale, &addr),
+        Ok(Err(e)) => i18n::tcp_port_unreachable(locale, &addr, &e),
+        Err(_) => i18n::tcp_probe_timeout(locale, &addr),
     }
 }
 
@@ -109,24 +110,22 @@ impl AgentBackend for DmAgentBackend {
     }
 
     async fn open_session(&self, req: OpenSessionRequest) -> RpcResult<Arc<dyn AgentSessionHandle>> {
-        let endpoint = parse_dm_url(&req.jdbc_url).map_err(RpcError::bad_request)?;
+        let locale = Locale::parse_optional(req.locale.as_deref())
+            .unwrap_or_else(i18n::current_locale);
+        let endpoint = parse_dm_url_for(&req.jdbc_url, locale).map_err(RpcError::bad_request)?;
         let dpi_lib = find_dm_dpi_library();
 
         #[cfg(feature = "dpi")]
         if let Some(ref lib_path) = dpi_lib {
-            let sess = dm_dpi::DmDpiSession::connect(lib_path, &req, &endpoint).await?;
+            let sess = dm_dpi::DmDpiSession::connect(lib_path, &req, &endpoint, locale).await?;
             return Ok(Arc::new(sess));
         }
 
-        let tcp_status = probe_tcp(&endpoint.host, endpoint.port, req.connect_timeout_secs).await;
+        let tcp_status = probe_tcp(&endpoint.host, endpoint.port, req.connect_timeout_secs, locale).await;
         let reason = if !cfg!(feature = "dpi") {
-            format!(
-                "达梦 DM8 独立原生 Agent 当前以纯 Rust 诊断模式编译（未启用 `--features dpi`）。{tcp_status}。如需原生 DPI 进程外直连，请安装达梦客户端并运行 `cargo build --release --bin zql-agent-dm --features dpi` 且设置 `DM_HOME` / `ZQL_DM_LIB_DIR`；或直接将 `DmJdbcDriver18.jar` 放入 `<ZQL_HOME>/drivers/jdbc/` 并切换至 `jdbc-agent` 模式。"
-            )
+            i18n::dm_diagnostic_no_dpi_feature(locale, &tcp_status)
         } else {
-            format!(
-                "达梦 DM8 独立原生 Agent 已启用 DPI 支持，但未在本机检测到 `libdmdpi` 动态库。{tcp_status}。请设置 `DM_HOME` / `ZQL_DM_LIB_DIR`（或 `ZQL_DM_LIB_PATH`），或切换至通用 JDBC Agent（放入 `DmJdbcDriver18.jar`）。"
-            )
+            i18n::dm_diagnostic_missing_libdmdpi(locale, &tcp_status)
         };
 
         Err(RpcError::not_implemented_with_details(
@@ -226,21 +225,16 @@ mod dm_dpi {
     }
 
     impl DpiSymbols {
-        fn load(path: &Path) -> RpcResult<Self> {
+        fn load(path: &Path, locale: Locale) -> RpcResult<Self> {
             unsafe {
                 let lib = Library::new(path).map_err(|e| {
-                    RpcError::bad_gateway(format!(
-                        "加载达梦 DPI 动态库（{}）失败：{e}",
-                        path.display()
-                    ))
+                    RpcError::bad_gateway(i18n::dm_load_lib_failed(locale, &path.display(), &e))
                 })?;
                 macro_rules! sym {
                     ($name:literal, $ty:ty) => {{
                         *lib.get::<$ty>($name).map_err(|e| {
-                            RpcError::bad_gateway(format!(
-                                "达梦 DPI 动态库缺少符号 {}：{e}",
-                                String::from_utf8_lossy($name)
-                            ))
+                            let sym_name = String::from_utf8_lossy($name);
+                            RpcError::bad_gateway(i18n::dm_missing_symbol(locale, &sym_name, &e))
                         })?
                     }};
                 }
@@ -286,14 +280,15 @@ mod dm_dpi {
             sql: &str,
             params: &[CellValue],
             max_rows: usize,
+            locale: Locale,
         ) -> RpcResult<QueryResponsePayload> {
             let rendered = interpolate_dm_sql(sql, params);
             let csql = CString::new(rendered.replace('\0', ""))
-                .map_err(|e| RpcError::bad_request(format!("SQL 包含非法字节：{e}")))?;
+                .map_err(|e| RpcError::bad_request(i18n::dm_sql_invalid_bytes(locale, &e)))?;
             let mut stmt: *mut c_void = ptr::null_mut();
             let rc = unsafe { (self.syms.alloc_stmt)(self.con, &mut stmt) };
             if !Self::ok(rc) {
-                return Err(RpcError::sql_error(format!("达梦 DPI 分配语句句柄失败（rc={rc}）")));
+                return Err(RpcError::sql_error(i18n::dm_alloc_stmt_failed(locale, rc)));
             }
 
             let exec_rc = unsafe { (self.syms.exec_direct)(stmt, csql.as_ptr()) };
@@ -301,7 +296,7 @@ mod dm_dpi {
                 unsafe {
                     let _ = (self.syms.free_stmt)(stmt, DSQL_DROP);
                 }
-                return Err(RpcError::sql_error(format!("达梦 DPI 执行 SQL 失败（rc={exec_rc}）")));
+                return Err(RpcError::sql_error(i18n::dm_exec_sql_failed(locale, exec_rc)));
             }
 
             let mut num_cols: c_short = 0;
@@ -386,7 +381,7 @@ mod dm_dpi {
                     unsafe {
                         let _ = (self.syms.free_stmt)(stmt, DSQL_DROP);
                     }
-                    return Err(RpcError::sql_error(format!("达梦 DPI 读取结果集失败（rc={frc}）")));
+                    return Err(RpcError::sql_error(i18n::dm_fetch_failed(locale, frc)));
                 }
                 if max_rows > 0 && rows.len() >= max_rows {
                     has_more = true;
@@ -467,6 +462,7 @@ mod dm_dpi {
             lib_path: &Path,
             req: &OpenSessionRequest,
             ep: &DmEndpoint,
+            locale: Locale,
         ) -> RpcResult<Self> {
             let lib_path = lib_path.to_path_buf();
             let server = format!("{}:{}", ep.host, ep.port);
@@ -475,11 +471,11 @@ mod dm_dpi {
             let schema = req.default_schema.clone().or_else(|| ep.schema.clone());
 
             let state = tokio::task::spawn_blocking(move || -> RpcResult<DpiState> {
-                let syms = DpiSymbols::load(&lib_path)?;
+                let syms = DpiSymbols::load(&lib_path, locale)?;
                 let mut env: *mut c_void = ptr::null_mut();
                 let rc = unsafe { (syms.alloc_env)(&mut env) };
                 if !DpiState::ok(rc) {
-                    return Err(RpcError::bad_gateway(format!("dpi_alloc_env 失败（rc={rc}）")));
+                    return Err(RpcError::bad_gateway(i18n::dm_alloc_env_failed(locale, rc)));
                 }
                 let mut con: *mut c_void = ptr::null_mut();
                 let rc = unsafe { (syms.alloc_con)(env, &mut con) };
@@ -487,7 +483,7 @@ mod dm_dpi {
                     unsafe {
                         let _ = (syms.free_env)(env);
                     }
-                    return Err(RpcError::bad_gateway(format!("dpi_alloc_con 失败（rc={rc}）")));
+                    return Err(RpcError::bad_gateway(i18n::dm_alloc_con_failed(locale, rc)));
                 }
                 let c_srv = CString::new(server).unwrap_or_default();
                 let c_usr = CString::new(username).unwrap_or_default();
@@ -500,16 +496,16 @@ mod dm_dpi {
                     closed: false,
                 };
                 if !DpiState::ok(rc) {
-                    return Err(RpcError::bad_gateway(format!("达梦 DM8 DPI 登录失败（rc={rc}）")));
+                    return Err(RpcError::bad_gateway(i18n::dm_login_failed(locale, rc)));
                 }
                 if let Some(ns) = schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let esc = ns.replace('"', "\"\"");
-                    let _ = state.execute_sql(&format!("SET SCHEMA \"{esc}\""), &[], 0);
+                    let _ = state.execute_sql(&format!("SET SCHEMA \"{esc}\""), &[], 0, locale);
                 }
                 Ok(state)
             })
             .await
-            .map_err(|e| RpcError::bad_gateway(format!("达梦 DPI 连接任务异常：{e}")))??;
+            .map_err(|e| RpcError::bad_gateway(i18n::dm_connect_task_failed(locale, &e)))??;
 
             Ok(Self {
                 username: req.username.clone(),
@@ -521,22 +517,29 @@ mod dm_dpi {
     #[async_trait]
     impl AgentSessionHandle for DmDpiSession {
         async fn ping(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            guard.execute_sql("SELECT 1 FROM DUAL", &[], 1)?;
+            guard.execute_sql("SELECT 1 FROM DUAL", &[], 1, locale)?;
             Ok(())
         }
 
         async fn server_info(&self) -> RpcResult<DatabaseServerInfo> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let ver = guard
-                .execute_sql("SELECT ID_CODE FROM V$VERSION WHERE ROWNUM = 1", &[], 1)
+                .execute_sql("SELECT ID_CODE FROM V$VERSION WHERE ROWNUM = 1", &[], 1, locale)
                 .ok()
                 .and_then(|r| r.rows.into_iter().next())
                 .and_then(|r| r.into_iter().next())
                 .and_then(|v| v.as_text())
                 .unwrap_or_else(|| "DM8".into());
             let cur_ns = guard
-                .execute_sql("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL", &[], 1)
+                .execute_sql(
+                    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+                    &[],
+                    1,
+                    locale,
+                )
                 .ok()
                 .and_then(|r| r.rows.into_iter().next())
                 .and_then(|r| r.into_iter().next())
@@ -559,11 +562,12 @@ mod dm_dpi {
             _timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<QueryResponsePayload> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("SQL 执行已被取消"));
+                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
             }
             let guard = self.state.lock().await;
-            guard.execute_sql(sql, params, max_rows)
+            guard.execute_sql(sql, params, max_rows, locale)
         }
 
         async fn execute_update(
@@ -573,11 +577,12 @@ mod dm_dpi {
             _timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<UpdateResponsePayload> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("SQL 执行已被取消"));
+                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
             }
             let guard = self.state.lock().await;
-            let res = guard.execute_sql(sql, params, 0)?;
+            let res = guard.execute_sql(sql, params, 0, locale)?;
             Ok(UpdateResponsePayload {
                 affected_rows: res.affected_rows,
                 warnings: res.warnings,
@@ -585,8 +590,9 @@ mod dm_dpi {
         }
 
         async fn execute_batch(&self, sql: &str) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
-            guard.execute_sql(sql, &[], 0)?;
+            guard.execute_sql(sql, &[], 0, locale)?;
             Ok(())
         }
 
@@ -595,31 +601,35 @@ mod dm_dpi {
         }
 
         async fn commit_transaction(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let rc = unsafe { (guard.syms.commit)(guard.con) };
             if DpiState::ok(rc) {
                 Ok(())
             } else {
-                Err(RpcError::sql_error(format!("达梦 DPI 提交事务失败（rc={rc}）")))
+                Err(RpcError::sql_error(i18n::dm_commit_failed(locale, rc)))
             }
         }
 
         async fn rollback_transaction(&self) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let rc = unsafe { (guard.syms.rollback)(guard.con) };
             if DpiState::ok(rc) {
                 Ok(())
             } else {
-                Err(RpcError::sql_error(format!("达梦 DPI 回滚事务失败（rc={rc}）")))
+                Err(RpcError::sql_error(i18n::dm_rollback_failed(locale, rc)))
             }
         }
 
         async fn current_namespace(&self) -> RpcResult<Option<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let res = guard.execute_sql(
                 "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
                 &[],
                 1,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -630,18 +640,21 @@ mod dm_dpi {
         }
 
         async fn activate_namespace(&self, namespace: &str) -> RpcResult<()> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let esc = namespace.replace('"', "\"\"");
-            guard.execute_sql(&format!("SET SCHEMA \"{esc}\""), &[], 0)?;
+            guard.execute_sql(&format!("SET SCHEMA \"{esc}\""), &[], 0, locale)?;
             Ok(())
         }
 
         async fn list_namespaces(&self) -> RpcResult<Vec<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let res = guard.execute_sql(
                 "SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH' ORDER BY NAME",
                 &[],
                 2000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -651,6 +664,7 @@ mod dm_dpi {
         }
 
         async fn list_objects(&self, namespace: Option<&str>) -> RpcResult<Vec<RawObjectSummary>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(ToString::to_string)
@@ -659,6 +673,7 @@ mod dm_dpi {
                 "SELECT OWNER, TABLE_NAME, 'TABLE', NULL FROM ALL_TABLES WHERE OWNER = ? ORDER BY TABLE_NAME",
                 &[CellValue::String(owner)],
                 5000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -679,6 +694,7 @@ mod dm_dpi {
             namespace: Option<&str>,
             table: &str,
         ) -> RpcResult<Vec<ColumnInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(ToString::to_string)
@@ -687,6 +703,7 @@ mod dm_dpi {
                 "SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_SCALE, NULLABLE, DATA_DEFAULT FROM ALL_TAB_COLUMNS WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID",
                 &[CellValue::String(owner), CellValue::String(table.to_string())],
                 2000,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -716,6 +733,7 @@ mod dm_dpi {
             namespace: Option<&str>,
             table: &str,
         ) -> RpcResult<Vec<IndexInfo>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(ToString::to_string)
@@ -724,6 +742,7 @@ mod dm_dpi {
                 "SELECT i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.OWNER = ic.INDEX_OWNER AND i.INDEX_NAME = ic.INDEX_NAME WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
                 &[CellValue::String(owner), CellValue::String(table.to_string())],
                 2000,
+                locale,
             )?;
             let mut out: Vec<IndexInfo> = Vec::new();
             for r in res.rows {
@@ -762,6 +781,7 @@ mod dm_dpi {
             object_name: &str,
             object_type: Option<&str>,
         ) -> RpcResult<Option<String>> {
+            let locale = i18n::current_locale();
             let guard = self.state.lock().await;
             let owner = namespace
                 .map(ToString::to_string)
@@ -775,6 +795,7 @@ mod dm_dpi {
                     CellValue::String(owner),
                 ],
                 1,
+                locale,
             )?;
             Ok(res
                 .rows
@@ -789,8 +810,9 @@ mod dm_dpi {
             req: &RoutineInvokeParams,
             cancel: CancellationToken,
         ) -> RpcResult<RoutineInvokeResult> {
+            let locale = i18n::current_locale();
             if cancel.is_cancelled() {
-                return Err(RpcError::cancelled("例程调用已被取消"));
+                return Err(RpcError::cancelled(i18n::routine_cancelled(locale)));
             }
             let started = std::time::Instant::now();
             let guard = self.state.lock().await;
@@ -810,7 +832,7 @@ mod dm_dpi {
             } else {
                 format!("CALL {qualified}({placeholders})")
             };
-            let q = guard.execute_sql(&sql, &in_binds, req.max_rows)?;
+            let q = guard.execute_sql(&sql, &in_binds, req.max_rows, locale)?;
             let ret = if req.kind.eq_ignore_ascii_case("FUNCTION") {
                 q.rows.first().and_then(|r| r.first()).cloned()
             } else {

@@ -113,18 +113,33 @@ async fn managed_files_reject_embedded_commit_and_report_real_rollback_outcomes(
         "INSERT INTO items VALUES(3); INSERT OR ROLLBACK INTO items VALUES(3);",
     )
     .unwrap();
-    let failed = files.execute_file(&request).await.unwrap();
-    assert_eq!(failed.status, "FAILED");
-    assert_eq!(
-        failed.transaction_outcome.as_deref(),
-        Some("ROLLBACK_FAILED")
-    );
-    assert_eq!(failed.rollback_count, 0);
-    let message = failed.message.unwrap();
-    assert!(
-        message.contains("UNIQUE") && message.contains("回滚失败"),
-        "{message}"
-    );
+    for &locale in zql_core::i18n::Locale::ALL {
+        let failed = zql_ops::i18n::with_locale_async(locale, files.execute_file(&request))
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "FAILED");
+        assert_eq!(
+            failed.transaction_outcome.as_deref(),
+            Some("ROLLBACK_FAILED")
+        );
+        assert_eq!(failed.rollback_count, 0);
+        let message = failed.message.unwrap();
+        assert!(message.contains("UNIQUE"), "{message}");
+        let expected_marker = match locale {
+            zql_core::i18n::Locale::ZhCn => "事务回滚失败",
+            zql_core::i18n::Locale::ZhTw => "交易回滾失敗",
+            zql_core::i18n::Locale::En => "Transaction rollback failed",
+        };
+        assert!(
+            message.contains(expected_marker),
+            "locale={locale}, message={message}"
+        );
+        if locale == zql_core::i18n::Locale::En {
+            assert!(!zql_core::i18n::contains_cjk(&message), "{message}");
+        }
+        // Clean up the inserted row so the next locale iteration reproduces the same constraint failure
+        env.exec(id, "DELETE FROM items").await;
+    }
 
     std::fs::write(&request.file_path, "INSERT INTO items VALUES(4);").unwrap();
     request.schema_name = Some("missing".into());

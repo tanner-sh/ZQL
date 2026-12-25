@@ -71,9 +71,11 @@ fn ensure_idle(state: &ServerState, id: i64) -> ApiResult<()> {
         .as_deref()
         == Some("RUNNING")
     {
-        return Err(
-            ZqlError::conflict(ErrorCode::BackupAlreadyRunning, "请等待备份任务结束。").into(),
-        );
+        return Err(ZqlError::conflict(
+            ErrorCode::BackupAlreadyRunning,
+            ApiMsg::BackupWaitUntilFinished.text(),
+        )
+        .into());
     }
     Ok(())
 }
@@ -126,7 +128,7 @@ fn save(
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
     {
-        return Err(ZqlError::bad_request("远程备份禁止指定本机程序路径和额外参数。").into());
+        return Err(ZqlError::bad_request(ApiMsg::RemoteBackupNoLocalToolPath.text()).into());
     }
     req.tool_path = None;
     req.extra_args = None;
@@ -231,7 +233,7 @@ impl Page {
     fn connection(&self, state: &ServerState, ctx: &AuthContext) -> ApiResult<i64> {
         let id = self
             .connection_id
-            .ok_or_else(|| ZqlError::bad_request("请指定连接。"))?;
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::ConnectionRequired.text()))?;
         ctx.require_permissions(&state.services.store, id, &[Perm::BackupRestore])?;
         Ok(id)
     }
@@ -316,7 +318,9 @@ fn checked_row(
     let task = check_task(state, ctx, id, false)?;
     let row = state.services.store.get_backup_history(hid)?;
     if row.task_id != id || row.connection_id != task.connection_id {
-        return Err(ZqlError::not_found(ErrorCode::NotFound, "该任务下没有此备份记录。").into());
+        return Err(
+            ZqlError::not_found(ErrorCode::NotFound, ApiMsg::BackupHistoryNotInTask.text()).into(),
+        );
     }
     Ok(row)
 }
@@ -385,25 +389,29 @@ pub(super) async fn delete_history(
     ensure_idle(&state, id)?;
     if q.delete_file {
         if row.remote_path.is_some() {
-            return Err(ZqlError::bad_request("远端文件请通过存储服务管理。").into());
+            return Err(
+                ZqlError::bad_request(ApiMsg::RemoteBackupFileManageViaStorage.text()).into(),
+            );
         }
         let handle = state.services.ops.backup.materialize(&row).await?;
         tokio::fs::remove_file(&handle.path)
             .await
-            .map_err(|_| ZqlError::internal("删除备份文件失败。"))?;
+            .map_err(|_| ZqlError::internal(ApiMsg::DeleteBackupFileFailed.text()))?;
     }
     state.services.store.delete_backup_history(id, hid)?;
-    Ok(Json(json!({"ok":true,"message":"已删除备份历史"})))
+    Ok(Json(
+        json!({"ok":true,"message":ApiMsg::BackupHistoryDeleted.text()}),
+    ))
 }
 
 async fn download(state: &ServerState, row: &BackupHistoryRecord) -> ApiResult<Response> {
     if row.status != "SUCCESS" {
-        return Err(ZqlError::bad_request("只能下载成功的备份。").into());
+        return Err(ZqlError::bad_request(ApiMsg::BackupDownloadSuccessOnly.text()).into());
     }
     let handle = state.services.ops.backup.materialize(row).await?;
     let file = tokio::fs::File::open(&handle.path)
         .await
-        .map_err(|_| ZqlError::bad_request("备份文件不可读。"))?;
+        .map_err(|_| ZqlError::bad_request(ApiMsg::BackupFileUnreadable.text()))?;
     let chunks = tokio_util::io::ReaderStream::new(file);
     let stream = futures::StreamExt::map(chunks, move |chunk| {
         let _guard = &handle;
@@ -443,7 +451,10 @@ pub(super) async fn download_latest(
         .into_iter()
         .find(|r| r.status == "SUCCESS")
         .ok_or_else(|| {
-            ZqlError::not_found(ErrorCode::ArtifactFileMissing, "该任务没有成功的备份。")
+            ZqlError::not_found(
+                ErrorCode::ArtifactFileMissing,
+                ApiMsg::BackupTaskNoSuccessRecord.text(),
+            )
         })?;
     download(&state, &row).await
 }
@@ -475,7 +486,7 @@ pub(super) async fn backup_targets(
         let ns = q
             .namespace_name
             .as_deref()
-            .ok_or_else(|| ZqlError::bad_request("请选择命名空间。"))?;
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::NamespaceRequired.text()))?;
         engine
             .metadata
             .list_all_objects(id, Some(ns))
@@ -588,7 +599,7 @@ pub(super) async fn update_pool_settings(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
     if !(1..=100).contains(&q.maximum_pool_size) {
-        return Err(ZqlError::bad_request("连接池大小应在 1 到 100 之间。").into());
+        return Err(ZqlError::bad_request(ApiMsg::PoolSizeRangeInvalid.text()).into());
     }
     let result = state
         .services

@@ -1,5 +1,13 @@
 use crate::{
     header::management_section_for_task_kind,
+    i18n::{
+        ShellMsg, StatusBarMsg,
+        shell::format_shortcut_tooltip,
+        status_bar::{
+            format_active_tx_badge, format_bell_tooltip, format_cursor_position,
+            format_notif_error_badge, format_notif_tab_label, format_status_schema_tooltip,
+        },
+    },
     layout::progress_bar,
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
@@ -34,6 +42,7 @@ use gpui_kit::{
     px,
 };
 use std::path::Path;
+use zql_core::i18n::Locale;
 use zql_core::{Environment, ManagementSection, StatusKind};
 
 /// Winc transparent bottom status bar (`STATUS_BAR_HEIGHT`, sits directly on `app_bg`, no top border):
@@ -60,17 +69,17 @@ impl WorkspaceStatusBarView {
     }
 }
 
-fn task_kind_accent(kind: &str, tokens: &ThemeTokens) -> (u32, &'static str) {
+fn task_kind_accent(kind: &str, locale: Locale, tokens: &ThemeTokens) -> (u32, &'static str) {
     match kind.to_ascii_uppercase().as_str() {
-        "BACKUP" => (tokens.success, "备份"),
-        "RESTORE" => (tokens.warning, "恢复"),
-        "MIGRATION" => (tokens.warning, "迁移"),
-        "DATA_TRANSFER" => (tokens.primary, "传输"),
-        "SCHEDULED_QUERY" => (tokens.env_test, "导出"),
-        "DRIVER_INSTALL" => (tokens.object_routine, "驱动"),
-        "SQL_FILE" => (tokens.primary, "脚本"),
-        "COMMAND_WINDOW" => (tokens.object_sequence, "命令台"),
-        _ => (tokens.primary, "任务"),
+        "BACKUP" => (tokens.success, StatusBarMsg::TaskBackup.get(locale)),
+        "RESTORE" => (tokens.warning, StatusBarMsg::TaskRestore.get(locale)),
+        "MIGRATION" => (tokens.warning, StatusBarMsg::TaskMigration.get(locale)),
+        "DATA_TRANSFER" => (tokens.primary, StatusBarMsg::TaskTransfer.get(locale)),
+        "SCHEDULED_QUERY" => (tokens.env_test, StatusBarMsg::TaskExport.get(locale)),
+        "DRIVER_INSTALL" => (tokens.object_routine, StatusBarMsg::TaskDriver.get(locale)),
+        "SQL_FILE" => (tokens.primary, StatusBarMsg::TaskScript.get(locale)),
+        "COMMAND_WINDOW" => (tokens.object_sequence, StatusBarMsg::TaskCommandWindow.get(locale)),
+        _ => (tokens.primary, StatusBarMsg::TaskGeneric.get(locale)),
     }
 }
 
@@ -78,6 +87,7 @@ impl Render for WorkspaceStatusBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             tokens,
+            locale,
             active_conn,
             status,
             is_sql_tab,
@@ -90,6 +100,7 @@ impl Render for WorkspaceStatusBarView {
             active_tx,
             is_dark,
             has_mcp_endpoint,
+            settings_sc,
         ) = {
             let state = self.app_state.read(cx);
             let connection = state.execution_connection();
@@ -103,6 +114,7 @@ impl Render for WorkspaceStatusBarView {
             let is_sql_tab = matches!(state.active_tab_id, Some(DocumentTabId::Sql(_)));
             (
                 state.tokens(),
+                state.locale(),
                 connection.cloned(),
                 state.status.clone(),
                 is_sql_tab,
@@ -118,6 +130,7 @@ impl Render for WorkspaceStatusBarView {
                 }),
                 state.theme_mode.is_dark(),
                 state.trailing_status.is_some(),
+                state.effective_shortcut_display("view.settings"),
             )
         };
 
@@ -151,8 +164,8 @@ impl Render for WorkspaceStatusBarView {
                         .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("当前为生产环境连接 — 点击管理连接").build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(StatusBarMsg::EnvProdTooltip.get(locale)).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
@@ -173,8 +186,8 @@ impl Render for WorkspaceStatusBarView {
                     staging_badge(&tokens)
                         .id("status-env-staging")
                         .cursor_pointer()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("预发布环境连接 (STAGING) — 点击管理连接")
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(StatusBarMsg::EnvStagingTooltip.get(locale))
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -201,8 +214,8 @@ impl Render for WorkspaceStatusBarView {
                         .items_center()
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .tooltip(|window, cx| {
-                            Tooltip::new("测试环境连接 (TEST) — 点击管理连接").build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(StatusBarMsg::EnvTestTooltip.get(locale)).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
@@ -231,9 +244,8 @@ impl Render for WorkspaceStatusBarView {
                         .flex_shrink_0()
                         .cursor_pointer()
                         .hover(move |s| s.bg(dev_hover))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("开发环境连接已就绪 (DEV) — 点击管理连接")
-                                .build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(StatusBarMsg::EnvDevTooltip.get(locale)).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
@@ -251,14 +263,12 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(cursor) = editor_cursor {
-            let pos_text = if cursor.selected_chars > 0 {
-                format!(
-                    "行 {}, 列 {} (已选 {})",
-                    cursor.line, cursor.column, cursor.selected_chars
-                )
-            } else {
-                format!("行 {}, 列 {}", cursor.line, cursor.column)
-            };
+            let pos_text = format_cursor_position(
+                cursor.line,
+                cursor.column,
+                cursor.selected_chars,
+                locale,
+            );
             left = left.child(
                 div()
                     .flex_shrink_0()
@@ -282,7 +292,7 @@ impl Render for WorkspaceStatusBarView {
                             .text_size(px(FONT_SM))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child(conn.db_type.label()),
+                            .child(conn.db_type.label_for(locale)),
                     ),
             );
         }
@@ -290,11 +300,14 @@ impl Render for WorkspaceStatusBarView {
         // Clickable amber manual transaction status pill (Commit / Rollback directly from status bar)
         if let Some(tx) = active_tx {
             let st_tx = self.app_state.clone();
-            let tx_label = match tx.schema_name.as_deref() {
-                Some(sc) => format!("事务中 · {} 条 ({sc})", tx.statement_count),
-                None => format!("事务中 · {} 条", tx.statement_count),
-            };
+            let tx_label = format_active_tx_badge(
+                tx.statement_count,
+                tx.schema_name.as_deref(),
+                locale,
+            );
             let (tx_fg, tx_bg, tx_border) = tokens.badge_tint(tokens.warning);
+            let commit_label = StatusBarMsg::TxCommit.get(locale);
+            let rollback_label = StatusBarMsg::TxRollback.get(locale);
             left = left.child(
                 Button::new("status-active-tx-menu")
                     .ghost()
@@ -312,9 +325,9 @@ impl Render for WorkspaceStatusBarView {
                     .dropdown_menu(move |menu: PopupMenu, _, _| {
                         let s1 = st_tx.clone();
                         let s2 = st_tx.clone();
-                        menu.min_w(px(176.0))
+                        menu.min_w(px(216.0))
                             .item(
-                                PopupMenuItem::new("提交事务 (COMMIT)")
+                                PopupMenuItem::new(commit_label)
                                     .icon(IconName::Save)
                                     .on_click(move |_, _, cx| {
                                         s1.update(cx, |_, cx| {
@@ -325,7 +338,7 @@ impl Render for WorkspaceStatusBarView {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("回滚事务 (ROLLBACK)")
+                                PopupMenuItem::new(rollback_label)
                                     .icon(IconName::Undo2)
                                     .on_click(move |_, _, cx| {
                                         s2.update(cx, |_, cx| {
@@ -415,8 +428,8 @@ impl Render for WorkspaceStatusBarView {
             let pct_label = first_task
                 .progress_pct
                 .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "运行中".to_string());
-            let (task_accent, _) = task_kind_accent(&first_task.kind, &tokens);
+                .unwrap_or_else(|| StatusBarMsg::TaskRunning.get(locale).to_string());
+            let (task_accent, _) = task_kind_accent(&first_task.kind, locale, &tokens);
             let (fg, bg, border) = tokens.badge_tint(task_accent);
             let hover_bg = ThemeTokens::color(tokens.surface_hover);
             right = right.child(
@@ -468,11 +481,7 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(schema) = active_schema {
-            let schema_tip = if is_sql_tab {
-                format!("当前执行 Schema：{schema}（可在 SQL 编辑器顶部面包屑中切换）")
-            } else {
-                format!("当前 Schema：{schema}")
-            };
+            let schema_tip = format_status_schema_tooltip(&schema, is_sql_tab, locale);
             right = right.child(
                 div()
                     .id("status-schema-indicator")
@@ -504,13 +513,7 @@ impl Render for WorkspaceStatusBarView {
         } else {
             None
         };
-        let bell_tip = if error_count > 0 {
-            format!("通知中心（{error_count} 条错误）")
-        } else if unread_count > 0 {
-            format!("通知中心（{unread_count} 条未读）")
-        } else {
-            "通知中心（任务、错误与系统服务）".to_string()
-        };
+        let bell_tip = format_bell_tooltip(error_count, unread_count, locale);
         let bell_btn = div()
             .relative()
             .size(px(CONTROL_SM))
@@ -539,22 +542,15 @@ impl Render for WorkspaceStatusBarView {
             if is_dark { IconName::Sun } else { IconName::Moon },
         )
         .tooltip(if is_dark {
-            "切换为浅色模式"
+            StatusBarMsg::SwitchToLightTheme.get(locale)
         } else {
-            "切换为深色模式"
+            StatusBarMsg::SwitchToDarkTheme.get(locale)
         })
         .on_click(cx.listener(|this, _, _, cx| {
             this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
         }));
 
-        let settings_tip = {
-            let sc = self.app_state.read(cx).effective_shortcut_display("view.settings");
-            if sc.is_empty() {
-                "系统设置".to_string()
-            } else {
-                format!("系统设置 ({sc})")
-            }
-        };
+        let settings_tip = format_shortcut_tooltip(ShellMsg::SettingsTitle.get(locale), &settings_sc);
         let settings_btn = zql_icon_button("status-settings", IconName::Settings)
             .tooltip(settings_tip)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -623,11 +619,12 @@ impl BackgroundTasksPopoverView {
 
 impl Render for BackgroundTasksPopoverView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, active_tab, tasks, notifications, error_logs, trailing) = {
+        let (open, tokens, locale, active_tab, tasks, notifications, error_logs, trailing) = {
             let state = self.app_state.read(cx);
             (
                 state.bg_tasks_open,
                 state.tokens(),
+                state.locale(),
                 state.notification_tab,
                 state.active_operations.tasks.clone(),
                 state.notifications.clone(),
@@ -676,7 +673,7 @@ impl Render for BackgroundTasksPopoverView {
                     .md()
                     .full_width()
                     .item(
-                        SegmentedOption::new("notif-tab-all", "全部")
+                        SegmentedOption::new("notif-tab-all", StatusBarMsg::NotifTabAll.get(locale))
                             .selected(active_tab == NotificationTab::All)
                             .on_select(move |_, cx| {
                                 st_tab_all.update(cx, |s, cx| {
@@ -687,11 +684,7 @@ impl Render for BackgroundTasksPopoverView {
                     .item(
                         SegmentedOption::new(
                             "notif-tab-tasks",
-                            if task_count > 0 {
-                                format!("任务 ({task_count})")
-                            } else {
-                                "任务".to_string()
-                            },
+                            format_notif_tab_label(StatusBarMsg::NotifTabTasks.get(locale), task_count),
                         )
                         .selected(active_tab == NotificationTab::Tasks)
                         .on_select(move |_, cx| {
@@ -703,11 +696,7 @@ impl Render for BackgroundTasksPopoverView {
                     .item(
                         SegmentedOption::new(
                             "notif-tab-errors",
-                            if error_count > 0 {
-                                format!("错误 ({error_count})")
-                            } else {
-                                "错误".to_string()
-                            },
+                            format_notif_tab_label(StatusBarMsg::NotifTabErrors.get(locale), error_count),
                         )
                         .selected(active_tab == NotificationTab::Errors)
                         .tone(if error_count > 0 {
@@ -724,11 +713,7 @@ impl Render for BackgroundTasksPopoverView {
                     .item(
                         SegmentedOption::new(
                             "notif-tab-system",
-                            if system_count > 0 {
-                                format!("系统 ({system_count})")
-                            } else {
-                                "系统".to_string()
-                            },
+                            format_notif_tab_label(StatusBarMsg::NotifTabSystem.get(locale), system_count),
                         )
                         .selected(active_tab == NotificationTab::System)
                         .on_select(move |_, cx| {
@@ -750,10 +735,10 @@ impl Render for BackgroundTasksPopoverView {
                     let pct_opt = pct.map(|p| (p as f32).clamp(0.0, 100.0));
                     let pct_str = pct
                         .map(|p| format!("{p}%"))
-                        .unwrap_or_else(|| "进行中".to_string());
+                        .unwrap_or_else(|| StatusBarMsg::TaskInProgress.get(locale).to_string());
                     let tid_cancel = t.task_id.clone();
                     let section = management_section_for_task_kind(&t.kind);
-                    let (task_accent, kind_label) = task_kind_accent(&t.kind, tokens);
+                    let (task_accent, kind_label) = task_kind_accent(&t.kind, locale, tokens);
                     let bar_hex = if pct == Some(100) {
                         tokens.success
                     } else {
@@ -830,7 +815,7 @@ impl Render for BackgroundTasksPopoverView {
                         Button::new(SharedString::from(format!("bg-task-open-{ix}")))
                             .ghost()
                             .small()
-                            .label("详情")
+                            .label(StatusBarMsg::NotifTaskDetails.get(locale))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.app_state.update(cx, |s, cx| {
                                     s.bg_tasks_open = false;
@@ -844,7 +829,7 @@ impl Render for BackgroundTasksPopoverView {
                                 .danger()
                                 .small()
                                 .icon(IconName::Square)
-                                .label("取消")
+                                .label(StatusBarMsg::NotifTaskCancel.get(locale))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.app_state.update(cx, |_, cx| {
                                         cx.emit(WorkbenchEvent::CancelBackgroundTask(
@@ -976,7 +961,7 @@ impl Render for BackgroundTasksPopoverView {
                                             .ghost()
                                             .small()
                                             .icon(IconName::FolderOpen)
-                                            .label("打开所在目录")
+                                            .label(StatusBarMsg::NotifRevealDir.get(locale))
                                             .on_click(move |_, _, _| {
                                                 reveal_path_in_os(Path::new(&reveal_path));
                                             }),
@@ -986,7 +971,7 @@ impl Render for BackgroundTasksPopoverView {
                                             .ghost()
                                             .small()
                                             .icon(IconName::Copy)
-                                            .label("复制路径")
+                                            .label(StatusBarMsg::NotifCopyPath.get(locale))
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_p.clone(),
@@ -999,7 +984,7 @@ impl Render for BackgroundTasksPopoverView {
                 .child(
                     div().flex_shrink_0().child(
                         zql_icon_button(("notif-copy-item", ix), IconName::Copy)
-                            .tooltip("复制内容")
+                            .tooltip(StatusBarMsg::NotifCopyItemTooltip.get(locale))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_payload.clone(),
@@ -1012,8 +997,13 @@ impl Render for BackgroundTasksPopoverView {
         let body = match active_tab {
             NotificationTab::Tasks => {
                 if tasks.is_empty() {
-                    PanelEmpty::render(IconName::CircleCheck, "当前无运行中的后台任务", None, &tokens)
-                        .into_any_element()
+                    PanelEmpty::render(
+                        IconName::CircleCheck,
+                        StatusBarMsg::NotifNoTasks.get(locale),
+                        None,
+                        &tokens,
+                    )
+                    .into_any_element()
                 } else {
                     let cards = render_task_cards(&tasks, &tokens, cx);
                     div()
@@ -1038,8 +1028,13 @@ impl Render for BackgroundTasksPopoverView {
                     .filter(|n| n.kind == NotificationKind::Error)
                     .collect();
                 if err_items.is_empty() {
-                    PanelEmpty::render(IconName::CircleCheck, "暂无错误记录", None, &tokens)
-                        .into_any_element()
+                    PanelEmpty::render(
+                        IconName::CircleCheck,
+                        StatusBarMsg::NotifNoErrors.get(locale),
+                        None,
+                        &tokens,
+                    )
+                    .into_any_element()
                 } else {
                     let total = err_items.len();
                     div()
@@ -1066,8 +1061,8 @@ impl Render for BackgroundTasksPopoverView {
                 if sys_items.is_empty() {
                     PanelEmpty::render(
                         IconName::Bell,
-                        "暂无操作回执与系统消息",
-                        Some("导出完成、提交结果与服务通知将汇总于此".into()),
+                        StatusBarMsg::NotifNoSystemTitle.get(locale),
+                        Some(StatusBarMsg::NotifNoSystemSubtitle.get(locale).into()),
                         &tokens,
                     )
                     .into_any_element()
@@ -1093,8 +1088,8 @@ impl Render for BackgroundTasksPopoverView {
                 if tasks.is_empty() && notifications.is_empty() {
                     PanelEmpty::render(
                         IconName::CircleCheck,
-                        "暂无新通知",
-                        Some("后台任务进度、错误日志与导出回执均会在此集中展示".into()),
+                        StatusBarMsg::NotifAllEmptyTitle.get(locale),
+                        Some(StatusBarMsg::NotifAllEmptySubtitle.get(locale).into()),
                         &tokens,
                     )
                     .into_any_element()
@@ -1181,7 +1176,7 @@ impl Render for BackgroundTasksPopoverView {
                         .flex_shrink_0()
                         .child(
                             zql_icon_button("bg-popover-copy-mcp", IconName::Copy)
-                                .tooltip("复制服务地址")
+                                .tooltip(StatusBarMsg::NotifCopyMcpUrlTooltip.get(locale))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         url_copy.clone(),
@@ -1253,11 +1248,11 @@ impl Render for BackgroundTasksPopoverView {
                                             .text_size(px(FONT_MD))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(ThemeTokens::color(tokens.text))
-                                            .child("通知中心"),
+                                            .child(StatusBarMsg::NotifTitle.get(locale)),
                                     )
                                     .when(error_count > 0, |d| {
                                         d.child(tinted_badge(
-                                            format!("{error_count} 错误"),
+                                            format_notif_error_badge(error_count, locale),
                                             tokens.danger,
                                             &tokens,
                                         ))
@@ -1271,7 +1266,10 @@ impl Render for BackgroundTasksPopoverView {
                                     .when(error_count > 0, |d| {
                                         d.child(
                                             zql_icon_button("notif-copy-all-errors", IconName::Copy)
-                                                .tooltip("复制全部错误")
+                                                .tooltip(
+                                                    StatusBarMsg::NotifCopyAllErrorsTooltip
+                                                        .get(locale),
+                                                )
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
@@ -1283,7 +1281,7 @@ impl Render for BackgroundTasksPopoverView {
                                     })
                                     .child(
                                         zql_icon_button("notif-clear-all", IconName::Trash)
-                                            .tooltip("清空当前列表")
+                                            .tooltip(StatusBarMsg::NotifClearListTooltip.get(locale))
                                             .disabled(!has_clearable)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.app_state.update(cx, |s, cx| {
@@ -1293,7 +1291,7 @@ impl Render for BackgroundTasksPopoverView {
                                     )
                                     .child(
                                         zql_icon_button("bg-tasks-close", ComponentIconName::Close)
-                                            .tooltip("关闭")
+                                            .tooltip(StatusBarMsg::NotifCloseTooltip.get(locale))
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     ),
                             ),

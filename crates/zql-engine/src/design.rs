@@ -1,3 +1,4 @@
+use crate::i18n::ops::{OpsMsg, format_invalid_mysql_ident_value};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use zql_core::{
@@ -75,7 +76,7 @@ impl TableDesignService {
             && !expected.is_empty() && expected != original.structure_version {
                 return Err(ZqlError::conflict(
                     ErrorCode::StaleTableDesign,
-                    "表结构已被其他会话修改，请刷新设计稿后再提交。",
+                    OpsMsg::StaleTableDesign.text(),
                 ));
             }
         let statements = dialect.alter_table_sql(
@@ -205,30 +206,37 @@ impl TableDesignService {
     ) -> ZqlResult<TableDesignResponse> {
         let profile = self.store.get_connection(connection_id)?;
         if !profile.db_type.is_mysql_compatible() {
-            return Err(ZqlError::bad_request("表属性修改仅支持 MySQL / MariaDB / OceanBase(MySQL)。"));
+            return Err(ZqlError::bad_request(
+                OpsMsg::TablePropertiesMysqlOnly.text(),
+            ));
         }
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(change.schema_name.as_deref(), &change.table_name);
         for token in [&change.engine, &change.charset, &change.collation].into_iter().flatten() {
             if !token.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(ZqlError::bad_request("引擎、字符集或排序规则不合法。"));
+                return Err(ZqlError::bad_request(
+                    OpsMsg::InvalidMysqlTableOptions.text(),
+                ));
             }
         }
         if change.auto_increment.is_some_and(|v| v < 1)
-            || change.table_comment.as_deref().is_some_and(|v| v.contains(['\\', '\0'])) {
-            return Err(ZqlError::bad_request("自增值或表注释不合法。"));
+            || change.table_comment.as_deref().is_some_and(|v| v.contains(['\\', '\0']))
+        {
+            return Err(ZqlError::bad_request(
+                OpsMsg::InvalidAutoIncrementOrComment.text(),
+            ));
         }
         let mut clauses = Vec::new();
         if let Some(eng) = change.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            validate_mysql_ident_token("存储引擎 (ENGINE)", eng)?;
+            validate_mysql_ident_token(OpsMsg::MysqlIdentEngine, eng)?;
             clauses.push(format!("ENGINE = {eng}"));
         }
         if let Some(cs) = change.charset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            validate_mysql_ident_token("字符集 (CHARSET)", cs)?;
+            validate_mysql_ident_token(OpsMsg::MysqlIdentCharset, cs)?;
             clauses.push(format!("DEFAULT CHARSET = {cs}"));
         }
         if let Some(col) = change.collation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            validate_mysql_ident_token("排序规则 (COLLATE)", col)?;
+            validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, col)?;
             clauses.push(format!("COLLATE = {col}"));
         }
         if let Some(ai) = change.auto_increment {
@@ -287,14 +295,14 @@ impl TableDesignService {
     }
 }
 
-fn validate_mysql_ident_token(label: &str, value: &str) -> ZqlResult<()> {
+fn validate_mysql_ident_token(label: OpsMsg, value: &str) -> ZqlResult<()> {
     if value.is_empty()
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(ZqlError::bad_request(format!(
-            "无效的 MySQL {label} 值「{value}」：仅允许字母、数字和下划线。"
+        return Err(ZqlError::bad_request(format_invalid_mysql_ident_value(
+            label, value,
         )));
     }
     Ok(())
@@ -306,13 +314,20 @@ mod tests {
 
     #[test]
     fn rejects_mysql_property_sql_injection_tokens() {
-        assert!(validate_mysql_ident_token("ENGINE", "InnoDB").is_ok());
-        assert!(validate_mysql_ident_token("CHARSET", "utf8mb4").is_ok());
-        assert!(validate_mysql_ident_token("COLLATE", "utf8mb4_0900_ai_ci").is_ok());
+        assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentEngine, "InnoDB").is_ok());
+        assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentCharset, "utf8mb4").is_ok());
+        assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, "utf8mb4_0900_ai_ci").is_ok());
         assert!(
-            validate_mysql_ident_token("ENGINE", "InnoDB COMMENT='injected_via_engine'").is_err()
+            validate_mysql_ident_token(
+                OpsMsg::MysqlIdentEngine,
+                "InnoDB COMMENT='injected_via_engine'"
+            )
+            .is_err()
         );
-        assert!(validate_mysql_ident_token("CHARSET", "utf8mb4; DROP TABLE users").is_err());
-        assert!(validate_mysql_ident_token("COLLATE", "utf8-bad").is_err());
+        assert!(
+            validate_mysql_ident_token(OpsMsg::MysqlIdentCharset, "utf8mb4; DROP TABLE users")
+                .is_err()
+        );
+        assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, "utf8-bad").is_err());
     }
 }

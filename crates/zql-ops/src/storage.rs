@@ -1,3 +1,5 @@
+use crate::i18n::storage as i18n;
+use crate::i18n::storage::StorageMsg;
 use async_trait::async_trait;
 use base64::Engine as _;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
@@ -47,25 +49,25 @@ pub(crate) async fn probe_write_read_delete(storage: &dyn BackupStorage) -> ZqlR
     let remote_name = format!(".zql-probe-{token}.tmp");
 
     let src = tempfile::NamedTempFile::new()
-        .map_err(|e| ZqlError::internal(format!("创建连接测试临时文件失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(i18n::format_probe_create_src_failed(e)))?;
     tokio::fs::write(src.path(), &payload)
         .await
-        .map_err(|e| ZqlError::internal(format!("写入连接测试临时文件失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(i18n::format_probe_write_src_failed(e)))?;
 
     let remote_path = storage.upload_atomic(src.path(), &remote_name).await?;
 
     let dst = tempfile::NamedTempFile::new()
-        .map_err(|e| ZqlError::internal(format!("创建连接测试回读文件失败：{e}")))?;
+        .map_err(|e| ZqlError::internal(i18n::format_probe_create_dst_failed(e)))?;
     let verify_res: ZqlResult<()> = async {
         let downloaded_len = storage.download(&remote_path, dst.path()).await?;
         let read_back = tokio::fs::read(dst.path())
             .await
-            .map_err(|e| ZqlError::internal(format!("读取连接测试回读文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_probe_read_dst_failed(e)))?;
         if downloaded_len != payload.len() as u64 || read_back != payload {
             return Err(ZqlError::new(
                 502,
                 ErrorCode::StorageConnectionFailed,
-                "存储读写校验失败：回读内容与写入字节不一致。",
+                StorageMsg::ProbeByteMismatch.text(),
             ));
         }
         Ok(())
@@ -97,7 +99,7 @@ impl LocalBackupStorage {
             })
         {
             return Err(ZqlError::bad_request(
-                "备份文件名只能是当前目录下的普通文件名。",
+                StorageMsg::LocalInvalidFileName.text(),
             ));
         }
         Ok(())
@@ -105,7 +107,7 @@ impl LocalBackupStorage {
 
     fn resolve_existing(&self, raw: &str) -> ZqlResult<PathBuf> {
         let base = std::fs::canonicalize(&self.base_dir)
-            .map_err(|e| ZqlError::bad_request(format!("无法解析本地存储目录：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_local_canonicalize_dir_failed(e)))?;
         let candidate = Path::new(raw);
         let candidate = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -113,11 +115,11 @@ impl LocalBackupStorage {
             base.join(candidate)
         };
         let resolved = std::fs::canonicalize(&candidate)
-            .map_err(|e| ZqlError::bad_request(format!("无法读取本地备份文件：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_local_read_backup_failed(e)))?;
         if !resolved.starts_with(&base) {
             return Err(ZqlError::forbidden(
                 ErrorCode::StorageConnectionFailed,
-                "本地备份文件路径必须位于配置的存储目录内。",
+                StorageMsg::LocalPathOutsideDir.text(),
             ));
         }
         Ok(resolved)
@@ -129,19 +131,25 @@ impl BackupStorage for LocalBackupStorage {
     async fn test_connection(&self) -> ZqlResult<String> {
         tokio::fs::create_dir_all(&self.base_dir)
             .await
-            .map_err(|e| ZqlError::new(500, ErrorCode::StorageConnectionFailed, format!("无法访问本地目录：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    500,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_local_access_dir_failed(e),
+                )
+            })?;
         probe_write_read_delete(self).await?;
-        Ok(format!("本地存储读写与删除探测正常：{}", self.base_dir.display()))
+        Ok(i18n::format_local_probe_ok(self.base_dir.display()))
     }
 
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
         Self::validate_file_name(remote_name)?;
         tokio::fs::create_dir_all(&self.base_dir)
             .await
-            .map_err(|e| ZqlError::internal(format!("创建目标目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_local_create_dir_failed(e)))?;
         let base = tokio::fs::canonicalize(&self.base_dir)
             .await
-            .map_err(|e| ZqlError::internal(format!("解析目标目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_local_resolve_dir_failed(e)))?;
         let dest = base.join(remote_name);
         if self.reuses_staging(local_path, &dest.to_string_lossy()) {
             return Ok(dest.display().to_string());
@@ -150,10 +158,10 @@ impl BackupStorage for LocalBackupStorage {
         let res: ZqlResult<String> = async {
             tokio::fs::copy(local_path, &tmp)
                 .await
-                .map_err(|e| ZqlError::internal(format!("复制备份暂存文件失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_local_copy_staging_failed(e)))?;
             tokio::fs::rename(&tmp, &dest)
                 .await
-                .map_err(|e| ZqlError::internal(format!("原子重命名备份文件失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_local_rename_failed(e)))?;
             Ok(dest.display().to_string())
         }
         .await;
@@ -174,7 +182,7 @@ impl BackupStorage for LocalBackupStorage {
         let source = self.resolve_existing(remote_path)?;
         let bytes = tokio::fs::copy(source, local_dest)
             .await
-            .map_err(|e| ZqlError::bad_request(format!("读取备份文件失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_local_download_failed(e)))?;
         Ok(bytes)
     }
 
@@ -183,7 +191,7 @@ impl BackupStorage for LocalBackupStorage {
         if p.exists() {
             tokio::fs::remove_file(p)
                 .await
-                .map_err(|e| ZqlError::internal(format!("删除备份文件失败：{e}")))?;
+                .map_err(|e| ZqlError::internal(i18n::format_local_delete_failed(e)))?;
         }
         Ok(())
     }
@@ -192,7 +200,7 @@ impl BackupStorage for LocalBackupStorage {
         let p = self.resolve_existing(remote_path)?;
         let meta = tokio::fs::metadata(&p)
             .await
-            .map_err(|e| ZqlError::bad_request(format!("获取本地备份文件大小失败：{e}")))?;
+            .map_err(|e| ZqlError::bad_request(i18n::format_local_size_failed(e)))?;
         Ok(meta.len())
     }
 
@@ -203,7 +211,7 @@ impl BackupStorage for LocalBackupStorage {
         }
         let mut rd = tokio::fs::read_dir(&self.base_dir)
             .await
-            .map_err(|e| ZqlError::internal(format!("遍历目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_local_list_failed(e)))?;
         while let Ok(Some(entry)) = rd.next_entry().await {
             if let Ok(meta) = entry.metadata().await
                 && meta.is_file()
@@ -268,7 +276,7 @@ impl SftpBackupStorage {
             return Err(ZqlError::new(
                 400,
                 ErrorCode::StorageConnectionFailed,
-                "SFTP 默认要求配置主机密钥 SHA256 指纹，或显式开启跳过服务端校验。",
+                StorageMsg::SftpFingerprintRequired.text(),
             ));
         }
 
@@ -283,8 +291,20 @@ impl SftpBackupStorage {
             client::connect(cfg, (self.profile.host.as_str(), port), handler),
         )
         .await
-        .map_err(|_| ZqlError::new(504, ErrorCode::StorageConnectionFailed, "SFTP 连接超时。"))?
-        .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("SFTP 握手失败：{e}")))?;
+        .map_err(|_| {
+            ZqlError::new(
+                504,
+                ErrorCode::StorageConnectionFailed,
+                StorageMsg::SftpConnectTimeout.text(),
+            )
+        })?
+        .map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_sftp_handshake_failed(e),
+            )
+        })?;
 
         let user = self.profile.username.as_deref().unwrap_or("");
         let auth_mode = self
@@ -295,7 +315,11 @@ impl SftpBackupStorage {
 
         let auth = if auth_mode.eq_ignore_ascii_case("PRIVATE_KEY") {
             let pem = self.secrets.private_key.as_deref().ok_or_else(|| {
-                ZqlError::new(400, ErrorCode::StorageConnectionFailed, "SFTP 私钥不能为空。")
+                ZqlError::new(
+                    400,
+                    ErrorCode::StorageConnectionFailed,
+                    StorageMsg::SftpPrivateKeyEmpty.text(),
+                )
             })?;
             let key = decode_secret_key(
                 pem,
@@ -304,38 +328,84 @@ impl SftpBackupStorage {
                     .as_deref()
                     .filter(|s| !s.is_empty()),
             )
-            .map_err(|e| ZqlError::new(400, ErrorCode::StorageConnectionFailed, format!("解析 SFTP 私钥失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    400,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_parse_key_failed(e),
+                )
+            })?;
             let hash_alg = handle
                 .best_supported_rsa_hash()
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("SFTP 协商算法失败：{e}")))?
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_negotiate_failed(e),
+                    )
+                })?
                 .flatten();
             handle
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
                 .await
-                .map_err(|e| ZqlError::new(401, ErrorCode::StorageConnectionFailed, format!("SFTP 私钥认证失败：{e}")))?
+                .map_err(|e| {
+                    ZqlError::new(
+                        401,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_key_auth_failed(e),
+                    )
+                })?
         } else {
             let pwd = self.secrets.password.as_deref().unwrap_or("");
             handle
                 .authenticate_password(user, pwd)
                 .await
-                .map_err(|e| ZqlError::new(401, ErrorCode::StorageConnectionFailed, format!("SFTP 口令认证失败：{e}")))?
+                .map_err(|e| {
+                    ZqlError::new(
+                        401,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_pwd_auth_failed(e),
+                    )
+                })?
         };
         if !matches!(auth, AuthResult::Success) {
-            return Err(ZqlError::new(401, ErrorCode::StorageConnectionFailed, "SFTP 认证被拒绝。"));
+            return Err(ZqlError::new(
+                401,
+                ErrorCode::StorageConnectionFailed,
+                StorageMsg::SftpAuthRejected.text(),
+            ));
         }
 
         let channel = handle
             .channel_open_session()
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("打开 SFTP 通道失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_open_channel_failed(e),
+                )
+            })?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("请求 SFTP 子系统失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_request_subsystem_failed(e),
+                )
+            })?;
         SftpSession::new(channel.into_stream())
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("初始化 SFTP 会话失败：{e}")))
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_init_session_failed(e),
+                )
+            })
     }
 
     fn remote_join(&self, name: &str) -> String {
@@ -360,15 +430,18 @@ impl BackupStorage for SftpBackupStorage {
         let sftp = self.connect().await?;
         let base = self.profile.base_path.as_deref().unwrap_or(".");
         let _ = sftp.read_dir(base).await.map_err(|e| {
-            ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("无法读取 SFTP 目录「{base}」：{e}"))
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_sftp_read_dir_failed(base, e),
+            )
         })?;
         drop(sftp);
         probe_write_read_delete(self).await?;
-        Ok(format!(
-            "SFTP 读写与删除探测正常：{}:{}{}",
-            self.profile.host,
+        Ok(i18n::format_sftp_probe_ok(
+            &self.profile.host,
             self.profile.port.unwrap_or(22),
-            base
+            base,
         ))
     }
 
@@ -379,11 +452,17 @@ impl BackupStorage for SftpBackupStorage {
 
         let mut src = tokio::fs::File::open(local_path)
             .await
-            .map_err(|e| ZqlError::internal(format!("打开本地暂存文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_open_local_staging_failed(e)))?;
         let mut dst = sftp
             .create(&tmp_remote)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("创建 SFTP 暂存文件失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_create_temp_failed(e),
+                )
+            })?;
 
         let res: ZqlResult<String> = async {
             let mut buf = vec![0u8; 64 * 1024];
@@ -394,15 +473,33 @@ impl BackupStorage for SftpBackupStorage {
                 }
                 dst.write_all(&buf[..n])
                     .await
-                    .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("写入 SFTP 失败：{e}")))?;
+                    .map_err(|e| {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::StorageConnectionFailed,
+                            i18n::format_sftp_write_failed(e),
+                        )
+                    })?;
             }
             dst.shutdown()
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("刷新 SFTP 文件失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_flush_failed(e),
+                    )
+                })?;
             drop(dst);
             sftp.rename(&tmp_remote, &final_remote)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("SFTP 原子重命名失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_rename_failed(e),
+                    )
+                })?;
             Ok(final_remote)
         }
         .await;
@@ -417,17 +514,29 @@ impl BackupStorage for SftpBackupStorage {
         let mut src = sftp
             .open(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("打开 SFTP 文件失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_open_failed(e),
+                )
+            })?;
         let mut dst = tokio::fs::File::create(local_dest)
             .await
-            .map_err(|e| ZqlError::internal(format!("创建本地缓存文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_create_local_cache_failed(e)))?;
         let mut total = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = src
                 .read(&mut buf)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("读取 SFTP 失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_read_failed(e),
+                    )
+                })?;
             if n == 0 {
                 break;
             }
@@ -441,7 +550,13 @@ impl BackupStorage for SftpBackupStorage {
         let sftp = self.connect().await?;
         sftp.remove_file(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("删除 SFTP 文件失败：{e}")))
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_delete_failed(e),
+                )
+            })
     }
 
     async fn size(&self, remote_path: &str) -> ZqlResult<u64> {
@@ -449,9 +564,19 @@ impl BackupStorage for SftpBackupStorage {
         let meta = sftp
             .metadata(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("获取 SFTP 文件大小失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_size_failed(e),
+                )
+            })?;
         meta.size.ok_or_else(|| {
-            ZqlError::new(502, ErrorCode::StorageConnectionFailed, "SFTP 服务端未返回文件字节大小。")
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                StorageMsg::SftpMissingFileSize.text(),
+            )
         })
     }
 
@@ -461,7 +586,13 @@ impl BackupStorage for SftpBackupStorage {
         let rd = sftp
             .read_dir(base)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("列出 SFTP 目录失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_list_failed(e),
+                )
+            })?;
         Ok(rd
             .map(|entry| RemoteFileMeta {
                 name: entry.file_name(),
@@ -499,7 +630,7 @@ impl FtpsCertVerifier {
                 provider.clone(),
             )
             .build()
-            .map_err(|e| ZqlError::internal(format!("初始化 FTPS 证书校验器失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_ftps_cert_verifier_failed(e)))?;
             Some(verifier as Arc<dyn ServerCertVerifier>)
         } else {
             None
@@ -789,7 +920,7 @@ impl FtpBackupStorage {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| ZqlError::internal(format!("初始化 FTPS TLS 失败：{e}")))?
+            .map_err(|e| ZqlError::internal(i18n::format_ftps_tls_init_failed(e)))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
@@ -801,7 +932,13 @@ impl FtpBackupStorage {
         let addr = format!("{}:{port}", self.profile.host);
         let mut ftp = suppaftp::tokio::AsyncRustlsFtpStream::connect(&addr)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 连接失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_connect_failed(e),
+                )
+            })?;
 
         let tls_mode = self.profile.ftp_tls_mode.as_deref().unwrap_or("NONE");
         let use_ftps = tls_mode.eq_ignore_ascii_case("EXPLICIT")
@@ -815,21 +952,45 @@ impl FtpBackupStorage {
             ftp = ftp
                 .into_secure(ctx, &self.profile.host)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTPS 显式 TLS 握手失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftps_handshake_failed(e),
+                    )
+                })?;
         }
 
         let user = self.profile.username.as_deref().unwrap_or("anonymous");
         let pass = self.secrets.password.as_deref().unwrap_or("");
         ftp.login(user, pass)
             .await
-            .map_err(|e| ZqlError::new(401, ErrorCode::StorageConnectionFailed, format!("FTP 登录失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    401,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_login_failed(e),
+                )
+            })?;
         ftp.transfer_type(suppaftp::types::FileType::Binary)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("切换 FTP 二进制模式失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_binary_mode_failed(e),
+                )
+            })?;
         if let Some(base) = self.profile.base_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             ftp.cwd(base)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("切换 FTP 目录失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_cwd_failed(e),
+                    )
+                })?;
         }
         Ok(ftp)
     }
@@ -842,10 +1003,10 @@ impl BackupStorage for FtpBackupStorage {
         let pwd = ftp.pwd().await.unwrap_or_else(|_| "/".into());
         let _ = ftp.quit().await;
         probe_write_read_delete(self).await?;
-        Ok(format!(
-            "FTP/FTPS 读写与删除探测正常：{}:{} ({pwd})",
-            self.profile.host,
-            self.profile.port.unwrap_or(21)
+        Ok(i18n::format_ftp_probe_ok(
+            &self.profile.host,
+            self.profile.port.unwrap_or(21),
+            &pwd,
         ))
     }
 
@@ -853,16 +1014,28 @@ impl BackupStorage for FtpBackupStorage {
         let mut ftp = self.connect().await?;
         let file = tokio::fs::File::open(local_path)
             .await
-            .map_err(|e| ZqlError::internal(format!("打开本地暂存文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_open_local_staging_failed(e)))?;
         let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
         let tmp_name = format!(".{remote_name}.tmp");
         let res: ZqlResult<String> = async {
             ftp.put_file(&tmp_name, &mut reader)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 上传失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_upload_failed(e),
+                    )
+                })?;
             ftp.rename(tmp_name.as_str(), remote_name)
                 .await
-                .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 原子改名失败：{e}")))?;
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_rename_failed(e),
+                    )
+                })?;
             Ok(remote_name.to_string())
         }
         .await;
@@ -878,17 +1051,35 @@ impl BackupStorage for FtpBackupStorage {
         let mut stream = ftp
             .retr_as_stream(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 下载失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_download_failed(e),
+                )
+            })?;
         let mut file = tokio::fs::File::create(local_dest)
             .await
-            .map_err(|e| ZqlError::internal(format!("创建下载缓存文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(i18n::format_create_download_cache_failed(e)))?;
         let len = tokio::io::copy(&mut stream, &mut file)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("流式写入 FTP 下载缓存失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_stream_cache_failed(e),
+                )
+            })?;
         stream
             .finish()
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("完成 FTP 下载流失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_finish_stream_failed(e),
+                )
+            })?;
         let _ = ftp.quit().await;
         Ok(len)
     }
@@ -897,7 +1088,13 @@ impl BackupStorage for FtpBackupStorage {
         let mut ftp = self.connect().await?;
         ftp.rm(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 删除失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_delete_failed(e),
+                )
+            })?;
         let _ = ftp.quit().await;
         Ok(())
     }
@@ -907,7 +1104,13 @@ impl BackupStorage for FtpBackupStorage {
         let sz = ftp
             .size(remote_path)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("获取 FTP 文件大小失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_size_failed(e),
+                )
+            })?;
         let _ = ftp.quit().await;
         Ok(sz as u64)
     }
@@ -917,7 +1120,13 @@ impl BackupStorage for FtpBackupStorage {
         let names = ftp
             .nlst(None)
             .await
-            .map_err(|e| ZqlError::new(502, ErrorCode::StorageConnectionFailed, format!("FTP 列举目录失败：{e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_list_failed(e),
+                )
+            })?;
         let _ = ftp.quit().await;
         Ok(names
             .into_iter()
@@ -942,14 +1151,13 @@ impl MountBackedStorage {
         Err(ZqlError::new(
             501,
             ErrorCode::StorageConnectionFailed,
-            format!(
-                "{} 请填写 {} 以直连，或将 basePath 设为已挂载的本机绝对目录。",
-                self.protocol,
+            i18n::format_mount_require_dir(
+                &self.protocol,
                 if self.protocol.eq_ignore_ascii_case("SMB") {
                     "smbShare"
                 } else {
                     "nfsExportPath"
-                }
+                },
             ),
         ))
     }
@@ -1001,9 +1209,8 @@ impl BackupStorageRegistry {
         secrets: StorageProfileSecrets,
     ) -> ZqlResult<Arc<dyn BackupStorage>> {
         if !profile.enabled {
-            return Err(ZqlError::bad_request(format!(
-                "文件服务「{}」已停用。",
-                profile.name
+            return Err(ZqlError::bad_request(i18n::format_storage_profile_disabled(
+                &profile.name,
             ))
             .with_details(serde_json::json!({ "code": ErrorCode::StorageProfileDisabled })));
         }
@@ -1031,7 +1238,9 @@ impl BackupStorageRegistry {
                 let dir = PathBuf::from(profile.base_path.unwrap_or_else(|| ".".into()));
                 Ok(Arc::new(LocalBackupStorage::new(dir)))
             }
-            other => Err(ZqlError::bad_request(format!("不支持的存储类型：{other}"))),
+            other => Err(ZqlError::bad_request(
+                i18n::format_unsupported_storage_type(other),
+            )),
         }
     }
 }
@@ -1050,10 +1259,20 @@ mod tests {
 
     #[tokio::test]
     async fn local_storage_test_connection_roundtrip_and_size() {
+        use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
         let dir = tempfile::tempdir().unwrap();
         let storage = LocalBackupStorage::new(dir.path().to_path_buf());
-        let msg = storage.test_connection().await.unwrap();
-        assert!(msg.contains("探测正常"));
+        for &locale in Locale::ALL {
+            let msg = crate::i18n::with_locale_async(locale, storage.test_connection())
+                .await
+                .unwrap();
+            let expected = with_locale(locale, || i18n::format_local_probe_ok(dir.path().display()));
+            assert_eq!(msg, expected);
+            if locale == Locale::En {
+                assert!(!contains_cjk(&msg), "en probe message leaked CJK: {msg}");
+            }
+        }
         // Probe file must be cleaned up
         assert!(storage.list().await.unwrap().is_empty());
 

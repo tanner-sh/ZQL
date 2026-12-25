@@ -683,4 +683,195 @@ public class JdbcAgentTest {
             }
         }
     }
+
+    @Test
+    void i18nBcp47NormalizationEnvResolutionAndEnglishCjkGuard() {
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh-CN"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh_CN.UTF-8"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh-Hans"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh-SG"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromBcp47Tag("zh_CN_#Hans"));
+
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh-TW"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh_TW.UTF-8"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh-Hant"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh-Hant-TW"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh-HK"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh-MO"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromBcp47Tag("zh_TW_#Hant"));
+
+        assertEquals(I18n.Locale.EN, I18n.fromBcp47Tag("en"));
+        assertEquals(I18n.Locale.EN, I18n.fromBcp47Tag("en-US"));
+        assertEquals(I18n.Locale.EN, I18n.fromBcp47Tag("en_GB.UTF-8@euro"));
+
+        assertNull(I18n.fromBcp47Tag("ja-JP"));
+        assertNull(I18n.fromBcp47Tag("fr-FR"));
+        assertNull(I18n.fromBcp47Tag("C.UTF-8"));
+        assertNull(I18n.fromBcp47Tag(""));
+        assertEquals(I18n.Locale.EN, I18n.resolveTag("ja-JP"));
+
+        assertNull(I18n.parseOptional(null));
+        assertNull(I18n.parseOptional("   "));
+        assertNull(I18n.parseOptional(12345));
+        assertEquals(I18n.Locale.ZH_TW, I18n.parseOptional("zh-TW"));
+        assertEquals(I18n.Locale.EN, I18n.parseOptional("de-DE"));
+
+        // ZQL_LANG env resolution
+        assertEquals(I18n.Locale.EN, I18n.fromEnvWith(k -> null, "zh-CN"));
+        assertEquals(I18n.Locale.ZH_CN, I18n.fromEnvWith(k -> "ZQL_LANG".equals(k) ? "zh-CN" : null, "en-US"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromEnvWith(k -> "ZQL_LANG".equals(k) ? "zh-Hant" : null, "en-US"));
+        assertEquals(I18n.Locale.EN, I18n.fromEnvWith(k -> "ZQL_LANG".equals(k) ? "ko-KR" : null, "zh-CN"));
+        assertEquals(I18n.Locale.ZH_TW, I18n.fromEnvWith(k -> {
+            if ("ZQL_LANG".equals(k)) {
+                return "system";
+            }
+            if ("LC_ALL".equals(k)) {
+                return "zh_TW.UTF-8";
+            }
+            return null;
+        }, "en-US"));
+
+        // Verify all localized messages are non-empty and EN contains zero CJK/fullwidth characters
+        for (I18n.Locale loc : I18n.Locale.values()) {
+            List<String> samples = List.of(
+                I18n.unconfiguredDir(loc),
+                I18n.noneLoaded(loc),
+                I18n.endpointSummary(loc, "db.local:1521/ORCL"),
+                I18n.missingJdbcDriver(loc, I18n.friendlyDbLabel("dm", loc), I18n.endpointSummary(loc, "dm:5236"), "/tmp/jdbc", I18n.noneLoaded(loc)),
+                I18n.driverRejectedUrl(loc, "com.example.Driver"),
+                I18n.friendlyDbLabel("oceanbase-oracle", loc),
+                I18n.friendlyDbLabel("oceanbase-mysql", loc),
+                I18n.friendlyDbLabel("dm", loc),
+                I18n.unknownAgentMethod(loc, "foo.bar"),
+                I18n.sessionNotFound(loc, "jdbc-1"),
+                I18n.jdbcUrlEmpty(loc),
+                I18n.oracleOrai18nHint(loc),
+                I18n.jdbcConnectFailed(loc, "ORA-01017"),
+                I18n.routineNameEmpty(loc),
+                I18n.blobTooLarge(loc),
+                I18n.blobLengthMismatch(loc),
+                I18n.clobTooLarge(loc),
+                I18n.clobLengthMismatch(loc),
+                I18n.lobReadFailed(loc),
+                I18n.namespaceSwitchFailed(loc),
+                I18n.driverDidNotSwitchNamespace(loc),
+                I18n.sqlCancelledWithDetail(loc, "cancelled"),
+                I18n.sqlTimeoutWithDetail(loc, "timeout"),
+                I18n.jsonRpcRequestMustBeObject(loc),
+                I18n.jsonRpcMissingMethod(loc),
+                I18n.unknownError(loc)
+            );
+            for (String msg : samples) {
+                assertFalse(msg.isBlank(), "Blank message for locale " + loc);
+                if (loc == I18n.Locale.EN) {
+                    assertFalse(containsCjkOrFullwidth(msg), "English message contains CJK/fullwidth: " + msg);
+                }
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void trilingualErrorsSessionLocaleCachingAndPerRequestOverride() throws Exception {
+        DriverLoader loader = new DriverLoader(null, Collections.emptyList());
+        JdbcSessionManager enManager = new JdbcSessionManager(loader, I18n.Locale.EN);
+        try {
+            // 1. Missing JDBC driver error in default EN, zh-CN, zh-TW, and unsupported ja-JP -> EN
+            for (String[] tc : new String[][] {
+                {null, "No JDBC driver found for \"Dameng\"", "target: dm.internal:5236"},
+                {"zh-CN", "未找到可处理「达梦」", "目标：dm.internal:5236"},
+                {"zh-TW", "找不到可處理「達夢」", "目標：dm.internal:5236"},
+                {"ja-JP", "No JDBC driver found for \"Dameng\"", "target: dm.internal:5236"},
+            }) {
+                Map<String, Object> params = new LinkedHashMap<>();
+                params.put("dbType", "dm");
+                params.put("jdbcUrl", "jdbc:dm://dm.internal:5236/SYSDBA");
+                if (tc[0] != null) {
+                    params.put("locale", tc[0]);
+                }
+                JdbcSessionManager.RpcException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                    JdbcSessionManager.RpcException.class,
+                    () -> enManager.dispatch("session.open", params)
+                );
+                assertEquals(-32001, ex.code);
+                assertEquals(501, ex.httpStatus);
+                assertTrue(ex.getMessage().contains(tc[1]), "locale=" + tc[0] + " msg=" + ex.getMessage());
+                assertTrue(ex.getMessage().contains(tc[2]), "locale=" + tc[0] + " msg=" + ex.getMessage());
+            }
+
+            // 2. Session-level locale caching on session.open (zh-TW)
+            String dbName = "zql_i18n_" + UUID.randomUUID().toString().replace("-", "");
+            Map<String, Object> opened = (Map<String, Object>) enManager.dispatch("session.open", Map.of(
+                "dbType", "h2",
+                "jdbcUrl", "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1",
+                "username", "sa",
+                "password", "",
+                "locale", "zh-TW"
+            ));
+            String sid = (String) opened.get("sessionId");
+
+            // Inherited zh-TW without passing locale
+            JdbcSessionManager.RpcException inheritedErr = org.junit.jupiter.api.Assertions.assertThrows(
+                JdbcSessionManager.RpcException.class,
+                () -> enManager.dispatch("session.invoke_routine", Map.of("sessionId", sid))
+            );
+            assertEquals(-32602, inheritedErr.code);
+            assertTrue(inheritedErr.getMessage().contains("常式名稱 name 不可為空"), inheritedErr.getMessage());
+
+            // Per-request override to zh-CN without mutating session locale
+            JdbcSessionManager.RpcException overrideErr = org.junit.jupiter.api.Assertions.assertThrows(
+                JdbcSessionManager.RpcException.class,
+                () -> enManager.dispatch("session.invoke_routine", Map.of("sessionId", sid, "locale", "zh-CN"))
+            );
+            assertTrue(overrideErr.getMessage().contains("例程名称 name 不能为空"), overrideErr.getMessage());
+
+            // Next request without locale still inherits zh-TW
+            JdbcSessionManager.RpcException stillTwErr = org.junit.jupiter.api.Assertions.assertThrows(
+                JdbcSessionManager.RpcException.class,
+                () -> enManager.dispatch("session.inspect_routine_parameters", Map.of("sessionId", sid))
+            );
+            assertTrue(stillTwErr.getMessage().contains("常式名稱 name 不可為空"), stillTwErr.getMessage());
+
+            // 3. Main.handleFrame frame-level errors & top-level locale
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            PrintStream ps = new PrintStream(baos, true, StandardCharsets.UTF_8);
+            Main.handleFrame("[]", enManager, ps);
+            Main.handleFrame("{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":{\"locale\":\"zh-TW\"}}", enManager, ps);
+            Main.handleFrame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"bad.op\",\"locale\":\"zh-CN\",\"params\":{}}", enManager, ps);
+
+            String[] lines = baos.toString(StandardCharsets.UTF_8).trim().split("\\R");
+            assertEquals(3, lines.length);
+
+            Map<String, Object> r0 = (Map<String, Object>) JsonCodec.parse(lines[0]);
+            Map<String, Object> e0 = (Map<String, Object>) r0.get("error");
+            assertEquals(-32600L, e0.get("code"));
+            assertEquals("JSON-RPC request must be an object", e0.get("message"));
+
+            Map<String, Object> r1 = (Map<String, Object>) JsonCodec.parse(lines[1]);
+            Map<String, Object> e1 = (Map<String, Object>) r1.get("error");
+            assertEquals(-32600L, e1.get("code"));
+            assertEquals("缺少 JSON-RPC method 欄位", e1.get("message"));
+
+            Map<String, Object> r2 = (Map<String, Object>) JsonCodec.parse(lines[2]);
+            Map<String, Object> e2 = (Map<String, Object>) r2.get("error");
+            assertEquals(-32601L, e2.get("code"));
+            assertTrue(((String) e2.get("message")).contains("未知的驱动代理方法：bad.op"));
+        } finally {
+            enManager.closeAll();
+        }
+    }
+
+    private static boolean containsCjkOrFullwidth(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= '\u4E00' && c <= '\u9FFF')
+                || (c >= '\u3400' && c <= '\u4DBF')
+                || (c >= '\u3000' && c <= '\u303F')
+                || (c >= '\uFF00' && c <= '\uFFEF')) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

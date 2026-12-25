@@ -10,6 +10,8 @@ use zql_core::{ZqlError, ZqlResult};
 use zql_ops::AppServices;
 use zql_store::{AppUserRecord, NewAuditEvent, Store};
 
+use crate::i18n::web::WebMsg;
+
 pub const ADMIN_USERNAME_ENV: &str = "ZQL_ADMIN_USERNAME";
 pub const ADMIN_PASSWORD_ENV: &str = "ZQL_ADMIN_PASSWORD";
 pub const WEB_CRON_SWEEP_INTERVAL_SECS: u64 = 30;
@@ -41,14 +43,12 @@ pub fn bootstrap_initial_admin(
     let Some(raw_pw) = password.map(str::trim).filter(|s| !s.is_empty()) else {
         tracing::warn!(
             target: "zql_web",
-            "用户表为空且未配置 ZQL_ADMIN_PASSWORD，暂未自动创建初始管理员账号。"
+            "User table is empty and ZQL_ADMIN_PASSWORD is not configured; skipping initial admin bootstrap"
         );
         return Ok(None);
     };
     if raw_pw.chars().count() < 12 {
-        return Err(ZqlError::bad_request(
-            "ZQL_ADMIN_PASSWORD 长度不能少于 12 个字符。",
-        ));
+        return Err(ZqlError::bad_request(WebMsg::AdminPasswordTooShort.text()));
     }
     let uname = username.trim();
     if uname.is_empty()
@@ -57,23 +57,21 @@ pub fn bootstrap_initial_admin(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
-        return Err(ZqlError::bad_request(
-            "ZQL_ADMIN_USERNAME 仅允许字母、数字及 `._-`，长度 1-120。",
-        ));
+        return Err(ZqlError::bad_request(WebMsg::AdminUsernameInvalid.text()));
     }
     let user = store.create_local_user(uname, "Administrator", raw_pw, "ADMIN")?;
     let _ = store.append_audit_log(&NewAuditEvent {
         actor: "system".into(),
         action: "ADMIN_BOOTSTRAP".into(),
         target: Some(format!("user:{} ({})", user.id, user.username)),
-        detail: Some("首次启动自动初始化首位本地管理员".into()),
+        detail: Some("reason=initial_admin_bootstrap".into()),
         ..Default::default()
     });
     tracing::info!(
         target: "zql_web",
         username = %user.username,
         user_id = user.id,
-        "已自动初始化首位本地管理员账号"
+        "Initial local admin account bootstrapped"
     );
     Ok(Some(user))
 }
@@ -178,14 +176,14 @@ pub async fn sweep_due_schedules(
                         target: "zql_web",
                         task_id = tid,
                         task = %tname,
-                        "执行定时备份任务"
+                        "Executing scheduled backup task"
                     );
                     if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
                         tracing::warn!(
                             target: "zql_web",
                             task_id = tid,
                             error = %err,
-                            "定时备份任务失败"
+                            "Scheduled backup task failed"
                         );
                     }
                 });
@@ -211,14 +209,14 @@ pub async fn sweep_due_schedules(
                         target: "zql_web",
                         task_id = sq.id,
                         task = %sq.name,
-                        "执行定时查询导出任务"
+                        "Executing scheduled query export task"
                     );
                     if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
                         tracing::warn!(
                             target: "zql_web",
                             task_id = sq.id,
                             error = %err,
-                            "定时查询导出失败"
+                            "Scheduled query export task failed"
                         );
                     }
                 });
@@ -249,14 +247,14 @@ pub async fn sweep_due_schedules(
                             target_id = target.id,
                             connection_id = target.connection_id,
                             schema = %target.schema_name,
-                            "执行定时结构快照"
+                            "Executing scheduled schema snapshot"
                         );
                         if let Err(err) = svc.ops.snapshots.run_target(&target, "scheduler").await {
                             tracing::warn!(
                                 target: "zql_web",
                                 target_id = target.id,
                                 error = %err,
-                                "定时结构快照失败"
+                                "Scheduled schema snapshot failed"
                             );
                         }
                     });
@@ -284,7 +282,7 @@ pub fn spawn_web_scheduler(
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    tracing::info!(target: "zql_web", "后台定时调度循环已停止");
+                    tracing::info!(target: "zql_web", "Background web scheduler loop stopped");
                     break;
                 }
                 _ = interval.tick() => {
@@ -297,7 +295,7 @@ pub fn spawn_web_scheduler(
                         tracing::info!(
                             target: "zql_web",
                             removed = report.total_removed,
-                            "定时清理过期暂存与上传文件完成"
+                            "Periodic cleanup of expired staging and upload files completed"
                         );
                     }
                 }

@@ -13,6 +13,11 @@ use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 use zql_ops::AppServices;
 use zql_store::{AppAccessTokenRecord, AppUserRecord, NewAuditEvent, Store};
 
+use crate::i18n::auth::{
+    AuthMsg, format_connection_access_denied, format_connection_admin_denied,
+    format_connection_missing_any_permission, format_connection_missing_permission,
+    format_connection_operation_denied, format_pat_connection_denied,
+};
 use crate::security::{
     LoginRateLimiter, TrustedProxies, append_audit_with_context, cookie_secure_from_env,
     current_audit_context,
@@ -200,13 +205,13 @@ impl McpSessionStore {
             return Err(ZqlError::new(
                 404,
                 ErrorCode::SessionRequired,
-                "MCP 会话不存在或已过期，请重新执行 initialize。",
+                AuthMsg::McpSessionMissingOrExpired.text(),
             ));
         };
         if sess.agent_id != agent_id {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
-                "MCP 会话不属于当前代理身份。",
+                AuthMsg::McpSessionOwnerMismatch.text(),
             ));
         }
         sess.last_used_at = now;
@@ -278,6 +283,8 @@ pub struct ServerState {
     pub(crate) claiming_sql_files: Arc<StdMutex<HashSet<i64>>>,
     /// SQL file IDs currently synchronizing `sql_command_log` right after `execute_existing`.
     pub(crate) finalizing_sql_files: Arc<StdMutex<HashSet<i64>>>,
+    /// Optional explicit server-level default locale (e.g. from `zql-web --lang`).
+    pub default_locale: Option<zql_core::i18n::Locale>,
 }
 
 impl ServerState {
@@ -302,6 +309,7 @@ impl ServerState {
             sse_max_duration: std::time::Duration::from_secs(DEFAULT_SSE_MAX_DURATION_SECS),
             claiming_sql_files: Arc::new(StdMutex::new(HashSet::new())),
             finalizing_sql_files: Arc::new(StdMutex::new(HashSet::new())),
+            default_locale: None,
         }
     }
 
@@ -462,11 +470,11 @@ impl AuthContext {
 
     pub fn require_authenticated(&self) -> ZqlResult<()> {
         if !self.authenticated {
-            self.audit_auth_denied(None, "auth:authenticated", "未认证请求被拒绝");
+            self.audit_auth_denied(None, "auth:authenticated", "reason=unauthenticated");
             return Err(ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
-                "请先登录或提供有效的 Personal Access Token。",
+                AuthMsg::AuthRequiredLoginOrPat.text(),
             ));
         }
         Ok(())
@@ -476,10 +484,10 @@ impl AuthContext {
     pub fn require_non_pat(&self) -> ZqlResult<()> {
         self.require_authenticated()?;
         if self.is_pat() {
-            self.audit_auth_denied(None, "auth:non_pat", "PAT 禁止访问管理员或令牌管理接口");
+            self.audit_auth_denied(None, "auth:non_pat", "reason=pat_forbidden");
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
-                "个人访问令牌（PAT）禁止访问管理员或令牌管理接口。",
+                AuthMsg::PatAdminForbidden.text(),
             ));
         }
         Ok(())
@@ -495,10 +503,10 @@ impl AuthContext {
             .as_ref()
             .is_some_and(|u| u.role.eq_ignore_ascii_case("ADMIN"));
         if !is_admin {
-            self.audit_auth_denied(None, "auth:admin", "缺少管理员角色权限");
+            self.audit_auth_denied(None, "auth:admin", "reason=admin_required");
             return Err(ZqlError::forbidden(
                 ErrorCode::AdminRequired,
-                "该操作需要管理员权限。",
+                AuthMsg::AdminRequired.text(),
             ));
         }
         Ok(())
@@ -524,10 +532,14 @@ impl AuthContext {
             return Ok(());
         }
         let Some(cid) = connection_id else {
-            self.audit_auth_denied(Some(store), "connection:admin", "创建或测试草稿连接需要管理员权限");
+            self.audit_auth_denied(
+                Some(store),
+                "connection:admin",
+                "reason=admin_required_for_draft_connection",
+            );
             return Err(ZqlError::forbidden(
                 ErrorCode::AdminRequired,
-                "该操作需要管理员权限。",
+                AuthMsg::AdminRequired.text(),
             ));
         };
         if let Some(ref user) = self.user {
@@ -540,14 +552,10 @@ impl AuthContext {
                 return Ok(());
             }
         }
-        self.audit_conn_denied(
-            Some(store),
-            cid,
-            "缺少该连接的 ConnectionAdmin 管理权限",
-        );
+        self.audit_conn_denied(Some(store), cid, "reason=missing_connection_admin");
         Err(ZqlError::forbidden(
             ErrorCode::ConnectionAccessDenied,
-            format!("当前账号无权管理连接 #{cid}。"),
+            format_connection_admin_denied(cid),
         ))
     }
 
@@ -559,11 +567,11 @@ impl AuthContext {
             self.audit_conn_denied(
                 None,
                 connection_id,
-                &format!("PAT {} 超出允许连接范围", token.id),
+                &format!("reason=pat_scope_denied, token_id={}", token.id),
             );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                format!("当前访问令牌无权访问连接 #{connection_id}。"),
+                format_pat_connection_denied(connection_id),
             ));
         }
         Ok(())
@@ -588,11 +596,11 @@ impl AuthContext {
         self.audit_conn_denied(
             Some(store),
             connection_id,
-            &format!("缺少连接权限 {required:?}"),
+            &format!("reason=missing_permissions, required={required:?}"),
         );
         Err(ZqlError::forbidden(
             ErrorCode::ConnectionAccessDenied,
-            format!("当前账号无权对连接 #{connection_id} 执行此操作。"),
+            format_connection_operation_denied(connection_id),
         ))
     }
 
@@ -611,7 +619,7 @@ impl AuthContext {
             ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
-                "请先登录或提供有效的 Personal Access Token。",
+                AuthMsg::AuthRequiredLoginOrPat.text(),
             )
         })?;
         let perms = store.evaluate_connection_permissions(user.id, connection_id)?;
@@ -627,10 +635,10 @@ impl AuthContext {
         if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
             && perms.is_empty()
         {
-            self.audit_conn_denied(Some(store), connection_id, "无权访问该连接");
+            self.audit_conn_denied(Some(store), connection_id, "reason=connection_access_denied");
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                format!("当前用户无权访问连接 #{connection_id}。"),
+                format_connection_access_denied(connection_id),
             ));
         }
         Ok(())
@@ -649,11 +657,11 @@ impl AuthContext {
             self.audit_conn_denied(
                 Some(store),
                 connection_id,
-                &format!("缺少连接权限 {required:?}"),
+                &format!("reason=missing_permission, required={required:?}"),
             );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                format!("当前用户对连接 #{connection_id} 缺少所需权限 {required:?}。"),
+                format_connection_missing_permission(connection_id, required),
             ));
         }
         Ok(())
@@ -672,11 +680,11 @@ impl AuthContext {
             self.audit_conn_denied(
                 Some(store),
                 connection_id,
-                &format!("缺少任一连接权限 {required:?}"),
+                &format!("reason=missing_any_permission, required={required:?}"),
             );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                format!("当前用户对连接 #{connection_id} 缺少所需访问权限。"),
+                format_connection_missing_any_permission(connection_id),
             ));
         }
         Ok(())
@@ -751,14 +759,14 @@ pub fn resolve_auth_context(
                         actor: "anonymous".into(),
                         action: "AUTHORIZATION_DENIED".into(),
                         target: Some("auth:pat".into()),
-                        detail: Some("访问令牌无效、已过期或已吊销".into()),
+                        detail: Some("reason=invalid_access_token".into()),
                         ..Default::default()
                     },
                 );
                 ZqlError::new(
                     401,
                     ErrorCode::AuthRequired,
-                    "访问令牌无效、已过期或已吊销。",
+                    AuthMsg::AccessTokenInvalid.text(),
                 )
             })?;
         return Ok(AuthContext {
@@ -792,13 +800,13 @@ pub fn resolve_auth_context(
                         actor: user.username.clone(),
                         action: "AUTHORIZATION_DENIED".into(),
                         target: Some("auth:csrf".into()),
-                        detail: Some("缺少或无效的 CSRF 令牌".into()),
+                        detail: Some("reason=invalid_csrf_token".into()),
                         ..Default::default()
                     },
                 );
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    "缺少或无效的 CSRF 令牌。",
+                    AuthMsg::CsrfTokenInvalid.text(),
                 ));
             }
         }

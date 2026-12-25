@@ -59,7 +59,16 @@ use crate::auth::{
     ApiError, ApiResult, AuthContext, AuthMode, SESSION_COOKIE_NAME, ServerState,
     extract_production_confirmation, resolve_auth_context,
 };
+use crate::i18n::api::{
+    ApiMsg, format_driver_import_invalid_base64, format_driver_overview_probe_failed,
+    format_driver_staging_dir_failed, format_driver_staging_write_failed,
+    format_login_rate_limited, format_serialize_driver_overview_failed,
+    format_serialize_driver_state_failed, format_sql_script_op_title,
+    format_unsupported_export_format,
+};
+use crate::i18n::with_locale_async;
 use crate::lifecycle::SERVER_VERSION;
+use zql_core::i18n::{Locale, current_locale, with_locale};
 use base64::Engine;
 use std::fs;
 use std::path::Path as FsPath;
@@ -325,11 +334,14 @@ async fn get_system_drivers(
 ) -> ApiResult<Json<Value>> {
     let _ctx = resolve_auth_context(&state, &headers, true)?;
     let engine = state.services.engine.clone();
-    let overview = tokio::task::spawn_blocking(move || engine.driver_overview())
-        .await
-        .map_err(|err| ZqlError::internal(format!("驱动概览探测任务失败：{err}")))?;
+    let req_locale = current_locale();
+    let overview = tokio::task::spawn_blocking(move || {
+        with_locale(req_locale, || engine.driver_overview())
+    })
+    .await
+    .map_err(|err| ZqlError::internal(format_driver_overview_probe_failed(err)))?;
     Ok(Json(serde_json::to_value(overview).map_err(|e| {
-        ZqlError::internal(format!("序列化驱动概览失败：{e}"))
+        ZqlError::internal(format_serialize_driver_overview_failed(e))
     })?))
 }
 
@@ -354,26 +366,26 @@ async fn post_system_driver_import(
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| name.to_ascii_lowercase().ends_with(".jar"))
-        .ok_or_else(|| ZqlError::bad_request("导入文件必须是 .jar，且文件名不能包含目录"))?;
+        .ok_or_else(|| ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()))?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.content_base64.trim())
-        .map_err(|err| ZqlError::bad_request(format!("JDBC 驱动 Base64 内容无效：{err}")))?;
+        .map_err(|err| ZqlError::bad_request(format_driver_import_invalid_base64(err)))?;
     const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(ZqlError::new(
             413,
             ErrorCode::ArtifactFileMissing,
-            "JDBC 驱动包超过 128 MiB 导入限制",
+            ApiMsg::DriverImportTooLarge.text(),
         )
         .into());
     }
     let drivers_root = state.services.engine.store.home().drivers_dir();
     let staging = zql_engine::drivers::components::staging_dir(&drivers_root);
     fs::create_dir_all(&staging)
-        .map_err(|err| ZqlError::internal(format!("创建驱动组件暂存目录失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_driver_staging_dir_failed(err)))?;
     let staged = staging.join(format!("{}.{}", Uuid::new_v4(), file_name));
     fs::write(&staged, bytes)
-        .map_err(|err| ZqlError::internal(format!("写入驱动组件暂存文件失败：{err}")))?;
+        .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
     let result = zql_engine::drivers::components::import_jdbc_jar(
         &staged,
         &drivers_root,
@@ -383,7 +395,7 @@ async fn post_system_driver_import(
     let _ = fs::remove_file(&staged);
     let state = result?;
     Ok(Json(serde_json::to_value(state).map_err(|err| {
-        ZqlError::internal(format!("序列化驱动组件状态失败：{err}"))
+        ZqlError::internal(format_serialize_driver_state_failed(err))
     })?))
 }
 
@@ -487,7 +499,7 @@ async fn post_login(
         return Err(ApiError(ZqlError::new(
             400,
             ErrorCode::AuthDisabled,
-            "当前服务端未启用用户认证。",
+            ApiMsg::AuthNotEnabled.text(),
         )));
     }
     let client_ip = crate::security::current_audit_context()
@@ -508,7 +520,7 @@ async fn post_login(
         let err = ZqlError::new(
             429,
             ErrorCode::AccessDenied,
-            format!("登录失败次数过多，请在 {retry_after} 秒后重试。"),
+            format_login_rate_limited(retry_after),
         );
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(err)).into_response();
         if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
@@ -634,7 +646,7 @@ async fn create_my_token(
         ZqlError::new(
             400,
             ErrorCode::AuthDisabled,
-            "Desktop 免认证模式下无需创建个人访问令牌。",
+            ApiMsg::PatNotNeededInDesktop.text(),
         )
     })?;
     let scope = body.connection_scope.unwrap_or_else(|| if body.connection_ids.is_empty() { "ALL" } else { "SELECTED" }.into()).to_ascii_uppercase();
@@ -643,10 +655,10 @@ async fn create_my_token(
         (Some(days @ 1..=365),None) => Some((Utc::now()+chrono::Duration::days(days)).to_rfc3339()),
         (None,Some(s)) if chrono::DateTime::parse_from_rfc3339(&s).is_ok_and(|v|v>Utc::now())=>Some(s),
         (None,None)=>None,
-        _=>return Err(ZqlError::bad_request("令牌有效期应为未来时间或 1 至 365 天。").into()),
+        _=>return Err(ZqlError::bad_request(ApiMsg::TokenExpiryInvalid.text()).into()),
     };
     if body.name.trim().is_empty() || body.name.chars().count()>120 {
-        return Err(ZqlError::bad_request("令牌名称无效。").into());
+        return Err(ZqlError::bad_request(ApiMsg::TokenNameInvalid.text()).into());
     }
     let created = state.services.store.create_access_token(
         user.id, &body.name, &scope, &body.connection_ids, expires.as_deref(),
@@ -678,7 +690,7 @@ async fn revoke_my_token(
     ctx.require_non_pat()?;
     if ctx.auth_type != "DISABLED" {
         let user = ctx.user.as_ref().ok_or_else(|| {
-            ZqlError::new(401, ErrorCode::AuthRequired, "请先登录。")
+            ZqlError::new(401, ErrorCode::AuthRequired, ApiMsg::LoginRequired.text())
         })?;
         let is_admin = user.role.eq_ignore_ascii_case("ADMIN");
         if !is_admin {
@@ -691,7 +703,7 @@ async fn revoke_my_token(
             if !owned {
                 return Err(ApiError(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    "无权吊销其他用户的访问令牌。",
+                    ApiMsg::CannotRevokeOthersToken.text(),
                 )));
             }
         }
@@ -741,7 +753,7 @@ impl AuditParams {
     fn into_query(self) -> ApiResult<AuditLogQuery> {
         let parse = |raw: Option<String>| raw.filter(|s| !s.is_empty()).map(|s| {
             chrono::DateTime::parse_from_rfc3339(&s).map(|v| v.timestamp_millis())
-                .map_err(|_| ZqlError::bad_request("审计日期需要 ISO 8601 时间和时区。"))
+                .map_err(|_| ZqlError::bad_request(ApiMsg::AuditDateIso8601Required.text()))
         }).transpose();
         Ok(AuditLogQuery {
             actor: self.actor.filter(|s| !s.is_empty()),
@@ -1176,7 +1188,7 @@ async fn post_migration_verify(
         "L1" | "L1_COUNT" => VerificationLevel::L1Count,
         "L2" | "L2_SAMPLED" => VerificationLevel::L2Sampled,
         "L3" | "L3_FULL_HASH" | "L3FULLHASH" => VerificationLevel::L3FullHash,
-        _ => return Err(ApiError::from(ZqlError::bad_request("无效的迁移校验级别。"))),
+        _ => return Err(ApiError::from(ZqlError::bad_request(ApiMsg::InvalidMigrationVerifyLevel.text()))),
     };
     let report = state.services.ops.migration.verify_job(id, level).await?;
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
@@ -1885,7 +1897,7 @@ async fn cancel_sql_execution(
     ctx.require_authenticated()?;
     let trimmed = execution_id.trim();
     if trimmed.is_empty() {
-        return Err(ZqlError::bad_request("executionId 不能为空。"));
+        return Err(ZqlError::bad_request(ApiMsg::ExecutionIdEmpty.text()));
     }
     let scoped_id = ctx.execution_key(trimmed);
 
@@ -1908,7 +1920,7 @@ async fn cancel_sql_execution(
                 if !is_unrestricted_admin {
                     return Err(ZqlError::forbidden(
                         ErrorCode::ConnectionAccessDenied,
-                        "当前身份无权取消未知归属或未授权连接的 SQL 执行任务。",
+                        ApiMsg::CancelSqlExecutionDenied.text(),
                     ));
                 }
             }
@@ -2010,7 +2022,8 @@ async fn enforce_tx_connection_scope(
         }
         found
     };
-    let cid = conn_id.ok_or_else(|| ZqlError::bad_request("事务不存在或已结束。"))?;
+    let cid = conn_id
+        .ok_or_else(|| ZqlError::bad_request(ApiMsg::TransactionNotFoundOrEnded.text()))?;
     ctx.require_permissions(&state.services.store, cid, &[Perm::DataWrite])?;
     Ok(cid)
 }
@@ -2215,7 +2228,7 @@ async fn run_script(
     let profile = state.services.store.get_connection(connection_id)?;
     let spans = SqlSplitter::split(&sql, profile.db_type, delimiter.as_deref());
     if spans.is_empty() {
-        return Err(ZqlError::bad_request("SQL 脚本不能为空。"));
+        return Err(ZqlError::bad_request(ApiMsg::SqlScriptEmpty.text()));
     }
 
     let mut worst = StatementKind::Query;
@@ -2267,7 +2280,7 @@ async fn run_script(
             &op_id,
             OperationKind::SqlFile,
             Some(profile.id),
-            format!("SQL 脚本 ({})", profile.name),
+            format_sql_script_op_title(&profile.name),
             spans.len() as u64,
         )
         .await?;
@@ -2345,7 +2358,8 @@ async fn run_script(
     let continue_on_error = on_error.eq_ignore_ascii_case("CONTINUE");
     let use_tx = tx_mode == ScriptTransactionMode::Script;
 
-    tokio::spawn(async move {
+    let req_locale = current_locale();
+    tokio::spawn(with_locale_async(req_locale, async move {
         // Move RAII `OperationGuard` into task so slot is ALWAYS released even on panic
         let op_guard = op_guard;
         let exec_res: Result<(), ZqlError> = async {
@@ -2382,7 +2396,7 @@ async fn run_script(
                         .map(|_| ())
                 };
                 let (kind,text)=match &res {
-                    Ok(())=>("SUCCESS","执行成功"),
+                    Ok(())=>("SUCCESS",ApiMsg::ExecutionSucceeded.text()),
                     Err(e)=>("ERROR",e.message.as_str()),
                 };
                 let _=services.store.append_sql_command_log(bg_rec.id,kind,Some(index as i64+1),
@@ -2434,7 +2448,7 @@ async fn run_script(
                 }
                 bg_rec.status = "CANCELLED".into();
                 bg_rec.phase = Some("CANCELLED".into());
-                bg_rec.message = Some("脚本已被取消。".into());
+                bg_rec.message = Some(ApiMsg::ScriptCancelled.text().into());
             } else {
                 if use_tx {
                     if eof_action == ScriptEofAction::Commit && !failed_any {
@@ -2473,7 +2487,7 @@ async fn run_script(
             guard.remove(&bg_rec.id);
         }
         op_guard.finish();
-    });
+    }));
 
     Ok(rec)
 }
@@ -3118,8 +3132,8 @@ pub(crate) fn parse_export_format(raw: &str) -> Result<ExportFormat, ZqlError> {
         "xml" => Ok(ExportFormat::Xml),
         "markdown" | "md" => Ok(ExportFormat::Markdown),
         "xlsx" => Ok(ExportFormat::Xlsx),
-        other => Err(ZqlError::bad_request(format!(
-            "不支持的导出格式「{other}」（支持 csv/json/sql/xml/markdown/xlsx）。"
+        other => Err(ZqlError::bad_request(format_unsupported_export_format(
+            other,
         ))),
     }
 }
@@ -3190,6 +3204,7 @@ struct SseLoopState {
     rx: tokio::sync::broadcast::Receiver<BackendEvent>,
     state: ServerState,
     ctx: AuthContext,
+    locale: Locale,
     last_payload: String,
     deadline: tokio::time::Instant,
     shutdown: tokio_util::sync::CancellationToken,
@@ -3231,6 +3246,7 @@ async fn stream_active_operations(
         rx,
         state,
         ctx,
+        locale: current_locale(),
         last_payload: initial_data,
         deadline,
         shutdown,
@@ -3253,7 +3269,7 @@ async fn stream_active_operations(
                         .data(json!({
                             "reason": "stream_timeout",
                             "reconnect": true,
-                            "message": "实时事件流已达到最大存活时间，请重新连接。"
+                            "message": ApiMsg::SseMaxLifetimeReached.get(st.locale)
                         }).to_string());
                     return Some((Ok::<Event, Infallible>(timeout_ev), st));
                 }

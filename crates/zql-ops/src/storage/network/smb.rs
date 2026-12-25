@@ -11,17 +11,19 @@ pub(in crate::storage) struct Config {
 fn smb_error(err: smb2::Error) -> ZqlError {
     let (status, reason) = match err.kind() {
         ErrorKind::AuthRequired | ErrorKind::GuestSessionRefused => {
-            (401, "认证失败，请检查用户名、域和密码")
+            (401, StorageMsg::SmbErrAuthFailed)
         }
-        ErrorKind::AccessDenied => (403, "访问被拒绝，请检查账户和共享权限"),
-        ErrorKind::NotFound => (404, "找不到共享、目录或文件"),
-        ErrorKind::TimedOut => (504, "请求超时"),
-        ErrorKind::DiskFull => (507, "共享空间不足"),
-        ErrorKind::SharingViolation => (409, "文件正在使用"),
-        ErrorKind::NotADirectory | ErrorKind::IsADirectory => (400, "路径类型不符"),
-        _ => (502, "请求失败，请检查主机、端口和 SMB 2/3 服务"),
+        ErrorKind::AccessDenied => (403, StorageMsg::SmbErrAccessDenied),
+        ErrorKind::NotFound => (404, StorageMsg::SmbErrNotFound),
+        ErrorKind::TimedOut => (504, StorageMsg::SmbErrTimedOut),
+        ErrorKind::DiskFull => (507, StorageMsg::SmbErrDiskFull),
+        ErrorKind::SharingViolation => (409, StorageMsg::SmbErrSharingViolation),
+        ErrorKind::NotADirectory | ErrorKind::IsADirectory => {
+            (400, StorageMsg::SmbErrPathTypeMismatch)
+        }
+        _ => (502, StorageMsg::SmbErrRequestFailed),
     };
-    failure(status, format!("SMB {reason}（{:?}）。", err.kind()))
+    failure(status, i18n::format_smb_error(reason, err.kind()))
 }
 
 impl Config {
@@ -29,10 +31,7 @@ impl Config {
         let (host, port) = endpoint(&p, 445)?;
         let share = p.smb_share.as_deref().unwrap_or_default().trim();
         if !valid_name(share) {
-            return Err(failure(
-                400,
-                "smbShare 只能填写共享名，子目录请填入 basePath。",
-            ));
+            return Err(failure(400, StorageMsg::SmbInvalidShare.text()));
         }
         let base = directory(p.base_path.as_deref().unwrap_or_default())?.to_owned();
         let addr = if host.contains(':') {
@@ -70,7 +69,7 @@ impl Config {
             base.push_str(part);
             let info = client.stat(&mut tree, &base).await.map_err(smb_error)?;
             if !info.is_directory || info.is_link() {
-                return Err(failure(400, "SMB 基础路径必须是普通目录。"));
+                return Err(failure(400, StorageMsg::SmbBasePathNotDir.text()));
             }
         }
         Ok(Box::new(Smb { client, tree, base }))
@@ -99,7 +98,7 @@ impl Smb {
             .await
             .map_err(smb_error)?;
         if info.is_link() || info.is_directory {
-            return Err(failure(400, "SMB 只允许访问普通文件。"));
+            return Err(failure(400, StorageMsg::SmbOnlyRegularFile.text()));
         }
         Ok(path)
     }
@@ -136,7 +135,7 @@ impl Session for Smb {
                 writer.write_chunk(&buf[..n]).await.map_err(smb_error)?;
             }
             if writer.finish().await.map_err(smb_error)? != expected {
-                return Err(failure(502, "SMB 上传长度不符，未发布备份。"));
+                return Err(failure(502, StorageMsg::SmbUploadSizeMismatch.text()));
             }
             self.client
                 .rename_with(
@@ -170,7 +169,7 @@ impl Session for Smb {
             bytes += data.len() as u64;
         }
         if bytes != expected {
-            return Err(failure(502, "SMB 下载长度不符。"));
+            return Err(failure(502, StorageMsg::SmbDownloadSizeMismatch.text()));
         }
         Ok(bytes)
     }
@@ -189,7 +188,7 @@ impl Session for Smb {
             .await
             .map_err(smb_error)?;
         if info.is_link() || info.is_directory {
-            return Err(failure(400, "SMB 只允许访问普通文件。"));
+            return Err(failure(400, StorageMsg::SmbOnlyRegularFile.text()));
         }
         Ok(info.size)
     }

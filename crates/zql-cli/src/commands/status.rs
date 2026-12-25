@@ -4,9 +4,11 @@ use crate::client::RequestOptions;
 use crate::commands::CommandContext;
 use crate::errors::{CliError, CliResult, ExitCode};
 use crate::format::format_key_value;
-use crate::types::{InstanceSource, WhoAmIDto};
+use crate::i18n::CliMsg;
+use crate::types::{InstanceSource, OutputFormat, WhoAmIDto};
 
 pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
+    let locale = ctx.locale();
     let info = ctx.client.probe_system_info(true).await?;
     let whoami: Option<WhoAmIDto> = match ctx
         .client
@@ -28,9 +30,18 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
     {
         return Err(CliError::auth(
             "INVALID_ACCESS_TOKEN",
-            "Configured Personal Access Token failed authentication.",
+            CliMsg::ConfiguredPatAuthFailed.get(locale),
         ));
     }
+
+    let is_table = ctx.format == OutputFormat::Table;
+    let key = |msg: CliMsg, machine: &str| -> String {
+        if is_table {
+            msg.get(locale).to_string()
+        } else {
+            machine.to_string()
+        }
+    };
 
     let target_text = if ctx.client.instance.source == InstanceSource::Desktop {
         format!("ZQL Desktop ({})", ctx.client.instance.url)
@@ -39,13 +50,13 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
     };
 
     let mut entries: Vec<(String, Value)> = vec![
-        ("Target".into(), Value::String(target_text)),
+        (key(CliMsg::ColTarget, "Target"), Value::String(target_text)),
         (
-            "Version".into(),
+            key(CliMsg::ColVersion, "Version"),
             Value::String(format!("{} (api v{})", info.version, info.api_version)),
         ),
-        ("Mode".into(), Value::String(info.mode.clone())),
-        ("Auth".into(), Value::String(info.auth_mode.clone())),
+        (key(CliMsg::ColMode, "Mode"), Value::String(info.mode.clone())),
+        (key(CliMsg::ColAuth, "Auth"), Value::String(info.auth_mode.clone())),
     ];
 
     if let Some(w) = whoami.as_ref().filter(|w| w.authenticated) {
@@ -54,7 +65,7 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
             (Some(u), None) => u.to_string(),
             _ => "-".to_string(),
         };
-        entries.push(("User".into(), Value::String(user_str)));
+        entries.push((key(CliMsg::ColUser, "User"), Value::String(user_str)));
         if w.auth_type == "PAT" {
             let token_desc = format!(
                 "{} ({})",
@@ -63,7 +74,12 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
             )
             .trim()
             .to_string();
-            entries.push(("Token".into(), Value::String(token_desc)));
+            entries.push((key(CliMsg::ColToken, "Token"), Value::String(token_desc)));
+            let none_label = if is_table {
+                CliMsg::ScopeNone.get(locale)
+            } else {
+                "none"
+            };
             let scope_desc = if w.connection_scope.as_deref() == Some("LISTED") {
                 let ids = w
                     .allowed_connection_ids
@@ -75,15 +91,20 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
                             .join(", ")
                     })
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "none".to_string());
+                    .unwrap_or_else(|| none_label.to_string());
                 format!("LISTED ({ids})")
             } else {
                 "ALL".to_string()
             };
-            entries.push(("Scope".into(), Value::String(scope_desc)));
+            entries.push((key(CliMsg::ColScope, "Scope"), Value::String(scope_desc)));
         }
     } else {
-        entries.push(("User".into(), Value::String("not authenticated".into())));
+        let unauthed = if is_table {
+            CliMsg::NotAuthenticated.get(locale)
+        } else {
+            "not authenticated"
+        };
+        entries.push((key(CliMsg::ColUser, "User"), Value::String(unauthed.into())));
     }
 
     let raw_json = json!({

@@ -8,6 +8,7 @@ pub mod brand;
 pub mod db_icons;
 pub mod explorer;
 pub mod header;
+pub mod i18n;
 pub mod layout;
 pub mod modals;
 pub mod overlays;
@@ -27,10 +28,12 @@ pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::{
-    ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, HeaderDockView,
-    connection_menu_item, connection_select_trigger, connection_switcher,
-    favorite_connections_button, populate_connection_menu,
+    ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, DockBadgeTone,
+    HeaderDockView, connection_menu_item, connection_menu_item_for, connection_select_trigger,
+    connection_switcher, favorite_connections_button, populate_connection_menu,
+    populate_connection_menu_for, resolve_dock_badge_accent,
 };
+pub use i18n::ShortcutCategory;
 pub use layout::{
     DiffLineKind, MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content,
     control_well_bg, diff_line_row, field_label, flat_row, form_cell, form_row, form_section,
@@ -43,28 +46,32 @@ pub use modals::{CellViewerModal, TypedConfirmationModal, compute_cell_viewer_di
 pub use overlays::{
     ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
     ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
-    OverlayCloseCallback, classify_conflict_column, render_conflict_modal, render_export_modal,
+    OverlayCloseCallback, classify_conflict_column, render_conflict_modal,
+    render_conflict_modal_for, render_export_modal, render_export_modal_for,
 };
 pub use palettes::{
     CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
-    default_workbench_commands,
+    default_workbench_commands, default_workbench_commands_for, shortcut_guide_entries,
+    shortcut_guide_entries_for,
 };
 pub use primitives::{
     ErrorBanner, OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, OVERLAY_WORKSPACE_PRIORITY,
     PaneResizer, PanelEmpty, PanelLoading, SectionHeader, SegmentedClickCallback, SegmentedControl,
     SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel, animate_modal_card,
     animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
-    db_type_badge, db_type_monogram, env_badge, hairline_h, hairline_h_subtle, hairline_v,
-    inline_feedback_banner, inline_kbd_chip, is_staging_tags, kbd_chip, key_badge, matched_text,
-    mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge, readonly_badge,
-    readonly_short_badge, staging_badge, status_beacon, status_dot, task_kind_badge, tinted_badge,
+    db_type_badge, db_type_badge_for, db_type_monogram, env_badge, hairline_h, hairline_h_subtle,
+    hairline_v, inline_feedback_banner, inline_kbd_chip, is_connection_closed_error,
+    is_staging_tags, kbd_chip, key_badge, matched_text, mono_code_badge, neutral_badge, null_pill,
+    object_type_badge, pill_badge, readonly_badge, readonly_badge_for, readonly_short_badge,
+    staging_badge, status_beacon, status_dot, task_kind_badge, task_kind_badge_for, tinted_badge,
     type_chip, window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button,
     zql_tool_button,
 };
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
-    format_keystroke_for_display, keystroke_to_binding_str, normalize_binding_str,
-    register_keybindings, register_keybindings_with_overrides, shortcut_descriptor,
+    format_keystroke_for_display, keystroke_to_binding_str, keystroke_to_binding_str_for,
+    normalize_binding_str, register_keybindings, register_keybindings_with_overrides,
+    shortcut_descriptor,
 };
 pub use sql_highlighter::{
     LineState, SqlHighlightHandle, SqlLexicalPolicy, ZqlSqlHighlighter, configure_sql_editor,
@@ -77,7 +84,8 @@ pub use state::{
     NotificationEntry, NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog,
     SettingsSection, TableColumnCacheKey, TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind,
     default_sql_delimiter_label, is_settings_section, is_system_schema, management_tab_title,
-    resolve_configured_default_schema, resolve_effective_default_schema,
+    management_tab_title_for, resolve_configured_default_schema, resolve_effective_default_schema,
+    resolve_startup_locale,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
@@ -614,9 +622,32 @@ mod tests {
         let mut state = AppState::new(Some(prefs_store.clone()));
         assert!(!state.explorer_collapsed);
         assert_eq!(
-            management_tab_title(zql_core::ManagementSection::Connections),
+            management_tab_title_for(
+                zql_core::ManagementSection::Connections,
+                zql_core::i18n::Locale::ZhCn
+            ),
             "连接管理"
         );
+        assert_eq!(
+            management_tab_title_for(
+                zql_core::ManagementSection::Connections,
+                zql_core::i18n::Locale::ZhTw
+            ),
+            "連線管理"
+        );
+        assert_eq!(
+            management_tab_title_for(
+                zql_core::ManagementSection::Connections,
+                zql_core::i18n::Locale::En
+            ),
+            "Connections"
+        );
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::En, || {
+            assert_eq!(
+                management_tab_title(zql_core::ManagementSection::Connections),
+                "Connections"
+            );
+        });
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Sql("s1".into()),
             title: "SQL 1".into(),
@@ -1444,5 +1475,301 @@ mod tests {
             classify_conflict_column(&orig, &same, None),
             ConflictColumnKind::RemoteOnly
         );
+    }
+
+    #[test]
+    fn connection_select_options_locale_tracks_default_placeholder_without_clobbering_custom() {
+        use zql_core::i18n::Locale;
+
+        let conns: Vec<ConnectionProfile> = Vec::new();
+        let opts_en = ConnectionSelectOptions::new_for(None, &conns, Locale::En);
+        assert_eq!(opts_en.locale, Locale::En);
+        assert_eq!(opts_en.placeholder.as_ref(), "Select a database connection");
+
+        let opts_switched = ConnectionSelectOptions::new_for(None, &conns, Locale::ZhCn)
+            .locale(Locale::ZhTw);
+        assert_eq!(opts_switched.locale, Locale::ZhTw);
+        assert_eq!(opts_switched.placeholder.as_ref(), "請選擇資料庫連線");
+
+        let opts_custom = ConnectionSelectOptions::new_for(None, &conns, Locale::ZhCn)
+            .placeholder("Custom Picker")
+            .locale(Locale::En);
+        assert_eq!(opts_custom.locale, Locale::En);
+        assert_eq!(opts_custom.placeholder.as_ref(), "Custom Picker");
+    }
+
+    #[test]
+    fn startup_locale_resolution_priority_and_non_zh_en_fallback() {
+        use zql_core::i18n::{LanguagePreference, Locale};
+
+        // 1. ZQL_LANG wins over persisted preference and OS locale
+        assert_eq!(
+            resolve_startup_locale(Some("zh-TW"), LanguagePreference::ZhCn, Locale::En),
+            Locale::ZhTw
+        );
+        assert_eq!(
+            resolve_startup_locale(Some("en_US.UTF-8"), LanguagePreference::ZhTw, Locale::ZhCn),
+            Locale::En
+        );
+
+        // 2. Invalid/empty ZQL_LANG falls through to explicit persisted preference
+        assert_eq!(
+            resolve_startup_locale(Some(""), LanguagePreference::ZhTw, Locale::En),
+            Locale::ZhTw
+        );
+        assert_eq!(
+            resolve_startup_locale(Some("ja-JP"), LanguagePreference::ZhCn, Locale::En),
+            Locale::ZhCn
+        );
+
+        // 3. System preference delegates to OS-detected system_locale (non-zh/en falls back to En)
+        assert_eq!(
+            resolve_startup_locale(None, LanguagePreference::System, Locale::ZhTw),
+            Locale::ZhTw
+        );
+        let non_zh_en_system = Locale::resolve_system_tags(["ja-JP", "fr-FR"]);
+        assert_eq!(non_zh_en_system, Locale::En);
+        assert_eq!(
+            resolve_startup_locale(None, LanguagePreference::System, non_zh_en_system),
+            Locale::En
+        );
+    }
+
+    #[test]
+    fn app_state_language_preference_hot_switch_updates_status_tabs_and_persists() {
+        use zql_core::i18n::{LanguagePreference, Locale};
+
+        let dir = std::env::temp_dir().join(format!("zql-shell-lang-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut prefs = prefs_store.load().unwrap_or_default();
+        prefs.language = "zh-CN".into();
+        prefs_store.save(&prefs).unwrap();
+
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        assert_eq!(state.locale(), Locale::ZhCn);
+        assert_eq!(state.language_preference(), LanguagePreference::ZhCn);
+        assert_eq!(state.status.text, "就绪");
+
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Management,
+            title: i18n::ShellMsg::SettingsTitle.get(Locale::ZhCn).into(),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: DocumentTabId::Tool(WorkspaceToolKind::Connections),
+            title: WorkspaceToolKind::Connections.label_for(Locale::ZhCn).into(),
+            connection_id: 0,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
+        });
+
+        // Switch to zh-TW: updates locale, ready status, tab titles, and persists
+        let (changed, locale_changed) = state.apply_language_preference(LanguagePreference::ZhTw);
+        assert!(changed);
+        assert_eq!(locale_changed, Some(Locale::ZhTw));
+        assert_eq!(state.locale(), Locale::ZhTw);
+        assert_eq!(state.language_preference(), LanguagePreference::ZhTw);
+        assert_eq!(state.status.text, "就緒");
+        assert_eq!(state.tabs[0].title, "系統設定");
+        assert_eq!(state.tabs[1].title, "連線管理");
+        assert_eq!(prefs_store.load().unwrap().language, "zh-TW");
+
+        // Switch to en
+        let (changed, locale_changed) = state.apply_language_preference(LanguagePreference::En);
+        assert!(changed);
+        assert_eq!(locale_changed, Some(Locale::En));
+        assert_eq!(state.locale(), Locale::En);
+        assert_eq!(state.status.text, "Ready");
+        assert_eq!(state.tabs[0].title, "Settings");
+        assert_eq!(state.tabs[1].title, "Connections");
+
+        // Repeating the same preference is a no-op
+        let (changed, locale_changed) = state.apply_language_preference(LanguagePreference::En);
+        assert!(!changed);
+        assert_eq!(locale_changed, None);
+
+        // Switching to System resolves to cached system_locale
+        let sys_loc = state.system_locale();
+        let (changed, locale_changed) = state.apply_language_preference(LanguagePreference::System);
+        assert!(changed);
+        assert_eq!(state.locale(), sys_loc);
+        assert_eq!(state.language_preference(), LanguagePreference::System);
+        if sys_loc != Locale::En {
+            assert_eq!(locale_changed, Some(sys_loc));
+        } else {
+            assert_eq!(locale_changed, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_watch_fingerprint_and_tree_cache_key_track_locale() {
+        use zql_core::i18n::{LanguagePreference, Locale};
+
+        let mut state = AppState::new(None);
+        let _ = state.apply_language_preference(LanguagePreference::ZhCn);
+        let fp_cn = ResourceExplorerView::compute_watch_fingerprint(&state);
+        let key_cn = ResourceExplorerView::build_tree_cache_key(&state, 1, &None, "", false, 0);
+        assert_eq!(fp_cn.locale, Locale::ZhCn);
+        assert_eq!(key_cn.locale, Locale::ZhCn);
+
+        let _ = state.apply_language_preference(LanguagePreference::ZhTw);
+        let fp_tw = ResourceExplorerView::compute_watch_fingerprint(&state);
+        let key_tw = ResourceExplorerView::build_tree_cache_key(&state, 1, &None, "", false, 0);
+        assert_ne!(fp_cn, fp_tw);
+        assert_ne!(key_cn, key_tw);
+        assert_eq!(fp_tw.locale, Locale::ZhTw);
+        assert_eq!(key_tw.locale, Locale::ZhTw);
+
+        let _ = state.apply_language_preference(LanguagePreference::En);
+        let fp_en = ResourceExplorerView::compute_watch_fingerprint(&state);
+        let key_en = ResourceExplorerView::build_tree_cache_key(&state, 1, &None, "", false, 0);
+        assert_ne!(fp_tw, fp_en);
+        assert_ne!(key_tw, key_en);
+        assert_eq!(fp_en.locale, Locale::En);
+        assert_eq!(key_en.locale, Locale::En);
+    }
+
+    #[test]
+    fn dock_badge_tone_resolves_accent_without_chinese_substrings() {
+        let tokens = ThemeTokens::light();
+        assert_eq!(
+            resolve_dock_badge_accent(DockBadgeTone::Running, "Running 1.2s", &tokens),
+            tokens.primary
+        );
+        assert_eq!(
+            resolve_dock_badge_accent(DockBadgeTone::Warning, "Tx (2)", &tokens),
+            tokens.warning
+        );
+        assert_eq!(
+            resolve_dock_badge_accent(DockBadgeTone::Danger, "Locked", &tokens),
+            tokens.danger
+        );
+        // Legacy spinner glyph keeps primary running accent on Default tone
+        assert_eq!(
+            resolve_dock_badge_accent(DockBadgeTone::Default, "⟳ 0.4s", &tokens),
+            tokens.primary
+        );
+        // Chinese substring "运行中" must NOT be relied upon on Default tone
+        assert_eq!(
+            resolve_dock_badge_accent(DockBadgeTone::Default, "运行中 0.4s", &tokens),
+            tokens.warning
+        );
+    }
+
+    #[test]
+    fn esc_fallback_binding_is_ordered_before_preserved_and_custom_bindings_after() {
+        use crate::shortcuts::{is_fallback_shortcut, merge_binding_layers};
+
+        let fallback_ids: Vec<&str> = ALL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .filter(|d| is_fallback_shortcut(d))
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(fallback_ids, vec!["view.close_modal"]);
+
+        let shell_ids: Vec<&str> = ALL_SHORTCUT_DESCRIPTORS
+            .iter()
+            .filter(|d| !is_fallback_shortcut(d))
+            .map(|d| d.id)
+            .collect();
+        assert!(shell_ids.contains(&"sql.execute"));
+        assert!(shell_ids.contains(&"view.settings"));
+        assert!(!shell_ids.contains(&"view.close_modal"));
+
+        // Layer ordering: fallback (CloseModal Esc) < preserved (gpui-component Select/PopupMenu Esc) < shell
+        let ordered = merge_binding_layers(
+            vec!["zql_shell::CloseModal"],
+            vec!["gpui_component::Cancel", "zql_app::Quit"],
+            vec!["zql_shell::ExecuteSql", "zql_shell::OpenManagementCenter"],
+        );
+        let idx_close_modal = ordered
+            .iter()
+            .position(|x| *x == "zql_shell::CloseModal")
+            .unwrap();
+        let idx_popup_cancel = ordered
+            .iter()
+            .position(|x| *x == "gpui_component::Cancel")
+            .unwrap();
+        let idx_execute = ordered
+            .iter()
+            .position(|x| *x == "zql_shell::ExecuteSql")
+            .unwrap();
+        assert!(idx_close_modal < idx_popup_cancel);
+        assert!(idx_popup_cancel < idx_execute);
+    }
+
+    #[test]
+    fn trilingual_commands_and_status_formats_keep_compact_english_and_bilingual_search() {
+        use zql_core::command_palette::filter_commands;
+        use zql_core::i18n::Locale;
+
+        // Compact English status bar formatting
+        assert_eq!(
+            i18n::status_bar::format_cursor_position(1, 1, 5, Locale::En),
+            "Ln 1, Col 1 (Sel 5)"
+        );
+        assert_eq!(
+            i18n::status_bar::format_cursor_position(12, 8, 0, Locale::En),
+            "Ln 12, Col 8"
+        );
+        assert_eq!(
+            i18n::status_bar::format_active_tx_badge(3, None, Locale::En),
+            "Tx · 3"
+        );
+        assert_eq!(
+            i18n::status_bar::format_active_tx_badge(3, Some("public"), Locale::En),
+            "Tx · 3 (public)"
+        );
+
+        // Bilingual/trilingual search keywords work when UI is in English
+        let en_cmds = default_workbench_commands_for(true, Locale::En);
+        assert!(
+            filter_commands(&en_cmds, "格式化", &[])
+                .iter()
+                .any(|c| c.command.id == "sql.format")
+        );
+        assert!(
+            filter_commands(&en_cmds, "稽核", &[])
+                .iter()
+                .any(|c| c.command.id == "mgmt.audit")
+        );
+        assert!(
+            filter_commands(&en_cmds, "format", &[])
+                .iter()
+                .any(|c| c.command.id == "sql.format")
+        );
+
+        // Localized shortcut descriptors & guide entries work across all 3 locales
+        for &loc in Locale::ALL {
+            assert_eq!(shortcut_guide_entries_for(loc).len(), SHORTCUT_GUIDE_ENTRIES.len());
+            for desc in ALL_SHORTCUT_DESCRIPTORS {
+                assert!(!desc.category_for(loc).is_empty());
+                assert!(!desc.label_for(loc).is_empty());
+                if loc == Locale::En {
+                    assert!(!zql_core::i18n::contains_cjk(desc.category_for(loc)));
+                    assert!(!zql_core::i18n::contains_cjk(desc.label_for(loc)));
+                }
+            }
+            for section in SettingsSection::ALL {
+                assert!(!section.label_for(loc).is_empty());
+                assert!(!section.subtitle_for(loc).is_empty());
+                if loc == Locale::En {
+                    assert!(!zql_core::i18n::contains_cjk(section.label_for(loc)));
+                    assert!(!zql_core::i18n::contains_cjk(section.subtitle_for(loc)));
+                }
+            }
+            for kind in ExplorerObjectKind::ALL {
+                assert!(!kind.label_for(loc).is_empty());
+                if loc == Locale::En {
+                    assert!(!zql_core::i18n::contains_cjk(kind.label_for(loc)));
+                }
+            }
+        }
     }
 }

@@ -1,3 +1,10 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_action_hint_missing_companions, format_action_hint_prepare_or_import_jar,
+    format_endpoint_note, format_external_agent_not_found, format_h2_pg_compat_hint,
+    format_jdbc_missing_bundled_agent, format_jdbc_missing_java,
+    format_summary_external_agent_detected, format_summary_jdbc_missing_companions,
+    format_summary_jdbc_ready,
+};
 use super::{AgentProbeInfo, ConnectParams, agent::AgentSession, uses_postgres_wire_protocol};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -224,7 +231,9 @@ pub async fn probe_jdbc_agent(explicit_drivers_dir: Option<&Path>) -> ZqlResult<
             jdbc_dir,
             extra_jars,
         } => AgentSession::probe_jdbc(&java_bin, &agent_jar, &jdbc_dir, &extra_jars).await,
-        _ => Err(ZqlError::internal("意外的 JDBC Agent 路由类型。")),
+        _ => Err(ZqlError::internal(
+            DriverMsg::UnexpectedJdbcAgentRoute.text(),
+        )),
     }
 }
 
@@ -284,16 +293,16 @@ pub(super) fn list_installed_external_agents(drivers_root: &Path) -> Vec<String>
 
 pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
     match db_type {
-        DbType::Oracle => "ojdbc11.jar / ojdbc8.jar（非 UTF-8 字符集如 ZHS16GBK 需搭配 orai18n.jar）",
+        DbType::Oracle => DriverMsg::JarHintOracle.text(),
         DbType::OceanBaseOracle => "oceanbase-client-*.jar",
         DbType::Dameng => "DmJdbcDriver18.jar",
-        DbType::H2 => "h2-*.jar（如使用 PG 协议模式则无需 JAR）",
-        DbType::SqlServer => "mssql-jdbc-*.jar 或 jtds-1.3.1.jar（老版本降级）",
-        DbType::PostgreSql => "postgresql-*.jar（仅 JDBC 兼容模式需要）",
-        DbType::MySql | DbType::OceanBaseMySql => "mysql-connector-j-*.jar（仅 JDBC 兼容模式需要）",
-        DbType::MariaDb => "mariadb-java-client-*.jar（仅 JDBC 兼容模式需要）",
-        DbType::Sqlite => "sqlite-jdbc-*.jar（仅 JDBC 兼容模式需要）",
-        DbType::ClickHouse => "clickhouse-jdbc-*.jar（仅 JDBC 兼容模式需要）",
+        DbType::H2 => DriverMsg::JarHintH2.text(),
+        DbType::SqlServer => DriverMsg::JarHintSqlServer.text(),
+        DbType::PostgreSql => DriverMsg::JarHintPostgreSql.text(),
+        DbType::MySql | DbType::OceanBaseMySql => DriverMsg::JarHintMySql.text(),
+        DbType::MariaDb => DriverMsg::JarHintMariaDb.text(),
+        DbType::Sqlite => DriverMsg::JarHintSqlite.text(),
+        DbType::ClickHouse => DriverMsg::JarHintClickHouse.text(),
     }
 }
 
@@ -380,7 +389,7 @@ pub fn has_native_builtin(db_type: DbType, jdbc_url: &str) -> bool {
 
 fn endpoint_note(db_type: DbType, jdbc_url: &str) -> String {
     match super::parse_endpoint(db_type, jdbc_url) {
-        Some(ep) => format!("（目标端点 {}:{}）", ep.host, ep.port),
+        Some(ep) => format_endpoint_note(&ep.host, ep.port),
         None => String::new(),
     }
 }
@@ -396,10 +405,7 @@ fn resolve_jdbc_route(
         return Err(ZqlError::new(
             501,
             ErrorCode::ConnectionTestFailed,
-            format!(
-                "{}{} 的 JDBC 连接组件尚未准备好 Java 17+ 运行时。请在驱动管理中安装所需组件。",
-                db_type.label(), ep_note
-            ),
+            format_jdbc_missing_java(db_type, &ep_note),
         ));
     };
 
@@ -407,10 +413,7 @@ fn resolve_jdbc_route(
         return Err(ZqlError::new(
             501,
             ErrorCode::ConnectionTestFailed,
-            format!(
-                "{}{} 路由至通用 JDBC Agent，但应用资源中缺少 ZQL 自带的代理组件。请修复或重新安装 ZQL。",
-                db_type.label(), ep_note
-            ),
+            format_jdbc_missing_bundled_agent(db_type, &ep_note),
         ));
     };
 
@@ -452,19 +455,15 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
             if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
                 Ok(DriverRoute::ExternalBinaryAgent { binary_path })
             } else {
+                let env_suffix = params.db_type.code().to_ascii_uppercase().replace('-', "_");
                 Err(ZqlError::new(
                     501,
                     ErrorCode::ConnectionTestFailed,
-                    format!(
-                        "{} 已选择「独立原生 Agent」模式，但在 `{}` 下未找到 `zql-agent-{}`（亦可通过环境变量 `ZQL_AGENT_BIN_{}` 指定路径）。若暂未部署独立原生 Agent，可切换为「自动」或「通用 JDBC Agent」。",
-                        params.db_type.label(),
+                    format_external_agent_not_found(
+                        params.db_type,
                         drivers_root.join("agents").display(),
                         params.db_type.code(),
-                        params
-                            .db_type
-                            .code()
-                            .to_ascii_uppercase()
-                            .replace('-', "_")
+                        &env_suffix,
                     ),
                 ))
             }
@@ -488,10 +487,7 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
                 return Err(ZqlError::new(
                     501,
                     ErrorCode::ConnectionTestFailed,
-                    format!(
-                        "{}（如改用 H2 PostgreSQL 兼容模式 `jdbc:postgresql://host:5435/db` 可直连内置驱动）",
-                        jdbc_err.message
-                    ),
+                    format_h2_pg_compat_hint(&jdbc_err.message),
                 ));
             }
             if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
@@ -504,10 +500,7 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
                         Err(ZqlError::new(
                             501,
                             ErrorCode::ConnectionTestFailed,
-                            format!(
-                                "{}（如改用 H2 PostgreSQL 兼容模式 `jdbc:postgresql://host:5435/db` 可直连内置驱动）",
-                                jdbc_err.message
-                            ),
+                            format_h2_pg_compat_hint(&jdbc_err.message),
                         ))
                     } else {
                         Err(jdbc_err)
@@ -554,84 +547,74 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
 
         let (effective_mode, status, summary, action_hint) = if native_builtin {
             let summary = match db_type {
-                DbType::SqlServer => {
-                    "内置纯 Rust 驱动（tiberius + rustls）；老旧 TLS/域认证可按需切换 JDBC Agent 降级"
-                        .to_string()
-                }
-                DbType::ClickHouse => "内置纯 Rust HTTP 驱动（reqwest + rustls）".to_string(),
-                DbType::Sqlite => "内置零依赖 SQLite（rusqlite bundled）".to_string(),
-                DbType::PostgreSql => "内置纯 Rust 驱动（tokio-postgres + rustls）".to_string(),
-                _ => "内置纯 Rust MySQL 协议驱动（mysql_async + rustls）".to_string(),
+                DbType::SqlServer => DriverMsg::SummaryNativeSqlServer.text().to_string(),
+                DbType::ClickHouse => DriverMsg::SummaryNativeClickHouse.text().to_string(),
+                DbType::Sqlite => DriverMsg::SummaryNativeSqlite.text().to_string(),
+                DbType::PostgreSql => DriverMsg::SummaryNativePostgreSql.text().to_string(),
+                _ => DriverMsg::SummaryNativeMySql.text().to_string(),
             };
             (DriverMode::Native, DriverRuntimeStatus::Ready, summary, None)
         } else if let Some(ref agent_path) = external_agent {
             (
                 DriverMode::ExternalAgent,
                 DriverRuntimeStatus::Ready,
-                format!(
-                    "已检测到独立原生 Agent：{}",
+                format_summary_external_agent_detected(
                     agent_path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("zql-agent")
+                        .unwrap_or("zql-agent"),
                 ),
                 None,
             )
         } else if java_bin.is_none() {
             let summary = if db_type == DbType::H2 {
-                "PG 兼容 URL 可直连内置驱动；嵌入式 H2 需 Java + JDBC Agent".to_string()
+                DriverMsg::SummaryH2MissingRuntime.text().to_string()
             } else {
-                "当前通过通用 JDBC Agent 承接（预留独立原生 Agent 插件位），未检测到 Java 运行时"
-                    .to_string()
+                DriverMsg::SummaryGenericMissingRuntime.text().to_string()
             };
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingRuntime,
                 summary,
-                Some("首次连接时自动下载所需组件，也可在驱动管理中提前安装".into()),
+                Some(DriverMsg::ActionHintAutoDownloadOrManage.text().into()),
             )
         } else if jdbc_agent_jar.is_none() {
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingAgent,
-                "已检测到 Java，但缺少通用代理包 zql-jdbc-agent.jar".to_string(),
-                Some("应用资源缺少 ZQL 自带代理，请修复或重新安装 ZQL".to_string()),
+                DriverMsg::SummaryMissingAgentJar.text().to_string(),
+                Some(DriverMsg::ActionHintRepairBundledAgent.text().to_string()),
             )
         } else if !has_primary_jar {
             let summary = if db_type == DbType::H2 {
-                "JDBC Agent 已就绪；PG 兼容 URL 可直连，嵌入式 H2 驱动尚未安装".to_string()
+                DriverMsg::SummaryH2MissingDriverJar.text().to_string()
             } else {
-                "JDBC Agent 已就绪，厂商 JDBC 驱动尚未安装".to_string()
+                DriverMsg::SummaryGenericMissingDriverJar.text().to_string()
             };
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingDriverJar,
                 summary,
-                Some(format!("可自动准备 {}，也可以通过导入 JAR 安装", jar_hint)),
+                Some(format_action_hint_prepare_or_import_jar(&jar_hint)),
             )
         } else if !missing_companions.is_empty() {
             let missing_names: Vec<&str> = missing_companions
                 .iter()
                 .map(|c| c.artifact_id.as_str())
                 .collect();
+            let loaded_joined = matched_jars.join(", ");
+            let missing_joined = missing_names.join(", ");
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::MissingDriverJar,
-                format!(
-                    "通用 JDBC Agent 已就绪（已加载：{}），缺少字符集扩展组件（{}）",
-                    matched_jars.join(", "),
-                    missing_names.join(", ")
-                ),
-                Some(format!(
-                    "建议补全 {} 以支持 ZHS16GBK 等非 UTF-8 字符集，也可以通过导入 JAR 安装",
-                    missing_names.join(", ")
-                )),
+                format_summary_jdbc_missing_companions(&loaded_joined, &missing_joined),
+                Some(format_action_hint_missing_companions(&missing_joined)),
             )
         } else {
             (
                 DriverMode::JdbcAgent,
                 DriverRuntimeStatus::Ready,
-                format!("通用 JDBC Agent 已就绪（已加载：{}）", matched_jars.join(", ")),
+                format_summary_jdbc_ready(&matched_jars.join(", ")),
                 None,
             )
         };

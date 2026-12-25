@@ -1,3 +1,4 @@
+use crate::i18n::diff_transfer as i18n;
 use zql_core::schema_export_order::{order_schema_export, ExportOrderEdge, ExportOrderNode};
 use zql_core::ZqlResult;
 use zql_engine::EngineHub;
@@ -120,7 +121,11 @@ impl SchemaExportService {
                 }
                 Err(e) => {
                     failed += 1;
-                    warnings.push(format!("导出 {}「{}」DDL 失败：{}", node.kind, node.name, e.message));
+                    warnings.push(i18n::format_schema_export_ddl_failed(
+                        &node.kind,
+                        &node.name,
+                        &e.message,
+                    ));
                 }
             }
         }

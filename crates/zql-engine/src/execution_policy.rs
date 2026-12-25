@@ -1,4 +1,5 @@
 //! 统一约束借用会话、脚本托管事务与建连初始化语句。
+use crate::i18n::sql::SqlMsg;
 use crate::sql::classify_sql_batch;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -14,7 +15,7 @@ fn tokens(sql: &str) -> ZqlResult<Vec<Token>> {
                 .filter(|t| !matches!(t, Token::Whitespace(_)))
                 .collect()
         })
-        .map_err(|_| ZqlError::bad_request("无法确认 SQL 事务边界。"))
+        .map_err(|_| ZqlError::bad_request(SqlMsg::CannotVerifyTxBoundary.text()))
 }
 
 /// 托管模式仅允许保存点，不允许脚本取代外层事务或提前提交。
@@ -37,7 +38,7 @@ fn check_transactions(sql: &str, db_type: DbType, managed: bool) -> ZqlResult<()
                     .ddl_commits_implicitly())
         {
             return Err(ZqlError::bad_request(
-                "当前数据库的 DDL 可能隐式提交，不支持在托管事务中执行。",
+                SqlMsg::DdlImplicitCommitUnsupported.text(),
             ));
         }
         if !matches!(
@@ -83,9 +84,9 @@ fn check_transactions(sql: &str, db_type: DbType, managed: bool) -> ZqlResult<()
                 400,
                 ErrorCode::TransactionStatementUnsupported,
                 if managed {
-                    "托管事务中不允许改变事务边界，请使用保存点。"
+                    SqlMsg::ManagedTxBoundaryForbidden.text()
                 } else {
-                    "普通执行通道不支持事务控制，请使用手动事务或独立脚本。"
+                    SqlMsg::PooledTxControlUnsupported.text()
                 },
             ));
         }
@@ -169,7 +170,7 @@ pub(crate) fn validate_init_sql(
                 ExecutionGuard::check_execution(profile, stmt.kind, None, &unscoped, false)?;
             }
             return Err(ZqlError::bad_request(
-                "初始化 SQL 仅支持会话设置，其他操作请在 SQL 工作区确认后执行。",
+                SqlMsg::InitSqlSessionSettingsOnly.text(),
             ));
         }
     }

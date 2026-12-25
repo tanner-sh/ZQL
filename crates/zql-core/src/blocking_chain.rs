@@ -1,3 +1,4 @@
+use crate::i18n::{CoreMsg, Locale, current_locale, messages};
 use crate::models::{DatabaseSession, DatabaseSessionPage, SessionBlock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -29,12 +30,14 @@ pub struct BlockingAnalysis {
 }
 
 pub fn format_session_duration(seconds: Option<i64>) -> String {
+    format_session_duration_for(seconds, current_locale())
+}
+
+pub fn format_session_duration_for(seconds: Option<i64>, locale: Locale) -> String {
     match seconds {
         None => "—".into(),
         Some(s) if s < 0 => "—".into(),
-        Some(s) if s < 60 => format!("{s} 秒"),
-        Some(s) if s < 3600 => format!("{} 分 {} 秒", s / 60, s % 60),
-        Some(s) => format!("{} 小时 {} 分", s / 3600, (s % 3600) / 60),
+        Some(s) => messages::format_duration_seconds(s, locale),
     }
 }
 
@@ -58,11 +61,15 @@ pub fn is_long_running(session: &DatabaseSession) -> bool {
 }
 
 pub fn session_duration_label(session: &DatabaseSession) -> String {
-    let duration = format_session_duration(session.duration_seconds);
+    session_duration_label_for(session, current_locale())
+}
+
+pub fn session_duration_label_for(session: &DatabaseSession, locale: Locale) -> String {
+    let duration = format_session_duration_for(session.duration_seconds, locale);
     if duration == "—" {
         duration
     } else if is_idle(session) {
-        format!("空闲 {duration}")
+        messages::format_idle_duration(&duration, locale)
     } else {
         duration
     }
@@ -87,11 +94,15 @@ pub fn order_sessions(sessions: &[DatabaseSession]) -> Vec<DatabaseSession> {
 }
 
 pub fn session_summary(page: &DatabaseSessionPage) -> String {
+    session_summary_for(page, current_locale())
+}
+
+pub fn session_summary_for(page: &DatabaseSessionPage, locale: Locale) -> String {
     if !page.supported {
         return page
             .message
             .clone()
-            .unwrap_or_else(|| "当前数据库类型暂不支持查看活动会话".into());
+            .unwrap_or_else(|| CoreMsg::ActiveSessionsUnsupported.get(locale).into());
     }
     if let Some(msg) = &page.message
         && !msg.is_empty() {
@@ -100,14 +111,9 @@ pub fn session_summary(page: &DatabaseSessionPage) -> String {
     let active = page.sessions.iter().filter(|s| !is_idle(s)).count();
     let idle = page.sessions.len().saturating_sub(active);
     if idle == 0 {
-        format!("共 {} 个会话，全部正在执行", page.sessions.len())
+        messages::format_session_summary_all_active(page.sessions.len(), locale)
     } else {
-        format!(
-            "共 {} 个会话：{} 个正在执行，{} 个空闲（多为各客户端连接池常驻的连接）",
-            page.sessions.len(),
-            active,
-            idle
-        )
+        messages::format_session_summary_mixed(page.sessions.len(), active, idle, locale)
     }
 }
 

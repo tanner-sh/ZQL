@@ -2,7 +2,25 @@ use crate::{
     editable_table::{
         ConflictModalState, EditableTableEvent, EditableTableView, SMALL_IMPORT_STAGE_LIMIT_BYTES,
         StagedSnapshot, parse_small_csv_for_staging, parse_small_json_for_staging,
-        render_conflict_resolution_modal,
+        render_conflict_resolution_modal_for,
+    },
+    i18n::{
+        CommonMsg, TableWorkspaceMsg,
+        object_detail::format_structure_tab_title,
+        table_workspace::{
+            format_badge_delete_count, format_badge_insert_count, format_badge_modify_count,
+            format_badge_pending_delete_count, format_badge_total_sql, format_badge_update_count,
+            format_commit_count, format_commit_error_source, format_commit_refresh_failed,
+            format_committed_status, format_count_recalc_label, format_discard_prompt_title,
+            format_dock_filter_count, format_export_modal_title, format_export_success,
+            format_export_truncated, format_import_modal_title, format_import_preview_ok,
+            format_import_staged_status, format_import_stream_done, format_loaded_page_status,
+            format_page_size_label, format_page_summary, format_prod_commit_action,
+            format_prod_commit_detail, format_prod_export_action, format_prod_export_detail,
+            format_prod_import_action, format_prod_import_detail, format_read_file_err,
+            format_short_filter_count, format_table_data_error_source, format_total_rows_status,
+            format_validation_blocked_status,
+        },
     },
     query_builder::TableQueryBuilderDrawer,
     runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
@@ -21,6 +39,7 @@ use gpui_kit::{
         searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
         switch::Switch,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -31,19 +50,19 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use zql_core::{
     CellValue, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterOperator,
-    ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus,
+    ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus, i18n::Locale,
 };
 use zql_engine::{
     DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, TableDataRequest,
     TableExportRequest,
 };
 use zql_ui_shell::{
-    AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId,
-    ErrorBanner, ExportModalSpec, FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_XS,
-    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading, ROW_GRID, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row, hairline_v,
-    inline_feedback_banner, kbd_chip, labeled_field, render_export_modal,
+    AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
+    DocumentTabId, ErrorBanner, ExportModalSpec, FONT_SM, FONT_XS, HeaderDockAction,
+    HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading,
+    ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row,
+    hairline_v, inline_feedback_banner, kbd_chip, labeled_field, render_export_modal_for,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
     status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar, zql_icon_button,
     zql_tool_button,
@@ -64,7 +83,7 @@ pub const ALL_IMPORT_FORMATS: &[(ImportFormat, &str)] = &[
     (ImportFormat::Csv, "CSV"),
     (ImportFormat::Xlsx, "Excel (.xlsx)"),
     (ImportFormat::Json, "JSON"),
-    (ImportFormat::Sql, "SQL 脚本"),
+    (ImportFormat::Sql, "SQL (.sql)"),
 ];
 
 type PendingQueryMap = HashMap<(i64, String, String), TableQuery>;
@@ -277,12 +296,12 @@ enum ImportSource {
     Inline(Vec<u8>),
 }
 
-async fn load_import_source(source: ImportSource) -> zql_core::ZqlResult<Vec<u8>> {
+async fn load_import_source(source: ImportSource, locale: Locale) -> zql_core::ZqlResult<Vec<u8>> {
     match source {
         ImportSource::Inline(bytes) => Ok(bytes),
-        ImportSource::FilePath(path) => tokio::fs::read(&path)
-            .await
-            .map_err(|e| zql_core::ZqlError::bad_request(format!("读取文件失败（{path}）：{e}"))),
+        ImportSource::FilePath(path) => tokio::fs::read(&path).await.map_err(|e| {
+            zql_core::ZqlError::bad_request(format_read_file_err(&path, &e.to_string(), locale))
+        }),
     }
 }
 
@@ -461,6 +480,28 @@ impl TableWorkspaceView {
                         this.apply_query(q, window, cx);
                     }
                 }
+                WorkbenchEvent::LanguageChanged(locale) => {
+                    if let Some(ref modal) = this.export_modal {
+                        modal.max_rows_input.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                TableWorkspaceMsg::ExportMaxRowsPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    if let Some(ref modal) = this.import_modal {
+                        modal.file_path_input.update(cx, |inp, cx| {
+                            inp.set_placeholder(
+                                TableWorkspaceMsg::ImportPathPlaceholder.get(*locale),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }
                 WorkbenchEvent::HeaderDockActionClicked(action_id)
                     if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id()) =>
                 {
@@ -543,9 +584,13 @@ impl TableWorkspaceView {
     }
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
-        if self.app_state.read(cx).active_tab_id.as_ref() != Some(&self.tab_id()) {
-            return;
-        }
+        let locale = {
+            let state = self.app_state.read(cx);
+            if state.active_tab_id.as_ref() != Some(&self.tab_id()) {
+                return;
+            }
+            state.locale()
+        };
         let (editable, (ins_cnt, upd_cnt, del_cnt), can_undo, can_redo) =
             self.editable_table.read(cx).with_store(cx, |s| {
                 (s.editable, s.pending_counts(), s.can_undo(), s.can_redo())
@@ -557,9 +602,9 @@ impl TableWorkspaceView {
             HeaderDockAction {
                 id: "table.filter".into(),
                 label: if query_rules > 0 {
-                    format!("筛选与排序 ({query_rules})")
+                    format_dock_filter_count(query_rules, locale)
                 } else {
-                    "筛选与排序".into()
+                    TableWorkspaceMsg::DockFilter.get(locale).into()
                 },
                 shortcut: None,
                 primary: false,
@@ -568,7 +613,7 @@ impl TableWorkspaceView {
             },
             HeaderDockAction {
                 id: "table.export".into(),
-                label: "导出".into(),
+                label: TableWorkspaceMsg::ActionExport.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -576,7 +621,7 @@ impl TableWorkspaceView {
             },
             HeaderDockAction {
                 id: "table.refresh".into(),
-                label: "刷新数据".into(),
+                label: TableWorkspaceMsg::DockRefresh.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -586,7 +631,7 @@ impl TableWorkspaceView {
         if editable {
             actions.push(HeaderDockAction {
                 id: "table.insert".into(),
-                label: "新增行".into(),
+                label: TableWorkspaceMsg::ActionAddRow.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -594,7 +639,7 @@ impl TableWorkspaceView {
             });
             actions.push(HeaderDockAction {
                 id: "table.import".into(),
-                label: "导入".into(),
+                label: TableWorkspaceMsg::ActionImport.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -603,7 +648,7 @@ impl TableWorkspaceView {
         }
         actions.push(HeaderDockAction {
             id: "table.structure".into(),
-            label: "表结构".into(),
+            label: TableWorkspaceMsg::ActionStructure.get(locale).into(),
             shortcut: None,
             primary: false,
             danger: false,
@@ -612,7 +657,7 @@ impl TableWorkspaceView {
         if can_undo || can_redo {
             actions.push(HeaderDockAction {
                 id: "table.undo".into(),
-                label: "撤销".into(),
+                label: TableWorkspaceMsg::ActionUndo.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -620,7 +665,7 @@ impl TableWorkspaceView {
             });
             actions.push(HeaderDockAction {
                 id: "table.redo".into(),
-                label: "重做".into(),
+                label: TableWorkspaceMsg::ActionRedo.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -630,7 +675,7 @@ impl TableWorkspaceView {
         if total_changes > 0 {
             actions.push(HeaderDockAction {
                 id: "table.rollback".into(),
-                label: "撤销全部".into(),
+                label: TableWorkspaceMsg::ActionDiscardAll.get(locale).into(),
                 shortcut: None,
                 primary: false,
                 danger: false,
@@ -638,7 +683,7 @@ impl TableWorkspaceView {
             });
             actions.push(HeaderDockAction {
                 id: "table.commit".into(),
-                label: format!("提交 ({total_changes})"),
+                label: format_commit_count(total_changes, locale),
                 shortcut: Some("⌘S".into()),
                 primary: true,
                 danger: false,
@@ -646,18 +691,22 @@ impl TableWorkspaceView {
             });
         }
 
-        let badge_text = if !editable && !self.loading {
-            Some("不可编辑".into())
+        let (badge_text, badge_tone) = if !editable && !self.loading {
+            (
+                Some(TableWorkspaceMsg::BadgeNotEditable.get(locale).into()),
+                DockBadgeTone::Warning,
+            )
         } else {
-            None
+            (None, DockBadgeTone::Default)
         };
 
         self.app_state.update(cx, |s, cx| {
-            s.set_header_dock(
+            s.set_header_dock_with_tone(
                 HeaderDockState {
                     actions,
                     badge_text,
                 },
+                badge_tone,
                 cx,
             );
         });
@@ -725,9 +774,14 @@ impl TableWorkspaceView {
         if self.commit_modal.is_some() || self.conflict_modal.is_some() {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         self.editable_table.update(cx, |et, cx| et.commit_inline_edit(cx));
         if self.editable_table.read(cx).editing_cell(cx) {
-            self.set_status(StatusKind::Info, "请先完成当前单元格编辑", cx);
+            self.set_status(
+                StatusKind::Info,
+                TableWorkspaceMsg::StatusFinishInlineEditFirst.get(locale),
+                cx,
+            );
             return;
         }
         if !self.has_pending_edits(cx) {
@@ -737,9 +791,9 @@ impl TableWorkspaceView {
         let pending = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
         let app_state = self.app_state.clone();
         let prompt = ConfirmationPrompt::NoticeConfirm {
-            title: format!("放弃「{}」的暂存修改？", self.table_name),
-            description: "继续加载会放弃本页暂存的增删改及撤销记录。要先提交，请取消并使用提交按钮。".into(),
-            confirm_label: "放弃修改".into(),
+            title: format_discard_prompt_title(&self.table_name, locale),
+            description: TableWorkspaceMsg::DiscardStagedDesc.get(locale).into(),
+            confirm_label: TableWorkspaceMsg::DiscardStagedConfirm.get(locale).into(),
             danger: false,
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -809,9 +863,14 @@ impl TableWorkspaceView {
                 let table = this.editable_table.read(cx);
                 let changed = table.editing_cell(cx)
                     || !table.with_store(cx, |s| s.can_replace_page(discarded.as_ref()));
+                let status_locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(_) if changed => {
-                        this.set_status(StatusKind::Info, "加载期间有新的编辑，已保留原页面和暂存修改", cx);
+                        this.set_status(
+                            StatusKind::Info,
+                            TableWorkspaceMsg::StatusKeptPendingOnLoad.get(status_locale),
+                            cx,
+                        );
                     }
                     Ok((page, fks)) => {
                         if this.query != next_query {
@@ -832,23 +891,28 @@ impl TableWorkspaceView {
                         });
                         this.set_status(
                             StatusKind::Success,
-                            format!(
-                                "已加载 {} 第 {} 页（{} 行，{} ms）",
-                                this.table_name, this.page_index, row_len, this.elapsed_ms
+                            format_loaded_page_status(
+                                &this.table_name,
+                                this.page_index,
+                                row_len,
+                                this.elapsed_ms,
+                                status_locale,
                             ),
                             cx,
                         );
                     }
                     Err(err) => {
                         let message = if after_commit {
-                            format!("提交已成功，但刷新失败。请重试刷新：{}", err.message)
+                            format_commit_refresh_failed(&err.message, status_locale)
                         } else {
                             err.message
                         };
                         this.load_error = Some(message.clone());
+                        let source_lbl =
+                            format_table_data_error_source(&this.table_name, status_locale);
                         this.app_state.update(cx, |s, cx| {
                             s.push_error(
-                                format!("表数据: {}", this.table_name),
+                                source_lbl,
                                 Some(format!("{:?}", err.code)),
                                 message,
                                 cx,
@@ -889,19 +953,22 @@ impl TableWorkspaceView {
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.counting_rows = false;
+                let status_locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(cnt) => {
                         this.exact_row_count = Some(cnt);
                         this.row_count_error = None;
                         this.set_status(
                             StatusKind::Info,
-                            format!("{} 总行数：{} 行", this.table_name, cnt),
+                            format_total_rows_status(&this.table_name, cnt, status_locale),
                             cx,
                         );
                     }
                     Err(err) => {
                         let msg = if err.code == ErrorCode::RowCountTimeout {
-                            "COUNT(*) 超时（大表保护）".to_string()
+                            TableWorkspaceMsg::RowCountTimeoutErr
+                                .get(status_locale)
+                                .to_string()
                         } else {
                             err.message
                         };
@@ -954,6 +1021,7 @@ impl TableWorkspaceView {
     }
 
     fn open_object_detail_tab(&self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let tab = DocumentTab {
             id: DocumentTabId::ObjectDetail {
                 connection_id: self.connection_id,
@@ -961,7 +1029,7 @@ impl TableWorkspaceView {
                 name: self.table_name.clone(),
                 object_type: "TABLE".into(),
             },
-            title: format!("{}（结构）", self.table_name),
+            title: format_structure_tab_title(&self.table_name, locale),
             connection_id: self.connection_id,
             execution_schema: self.schema_name.clone(),
             dirty: false,
@@ -994,13 +1062,10 @@ impl TableWorkspaceView {
             });
         });
         if let Some(((r, _), msg)) = validation_violations.first() {
+            let locale = self.app_state.read(cx).locale();
             self.set_status(
                 StatusKind::Error,
-                format!(
-                    "提交已阻断：第 {} 行校验失败（{msg}），共 {} 处错误",
-                    r + 1,
-                    validation_violations.len()
-                ),
+                format_validation_blocked_status(r + 1, msg, validation_violations.len(), locale),
                 cx,
             );
             return;
@@ -1067,13 +1132,18 @@ impl TableWorkspaceView {
     /// Execute commit via `EngineHub::data_edit.commit_changes` with production confirmation
     /// and automatic `DataEditConflict` -> `fetch_conflict_row` side-by-side modal.
     fn execute_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(modal) = self.commit_modal.as_mut() else { return };
         if modal.committing {
             return;
         }
         let submitted = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
         if modal.snapshot != submitted {
-            modal.error = Some("暂存内容已变化，请关闭并重新预览。".into());
+            modal.error = Some(
+                TableWorkspaceMsg::ErrStagedChangedReopenPreview
+                    .get(locale)
+                    .into(),
+            );
             cx.notify();
             return;
         }
@@ -1142,12 +1212,13 @@ impl TableWorkspaceView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("提交表数据修改 ({table})"),
-                Some(format!(
-                    "即将提交表 {table} 的数据变更（新增 {} / 更新 {} / 删除 {}）。",
+                format_prod_commit_action(&table, locale),
+                Some(format_prod_commit_detail(
+                    &table,
                     batch.inserts.len(),
                     batch.updates.len(),
-                    batch.deletes.len()
+                    batch.deletes.len(),
+                    locale,
                 )),
                 cx,
             )
@@ -1192,11 +1263,15 @@ impl TableWorkspaceView {
                             et.update_store(cx, |s| s.acknowledge_commit(&submitted));
                         });
                         this.sync_dirty_flag(cx);
+                        let status_locale = this.app_state.read(cx).locale();
                         this.set_status(
                             StatusKind::Success,
-                            format!(
-                                "已提交：新增 {}，更新 {}，删除 {}（{} ms）",
-                                resp.inserted, resp.updated, resp.deleted, resp.elapsed_ms
+                            format_committed_status(
+                                resp.inserted,
+                                resp.updated,
+                                resp.deleted,
+                                resp.elapsed_ms,
+                                status_locale,
                             ),
                             cx,
                         );
@@ -1294,9 +1369,12 @@ impl TableWorkspaceView {
                             m.committing = false;
                             m.error = Some(err.message.clone());
                         }
+                        let status_locale = this.app_state.read(cx).locale();
+                        let source_lbl =
+                            format_commit_error_source(&this.table_name, status_locale);
                         this.app_state.update(cx, |s, cx| {
                             s.push_error(
-                                format!("提交表数据: {}", this.table_name),
+                                source_lbl,
                                 Some(format!("{:?}", err.code)),
                                 err.message,
                                 cx,
@@ -1314,6 +1392,7 @@ impl TableWorkspaceView {
         let Some(conflict) = self.conflict_modal.take() else {
             return;
         };
+        let locale = self.app_state.read(cx).locale();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
                 s.resolve_conflict(conflict.row_idx, conflict.latest.as_ref(), keep_mine);
@@ -1322,12 +1401,16 @@ impl TableWorkspaceView {
         if keep_mine {
             self.set_status(
                 StatusKind::Info,
-                "已基于数据库最新行重放本地修改，正在重新打开提交预览...",
+                TableWorkspaceMsg::StatusConflictRebaseMine.get(locale),
                 cx,
             );
             self.open_commit_preview(window, cx);
         } else {
-            self.set_status(StatusKind::Info, "已采用数据库最新行数据并丢弃冲突编辑", cx);
+            self.set_status(
+                StatusKind::Info,
+                TableWorkspaceMsg::StatusConflictTookLatest.get(locale),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -1337,6 +1420,7 @@ impl TableWorkspaceView {
     // ------------------------------------------------------------------------
 
     fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let initial_format = ExportFormat::Csv;
         let format_select = cx.new(|cx| {
             SelectState::new(
@@ -1359,7 +1443,7 @@ impl TableWorkspaceView {
         );
         let max_rows_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("最大行数 (默认 10000)")
+                .placeholder(TableWorkspaceMsg::ExportMaxRowsPlaceholder.get(locale))
                 .default_value("10000")
         });
         self.export_modal = Some(ExportModalState {
@@ -1400,6 +1484,7 @@ impl TableWorkspaceView {
             .parse::<usize>()
             .ok();
 
+        let locale = self.app_state.read(cx).locale();
         let default_dir = self.app_state.read(cx).default_export_dir();
         let suggested = format!("{}.{}", self.table_name, format.extension());
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
@@ -1435,8 +1520,8 @@ impl TableWorkspaceView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("导出表数据 ({table})"),
-                Some(format!("将按当前筛选与排序条件重新查询并导出 {table}。")),
+                format_prod_export_action(&table, locale),
+                Some(format_prod_export_detail(&table, locale)),
                 cx,
             )
             .await
@@ -1482,19 +1567,22 @@ impl TableWorkspaceView {
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                let status_locale = this.app_state.read(cx).locale();
                 if let Some(ref mut m) = this.export_modal {
                     m.exporting = false;
                     match res {
                         Ok((rows, _, path, true, limit)) => {
-                            let msg = format!(
-                                "导出已截断，仅保存前 {rows} 行（上限 {} 行）→ {path}",
-                                limit.unwrap_or(rows)
+                            let msg = format_export_truncated(
+                                rows,
+                                limit.unwrap_or(rows),
+                                &path,
+                                status_locale,
                             );
                             m.error = Some(msg.clone());
                             this.app_state.update(cx, |s, cx| {
                                 s.push_notification(
                                     zql_ui_shell::NotificationKind::Warning,
-                                    "导出表数据",
+                                    TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
                                     msg,
                                     Some(path),
                                     cx,
@@ -1502,12 +1590,12 @@ impl TableWorkspaceView {
                             });
                         }
                         Ok((rows, bytes, path, false, _)) => {
-                            let msg = format!("导出成功：共 {rows} 行（{bytes} 字节）→ {path}");
+                            let msg = format_export_success(rows, bytes, &path, status_locale);
                             m.status_message = Some(msg.clone());
                             this.app_state.update(cx, |s, cx| {
                                 s.push_notification(
                                     zql_ui_shell::NotificationKind::Success,
-                                    "导出表数据",
+                                    TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
                                     msg,
                                     Some(path),
                                     cx,
@@ -1530,8 +1618,10 @@ impl TableWorkspaceView {
     // ------------------------------------------------------------------------
 
     fn open_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let file_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入本地 CSV / XLSX / JSON / SQL 文件路径（留空则使用下方文本）")
+            InputState::new(window, cx)
+                .placeholder(TableWorkspaceMsg::ImportPathPlaceholder.get(locale))
         });
         let inline_text_editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -1565,13 +1655,15 @@ impl TableWorkspaceView {
         } else {
             let text = modal.inline_text_editor.read(cx).value().to_string();
             if text.trim().is_empty() {
-                return Err("请指定待导入文件路径或在下方粘贴数据内容。".into());
+                let locale = self.app_state.read(cx).locale();
+                return Err(TableWorkspaceMsg::ErrImportEmptySource.get(locale).into());
             }
             Ok(ImportSource::Inline(text.into_bytes()))
         }
     }
 
     fn preview_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(ref modal) = self.import_modal else {
             return;
         };
@@ -1595,7 +1687,7 @@ impl TableWorkspaceView {
 
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio(async move {
-                let payload = load_import_source(source).await?;
+                let payload = load_import_source(source, locale).await?;
                 engine
                     .import
                     .generate_import_statements(&ImportRequest {
@@ -1613,12 +1705,13 @@ impl TableWorkspaceView {
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                let status_locale = this.app_state.read(cx).locale();
                 if let Some(ref mut m) = this.import_modal {
                     match res {
                         Ok((stmts, rows)) => {
                             m.error = None;
                             m.preview_statements = stmts.into_iter().take(10).collect();
-                            m.status_message = Some(format!("预览成功：将导入约 {rows} 行（展示前 10 条 SQL）"));
+                            m.status_message = Some(format_import_preview_ok(rows, status_locale));
                         }
                         Err(err) => m.error = Some(err.message),
                     }
@@ -1630,6 +1723,7 @@ impl TableWorkspaceView {
     }
 
     fn run_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let Some(ref modal) = self.import_modal else {
             return;
         };
@@ -1668,7 +1762,7 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let payload = match run_on_tokio(load_import_source(source)).await {
+            let payload = match run_on_tokio(load_import_source(source, locale)).await {
                 Ok(p) => p,
                 Err(err) => {
                     update_weak(&weak, cx, |this, _, cx| {
@@ -1697,6 +1791,7 @@ impl TableWorkspaceView {
                 })
                 .await;
                 update_weak(&weak, cx, |this, _, cx| {
+                    let status_locale = this.app_state.read(cx).locale();
                     match parsed {
                         Ok(rows) => {
                             let count = rows.len();
@@ -1708,7 +1803,7 @@ impl TableWorkspaceView {
                             this.import_modal = None;
                             this.set_status(
                                 StatusKind::Success,
-                                format!("已暂存 {count} 条待新增行，请核对后按 Cmd/Ctrl+S 预览并提交"),
+                                format_import_staged_status(count, status_locale),
                                 cx,
                             );
                         }
@@ -1728,8 +1823,12 @@ impl TableWorkspaceView {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
-                format!("导入数据到表 ({table})"),
-                Some(format!("冲突策略：{conflict_mode:?}，格式：{format:?}")),
+                format_prod_import_action(&table, locale),
+                Some(format_prod_import_detail(
+                    &format!("{conflict_mode:?}"),
+                    &format!("{format:?}"),
+                    locale,
+                )),
                 cx,
             )
             .await
@@ -1764,13 +1863,15 @@ impl TableWorkspaceView {
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
+                let status_locale = this.app_state.read(cx).locale();
                 if let Some(ref mut m) = this.import_modal {
                     m.importing = false;
                     match res {
                         Ok(result) => {
-                            let msg = format!(
-                                "流式导入完成：共导入 {} 行（执行 {} 条语句）",
-                                result.rows_imported, result.statements_executed
+                            let msg = format_import_stream_done(
+                                result.rows_imported,
+                                result.statements_executed,
+                                status_locale,
                             );
                             this.import_modal = None;
                             this.set_status(StatusKind::Success, msg, cx);
@@ -1791,6 +1892,7 @@ impl TableWorkspaceView {
         &self,
         window: &Window,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.commit_modal.as_ref()?;
@@ -1819,11 +1921,23 @@ impl TableWorkspaceView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(SPACE_SM))
-                    .child(tinted_badge(format!("+{ins_c} 新增"), tokens.success, tokens))
-                    .child(tinted_badge(format!("~{upd_c} 更新"), tokens.warning, tokens))
-                    .child(tinted_badge(format!("-{del_c} 删除"), tokens.danger, tokens))
                     .child(tinted_badge(
-                        format!("共 {stmt_c} 条 SQL"),
+                        format_badge_insert_count(ins_c, locale),
+                        tokens.success,
+                        tokens,
+                    ))
+                    .child(tinted_badge(
+                        format_badge_update_count(upd_c, locale),
+                        tokens.warning,
+                        tokens,
+                    ))
+                    .child(tinted_badge(
+                        format_badge_delete_count(del_c, locale),
+                        tokens.danger,
+                        tokens,
+                    ))
+                    .child(tinted_badge(
+                        format_badge_total_sql(stmt_c, locale),
                         tokens.primary,
                         tokens,
                     )),
@@ -1858,7 +1972,7 @@ impl TableWorkspaceView {
             .child(
                 Button::new("commit-cancel-btn")
                     .ghost()
-                    .label("取消")
+                    .label(CommonMsg::Cancel.get(locale))
                     .disabled(committing)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.commit_modal = None;
@@ -1869,7 +1983,7 @@ impl TableWorkspaceView {
                 Button::new("commit-exec-btn")
                     .primary()
                     .icon(IconName::Check)
-                    .label("确认提交事务")
+                    .label(TableWorkspaceMsg::BtnConfirmCommit.get(locale))
                     .loading(committing)
                     .disabled(committing)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1880,25 +1994,30 @@ impl TableWorkspaceView {
 
         let weak_close = cx.weak_entity();
         Some(
-            ModalShell::new("table-commit-preview", IconName::Save, "SQL 变更预览与提交")
-                .width(MODAL_FORM_WIDTH)
-                .height(480.0)
-                .focus_handle(self.modal_focus.clone())
-                .dismissible(dismissible)
-                .banner(banner)
-                .body(body)
-                .footer(None, Some(footer_right))
-                .on_close(Rc::new(move |_, cx| {
-                    let _ = weak_close.update(cx, |this, cx| {
-                        if this.app_state.read(cx).pending_confirmation.is_none()
-                            && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
-                        {
-                            this.commit_modal = None;
-                            cx.notify();
-                        }
-                    });
-                }))
-                .render(window, tokens),
+            ModalShell::new(
+                "table-commit-preview",
+                IconName::Save,
+                TableWorkspaceMsg::CommitModalTitle.get(locale),
+            )
+            .locale(locale)
+            .width(MODAL_FORM_WIDTH)
+            .height(480.0)
+            .focus_handle(self.modal_focus.clone())
+            .dismissible(dismissible)
+            .banner(banner)
+            .body(body)
+            .footer(None, Some(footer_right))
+            .on_close(Rc::new(move |_, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    if this.app_state.read(cx).pending_confirmation.is_none()
+                        && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
+                    {
+                        this.commit_modal = None;
+                        cx.notify();
+                    }
+                });
+            }))
+            .render(window, tokens),
         )
     }
 
@@ -1906,6 +2025,7 @@ impl TableWorkspaceView {
         &self,
         window: &Window,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.export_modal.as_ref()?;
@@ -1926,14 +2046,14 @@ impl TableWorkspaceView {
         let weak_close = cx.weak_entity();
         let weak_go = cx.weak_entity();
 
-        Some(render_export_modal(
+        Some(render_export_modal_for(
             ExportModalSpec {
                 id: SharedString::from("table-export"),
-                title: SharedString::from(format!("导出表数据 — {}", self.table_name)),
-                format_label: SharedString::from("导出格式"),
+                title: SharedString::from(format_export_modal_title(&self.table_name, locale)),
+                format_label: SharedString::from(TableWorkspaceMsg::ExportLabelFormat.get(locale)),
                 format_control,
                 secondary_field: Some((
-                    SharedString::from("最大导出行数"),
+                    SharedString::from(TableWorkspaceMsg::ExportLabelMaxRows.get(locale)),
                     Input::new(&max_rows_inp).disabled(exporting).into_any_element(),
                     None,
                 )),
@@ -1950,8 +2070,12 @@ impl TableWorkspaceView {
                 extra_fields: Vec::new(),
                 status_message: status_msg,
                 error_message: err,
-                footer_hint: Some(SharedString::from("按当前筛选与排序条件重新查询导出")),
-                confirm_label: SharedString::from("选择路径并导出…"),
+                footer_hint: Some(SharedString::from(
+                    TableWorkspaceMsg::ExportFooterHint.get(locale),
+                )),
+                confirm_label: SharedString::from(
+                    TableWorkspaceMsg::BtnChoosePathAndExport.get(locale),
+                ),
                 exporting,
                 can_export: !exporting,
                 focus_handle: Some(self.modal_focus.clone()),
@@ -1971,6 +2095,7 @@ impl TableWorkspaceView {
                     });
                 }),
             },
+            locale,
             window,
             tokens,
         ))
@@ -1980,6 +2105,7 @@ impl TableWorkspaceView {
         &self,
         window: &Window,
         tokens: &ThemeTokens,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.import_modal.as_ref()?;
@@ -2060,14 +2186,17 @@ impl TableWorkspaceView {
                 Button::new("imp-browse-file")
                     .outline()
                     .icon(IconName::FolderOpen)
-                    .label("选择文件…")
+                    .label(TableWorkspaceMsg::BtnBrowseFile.get(locale))
                     .disabled(importing)
-                    .on_click(cx.listener(|_this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let loc = this.app_state.read(cx).locale();
                         let rx = cx.prompt_for_paths(PathPromptOptions {
                             files: true,
                             directories: false,
                             multiple: false,
-                            prompt: Some("选择要导入的数据文件".into()),
+                            prompt: Some(
+                                TableWorkspaceMsg::PromptChooseImportFile.get(loc).into(),
+                            ),
                         });
                         let weak = cx.entity().downgrade();
                         cx.spawn_in(window, async move |_, cx| {
@@ -2116,20 +2245,20 @@ impl TableWorkspaceView {
                     .child(
                         form_row()
                             .child(labeled_field(
-                                "导入格式",
+                                TableWorkspaceMsg::ImportLabelFormat.get(locale),
                                 format_seg.into_any_element(),
                                 None,
                                 tokens,
                             ))
                             .child(labeled_field(
-                                "主键 / 唯一键冲突策略",
+                                TableWorkspaceMsg::ImportLabelConflict.get(locale),
                                 conflict_seg.into_any_element(),
                                 None,
                                 tokens,
                             )),
                     )
                     .child(labeled_field(
-                        "本地数据文件（留空则读取下方文本区）",
+                        TableWorkspaceMsg::ImportLabelLocalFile.get(locale),
                         file_picker_row.into_any_element(),
                         None,
                         tokens,
@@ -2139,14 +2268,14 @@ impl TableWorkspaceView {
                             div()
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.warning))
-                                .child("SKIP 和 UPSERT 将直接导入数据库，不经过本地暂存。"),
+                                .child(TableWorkspaceMsg::ImportDirectNotice.get(locale)),
                         )
                     })
                     .when(can_stage_import(format, conflict), |d| {
                         d.child(
                             Switch::new("imp-stage-toggle")
                                 .checked(stage_small)
-                                .label("小文件（≤ 10 MB）先暂存为表格待新增行，逐行核对后再提交（大于 10 MB 或 Excel 自动流式导入）")
+                                .label(TableWorkspaceMsg::ImportStageSwitchLabel.get(locale))
                                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                     if let Some(ref mut m) = this.import_modal {
                                         m.stage_small_locally = *checked;
@@ -2156,7 +2285,7 @@ impl TableWorkspaceView {
                         )
                     })
                     .child(labeled_field(
-                        "或直接粘贴 CSV / JSON / SQL 内容",
+                        TableWorkspaceMsg::ImportLabelInlinePaste.get(locale),
                         div()
                             .h(px(136.0))
                             .rounded(ThemeTokens::radius_md())
@@ -2213,7 +2342,7 @@ impl TableWorkspaceView {
         let footer_left = Button::new("imp-preview-btn")
             .outline()
             .icon(IconName::Eye)
-            .label("预览生成 SQL")
+            .label(TableWorkspaceMsg::BtnPreviewImportSql.get(locale))
             .disabled(importing)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.preview_import(window, cx);
@@ -2227,7 +2356,7 @@ impl TableWorkspaceView {
             .child(
                 Button::new("imp-cancel")
                     .ghost()
-                    .label("取消")
+                    .label(CommonMsg::Cancel.get(locale))
                     .disabled(importing)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.import_modal = None;
@@ -2238,7 +2367,7 @@ impl TableWorkspaceView {
                 Button::new("imp-go")
                     .primary()
                     .icon(IconName::Upload)
-                    .label("执行导入")
+                    .label(TableWorkspaceMsg::BtnRunImport.get(locale))
                     .loading(importing)
                     .disabled(importing)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2252,8 +2381,9 @@ impl TableWorkspaceView {
             ModalShell::new(
                 "table-import",
                 IconName::Upload,
-                format!("导入数据 — {}", self.table_name),
+                format_import_modal_title(&self.table_name, locale),
             )
+            .locale(locale)
             .width(MODAL_WIDE_WIDTH)
             .max_height(640.0)
             .focus_handle(self.modal_focus.clone())
@@ -2277,7 +2407,10 @@ impl TableWorkspaceView {
 
 impl Render for TableWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let state = self.app_state.read(cx);
+            (state.tokens(), state.locale())
+        };
         let (
             editable,
             edit_disabled_reason,
@@ -2301,10 +2434,17 @@ impl Render for TableWorkspaceView {
         let is_docked = window.viewport_size().width >= px(WIDE_DOCK_BREAKPOINT);
         let total_changes = ins_cnt + upd_cnt + del_cnt;
 
-        // Top toolbar (hidden on wide screens >= 1200px because actions dock into HeaderDock)
+        // Top toolbar (hidden on wide screens >= 1200px because actions dock into HeaderDock).
+        // On narrow screens (< 1200px), secondary actions collapse to icon + tooltip and primary
+        // labels stay ultra-compact so `overflow_hidden` never clips English or CJK controls.
         let toolbar = (!is_docked).then(|| {
+            let ro_tooltip = edit_disabled_reason.clone().unwrap_or_else(|| {
+                TableWorkspaceMsg::FallbackNotEditableReason
+                    .get(locale)
+                    .into()
+            });
             workspace_toolbar(&tokens)
-                // Left: primary browse/edit actions matching ZQL order
+                // Left: compact browse/edit actions
                 .child(
                     div()
                         .flex_1()
@@ -2319,35 +2459,34 @@ impl Render for TableWorkspaceView {
                                 IconName::ListFilter,
                                 Some(
                                     if query_rules > 0 {
-                                        format!("筛选与排序 ({query_rules})")
+                                        format_short_filter_count(query_rules, locale)
                                     } else {
-                                        "筛选与排序".to_string()
+                                        TableWorkspaceMsg::ShortFilter.get(locale).to_string()
                                     }
                                     .into(),
                                 ),
                             )
+                            .tooltip(TableWorkspaceMsg::TooltipFilterSort.get(locale))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_query_builder(window, cx);
                             })),
                         )
                         .child(
-                            zql_tool_button("tw-export", IconName::Download, Some("导出".into()))
+                            zql_icon_button("tw-export", IconName::Download)
+                                .tooltip(TableWorkspaceMsg::ActionExport.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_export_modal(window, cx);
                                 })),
                         )
                         .child(
-                            zql_tool_button(
-                                "tw-refresh",
-                                IconName::RefreshCw,
-                                Some("刷新数据".into()),
-                            )
-                            .disabled(self.loading)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let cur = this.current_cursor.clone();
-                                let idx = this.page_index;
-                                this.load_page(cur, idx, window, cx);
-                            })),
+                            zql_icon_button("tw-refresh", IconName::RefreshCw)
+                                .tooltip(TableWorkspaceMsg::DockRefresh.get(locale))
+                                .disabled(self.loading)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let cur = this.current_cursor.clone();
+                                    let idx = this.page_index;
+                                    this.load_page(cur, idx, window, cx);
+                                })),
                         )
                         .when(editable, |d| {
                             d.child(hairline_v(14.0, &tokens))
@@ -2355,43 +2494,44 @@ impl Render for TableWorkspaceView {
                                     zql_tool_button(
                                         "tw-add-row",
                                         IconName::Plus,
-                                        Some("新增行".into()),
+                                        Some(TableWorkspaceMsg::ShortAddRow.get(locale).into()),
                                     )
+                                    .tooltip(TableWorkspaceMsg::ActionAddRow.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editable_table
                                             .update(cx, |et, cx| et.insert_blank_row(cx));
                                     })),
                                 )
                                 .child(
-                                    zql_tool_button(
-                                        "tw-import",
-                                        IconName::Upload,
-                                        Some("导入".into()),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_import_modal(window, cx);
-                                    })),
+                                    zql_icon_button("tw-import", IconName::Upload)
+                                        .tooltip(TableWorkspaceMsg::ActionImport.get(locale))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_import_modal(window, cx);
+                                        })),
                                 )
                         })
                         .child(hairline_v(14.0, &tokens))
                         .child(
-                            zql_tool_button(
-                                "tw-structure",
-                                IconName::Settings,
-                                Some("表结构".into()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_object_detail_tab(cx);
-                            })),
+                            zql_icon_button("tw-structure", IconName::Settings)
+                                .tooltip(TableWorkspaceMsg::ActionStructure.get(locale))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_object_detail_tab(cx);
+                                })),
                         )
                         .when(!editable && !self.loading, |d| {
-                            d.child(tinted_badge(
-                                edit_disabled_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "不可编辑（缺少主键或只读）".into()),
-                                tokens.warning,
-                                &tokens,
-                            ))
+                            d.child(
+                                div()
+                                    .id("tw-ro-badge")
+                                    .flex_shrink_0()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(ro_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(tinted_badge(
+                                        TableWorkspaceMsg::BadgeNotEditable.get(locale),
+                                        tokens.warning,
+                                        &tokens,
+                                    )),
+                            )
                         }),
                 )
                 // Right: staged edit actions (only visible when undo/redo or pending changes exist)
@@ -2404,7 +2544,7 @@ impl Render for TableWorkspaceView {
                         .when(can_undo || can_redo, |d| {
                             d.child(
                                 zql_icon_button("tw-undo", IconName::Undo)
-                                    .tooltip("撤销")
+                                    .tooltip(TableWorkspaceMsg::ActionUndo.get(locale))
                                     .disabled(!can_undo)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editable_table.update(cx, |et, cx| et.undo(cx));
@@ -2412,7 +2552,7 @@ impl Render for TableWorkspaceView {
                             )
                             .child(
                                 zql_icon_button("tw-redo", IconName::Redo)
-                                    .tooltip("重做")
+                                    .tooltip(TableWorkspaceMsg::ActionRedo.get(locale))
                                     .disabled(!can_redo)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editable_table.update(cx, |et, cx| et.redo(cx));
@@ -2427,7 +2567,7 @@ impl Render for TableWorkspaceView {
                                 Button::new("tw-discard")
                                     .ghost()
                                     .small()
-                                    .label("撤销全部")
+                                    .label(TableWorkspaceMsg::ActionDiscardAll.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.editable_table
                                             .update(cx, |et, cx| et.discard_all(cx));
@@ -2438,7 +2578,8 @@ impl Render for TableWorkspaceView {
                                     .primary()
                                     .small()
                                     .icon(IconName::Save)
-                                    .label(format!("提交 {total_changes} (⌘S)"))
+                                    .label(format_commit_count(total_changes, locale))
+                                    .tooltip(TableWorkspaceMsg::TooltipCommitChanges.get(locale))
                                     .disabled(!editable)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_commit_preview(window, cx);
@@ -2450,11 +2591,11 @@ impl Render for TableWorkspaceView {
 
         // Pagination + on-demand COUNT(*) footer bar
         let count_label: SharedString = if self.counting_rows {
-            "统计中...".into()
+            TableWorkspaceMsg::CountingRows.get(locale).into()
         } else if let Some(cnt) = self.exact_row_count {
-            format!("总计 {cnt} 行（重算）").into()
+            format_count_recalc_label(cnt, locale).into()
         } else {
-            "统计总行数 COUNT(*)".into()
+            TableWorkspaceMsg::BtnCountRows.get(locale).into()
         };
 
         let elapsed_dot_color = if self.elapsed_ms < 100 {
@@ -2474,7 +2615,7 @@ impl Render for TableWorkspaceView {
                     Button::new("tw-first-page")
                         .ghost()
                         .small()
-                        .label("回到首页")
+                        .label(TableWorkspaceMsg::BtnFirstPage.get(locale))
                         .disabled(self.page_index <= 1 || self.loading)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.load_page(None, 1, window, cx);
@@ -2485,7 +2626,7 @@ impl Render for TableWorkspaceView {
                         .ghost()
                         .small()
                         .icon(IconName::ChevronLeft)
-                        .label("上一页")
+                        .label(TableWorkspaceMsg::BtnPrevPage.get(locale))
                         .disabled(self.prev_cursor.is_none() || self.loading)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(prev) = this.prev_cursor.clone() {
@@ -2501,9 +2642,10 @@ impl Render for TableWorkspaceView {
                         .gap(px(SPACE_SM))
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(format!(
-                            "第 {} 页 · 本页 {} 行",
-                            self.page_index, row_count_loaded
+                        .child(format_page_summary(
+                            self.page_index,
+                            row_count_loaded,
+                            locale,
                         ))
                         .child(
                             div()
@@ -2526,7 +2668,7 @@ impl Render for TableWorkspaceView {
                         .ghost()
                         .small()
                         .icon(IconName::ChevronRight)
-                        .label("下一页")
+                        .label(TableWorkspaceMsg::BtnNextPage.get(locale))
                         .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(next) = this.next_cursor.clone() {
@@ -2564,7 +2706,7 @@ impl Render for TableWorkspaceView {
                     Button::new("tw-page-size")
                         .ghost()
                         .small()
-                        .label(format!("每页 {} 行", self.page_size))
+                        .label(format_page_size_label(self.page_size, locale))
                         .dropdown_caret(true)
                         .dropdown_menu({
                             let current_size = self.page_size;
@@ -2572,7 +2714,7 @@ impl Render for TableWorkspaceView {
                                 for &sz in PAGE_SIZE_OPTIONS {
                                     let e = entity.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(format!("每页 {sz} 行"))
+                                        PopupMenuItem::new(format_page_size_label(sz, locale))
                                             .checked(current_size == sz)
                                             .on_click(move |_, window, cx| {
                                                 e.update(cx, |this, cx| {
@@ -2642,21 +2784,21 @@ impl Render for TableWorkspaceView {
                         .gap(px(SPACE_XS))
                         .when(ins_cnt > 0, |d| {
                             d.child(tinted_badge(
-                                format!("+{ins_cnt} 新增"),
+                                format_badge_insert_count(ins_cnt, locale),
                                 tokens.success,
                                 &tokens,
                             ))
                         })
                         .when(upd_cnt > 0, |d| {
                             d.child(tinted_badge(
-                                format!("~{upd_cnt} 修改"),
+                                format_badge_modify_count(upd_cnt, locale),
                                 tokens.warning,
                                 &tokens,
                             ))
                         })
                         .when(del_cnt > 0, |d| {
                             d.child(tinted_badge(
-                                format!("-{del_cnt} 待删"),
+                                format_badge_pending_delete_count(del_cnt, locale),
                                 tokens.danger,
                                 &tokens,
                             ))
@@ -2667,7 +2809,7 @@ impl Render for TableWorkspaceView {
                                 .truncate()
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child("本地暂存变更尚未提交事务"),
+                                .child(TableWorkspaceMsg::StagingStripHint.get(locale)),
                         ),
                 )
                 .child(
@@ -2680,7 +2822,7 @@ impl Render for TableWorkspaceView {
                             zql_tool_button(
                                 "tw-staging-preview-link",
                                 IconName::Eye,
-                                Some("SQL 变更预览".into()),
+                                Some(TableWorkspaceMsg::BtnSqlChangePreview.get(locale).into()),
                             )
                             .disabled(!editable)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2906,7 +3048,7 @@ impl Render for TableWorkspaceView {
                         Button::new("tw-clear-all-query")
                             .ghost()
                             .small()
-                            .label("清空条件")
+                            .label(TableWorkspaceMsg::BtnClearAllQuery.get(locale))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let mut query = this.query.clone();
                                 query.filters.clear();
@@ -2917,7 +3059,8 @@ impl Render for TableWorkspaceView {
             });
 
         let body = if self.loading {
-            PanelLoading::render("正在加载表数据...", &tokens).into_any_element()
+            PanelLoading::render(TableWorkspaceMsg::LoadingTableData.get(locale), &tokens)
+                .into_any_element()
         } else {
             div()
                 .flex_1()
@@ -2928,32 +3071,37 @@ impl Render for TableWorkspaceView {
                 .flex_col()
                 .when_some(self.load_error.clone(), |d, err| {
                     d.child(
-                        div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render(
-                            "tw-retry-load",
-                            err,
-                            Some(cx.listener(|this, _, window, cx| {
-                                let cur = this.current_cursor.clone();
-                                let idx = this.page_index;
-                                this.load_page(cur, idx, window, cx);
-                            })),
-                            &tokens,
-                        )),
+                        div()
+                            .flex_shrink_0()
+                            .p(px(SPACE_MD))
+                            .child(ErrorBanner::render_for(
+                                "tw-retry-load",
+                                err,
+                                Some(cx.listener(|this, _, window, cx| {
+                                    let cur = this.current_cursor.clone();
+                                    let idx = this.page_index;
+                                    this.load_page(cur, idx, window, cx);
+                                })),
+                                locale,
+                                &tokens,
+                            )),
                     )
                 })
                 .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(self.editable_table.clone()))
                 .into_any_element()
         };
 
-        let commit_modal = self.render_commit_modal(window, &tokens, cx);
-        let export_modal = self.render_export_modal(window, &tokens, cx);
-        let import_modal = self.render_import_modal(window, &tokens, cx);
+        let commit_modal = self.render_commit_modal(window, &tokens, locale, cx);
+        let export_modal = self.render_export_modal(window, &tokens, locale, cx);
+        let import_modal = self.render_import_modal(window, &tokens, locale, cx);
         let conflict_modal = self.conflict_modal.as_ref().map(|c| {
             let weak_cancel = cx.weak_entity();
-            render_conflict_resolution_modal(
+            render_conflict_resolution_modal_for(
                 c,
                 &self.modal_focus,
                 window,
                 &tokens,
+                locale,
                 cx.listener(|this, _, window, cx| this.resolve_conflict(true, window, cx)),
                 cx.listener(|this, _, window, cx| this.resolve_conflict(false, window, cx)),
                 Rc::new(move |_, cx| {

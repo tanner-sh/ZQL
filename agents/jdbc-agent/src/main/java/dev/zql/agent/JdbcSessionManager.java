@@ -44,45 +44,91 @@ public final class JdbcSessionManager {
     private static final Object MISSING_SCALAR_RETURN = new Object();
 
     private final DriverLoader driverLoader;
+    private final I18n.Locale defaultLocale;
     private final ConcurrentHashMap<String, SessionHolder> sessions = new ConcurrentHashMap<>();
 
     public JdbcSessionManager(DriverLoader driverLoader) {
+        this(driverLoader, I18n.fromEnv());
+    }
+
+    public JdbcSessionManager(DriverLoader driverLoader, I18n.Locale defaultLocale) {
         this.driverLoader = driverLoader;
+        this.defaultLocale = defaultLocale != null ? defaultLocale : I18n.Locale.EN;
+    }
+
+    public I18n.Locale getDefaultLocale() {
+        return defaultLocale;
+    }
+
+    /**
+     * Resolve effective locale for a JSON-RPC request:
+     * {@code params.locale} -&gt; top-level {@code locale} -&gt; cached session locale -&gt; process default ({@code ZQL_LANG} -&gt; {@code en}).
+     */
+    I18n.Locale resolveLocale(Map<String, Object> params, I18n.Locale topLevelLocale) {
+        if (params != null) {
+            I18n.Locale paramLocale = I18n.parseOptional(params.get("locale"));
+            if (paramLocale != null) {
+                return paramLocale;
+            }
+        }
+        if (topLevelLocale != null) {
+            return topLevelLocale;
+        }
+        if (params != null) {
+            String sessionId = str(params.get("sessionId"));
+            if (sessionId != null && !sessionId.isBlank()) {
+                SessionHolder holder = sessions.get(sessionId);
+                if (holder != null) {
+                    return holder.locale;
+                }
+            }
+        }
+        return defaultLocale;
     }
 
     /**
      * Package-private hook allowing unit tests to attach custom/mock JDBC connections directly.
      */
     String registerSessionForTest(String dbType, Connection conn) {
+        return registerSessionForTest(dbType, conn, defaultLocale);
+    }
+
+    String registerSessionForTest(String dbType, Connection conn, I18n.Locale locale) {
         String sessionId = "jdbc-test-" + UUID.randomUUID();
-        sessions.put(sessionId, new SessionHolder(sessionId, dbType, conn));
+        I18n.Locale effective = locale != null ? locale : defaultLocale;
+        sessions.put(sessionId, new SessionHolder(sessionId, dbType, conn, effective));
         return sessionId;
     }
 
     public Object dispatch(String method, Map<String, Object> params) throws Exception {
+        return dispatch(method, params, null);
+    }
+
+    public Object dispatch(String method, Map<String, Object> params, I18n.Locale topLevelLocale) throws Exception {
+        I18n.Locale locale = resolveLocale(params, topLevelLocale);
         return switch (method) {
-            case "session.open", "open" -> openSession(params);
+            case "session.open", "open" -> openSession(params, locale);
             case "session.close", "close" -> closeSession(params);
-            case "session.ping", "ping" -> ping(params);
-            case "session.server_info", "serverInfo" -> serverInfo(params);
-            case "session.query", "session.multi_query", "query", "executeQuery", "executeMultiQuery" -> executeQuery(params);
-            case "session.update", "update", "execute" -> executeUpdate(params);
-            case "session.batch", "batch" -> executeBatch(params);
+            case "session.ping", "ping" -> ping(params, locale);
+            case "session.server_info", "serverInfo" -> serverInfo(params, locale);
+            case "session.query", "session.multi_query", "query", "executeQuery", "executeMultiQuery" -> executeQuery(params, locale);
+            case "session.update", "update", "execute" -> executeUpdate(params, locale);
+            case "session.batch", "batch" -> executeBatch(params, locale);
             case "session.cancel", "cancel" -> cancelExecution(params);
-            case "session.tx_begin", "beginTx" -> beginTransaction(params);
-            case "session.tx_commit", "commit" -> commitTransaction(params);
-            case "session.tx_rollback", "rollback" -> rollbackTransaction(params);
-            case "session.current_namespace", "currentNamespace" -> currentNamespace(params);
-            case "session.activate_namespace", "activateNamespace" -> activateNamespace(params);
-            case "session.list_namespaces", "listNamespaces" -> listNamespaces(params);
-            case "session.list_objects", "listObjects" -> listObjects(params);
-            case "session.inspect_columns", "inspectColumns" -> inspectColumns(params);
-            case "session.inspect_indexes", "inspectIndexes" -> inspectIndexes(params);
-            case "session.inspect_foreign_keys", "inspectForeignKeys" -> inspectForeignKeys(params);
-            case "session.inspect_ddl", "inspectDdl" -> inspectDdl(params);
-            case "session.invoke_routine", "invokeRoutine" -> invokeRoutine(params);
-            case "session.inspect_routine_parameters", "inspectRoutineParameters" -> inspectRoutineParameters(params);
-            default -> throw new RpcException(-32601, 400, "未知的驱动代理方法：" + method);
+            case "session.tx_begin", "beginTx" -> beginTransaction(params, locale);
+            case "session.tx_commit", "commit" -> commitTransaction(params, locale);
+            case "session.tx_rollback", "rollback" -> rollbackTransaction(params, locale);
+            case "session.current_namespace", "currentNamespace" -> currentNamespace(params, locale);
+            case "session.activate_namespace", "activateNamespace" -> activateNamespace(params, locale);
+            case "session.list_namespaces", "listNamespaces" -> listNamespaces(params, locale);
+            case "session.list_objects", "listObjects" -> listObjects(params, locale);
+            case "session.inspect_columns", "inspectColumns" -> inspectColumns(params, locale);
+            case "session.inspect_indexes", "inspectIndexes" -> inspectIndexes(params, locale);
+            case "session.inspect_foreign_keys", "inspectForeignKeys" -> inspectForeignKeys(params, locale);
+            case "session.inspect_ddl", "inspectDdl" -> inspectDdl(params, locale);
+            case "session.invoke_routine", "invokeRoutine" -> invokeRoutine(params, locale);
+            case "session.inspect_routine_parameters", "inspectRoutineParameters" -> inspectRoutineParameters(params, locale);
+            default -> throw new RpcException(-32601, 400, I18n.unknownAgentMethod(locale, method));
         };
     }
 
@@ -93,20 +139,20 @@ public final class JdbcSessionManager {
         sessions.clear();
     }
 
-    private SessionHolder requireSession(Map<String, Object> params) throws RpcException {
+    private SessionHolder requireSession(Map<String, Object> params, I18n.Locale locale) throws RpcException {
         String sessionId = str(params.get("sessionId"));
         SessionHolder holder = sessionId != null ? sessions.get(sessionId) : null;
         if (holder == null) {
-            throw new RpcException(-32002, 502, "外部驱动会话不存在或已关闭：" + sessionId);
+            throw new RpcException(-32002, 502, I18n.sessionNotFound(locale, sessionId));
         }
         return holder;
     }
 
-    private Map<String, Object> openSession(Map<String, Object> params) throws Exception {
+    private Map<String, Object> openSession(Map<String, Object> params, I18n.Locale locale) throws Exception {
         String dbType = strOrDefault(params.get("dbType"), "unknown");
         String jdbcUrl = str(params.get("jdbcUrl"));
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
-            throw new RpcException(-32602, 400, "jdbcUrl 不能为空");
+            throw new RpcException(-32602, 400, I18n.jdbcUrlEmpty(locale));
         }
         String username = strOrDefault(params.get("username"), "");
         String password = strOrDefault(params.get("password"), "");
@@ -115,20 +161,20 @@ public final class JdbcSessionManager {
 
         Connection conn;
         try {
-            conn = driverLoader.openConnection(dbType, jdbcUrl, username, password, connectTimeoutSecs);
+            conn = driverLoader.openConnection(dbType, jdbcUrl, username, password, connectTimeoutSecs, locale);
         } catch (DriverLoader.MissingDriverException e) {
             throw new RpcException(-32001, 501, e.getMessage());
         } catch (SQLException e) {
             String errMsg = cleanSqlError(e);
             if (errMsg.contains("ORA-17056") || errMsg.contains("orai18n.jar")) {
-                errMsg = errMsg + "（请在「驱动管理」中补全 Oracle 组件或手动导入 orai18n.jar）";
+                errMsg = errMsg + I18n.oracleOrai18nHint(locale);
             }
-            throw new RpcException(-32002, 502, "JDBC 连接失败：" + errMsg);
+            throw new RpcException(-32002, 502, I18n.jdbcConnectFailed(locale, errMsg));
         }
 
         if (defaultSchema != null && !defaultSchema.isBlank()) {
             try {
-                activateConnectionNamespace(conn, dbType, defaultSchema);
+                activateConnectionNamespace(conn, dbType, defaultSchema, locale);
             } catch (SQLException e) {
                 try {
                     conn.close();
@@ -140,7 +186,7 @@ public final class JdbcSessionManager {
         }
 
         String sessionId = "jdbc-" + UUID.randomUUID();
-        SessionHolder holder = new SessionHolder(sessionId, dbType, conn);
+        SessionHolder holder = new SessionHolder(sessionId, dbType, conn, locale);
         sessions.put(sessionId, holder);
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -159,7 +205,7 @@ public final class JdbcSessionManager {
         return Map.of("ok", true);
     }
 
-    private Map<String, Object> ping(Map<String, Object> params) throws Exception {
+    private Map<String, Object> ping(Map<String, Object> params, I18n.Locale locale) throws Exception {
         String sessionId = str(params.get("sessionId"));
         if (sessionId == null || sessionId.isBlank()) {
             Map<String, Object> out = new LinkedHashMap<>();
@@ -168,7 +214,7 @@ public final class JdbcSessionManager {
             out.put("protocolVersion", "2.0");
             return out;
         }
-        SessionHolder holder = requireSession(params);
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             try {
                 if (holder.conn.isValid(5)) {
@@ -185,8 +231,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> serverInfo(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> serverInfo(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             DatabaseMetaData md = holder.conn.getMetaData();
             String product = safeMeta(() -> md.getDatabaseProductName(), holder.dbType);
@@ -207,8 +253,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> executeQuery(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> executeQuery(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String sql = strOrDefault(params.get("sql"), "");
         String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
         List<?> bindParams = asList(params.get("params"));
@@ -252,7 +298,7 @@ public final class JdbcSessionManager {
                 if (hasResultSet) {
                     try (ResultSet rs = stmt.getResultSet()) {
                         if (rs != null) {
-                            ResultSetPayload primary = readResultSetPayload(rs, maxRows, null);
+                            ResultSetPayload primary = readResultSetPayload(rs, maxRows, null, locale);
                             columns = primary.columns;
                             rows = primary.rows;
                             hasMore = primary.hasMore;
@@ -277,7 +323,7 @@ public final class JdbcSessionManager {
                     if (nextIsRs) {
                         try (ResultSet rs = stmt.getResultSet()) {
                             if (rs != null) {
-                                ResultSetPayload payload = readResultSetPayload(rs, maxRows, null);
+                                ResultSetPayload payload = readResultSetPayload(rs, maxRows, null, locale);
                                 if (!primaryPopulated) {
                                     columns = payload.columns;
                                     rows = payload.rows;
@@ -309,7 +355,7 @@ public final class JdbcSessionManager {
                 out.put("extraResultSets", extraResultSets);
                 return out;
             } catch (SQLException e) {
-                throw mapSqlException(e);
+                throw mapSqlException(e, locale);
             } finally {
                 holder.activeStatements.remove(requestId);
                 if (stmt != null) {
@@ -322,8 +368,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> executeUpdate(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> executeUpdate(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String sql = strOrDefault(params.get("sql"), "");
         String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
         List<?> bindParams = asList(params.get("params"));
@@ -356,7 +402,7 @@ public final class JdbcSessionManager {
                 out.put("warnings", warnings);
                 return out;
             } catch (SQLException e) {
-                throw mapSqlException(e);
+                throw mapSqlException(e, locale);
             } finally {
                 holder.activeStatements.remove(requestId);
                 if (stmt != null) {
@@ -369,8 +415,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> executeBatch(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> executeBatch(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String sql = strOrDefault(params.get("sql"), "");
         synchronized (holder.lock) {
             try (Statement stmt = holder.conn.createStatement()) {
@@ -378,7 +424,7 @@ public final class JdbcSessionManager {
                 stmt.execute(sql);
                 return Map.of("ok", true);
             } catch (SQLException e) {
-                throw mapSqlException(e);
+                throw mapSqlException(e, locale);
             }
         }
     }
@@ -411,16 +457,16 @@ public final class JdbcSessionManager {
         return Map.of("cancelled", cancelled);
     }
 
-    private Map<String, Object> beginTransaction(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> beginTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             holder.conn.setAutoCommit(false);
             return Map.of("ok", true);
         }
     }
 
-    private Map<String, Object> commitTransaction(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> commitTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             if (!holder.conn.getAutoCommit()) {
                 holder.conn.commit();
@@ -430,8 +476,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> rollbackTransaction(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> rollbackTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             if (!holder.conn.getAutoCommit()) {
                 holder.conn.rollback();
@@ -441,8 +487,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> currentNamespace(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> currentNamespace(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("namespace", detectCurrentNamespace(holder.conn, holder.dbType));
@@ -450,19 +496,19 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> activateNamespace(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> activateNamespace(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String namespace = strOrDefault(params.get("namespace"), "");
         synchronized (holder.lock) {
             if (!namespace.isBlank()) {
-                activateConnectionNamespace(holder.conn, holder.dbType, namespace);
+                activateConnectionNamespace(holder.conn, holder.dbType, namespace, locale);
             }
             return Map.of("ok", true);
         }
     }
 
-    private Map<String, Object> listNamespaces(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> listNamespaces(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
             List<String> namespaces = new ArrayList<>();
             Set<String> seen = new HashSet<>();
@@ -501,8 +547,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> listObjects(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> listObjects(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         synchronized (holder.lock) {
             DatabaseMetaData md = holder.conn.getMetaData();
@@ -564,8 +610,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> inspectColumns(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> inspectColumns(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
@@ -648,8 +694,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> inspectIndexes(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> inspectIndexes(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
@@ -717,8 +763,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> inspectForeignKeys(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> inspectForeignKeys(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
@@ -754,8 +800,8 @@ public final class JdbcSessionManager {
         }
     }
 
-    private Map<String, Object> inspectDdl(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> inspectDdl(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String objectName = strOrDefault(params.get("objectName"), "");
         String objectType = blankToNull(str(params.get("objectType")));
@@ -771,7 +817,7 @@ public final class JdbcSessionManager {
                 "sessionId", holder.sessionId,
                 "namespace", ns == null ? "" : ns,
                 "table", objectName
-            ));
+            ), locale);
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> cols = (List<Map<String, Object>>) colsRes.get("columns");
             if (cols == null || cols.isEmpty()) {
@@ -835,8 +881,8 @@ public final class JdbcSessionManager {
      * Supports IN / OUT / INOUT / RETURN parameters, Oracle/DM SYS_REFCURSOR result sets,
      * multi-result sets, SQLWarning collection, and Oracle/DM DBMS_OUTPUT capture.
      */
-    private Map<String, Object> invokeRoutine(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> invokeRoutine(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String kind = strOrDefault(params.get("kind"), "PROCEDURE").toUpperCase(Locale.ROOT);
         boolean isFunction = "FUNCTION".equals(kind);
         String schemaName = blankToNull(str(params.get("schemaName")));
@@ -845,7 +891,7 @@ public final class JdbcSessionManager {
         }
         String routineName = str(params.get("name"));
         if (routineName == null || routineName.isBlank()) {
-            throw new RpcException(-32602, 400, "例程名称 name 不能为空");
+            throw new RpcException(-32602, 400, I18n.routineNameEmpty(locale));
         }
         String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
         int maxRows = intOrDefault(params.get("maxRows"), 5000);
@@ -921,7 +967,7 @@ public final class JdbcSessionManager {
                 if (hasResultSet) {
                     try (ResultSet rs = cs.getResultSet()) {
                         if (rs != null) {
-                            resultSets.add(readResultSetPayload(rs, maxRows, null).toMap());
+                            resultSets.add(readResultSetPayload(rs, maxRows, null, locale).toMap());
                         }
                     }
                 } else {
@@ -941,7 +987,7 @@ public final class JdbcSessionManager {
                     if (nextIsRs) {
                         try (ResultSet rs = cs.getResultSet()) {
                             if (rs != null) {
-                                resultSets.add(readResultSetPayload(rs, maxRows, null).toMap());
+                                resultSets.add(readResultSetPayload(rs, maxRows, null, locale).toMap());
                             }
                         }
                     } else {
@@ -961,7 +1007,7 @@ public final class JdbcSessionManager {
                         Object rawRet = readCallableOutValue(cs, 1);
                         if (rawRet instanceof ResultSet cursorRs) {
                             try (ResultSet rs = cursorRs) {
-                                ResultSetPayload payload = readResultSetPayload(rs, maxRows, "returnValue");
+                                ResultSetPayload payload = readResultSetPayload(rs, maxRows, "returnValue", locale);
                                 if (resultSets.size() < MAX_ROUTINE_RESULT_SETS) {
                                     resultSets.add(payload.toMap());
                                 }
@@ -993,7 +1039,7 @@ public final class JdbcSessionManager {
                     Object decodedOut;
                     if (rawOut instanceof ResultSet cursorRs) {
                         try (ResultSet rs = cursorRs) {
-                            ResultSetPayload payload = readResultSetPayload(rs, maxRows, spec.name);
+                            ResultSetPayload payload = readResultSetPayload(rs, maxRows, spec.name, locale);
                             if (resultSets.size() < MAX_ROUTINE_RESULT_SETS) {
                                 resultSets.add(payload.toMap());
                             }
@@ -1025,7 +1071,7 @@ public final class JdbcSessionManager {
                 out.put("affectedRows", totalAffected);
                 return out;
             } catch (SQLException e) {
-                throw mapSqlException(e);
+                throw mapSqlException(e, locale);
             } finally {
                 holder.activeStatements.remove(requestId);
                 if (cs != null) {
@@ -1042,8 +1088,8 @@ public final class JdbcSessionManager {
      * Introspect stored procedure / function parameters via JDBC DatabaseMetaData,
      * supporting optional {@code specificName} overload filtering.
      */
-    private Map<String, Object> inspectRoutineParameters(Map<String, Object> params) throws Exception {
-        SessionHolder holder = requireSession(params);
+    private Map<String, Object> inspectRoutineParameters(Map<String, Object> params, I18n.Locale locale) throws Exception {
+        SessionHolder holder = requireSession(params, locale);
         String kind = blankToNull(str(params.get("kind")));
         String ns = blankToNull(str(params.get("schemaName")));
         if (ns == null) {
@@ -1051,7 +1097,7 @@ public final class JdbcSessionManager {
         }
         String routineName = str(params.get("name"));
         if (routineName == null || routineName.isBlank()) {
-            throw new RpcException(-32602, 400, "例程名称 name 不能为空");
+            throw new RpcException(-32602, 400, I18n.routineNameEmpty(locale));
         }
         String specificName = blankToNull(str(params.get("specificName")));
 
@@ -1210,7 +1256,12 @@ public final class JdbcSessionManager {
         return out;
     }
 
-    private static ResultSetPayload readResultSetPayload(ResultSet rs, int maxRows, String name) throws SQLException {
+    private static ResultSetPayload readResultSetPayload(
+        ResultSet rs,
+        int maxRows,
+        String name,
+        I18n.Locale locale
+    ) throws SQLException {
         ResultSetMetaData rmd = rs.getMetaData();
         int colCount = rmd.getColumnCount();
         List<Map<String, Object>> columns = new ArrayList<>(colCount);
@@ -1249,7 +1300,7 @@ public final class JdbcSessionManager {
             }
             List<Object> row = new ArrayList<>(colCount);
             for (int i = 1; i <= colCount; i++) {
-                row.add(decodeCell(rs, rmd, i));
+                row.add(decodeCell(rs, rmd, i, locale));
             }
             rows.add(row);
         }
@@ -1691,7 +1742,7 @@ public final class JdbcSessionManager {
     /**
      * Resilient cell value decoder: never fails the entire row on exotic vendor column types.
      */
-    private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx) throws SQLException {
+    private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx, I18n.Locale locale) throws SQLException {
         int jdbcType = rmd.getColumnType(idx);
         try {
             switch (jdbcType) {
@@ -1740,12 +1791,12 @@ public final class JdbcSessionManager {
                     }
                     long len = blob.length();
                     if (len > 16 * 1024 * 1024) {
-                        throw new SQLException("BLOB 过大，无法完整读取");
+                        throw new SQLException(I18n.blobTooLarge(locale));
                     }
                     try (var input = blob.getBinaryStream()) {
                         byte[] bytes = input.readNBytes((int) len);
                         if (bytes.length != len || input.read() != -1) {
-                            throw new SQLException("BLOB 读取长度不一致");
+                            throw new SQLException(I18n.blobLengthMismatch(locale));
                         }
                         return toHex(bytes);
                     }
@@ -1757,7 +1808,7 @@ public final class JdbcSessionManager {
                     }
                     long len = clob.length();
                     if (len > 16 * 1024 * 1024) {
-                        throw new SQLException("CLOB 过大，无法完整读取");
+                        throw new SQLException(I18n.clobTooLarge(locale));
                     }
                     try (var reader = clob.getCharacterStream()) {
                         StringBuilder value = new StringBuilder((int) len);
@@ -1766,11 +1817,11 @@ public final class JdbcSessionManager {
                         while ((count = reader.read(buffer)) != -1) {
                             value.append(buffer, 0, count);
                             if (value.length() > 16 * 1024 * 1024) {
-                                throw new SQLException("CLOB 过大，无法完整读取");
+                                throw new SQLException(I18n.clobTooLarge(locale));
                             }
                         }
                         if (value.length() != len && value.codePointCount(0, value.length()) != len) {
-                            throw new SQLException("CLOB 读取长度不一致");
+                            throw new SQLException(I18n.clobLengthMismatch(locale));
                         }
                         return value.toString();
                     }
@@ -1792,7 +1843,7 @@ public final class JdbcSessionManager {
             }
         } catch (Throwable fallbackErr) {
             if (jdbcType == Types.BLOB || jdbcType == Types.CLOB || jdbcType == Types.NCLOB) {
-                throw new SQLException("无法完整读取 JDBC 大字段", fallbackErr);
+                throw new SQLException(I18n.lobReadFailed(locale), fallbackErr);
             }
             try {
                 String text = rs.getString(idx);
@@ -1888,7 +1939,12 @@ public final class JdbcSessionManager {
         return blankToNull(safeMeta(conn::getCatalog, null));
     }
 
-    private static void activateConnectionNamespace(Connection conn, String dbType, String namespace) throws SQLException {
+    private static void activateConnectionNamespace(
+        Connection conn,
+        String dbType,
+        String namespace,
+        I18n.Locale locale
+    ) throws SQLException {
         boolean catalog = isCatalogNamespace(dbType);
         try {
             if (catalog) {
@@ -1902,7 +1958,7 @@ public final class JdbcSessionManager {
             }
         } catch (SQLException | AbstractMethodError | UnsupportedOperationException ex) {
             if (!isOracleLike(dbType) && !"h2".equalsIgnoreCase(dbType) && !"dm".equalsIgnoreCase(dbType)) {
-                throw new SQLException("无法切换到指定命名空间", ex);
+                throw new SQLException(I18n.namespaceSwitchFailed(locale), ex);
             }
         }
         String escaped = namespace.replace("\"", "\"\"");
@@ -1912,7 +1968,7 @@ public final class JdbcSessionManager {
             } else if ("h2".equalsIgnoreCase(dbType) || "dm".equalsIgnoreCase(dbType)) {
                 st.execute("SET SCHEMA \"" + escaped + "\"");
             } else {
-                throw new SQLException("驱动未切换到指定命名空间");
+                throw new SQLException(I18n.driverDidNotSwitchNamespace(locale));
             }
         }
     }
@@ -1998,14 +2054,14 @@ public final class JdbcSessionManager {
         }
     }
 
-    private static RpcException mapSqlException(SQLException e) {
+    private static RpcException mapSqlException(SQLException e, I18n.Locale locale) {
         String state = e.getSQLState() != null ? e.getSQLState() : "";
         String msg = cleanSqlError(e);
         if ("57014".equals(state) || msg.toLowerCase(Locale.ROOT).contains("cancel")) {
-            return new RpcException(-32009, 409, "SQL 执行已被取消：" + msg);
+            return new RpcException(-32009, 409, I18n.sqlCancelledWithDetail(locale, msg));
         }
         if (msg.toLowerCase(Locale.ROOT).contains("timeout")) {
-            return new RpcException(-32008, 408, "SQL 执行超时：" + msg);
+            return new RpcException(-32008, 408, I18n.sqlTimeoutWithDetail(locale, msg));
         }
         return new RpcException(-32000, 400, msg);
     }
@@ -2153,13 +2209,15 @@ public final class JdbcSessionManager {
         final String sessionId;
         final String dbType;
         final Connection conn;
+        final I18n.Locale locale;
         final Object lock = new Object();
         final ConcurrentHashMap<String, Statement> activeStatements = new ConcurrentHashMap<>();
 
-        SessionHolder(String sessionId, String dbType, Connection conn) {
+        SessionHolder(String sessionId, String dbType, Connection conn, I18n.Locale locale) {
             this.sessionId = sessionId;
             this.dbType = dbType;
             this.conn = conn;
+            this.locale = locale != null ? locale : I18n.Locale.EN;
         }
 
         void closeQuietly() {

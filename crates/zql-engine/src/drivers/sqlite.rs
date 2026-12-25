@@ -1,5 +1,10 @@
+use crate::i18n::drivers::{
+    DriverMsg, format_sql_timeout, format_sqlite_exec_failed, format_sqlite_open_failed,
+    format_sqlite_spawn_worker_failed,
+};
 use super::{ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult};
 use async_trait::async_trait;
+use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{
     CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
     ResultColumn,
@@ -38,9 +43,14 @@ enum SqliteCmd {
     InspectDdl(String, oneshot::Sender<ZqlResult<Option<String>>>),
 }
 
+struct ScopedSqliteCmd {
+    locale: Locale,
+    cmd: SqliteCmd,
+}
+
 /// Live SQLite session running on a dedicated OS thread with `InterruptHandle` cancellation support.
 pub struct SqliteSession {
-    tx: std_mpsc::Sender<SqliteCmd>,
+    tx: std_mpsc::Sender<ScopedSqliteCmd>,
     interrupt: InterruptHandle,
     broken: AtomicBool,
 }
@@ -48,7 +58,9 @@ pub struct SqliteSession {
 impl SqliteSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let path = resolve_sqlite_path(&params.jdbc_url);
-        let (init_tx, init_rx) = oneshot::channel::<ZqlResult<(std_mpsc::Sender<SqliteCmd>, InterruptHandle)>>();
+        let connect_locale = current_locale();
+        let (init_tx, init_rx) =
+            oneshot::channel::<ZqlResult<(std_mpsc::Sender<ScopedSqliteCmd>, InterruptHandle)>>();
 
         std::thread::Builder::new()
             .name("zql-sqlite-session".into())
@@ -64,28 +76,31 @@ impl SqliteSession {
                         c
                     }
                     Err(e) => {
+                        let msg = with_locale(connect_locale, || {
+                            format_sqlite_open_failed(&path, e)
+                        });
                         let _ = init_tx.send(Err(ZqlError::new(
                             502,
                             ErrorCode::ConnectionTestFailed,
-                            format!("无法打开 SQLite 数据库「{path}」：{e}"),
+                            msg,
                         )));
                         return;
                     }
                 };
                 let interrupt = conn.get_interrupt_handle();
-                let (cmd_tx, cmd_rx) = std_mpsc::channel::<SqliteCmd>();
+                let (cmd_tx, cmd_rx) = std_mpsc::channel::<ScopedSqliteCmd>();
                 if init_tx.send(Ok((cmd_tx, interrupt))).is_err() {
                     return;
                 }
-                while let Ok(cmd) = cmd_rx.recv() {
-                    handle_cmd(&conn, cmd);
+                while let Ok(scoped) = cmd_rx.recv() {
+                    with_locale(scoped.locale, || handle_cmd(&conn, scoped.cmd));
                 }
             })
-            .map_err(|e| ZqlError::internal(format!("无法启动 SQLite 工作线程：{e}")))?;
+            .map_err(|e| ZqlError::internal(format_sqlite_spawn_worker_failed(e)))?;
 
         let (tx, interrupt) = init_rx
             .await
-            .map_err(|_| ZqlError::internal("SQLite 工作线程意外退出。"))??;
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteWorkerExited.text()))??;
         Ok(Self {
             tx,
             interrupt,
@@ -94,10 +109,19 @@ impl SqliteSession {
     }
 
     fn send_cmd(&self, cmd: SqliteCmd) -> ZqlResult<()> {
-        self.tx.send(cmd).map_err(|_| {
-            self.broken.store(true, Ordering::Release);
-            ZqlError::new(502, ErrorCode::ConnectionOperationFailed, "SQLite 会话已关闭。")
-        })
+        self.tx
+            .send(ScopedSqliteCmd {
+                locale: current_locale(),
+                cmd,
+            })
+            .map_err(|_| {
+                self.broken.store(true, Ordering::Release);
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionOperationFailed,
+                    DriverMsg::SqliteSessionClosed.text(),
+                )
+            })
     }
 }
 
@@ -148,10 +172,11 @@ fn from_value_ref(v: ValueRef<'_>) -> CellValue {
 
 fn map_sqlite_error(err: rusqlite::Error) -> ZqlError {
     if let rusqlite::Error::SqliteFailure(ref f, _) = err
-        && f.code == rusqlite::ErrorCode::OperationInterrupted {
-            return ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。");
-        }
-    ZqlError::bad_request(format!("SQLite 执行失败：{err}"))
+        && f.code == rusqlite::ErrorCode::OperationInterrupted
+    {
+        return ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text());
+    }
+    ZqlError::bad_request(format_sqlite_exec_failed(err))
 }
 
 fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
@@ -433,13 +458,15 @@ impl DbSession for SqliteSession {
     async fn ping(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::Ping(tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite ping 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqlitePingChannelClosed.text()))?
     }
 
     async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ServerInfo(tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn execute_query(
@@ -451,7 +478,11 @@ impl DbSession for SqliteSession {
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
         }
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::Query {
@@ -465,17 +496,17 @@ impl DbSession for SqliteSession {
         tokio::select! {
             res = rx => res.map_err(|_| {
                 self.broken.store(true, Ordering::Release);
-                ZqlError::internal("SQLite 查询通道中断")
+                ZqlError::internal(DriverMsg::SqliteQueryChannelClosed.text())
             })?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
-                Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
+                Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()))
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)))
             }
         }
     }
@@ -488,7 +519,11 @@ impl DbSession for SqliteSession {
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"));
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
         }
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::Update {
@@ -500,17 +535,17 @@ impl DbSession for SqliteSession {
         tokio::select! {
             res = rx => res.map_err(|_| {
                 self.broken.store(true, Ordering::Release);
-                ZqlError::internal("SQLite 更新通道中断")
+                ZqlError::internal(DriverMsg::SqliteUpdateChannelClosed.text())
             })?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
-                Err(ZqlError::new(409, ErrorCode::SqlCancelled, "SQL 执行已被取消。"))
+                Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()))
             }
             _ = timeout => {
                 self.broken.store(true, Ordering::Release);
                 self.interrupt.interrupt();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format!("SQL 执行超时（超过 {timeout_secs} 秒）。")))
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)))
             }
         }
     }
@@ -518,19 +553,22 @@ impl DbSession for SqliteSession {
     async fn begin_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ExecRaw { sql: "BEGIN TRANSACTION".into(), reply: tx })?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 事务通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
 
     async fn commit_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ExecRaw { sql: "COMMIT".into(), reply: tx })?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 事务通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
 
     async fn rollback_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ExecRaw { sql: "ROLLBACK".into(), reply: tx })?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 事务通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
@@ -541,46 +579,124 @@ impl DbSession for SqliteSession {
         if namespace.eq_ignore_ascii_case("main") {
             return Ok(());
         }
-        Err(ZqlError::bad_request("SQLite 不支持切换默认命名空间，请使用限定表名。"))
+        Err(ZqlError::bad_request(
+            DriverMsg::SqliteSwitchNamespaceUnsupported.text(),
+        ))
     }
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ListNamespaces(tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::ListObjects(namespace.map(Into::into), tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn inspect_columns(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::InspectColumns(table.to_string(), tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn inspect_indexes(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::InspectIndexes(table.to_string(), tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn inspect_foreign_keys(&self, _ns: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::InspectForeignKeys(table.to_string(), tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn inspect_ddl(&self, _ns: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::InspectDdl(object_name.to_string(), tx))?;
-        rx.await.map_err(|_| ZqlError::internal("SQLite 通道中断"))?
+        rx.await
+            .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use zql_core::DriverMode;
+    use zql_core::i18n::{Locale, contains_cjk, with_locale};
+
+    struct WithLocaleFuture<F> {
+        locale: Locale,
+        future: Pin<Box<F>>,
+    }
+
+    impl<F: Future> Future for WithLocaleFuture<F> {
+        type Output = F::Output;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let locale = self.locale;
+            with_locale(locale, || self.future.as_mut().poll(cx))
+        }
+    }
+
+    fn run_in_locale<F: Future>(locale: Locale, fut: F) -> WithLocaleFuture<F> {
+        WithLocaleFuture {
+            locale,
+            future: Box::pin(fut),
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_worker_thread_propagates_scoped_locale() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        for &loc in Locale::ALL {
+            let err = run_in_locale(
+                loc,
+                sess.execute_query(
+                    "SELECT * FROM nonexistent_table_i18n",
+                    &[],
+                    10,
+                    5,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest);
+            match loc {
+                Locale::ZhCn => assert!(err.message.starts_with("SQLite 执行失败：")),
+                Locale::ZhTw => assert!(err.message.starts_with("SQLite 執行失敗：")),
+                Locale::En => {
+                    assert!(err.message.starts_with("SQLite execution failed:"));
+                    assert!(!contains_cjk(&err.message));
+                }
+            }
+        }
     }
 }

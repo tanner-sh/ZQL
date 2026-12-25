@@ -35,7 +35,9 @@ impl SqlResultPushdown {
         if !pageable {
             return PushdownDecision {
                 can_pushdown: false,
-                fallback_reason: Some("当前结果不支持服务端翻页，筛选与排序仅作用于当前结果。".into()),
+                fallback_reason: Some(
+                    crate::i18n::DialectMsg::PushdownNotPageableFallback.text().into(),
+                ),
             };
         }
         let trimmed = base_sql.trim_start();
@@ -46,7 +48,9 @@ impl SqlResultPushdown {
         {
             return PushdownDecision {
                 can_pushdown: false,
-                fallback_reason: Some("当前数据库不支持把 CTE 包进分页子查询，已退回本地筛选与排序。".into()),
+                fallback_reason: Some(
+                    crate::i18n::DialectMsg::PushdownCteUnsupportedFallback.text().into(),
+                ),
             };
         }
         let mut seen = HashSet::new();
@@ -54,9 +58,8 @@ impl SqlResultPushdown {
             if !seen.insert(col.label.to_lowercase()) {
                 return PushdownDecision {
                     can_pushdown: false,
-                    fallback_reason: Some(format!(
-                        "结果中存在同名列「{}」，筛选与排序已退回当前页本地处理。",
-                        col.label
+                    fallback_reason: Some(crate::i18n::format_pushdown_duplicate_column(
+                        &col.label,
                     )),
                 };
             }
@@ -222,9 +225,8 @@ impl SqlResultPushdown {
                     }
                     FilterOperator::Between => {
                         let v2 = rule.second_value.as_deref().ok_or_else(|| {
-                            ZqlError::bad_request(format!(
-                                "列「{}」的 BETWEEN 筛选需要两个边界值。",
-                                rule.column
+                            ZqlError::bad_request(crate::i18n::format_pushdown_between_bounds(
+                                &rule.column,
                             ))
                         })?;
                         let p1 = next_placeholder(&mut bind_values, val.to_string());
@@ -241,10 +243,9 @@ impl SqlResultPushdown {
                                 .collect()
                         };
                         if items.is_empty() {
-                            return Err(ZqlError::bad_request(format!(
-                                "列「{}」的 IN 筛选至少需要一个值。",
-                                rule.column
-                            )));
+                            return Err(ZqlError::bad_request(
+                                crate::i18n::format_pushdown_in_requires_value(&rule.column),
+                            ));
                         }
                         let mut ps = Vec::with_capacity(items.len());
                         for item in items {
@@ -305,14 +306,38 @@ mod tests {
     #[test]
     fn duplicate_columns_and_non_pageable_fall_back_to_local() {
         let pg = PostgreSqlDialect;
-        let dec = SqlResultPushdown::evaluate_pushdown(
-            &pg,
-            "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id",
-            true,
-            &[col("id"), col("ID")],
-        );
-        assert!(!dec.can_pushdown);
-        assert!(dec.fallback_reason.unwrap().contains("同名列"));
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::ZhCn, || {
+            let dec = SqlResultPushdown::evaluate_pushdown(
+                &pg,
+                "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id",
+                true,
+                &[col("id"), col("ID")],
+            );
+            assert!(!dec.can_pushdown);
+            assert!(dec.fallback_reason.unwrap().contains("同名列"));
+        });
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::ZhTw, || {
+            let dec = SqlResultPushdown::evaluate_pushdown(
+                &pg,
+                "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id",
+                true,
+                &[col("id"), col("ID")],
+            );
+            assert!(!dec.can_pushdown);
+            assert!(dec.fallback_reason.unwrap().contains("同名欄位"));
+        });
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::En, || {
+            let dec = SqlResultPushdown::evaluate_pushdown(
+                &pg,
+                "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id",
+                true,
+                &[col("id"), col("ID")],
+            );
+            assert!(!dec.can_pushdown);
+            let reason = dec.fallback_reason.unwrap();
+            assert!(reason.contains("duplicate column"));
+            assert!(!zql_core::i18n::contains_cjk(&reason));
+        });
 
         let dec2 = SqlResultPushdown::evaluate_pushdown(&pg, "SHOW TABLES", false, &[col("t")]);
         assert!(!dec2.can_pushdown);

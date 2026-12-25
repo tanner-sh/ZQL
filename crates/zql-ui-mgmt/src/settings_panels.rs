@@ -1,10 +1,15 @@
 //! System Settings sub-panels (`General`, `Appearance`, `Shortcuts`, `About`), paired with
 //! `McpPanelView` to form the 5-category System Settings workspace.
 
+use crate::i18n::settings::{
+    SettingsMsg, format_about_current_version, format_language_preference_label,
+    format_rows_per_page, format_shortcut_conflict, format_shortcut_customized_count,
+    format_shortcut_reset_single, format_shortcut_updated,
+};
 use crate::runtime::update_weak;
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
@@ -13,7 +18,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
-        searchable_list::SearchableVec,
+        searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
@@ -23,14 +28,15 @@ use gpui_kit::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use zql_core::i18n::{LanguagePreference, Locale};
 use zql_ops::AppServices;
 use zql_ui_shell::{
     ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
     ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content, control_well_bg,
-    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display, group_header,
-    inline_feedback_banner, kbd_chip, keystroke_to_binding_str, mono_code_badge, neutral_badge,
-    settings_card, tinted_badge, zql_brand_icon, zql_icon_button,
+    SegmentedOption, ShortcutCategory, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content,
+    control_well_bg, effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display,
+    group_header, inline_feedback_banner, kbd_chip, keystroke_to_binding_str_for, mono_code_badge,
+    neutral_badge, settings_card, tinted_badge, zql_brand_icon, zql_icon_button,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -107,10 +113,75 @@ fn setting_row(
 // 1. General Settings (`SettingsSection::General`)
 // ---------------------------------------------------------------------------
 
+/// Select option item for the System Settings interface language dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageSelectItem {
+    pub preference: LanguagePreference,
+    pub label: SharedString,
+}
+
+/// Build the 4 canonical language dropdown items (`System` / `ZhCn` / `ZhTw` / `En`) for the
+/// current UI locale and detected OS system locale.
+pub fn build_language_select_items(
+    ui_locale: Locale,
+    system_locale: Locale,
+) -> Vec<LanguageSelectItem> {
+    LanguagePreference::ALL
+        .iter()
+        .copied()
+        .map(|preference| LanguageSelectItem {
+            preference,
+            label: format_language_preference_label(preference, ui_locale, system_locale).into(),
+        })
+        .collect()
+}
+
+/// Position of `preference` in [`build_language_select_items`].
+pub fn language_select_index(preference: LanguagePreference) -> usize {
+    LanguagePreference::ALL
+        .iter()
+        .position(|&p| p == preference)
+        .unwrap_or(0)
+}
+
+impl SearchableListItem for LanguageSelectItem {
+    type Value = LanguagePreference;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_MD))
+            .text_color(cx.theme().foreground)
+            .child(self.label.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.preference
+    }
+}
+
+fn build_sql_page_size_items(locale: Locale) -> Vec<PlainSelectItem<usize>> {
+    SQL_PAGE_SIZES
+        .iter()
+        .copied()
+        .map(|sz| PlainSelectItem::new(sz, format_rows_per_page(sz, locale)))
+        .collect()
+}
+
 pub struct GeneralSettingsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    lang_select: Entity<SelectState<SearchableVec<LanguageSelectItem>>>,
     sql_page_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<usize>>>>,
+    last_synced_pref: LanguagePreference,
+    last_synced_locale: Locale,
+    last_synced_system_locale: Locale,
     _subs: Vec<Subscription>,
 }
 
@@ -121,20 +192,49 @@ impl GeneralSettingsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_page_size = app_state.read(cx).sql_page_size;
-        let items: Vec<PlainSelectItem<usize>> = SQL_PAGE_SIZES
-            .iter()
-            .copied()
-            .map(|sz| PlainSelectItem::new(sz, format!("每页 {sz} 行")))
-            .collect();
-        let init_ix = SQL_PAGE_SIZES
+        let (pref, ui_locale, sys_locale, initial_page_size) = {
+            let st = app_state.read(cx);
+            (
+                st.language_preference(),
+                st.locale(),
+                st.system_locale(),
+                st.sql_page_size,
+            )
+        };
+        let lang_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(build_language_select_items(ui_locale, sys_locale)),
+                Some(IndexPath::new(language_select_index(pref))),
+                window,
+                cx,
+            )
+            .searchable(false)
+        });
+        let page_items = build_sql_page_size_items(ui_locale);
+        let init_page_ix = SQL_PAGE_SIZES
             .iter()
             .position(|&sz| sz == initial_page_size)
             .map(IndexPath::new);
-        let sql_page_size_select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(items), init_ix, window, cx));
+        let sql_page_size_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(page_items), init_page_ix, window, cx)
+                .searchable(false)
+        });
 
-        let select_sub = cx.subscribe_in(
+        let lang_select_sub = cx.subscribe_in(
+            &lang_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<LanguageSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let next_pref = *chosen;
+                    if this.app_state.read(cx).language_preference() != next_pref {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_language_preference(next_pref, cx);
+                        });
+                    }
+                }
+            },
+        );
+        let page_select_sub = cx.subscribe_in(
             &sql_page_size_select,
             window,
             |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<usize>>>, _, cx| {
@@ -145,30 +245,76 @@ impl GeneralSettingsPanelView {
                 }
             },
         );
-        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
-            let cur = app_state.read(cx).sql_page_size;
-            if this.sql_page_size_select.read(cx).selected_value() != Some(&cur) {
-                this.sql_page_size_select
-                    .update(cx, |s, cx| s.set_selected_value(&cur, window, cx));
-            }
+        let lang_event_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if matches!(ev, WorkbenchEvent::LanguageChanged(_)) {
+                    this.sync_selects(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let app_state_obs = cx.observe_in(&app_state, window, |this, _, window, cx| {
+            this.sync_selects(window, cx);
             cx.notify();
         });
         Self {
             services,
             app_state,
+            lang_select,
             sql_page_size_select,
-            _subs: vec![select_sub, app_state_sub],
+            last_synced_pref: pref,
+            last_synced_locale: ui_locale,
+            last_synced_system_locale: sys_locale,
+            _subs: vec![lang_select_sub, page_select_sub, lang_event_sub, app_state_obs],
+        }
+    }
+
+    fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (pref, ui_locale, sys_locale, cur_page_size) = {
+            let st = self.app_state.read(cx);
+            (
+                st.language_preference(),
+                st.locale(),
+                st.system_locale(),
+                st.sql_page_size,
+            )
+        };
+        let locale_changed = ui_locale != self.last_synced_locale;
+        if pref != self.last_synced_pref
+            || locale_changed
+            || sys_locale != self.last_synced_system_locale
+        {
+            self.last_synced_pref = pref;
+            self.last_synced_locale = ui_locale;
+            self.last_synced_system_locale = sys_locale;
+            let items = build_language_select_items(ui_locale, sys_locale);
+            self.lang_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(items), window, cx);
+                sel.set_selected_value(&pref, window, cx);
+            });
+        }
+        if locale_changed {
+            let page_items = build_sql_page_size_items(ui_locale);
+            self.sql_page_size_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(page_items), window, cx);
+                sel.set_selected_value(&cur_page_size, window, cx);
+            });
+        } else if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
+            self.sql_page_size_select
+                .update(cx, |sel, cx| sel.set_selected_value(&cur_page_size, window, cx));
         }
     }
 }
 
 impl Render for GeneralSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, language, export_dir, has_custom_export) = {
+        let (tokens, locale, export_dir, has_custom_export) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
-                st.language.clone(),
+                st.locale(),
                 st.default_export_dir(),
                 st.last_export_dir.is_some(),
             )
@@ -178,27 +324,17 @@ impl Render for GeneralSettingsPanelView {
         let export_dir_str = export_dir.display().to_string();
         let data_dir_copy = data_dir.clone();
 
-        let st_lang = self.app_state.clone();
-        let lang_control = SegmentedControl::new("set-lang-seg")
-            .md()
-            .items(
-                [
-                    ("set-lang-system", "跟随系统", "system"),
-                    ("set-lang-zh", "简体中文", "zh-CN"),
-                    ("set-lang-en", "English", "en"),
-                ]
-                .into_iter()
-                .map(|(id, lbl, code)| {
-                    let st = st_lang.clone();
-                    SegmentedOption::new(id, lbl)
-                        .selected(language == code)
-                        .on_select(move |_, cx| {
-                            st.update(cx, |s, cx| s.set_language(code, cx));
-                        })
-                }),
-            )
+        let lang_control = Select::new(&self.lang_select)
+            .id("set-language-select")
+            .w(px(220.0))
+            .menu_width(px(220.0))
+            .accessibility_label(SettingsMsg::GeneralLanguageLabel.get(locale))
+            .when(tokens.mode.is_dark(), |sel| {
+                sel.bg(control_well_bg(&tokens))
+            })
             .into_any_element();
 
+        let pick_dir_prompt = SettingsMsg::GeneralPickDirPrompt.get(locale);
         let export_controls = div()
             .flex()
             .items_center()
@@ -208,13 +344,13 @@ impl Render for GeneralSettingsPanelView {
                     .outline()
                     .small()
                     .icon(IconName::FolderOpen)
-                    .label("选择目录…")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .label(SettingsMsg::GeneralPickDirBtn.get(locale))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let rx = cx.prompt_for_paths(PathPromptOptions {
                             files: false,
                             directories: true,
                             multiple: false,
-                            prompt: Some("选择默认导出目录".into()),
+                            prompt: Some(pick_dir_prompt.into()),
                         });
                         let app_state = this.app_state.clone();
                         let weak = cx.entity().downgrade();
@@ -236,7 +372,7 @@ impl Render for GeneralSettingsPanelView {
                     Button::new("set-reset-export-dir")
                         .ghost()
                         .small()
-                        .label("恢复默认")
+                        .label(SettingsMsg::GeneralResetDefault.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| s.set_export_dir(None, cx));
                         })),
@@ -253,7 +389,7 @@ impl Render for GeneralSettingsPanelView {
                     .outline()
                     .small()
                     .icon(IconName::FolderOpen)
-                    .label("数据目录")
+                    .label(SettingsMsg::GeneralDataDirBtn.get(locale))
                     .tooltip(data_dir)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state
@@ -265,7 +401,7 @@ impl Render for GeneralSettingsPanelView {
                     .outline()
                     .small()
                     .icon(IconName::FileText)
-                    .label("日志目录")
+                    .label(SettingsMsg::GeneralLogsDirBtn.get(locale))
                     .tooltip(logs_dir)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state
@@ -274,7 +410,7 @@ impl Render for GeneralSettingsPanelView {
             )
             .child(
                 zql_icon_button("set-copy-data-dir", IconName::Copy)
-                    .tooltip("复制数据目录路径")
+                    .tooltip(SettingsMsg::GeneralCopyDataDirTooltip.get(locale))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(data_dir_copy.clone()));
                     }),
@@ -285,7 +421,7 @@ impl Render for GeneralSettingsPanelView {
             .outline()
             .small()
             .icon(IconName::Terminal)
-            .label("安装 zql CLI")
+            .label(SettingsMsg::GeneralInstallCliBtn.get(locale))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_state
                     .update(cx, |_, cx| cx.emit(WorkbenchEvent::InstallZqlCli));
@@ -293,11 +429,14 @@ impl Render for GeneralSettingsPanelView {
             .into_any_element();
 
         let sql_page_size_control = div()
-            .w(px(164.0))
+            .w(px(176.0))
             .child(
                 Select::new(&self.sql_page_size_select)
                     .id("set-sql-page-size")
-                    .menu_width(px(164.0)),
+                    .menu_width(px(176.0))
+                    .when(tokens.mode.is_dark(), |sel| {
+                        sel.bg(control_well_bg(&tokens))
+                    }),
             )
             .into_any_element();
 
@@ -311,17 +450,22 @@ impl Render for GeneralSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
-                            .child(group_header("语言与查询", None, None, &tokens))
+                            .child(group_header(
+                                SettingsMsg::GeneralLangAndQuery.get(locale),
+                                None,
+                                None,
+                                &tokens,
+                            ))
                             .child(setting_row(
-                                "界面语言",
-                                Some("偏好已保存；多语言界面文本将在后续版本接入。".into()),
+                                SettingsMsg::GeneralLanguageLabel.get(locale),
+                                Some(SettingsMsg::GeneralLanguageSubtitle.get(locale).into()),
                                 lang_control,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "默认查询每页行数",
-                                Some("新建 SQL 标签页默认每页拉取行数（也可在结果集底栏随时自定义 1~10000 行）".into()),
+                                SettingsMsg::GeneralPageSizeLabel.get(locale),
+                                Some(SettingsMsg::GeneralPageSizeSubtitle.get(locale).into()),
                                 sql_page_size_control,
                                 true,
                                 &tokens,
@@ -330,24 +474,29 @@ impl Render for GeneralSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
-                            .child(group_header("本地与导出", None, None, &tokens))
+                            .child(group_header(
+                                SettingsMsg::GeneralLocalAndExport.get(locale),
+                                None,
+                                None,
+                                &tokens,
+                            ))
                             .child(setting_row(
-                                "默认导出目录",
+                                SettingsMsg::GeneralExportDirLabel.get(locale),
                                 Some(export_dir_str.into()),
                                 export_controls,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "本地工作目录",
-                                Some("快速打开元数据库、配置与运行日志所在目录".into()),
+                                SettingsMsg::GeneralWorkspaceDirLabel.get(locale),
+                                Some(SettingsMsg::GeneralWorkspaceDirSubtitle.get(locale).into()),
                                 local_tools_controls,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "命令行工具 (zql CLI)",
-                                Some("将 zql 符号链接到 ~/.local/bin/zql 以便在终端直接调用".into()),
+                                SettingsMsg::GeneralCliLabel.get(locale),
+                                Some(SettingsMsg::GeneralCliSubtitle.get(locale).into()),
                                 cli_control,
                                 true,
                                 &tokens,
@@ -362,8 +511,35 @@ impl Render for GeneralSettingsPanelView {
 // 2. Appearance Settings (`SettingsSection::Appearance`)
 // ---------------------------------------------------------------------------
 
+fn build_font_family_items(
+    installed_mono_fonts: &[String],
+    current_font: Option<&str>,
+    locale: Locale,
+) -> Vec<PlainSelectItem<Option<String>>> {
+    let mut font_items: Vec<PlainSelectItem<Option<String>>> = vec![PlainSelectItem::new(
+        None,
+        SettingsMsg::AppearanceSystemMono.get(locale),
+    )];
+    for name in installed_mono_fonts {
+        font_items.push(PlainSelectItem::new(Some(name.clone()), name.clone()));
+    }
+    if let Some(custom) = current_font
+        && !installed_mono_fonts
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(custom))
+    {
+        font_items.push(PlainSelectItem::new(
+            Some(custom.to_string()),
+            custom.to_string(),
+        ));
+    }
+    font_items
+}
+
 pub struct AppearanceSettingsPanelView {
     app_state: Entity<AppState>,
+    installed_mono_fonts: Vec<String>,
+    last_synced_locale: Locale,
     font_family_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     _subs: Vec<Subscription>,
 }
@@ -393,19 +569,12 @@ impl AppearanceSettingsPanelView {
                 .collect();
         }
 
-        let current_font = app_state.read(cx).editor_font_family.clone();
-        let mut font_items: Vec<PlainSelectItem<Option<String>>> =
-            vec![PlainSelectItem::new(None, "系统默认等宽")];
-        for name in &installed_mono_fonts {
-            font_items.push(PlainSelectItem::new(Some(name.clone()), name.clone()));
-        }
-        if let Some(ref custom) = current_font
-            && !installed_mono_fonts
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(custom))
-        {
-            font_items.push(PlainSelectItem::new(Some(custom.clone()), custom.clone()));
-        }
+        let (initial_locale, current_font) = {
+            let st = app_state.read(cx);
+            (st.locale(), st.editor_font_family.clone())
+        };
+        let font_items =
+            build_font_family_items(&installed_mono_fonts, current_font.as_deref(), initial_locale);
         let init_ix = font_items
             .iter()
             .position(|it| match (&it.value, &current_font) {
@@ -435,9 +604,24 @@ impl AppearanceSettingsPanelView {
                 }
             },
         );
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(loc) = ev {
+                    this.sync_font_select(*loc, window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
-            let cur = app_state.read(cx).editor_font_family.clone();
-            if this.font_family_select.read(cx).selected_value() != Some(&cur) {
+            let (loc, cur) = {
+                let st = app_state.read(cx);
+                (st.locale(), st.editor_font_family.clone())
+            };
+            if loc != this.last_synced_locale {
+                this.sync_font_select(loc, window, cx);
+            } else if this.font_family_select.read(cx).selected_value() != Some(&cur) {
                 this.font_family_select
                     .update(cx, |s, cx| s.set_selected_value(&cur, window, cx));
             }
@@ -445,9 +629,21 @@ impl AppearanceSettingsPanelView {
         });
         Self {
             app_state,
+            installed_mono_fonts,
+            last_synced_locale: initial_locale,
             font_family_select,
-            _subs: vec![select_sub, app_state_sub],
+            _subs: vec![select_sub, lang_sub, app_state_sub],
         }
+    }
+
+    fn sync_font_select(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_synced_locale = locale;
+        let cur = self.app_state.read(cx).editor_font_family.clone();
+        let items = build_font_family_items(&self.installed_mono_fonts, cur.as_deref(), locale);
+        self.font_family_select.update(cx, |sel, cx| {
+            sel.set_items(SearchableVec::new(items), window, cx);
+            sel.set_selected_value(&cur, window, cx);
+        });
     }
 }
 
@@ -707,10 +903,11 @@ fn render_large_theme_card(
 
 impl Render for AppearanceSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, theme_mode, sidebar_default_open, explorer_width, font_size) = {
+        let (tokens, locale, theme_mode, sidebar_default_open, explorer_width, font_size) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
+                st.locale(),
                 st.theme_mode,
                 !st.preferred_explorer_collapsed(),
                 st.explorer_width,
@@ -726,8 +923,8 @@ impl Render for AppearanceSettingsPanelView {
             .flex_col()
             .gap(px(SPACE_MD))
             .child(group_header(
-                "外观主题",
-                Some("点击卡片即时切换并同步编辑器语法高亮".into()),
+                SettingsMsg::AppearanceThemeTitle.get(locale),
+                Some(SettingsMsg::AppearanceThemeSubtitle.get(locale).into()),
                 None,
                 &tokens,
             ))
@@ -741,8 +938,8 @@ impl Render for AppearanceSettingsPanelView {
                         render_large_theme_card(
                             ("settings-theme-card", 0),
                             ThemeMode::Light,
-                            "浅色极简",
-                            "冷石板底座 · 清透白浮层",
+                            SettingsMsg::AppearanceLightTitle.get(locale),
+                            SettingsMsg::AppearanceLightSubtitle.get(locale),
                             theme_mode == ThemeMode::Light,
                             &tokens,
                         )
@@ -755,8 +952,8 @@ impl Render for AppearanceSettingsPanelView {
                         render_large_theme_card(
                             ("settings-theme-card", 1),
                             ThemeMode::Dark,
-                            "深色精密",
-                            "深邃钢蓝浮层 · 低眩光对比",
+                            SettingsMsg::AppearanceDarkTitle.get(locale),
+                            SettingsMsg::AppearanceDarkSubtitle.get(locale),
                             theme_mode == ThemeMode::Dark,
                             &tokens,
                         )
@@ -786,7 +983,7 @@ impl Render for AppearanceSettingsPanelView {
                 Button::new("settings-reset-sidebar-width")
                     .outline()
                     .small()
-                    .label("重置为 252px")
+                    .label(SettingsMsg::AppearanceResetSidebarWidth.get(locale))
                     .disabled((explorer_width - 252.0).abs() < 1.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state.update(cx, |s, cx| s.reset_explorer_width(cx));
@@ -800,7 +997,10 @@ impl Render for AppearanceSettingsPanelView {
                 Select::new(&self.font_family_select)
                     .id("settings-editor-font-family")
                     .menu_width(px(220.0))
-                    .search_placeholder("筛选等宽字体…"),
+                    .search_placeholder(SettingsMsg::AppearanceFontSearchPlaceholder.get(locale))
+                    .when(tokens.mode.is_dark(), |sel| {
+                        sel.bg(control_well_bg(&tokens))
+                    }),
             )
             .into_any_element();
 
@@ -842,17 +1042,22 @@ impl Render for AppearanceSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
-                            .child(group_header("侧栏布局", None, None, &tokens))
+                            .child(group_header(
+                                SettingsMsg::AppearanceSidebarGroup.get(locale),
+                                None,
+                                None,
+                                &tokens,
+                            ))
                             .child(setting_row(
-                                "默认展开左侧资源栏",
-                                Some("返回工作区标签页时保持左侧对象浏览器展开".into()),
+                                SettingsMsg::AppearanceSidebarDefaultOpen.get(locale),
+                                Some(SettingsMsg::AppearanceSidebarDefaultOpenSub.get(locale).into()),
                                 sidebar_switch,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "资源栏宽度",
-                                Some("可在侧栏右边缘拖拽调整，或在此一键恢复默认".into()),
+                                SettingsMsg::AppearanceSidebarWidth.get(locale),
+                                Some(SettingsMsg::AppearanceSidebarWidthSub.get(locale).into()),
                                 sidebar_width_controls,
                                 true,
                                 &tokens,
@@ -861,17 +1066,22 @@ impl Render for AppearanceSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
-                            .child(group_header("字体", Some("应用于 SQL 编辑器、DDL 预览与命令控制台".into()), None, &tokens))
+                            .child(group_header(
+                                SettingsMsg::AppearanceFontGroup.get(locale),
+                                Some(SettingsMsg::AppearanceFontGroupSub.get(locale).into()),
+                                None,
+                                &tokens,
+                            ))
                             .child(setting_row(
-                                "字体",
-                                Some("优先列出本机已安装的编程等宽字体".into()),
+                                SettingsMsg::AppearanceFontFamilyLabel.get(locale),
+                                Some(SettingsMsg::AppearanceFontFamilySub.get(locale).into()),
                                 font_picker,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "字号",
-                                Some("修改即时生效并自动保存".into()),
+                                SettingsMsg::AppearanceFontSizeLabel.get(locale),
+                                Some(SettingsMsg::AppearanceFontSizeSub.get(locale).into()),
                                 size_control,
                                 false,
                                 &tokens,
@@ -886,7 +1096,7 @@ impl Render for AppearanceSettingsPanelView {
                                         div()
                                             .text_size(px(FONT_SM))
                                             .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child("实时预览"),
+                                            .child(SettingsMsg::AppearanceLivePreview.get(locale)),
                                     )
                                     .child(font_preview),
                             ),
@@ -915,9 +1125,10 @@ impl ShortcutsSettingsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索快捷键名称或组合键...")
+                .placeholder(SettingsMsg::ShortcutsSearchPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
         let input_sub = cx.subscribe_in(&filter_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -925,6 +1136,22 @@ impl ShortcutsSettingsPanelView {
                 cx.notify();
             }
         });
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    this.filter_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            SettingsMsg::ShortcutsSearchPlaceholder.get(*locale),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,
@@ -932,7 +1159,7 @@ impl ShortcutsSettingsPanelView {
             filter_input,
             recording_id: None,
             feedback: None,
-            _subscriptions: vec![input_sub, app_obs],
+            _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
 
@@ -959,7 +1186,8 @@ impl ShortcutsSettingsPanelView {
             cx.notify();
             return;
         }
-        match keystroke_to_binding_str(&ev.keystroke) {
+        let locale = self.app_state.read(cx).locale();
+        match keystroke_to_binding_str_for(&ev.keystroke, locale) {
             Err(reason) => {
                 self.feedback = Some((false, reason.to_string()));
                 cx.notify();
@@ -969,10 +1197,10 @@ impl ShortcutsSettingsPanelView {
                 if let Some(conflict) = find_shortcut_conflict(target_id, &binding, &overrides) {
                     self.feedback = Some((
                         false,
-                        format!(
-                            "「{}」已与「{}」冲突，请更换其他组合键",
-                            format_keystroke_for_display(&binding),
-                            conflict.label
+                        format_shortcut_conflict(
+                            &format_keystroke_for_display(&binding),
+                            conflict.label_for(locale),
+                            locale,
                         ),
                     ));
                     cx.notify();
@@ -983,7 +1211,7 @@ impl ShortcutsSettingsPanelView {
                     s.set_custom_shortcut(target_id, binding, cx);
                 });
                 self.recording_id = None;
-                self.feedback = Some((true, format!("已更新快捷键为 {display}，即时生效")));
+                self.feedback = Some((true, format_shortcut_updated(&display, locale)));
                 cx.notify();
             }
         }
@@ -992,9 +1220,9 @@ impl ShortcutsSettingsPanelView {
 
 impl Render for ShortcutsSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, custom_shortcuts) = {
+        let (tokens, locale, custom_shortcuts) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.custom_shortcuts.clone())
+            (st.tokens(), st.locale(), st.custom_shortcuts.clone())
         };
         let keyword = self.filter_input.read(cx).value().trim().to_ascii_lowercase();
         let custom_count = custom_shortcuts.len();
@@ -1020,7 +1248,7 @@ impl Render for ShortcutsSettingsPanelView {
                     .flex_shrink_0()
                     .when(custom_count > 0, |d| {
                         d.child(tinted_badge(
-                            format!("已自定义 {custom_count} 项"),
+                            format_shortcut_customized_count(custom_count, locale),
                             tokens.primary,
                             &tokens,
                         ))
@@ -1030,32 +1258,35 @@ impl Render for ShortcutsSettingsPanelView {
                             .outline()
                             .small()
                             .icon(IconName::Undo2)
-                            .label("全部恢复默认")
+                            .label(SettingsMsg::ShortcutsResetAll.get(locale))
                             .disabled(custom_count == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                let loc = this.app_state.read(cx).locale();
                                 this.recording_id = None;
                                 this.app_state
                                     .update(cx, |s, cx| s.reset_all_custom_shortcuts(cx));
-                                this.feedback = Some((true, "已恢复全部默认快捷键".to_string()));
+                                this.feedback =
+                                    Some((true, SettingsMsg::ShortcutsResetAllDone.get(loc).to_string()));
                                 cx.notify();
                             })),
                     ),
             );
 
-        let categories = ["SQL 编辑器", "表数据编辑", "工作台导航"];
         let mut cards: Vec<gpui_kit::AnyElement> = Vec::new();
-        for cat in categories {
+        for cat in ShortcutCategory::ALL {
+            let cat_label = cat.label_for(locale);
             let items: Vec<_> = ALL_SHORTCUT_DESCRIPTORS
                 .iter()
-                .filter(|d| d.category == cat)
+                .filter(|d| d.category_kind == cat)
                 .filter(|d| {
                     if keyword.is_empty() {
                         return true;
                     }
                     let raw = effective_shortcut_raw(d.id, &custom_shortcuts);
                     let display = format_keystroke_for_display(&raw).to_ascii_lowercase();
-                    d.label.to_ascii_lowercase().contains(&keyword)
-                        || d.category.to_ascii_lowercase().contains(&keyword)
+                    d.label_for(locale).to_ascii_lowercase().contains(&keyword)
+                        || d.category_for(locale).to_ascii_lowercase().contains(&keyword)
+                        || d.label_for(Locale::En).to_ascii_lowercase().contains(&keyword)
                         || raw.to_ascii_lowercase().contains(&keyword)
                         || display.contains(&keyword)
                 })
@@ -1066,7 +1297,7 @@ impl Render for ShortcutsSettingsPanelView {
             let total = items.len();
             let card = settings_card(&tokens)
                 .gap(px(SPACE_XS))
-                .child(group_header(cat, None, None, &tokens))
+                .child(group_header(cat_label, None, None, &tokens))
                 .children(items.into_iter().enumerate().map(|(ix, desc)| {
                     let is_last = ix + 1 == total;
                     let is_recording = recording_id == Some(desc.id);
@@ -1074,6 +1305,7 @@ impl Render for ShortcutsSettingsPanelView {
                     let display = format_keystroke_for_display(&raw);
                     let is_customized = custom_shortcuts.contains_key(desc.id);
                     let desc_id = desc.id;
+                    let desc_label = desc.label_for(locale);
                     let hover_bg = if tokens.mode.is_dark() {
                         ThemeTokens::color(tokens.surface_hover)
                     } else {
@@ -1088,12 +1320,16 @@ impl Render for ShortcutsSettingsPanelView {
 
                     if is_recording {
                         right = right
-                            .child(tinted_badge("请按下组合键 (Esc 取消)", tokens.primary, &tokens))
+                            .child(tinted_badge(
+                                SettingsMsg::ShortcutsRecordingPrompt.get(locale),
+                                tokens.primary,
+                                &tokens,
+                            ))
                             .child(
                                 Button::new(("sc-cancel", ix))
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(SettingsMsg::ShortcutsCancel.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.recording_id = None;
                                         this.feedback = None;
@@ -1102,7 +1338,10 @@ impl Render for ShortcutsSettingsPanelView {
                             );
                     } else {
                         if display.is_empty() {
-                            right = right.child(neutral_badge("未设置", &tokens));
+                            right = right.child(neutral_badge(
+                                SettingsMsg::ShortcutsUnassigned.get(locale),
+                                &tokens,
+                            ));
                         } else {
                             right = right.child(kbd_chip(display, &tokens));
                         }
@@ -1111,7 +1350,7 @@ impl Render for ShortcutsSettingsPanelView {
                                 Button::new(SharedString::from(format!("sc-edit-{desc_id}")))
                                     .ghost()
                                     .small()
-                                    .label("修改")
+                                    .label(SettingsMsg::ShortcutsEdit.get(locale))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.begin_recording(desc_id, window, cx);
                                     })),
@@ -1122,21 +1361,25 @@ impl Render for ShortcutsSettingsPanelView {
                                         SharedString::from(format!("sc-reset-{desc_id}")),
                                         IconName::Undo2,
                                     )
-                                    .tooltip("恢复默认")
+                                    .tooltip(SettingsMsg::ShortcutsResetTooltip.get(locale))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let loc = this.app_state.read(cx).locale();
                                         this.app_state.update(cx, |s, cx| {
                                             s.reset_custom_shortcut(desc_id, cx);
                                         });
                                         this.feedback = Some((
                                             true,
-                                            format!("已恢复「{}」默认快捷键", desc.label),
+                                            format_shortcut_reset_single(desc.label_for(loc), loc),
                                         ));
                                         cx.notify();
                                     })),
                                 );
                             }
                         } else {
-                            right = right.child(neutral_badge("固定", &tokens));
+                            right = right.child(neutral_badge(
+                                SettingsMsg::ShortcutsFixed.get(locale),
+                                &tokens,
+                            ));
                         }
                     }
 
@@ -1174,10 +1417,14 @@ impl Render for ShortcutsSettingsPanelView {
                                         .truncate()
                                         .text_size(px(FONT_MD))
                                         .text_color(ThemeTokens::color(tokens.text))
-                                        .child(desc.label),
+                                        .child(desc_label),
                                 )
                                 .when(is_customized, |d| {
-                                    d.child(tinted_badge("已修改", tokens.primary, &tokens))
+                                    d.child(tinted_badge(
+                                        SettingsMsg::ShortcutsModified.get(locale),
+                                        tokens.primary,
+                                        &tokens,
+                                    ))
                                 }),
                         )
                         .child(right)
@@ -1203,7 +1450,7 @@ impl Render for ShortcutsSettingsPanelView {
                     .when(cards.is_empty(), |d| {
                         d.child(PanelEmpty::render(
                             IconName::Search,
-                            "未找到匹配的快捷键",
+                            SettingsMsg::ShortcutsNoMatch.get(locale),
                             None,
                             &tokens,
                         ))
@@ -1239,9 +1486,9 @@ impl AboutSettingsPanelView {
 
 impl Render for AboutSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, auto_check_updates) = {
+        let (tokens, locale, auto_check_updates) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.auto_check_updates)
+            (st.tokens(), st.locale(), st.auto_check_updates)
         };
         let platform_tag = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
 
@@ -1287,7 +1534,7 @@ impl Render for AboutSettingsPanelView {
                                     div()
                                         .text_size(px(FONT_SM))
                                         .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child("纯 Rust 原生多数据库工作台 · 极简克制 · 安全可追溯"),
+                                        .child(SettingsMsg::AboutTagline.get(locale)),
                                 ),
                         ),
                 ),
@@ -1305,7 +1552,7 @@ impl Render for AboutSettingsPanelView {
             .outline()
             .small()
             .icon(IconName::RefreshCw)
-            .label("检查更新")
+            .label(SettingsMsg::AboutCheckUpdatesBtn.get(locale))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_state
                     .update(cx, |_, cx| cx.emit(WorkbenchEvent::CheckUpdates));
@@ -1395,21 +1642,21 @@ impl Render for AboutSettingsPanelView {
                         settings_card(&tokens)
                             .gap(px(SPACE_SM))
                             .child(group_header(
-                                "更新",
-                                Some("自动更新与在线升级通道将在后续版本完善".into()),
+                                SettingsMsg::AboutUpdatesGroup.get(locale),
+                                Some(SettingsMsg::AboutUpdatesGroupSub.get(locale).into()),
                                 None,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "自动检查更新",
-                                Some("启动时自动检查稳定版发布通知（后续版本生效）".into()),
+                                SettingsMsg::AboutAutoCheckLabel.get(locale),
+                                Some(SettingsMsg::AboutAutoCheckSub.get(locale).into()),
                                 auto_update_switch,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                "软件更新",
-                                Some(format!("当前版本 v{APP_VERSION}").into()),
+                                SettingsMsg::AboutSoftwareUpdateLabel.get(locale),
+                                Some(format_about_current_version(APP_VERSION, locale).into()),
                                 check_update_btn,
                                 true,
                                 &tokens,
@@ -1418,12 +1665,17 @@ impl Render for AboutSettingsPanelView {
                     .child(
                         settings_card(&tokens)
                             .gap(px(SPACE_XS))
-                            .child(group_header("链接", None, None, &tokens))
+                            .child(group_header(
+                                SettingsMsg::AboutLinksGroup.get(locale),
+                                None,
+                                None,
+                                &tokens,
+                            ))
                             .child(link_row(
                                 "about-link-changelog",
                                 IconName::FileText,
-                                "更新日志",
-                                "查看各版本发布说明与变更记录",
+                                SettingsMsg::AboutChangelogTitle.get(locale),
+                                SettingsMsg::AboutChangelogDesc.get(locale),
                                 URL_RELEASES,
                                 false,
                             ))
@@ -1431,14 +1683,14 @@ impl Render for AboutSettingsPanelView {
                                 "about-link-github",
                                 IconName::Code,
                                 "GitHub",
-                                "访问 ZQL 开源代码仓库与问题反馈",
+                                SettingsMsg::AboutGithubDesc.get(locale),
                                 URL_GITHUB,
                                 false,
                             ))
                             .child(link_row(
                                 "about-link-license",
                                 IconName::ShieldCheck,
-                                "开源许可",
+                                SettingsMsg::AboutLicenseTitle.get(locale),
                                 "Apache-2.0 License",
                                 URL_LICENSE,
                                 true,
@@ -1446,5 +1698,121 @@ impl Render for AboutSettingsPanelView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::i18n::contains_cjk;
+
+    #[test]
+    fn language_select_items_include_all_four_options_with_dynamic_system_label_and_endonyms() {
+        for &ui_locale in Locale::ALL {
+            for &sys_locale in Locale::ALL {
+                let items = build_language_select_items(ui_locale, sys_locale);
+                assert_eq!(items.len(), 4);
+                assert_eq!(items[0].preference, LanguagePreference::System);
+                assert_eq!(items[1].preference, LanguagePreference::ZhCn);
+                assert_eq!(items[2].preference, LanguagePreference::ZhTw);
+                assert_eq!(items[3].preference, LanguagePreference::En);
+
+                // Endonyms for concrete languages never change with UI locale.
+                assert_eq!(items[1].label.as_ref(), "简体中文");
+                assert_eq!(items[2].label.as_ref(), "繁體中文");
+                assert_eq!(items[3].label.as_ref(), "English");
+
+                // Follow System option adapts dynamically and stays CJK-free in English.
+                assert!(!items[0].label.is_empty());
+                if ui_locale == Locale::En {
+                    assert!(
+                        !contains_cjk(items[0].label.as_ref()),
+                        "English system option must not contain CJK: {:?}",
+                        items[0].label
+                    );
+                }
+            }
+        }
+
+        assert_eq!(
+            build_language_select_items(Locale::ZhCn, Locale::ZhCn)[0]
+                .label
+                .as_ref(),
+            "跟随系统（简体中文）"
+        );
+        assert_eq!(
+            build_language_select_items(Locale::ZhTw, Locale::ZhTw)[0]
+                .label
+                .as_ref(),
+            "跟隨系統（繁體中文）"
+        );
+        assert_eq!(
+            build_language_select_items(Locale::En, Locale::En)[0]
+                .label
+                .as_ref(),
+            "Follow System (English)"
+        );
+        assert_eq!(
+            build_language_select_items(Locale::En, Locale::ZhCn)[0]
+                .label
+                .as_ref(),
+            "Follow System (zh-CN)"
+        );
+    }
+
+    #[test]
+    fn language_select_index_matches_all_preferences_and_app_state_sync() {
+        let items = build_language_select_items(Locale::ZhCn, Locale::En);
+        for &pref in LanguagePreference::ALL {
+            let ix = language_select_index(pref);
+            assert_eq!(items[ix].preference, pref);
+        }
+
+        // Verify preference transitions match AppState::apply_language_preference semantics.
+        let mut state = AppState::new(None);
+        let (changed, next_loc) = state.apply_language_preference(LanguagePreference::En);
+        assert!(changed || state.locale() == Locale::En);
+        assert_eq!(state.language_preference(), LanguagePreference::En);
+        assert_eq!(state.locale(), Locale::En);
+        if changed {
+            assert_eq!(next_loc, Some(Locale::En));
+        }
+
+        let (changed_tw, next_tw) = state.apply_language_preference(LanguagePreference::ZhTw);
+        assert!(changed_tw);
+        assert_eq!(next_tw, Some(Locale::ZhTw));
+        assert_eq!(state.language_preference(), LanguagePreference::ZhTw);
+        assert_eq!(state.locale(), Locale::ZhTw);
+
+        let (changed_sys, _) = state.apply_language_preference(LanguagePreference::System);
+        assert!(changed_sys);
+        assert_eq!(state.language_preference(), LanguagePreference::System);
+        assert_eq!(state.locale(), state.system_locale());
+    }
+
+    #[test]
+    fn shortcut_categories_cover_every_descriptor_trilingually() {
+        for &loc in Locale::ALL {
+            let mut covered = 0usize;
+            for cat in ShortcutCategory::ALL {
+                let cat_lbl = cat.label_for(loc);
+                assert!(!cat_lbl.is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(cat_lbl));
+                }
+                for desc in ALL_SHORTCUT_DESCRIPTORS
+                    .iter()
+                    .filter(|d| d.category_kind == cat)
+                {
+                    let lbl = desc.label_for(loc);
+                    assert!(!lbl.is_empty());
+                    if loc == Locale::En {
+                        assert!(!contains_cjk(lbl));
+                    }
+                    covered += 1;
+                }
+            }
+            assert_eq!(covered, ALL_SHORTCUT_DESCRIPTORS.len());
+        }
     }
 }

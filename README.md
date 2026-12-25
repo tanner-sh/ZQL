@@ -44,7 +44,7 @@ SELECT 'ZQL' AS app, sqlite_version() AS version;
 
 ## 数据库支持
 
-ZQL 提供 **11 种数据库方言**。下表区分当前构建可用的连接方式，具体驱动见[驱动矩阵](docs/architecture.md#41-数据库驱动实现矩阵)。
+ZQL 提供 **11 种数据库方言**。下表区分当前构建可用的连接方式，具体驱动见[驱动矩阵](docs/architecture.md#41-数据库驱动实现矩阵按成熟度分级)。
 
 | 数据库 | 连接方式 |
 | --- | --- |
@@ -70,6 +70,7 @@ ZQL 提供 **11 种数据库方言**。下表区分当前构建可用的连接�
 | 设计与对比结构 | 可视化设计表、管理视图与存储过程、导出 ER 图，对比结构快照并追踪变更 |
 | 迁移与校验 | 按主键对比数据，跨连接迁移或通过 `.zqlpkg` 离线传输，选择行数或完整哈希等校验方式 |
 | 运维与备份 | 管理 SSH 隧道和连接池，排查阻塞会话，定时导出，执行备份、校验与恢复 |
+| 多语言界面 | 支持**简体中文 / 繁體中文 / English** 与「跟随系统」自动探测，在「系统设置 → 通用 → 界面语言」下拉即时切换，原生菜单、系统托盘、全部桌面工作区与嵌入式 Web 控制台无需重启即生效 |
 
 ### 备份到文件服务
 
@@ -102,7 +103,7 @@ cargo run --locked -p zql-cli -- --format table sql query demo -c "SELECT 'ZQL' 
 └─────┴─────────┘
 ```
 
-常用命令可以通过 Cargo 安装到本机。交互式终端支持 SQL 和元数据查询，脚本可以用 `--format` 选择 JSON、NDJSON 或 CSV。
+常用命令可以通过 Cargo 安装到本机。交互式终端支持 SQL 和元数据查询，脚本可以用 `--format` 选择 JSON、NDJSON 或 CSV，并用全局 `--lang <zh-CN|zh-TW|en|system>`（或环境变量 `ZQL_LANG`）切换帮助、交互表格与提示语种；所有请求自动向服务端附带 `X-Zql-Lang` 与 `Accept-Language` 请求头（子命令、标志与 JSON/NDJSON/CSV 字段名保持稳定）。独立 Web 服务端 `zql-web` 同样支持 `--lang` / `ZQL_LANG`，其内置 Web 控制台顶栏与登录页均提供三语即时切换。
 
 ```sh
 cargo install --locked --path crates/zql-cli
@@ -140,9 +141,10 @@ zql repl
 | `ZQL_CONFIG` | CLI 配置文件路径，默认使用 `$XDG_CONFIG_HOME/zql/profiles.json` 或 `~/.config/zql/profiles.json` |
 | `ZQL_LOG` | 日志过滤规则，例如 `debug,zql_app=trace` |
 | `ZQL_THEME`、`ZQL_TRAY` | 启动主题选 `light` 或 `dark`。设 `ZQL_TRAY=0` 可关闭托盘功能 |
+| `ZQL_LANG` | 指定初始显示语言（`zh-CN` / `zh-TW` / `en` / `system`，兼容 BCP-47 别名；非中/英文兜底 `en`），适用于桌面端、CLI、独立 `zql-web` 与外置驱动 Agent |
 | `ZQL_UPDATE_URL` | 可选的 HTTPS 更新源，使用 GitHub Releases 响应格式。默认不联网检查更新 |
 | `ZQL_OPEN_MGMT`、`ZQL_QUIT_AFTER_MS` | 启动时打开指定管理分区，或在指定毫秒数后自动退出，便于桌面冒烟测试 |
-| `ZQL_WINDOW_SIZE`、`ZQL_VISUAL_SCRIPT`、`ZQL_VISUAL_STEP_MS` | 视觉验收用：指定初始窗口尺寸（如 `1440x900`），并按脚本依次打开表、SQL、管理分区或执行命令面板命令，详见[验证规范](docs/agents/verification.md) |
+| `ZQL_WINDOW_SIZE`、`ZQL_VISUAL_SCRIPT`、`ZQL_VISUAL_STEP_MS` | 视觉验收用：指定初始窗口尺寸（如 `1440x900`），并按脚本依次打开表、SQL、管理/设置分区、切换语言（`lang:<tag>`）或执行命令面板命令，详见[验证规范](docs/agents/verification.md) |
 | `ZQL_ALLOW_MULTI_INSTANCE` | 设为 `1` 可跳过同一数据目录的单实例锁 |
 | `ZQL_AUDIT_ALERT_ENABLED` | 设为 `true` 并重启以启用审计告警，默认关闭 |
 | `ZQL_AUDIT_ALERT_WEBHOOK_URL`、`ZQL_AUDIT_ALERT_SIGNING_SECRET` | 告警接收地址与可选签名密钥。建议使用 HTTPS，接收地址不能重定向 |

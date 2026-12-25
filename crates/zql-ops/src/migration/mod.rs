@@ -11,6 +11,8 @@ mod submit;
 pub use submit::MigrationTask;
 
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
+use crate::i18n::migration as i18n;
+use crate::i18n::migration::MigrationMsg;
 use crate::storage::BackupStorageRegistry;
 use chrono::{TimeZone, Utc};
 use futures::stream::{self, StreamExt};
@@ -348,7 +350,11 @@ impl MigrationEngine {
             let (name,args)=ty.split_once('(').map_or((ty,None),|(name,args)|(name,Some(args)));
             name.trim().is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c==' ')
                 || args.is_some_and(|s|!s.strip_suffix(')').is_some_and(|v|v.split(',').all(|n|n.trim().parse::<u32>().is_ok())))
-        }) {return Err(ZqlError::bad_request("迁移目标类型覆盖值无效。"));}
+        }) {
+            return Err(ZqlError::bad_request(
+                MigrationMsg::InvalidTypeOverride.text(),
+            ));
+        }
         let (source_db_type, source_schema, mut source_details, program_warnings) =
             if let Some(conn_id) = req.source_connection_id {
                 self.load_source_from_connection(conn_id, req.source_schema.as_deref(), &req.tables)
@@ -357,7 +363,7 @@ impl MigrationEngine {
                 self.load_source_from_artifact(artifact_id, &req.tables)?
             } else {
                 return Err(ZqlError::bad_request(
-                    "迁移评估必须指定 source_connection_id 或 source_artifact_id",
+                    MigrationMsg::AssessSourceRequired.text(),
                 ));
             };
 
@@ -365,7 +371,7 @@ impl MigrationEngine {
         let target_db_type = if let Some(target_conn_id) = req.target_connection_id {
             let target_conn = self.store.get_connection(target_conn_id)?;
             if target_conn.readonly {
-                policy_warnings.push("目标连接为只读模式，不允许写入迁移数据".to_string());
+                policy_warnings.push(MigrationMsg::TargetReadonlyWarning.text().to_string());
             }
             if target_conn.environment == Environment::Prod
                 && ExecutionGuard::check_production(
@@ -374,10 +380,7 @@ impl MigrationEngine {
                 )
                 .is_err()
             {
-                policy_warnings.push(format!(
-                    "目标连接属于生产环境 (PROD)，执行迁移前必须输入精确连接名「{}」进行二次确认",
-                    target_conn.name
-                ));
+                policy_warnings.push(i18n::format_target_prod_warning(&target_conn.name));
             }
             target_conn.db_type
         } else if let Some(dt) = req.target_db_type {
@@ -489,7 +492,9 @@ impl MigrationEngine {
             .await?;
 
         if assessment.tables.is_empty() {
-            return Err(ZqlError::bad_request("源库未找到可迁移的数据表"));
+            return Err(ZqlError::bad_request(
+                MigrationMsg::NoMigratableTables.text(),
+            ));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -565,7 +570,7 @@ impl MigrationEngine {
                 op_key.clone(),
                 OperationKind::Migration,
                 Some(req.target_connection_id),
-                format!("在线数据迁移 #{}", job.id),
+                i18n::format_direct_job_title(job.id),
                 assessment.tables.len() as u64,
             )
             .await?;
@@ -592,7 +597,7 @@ impl MigrationEngine {
         let mut executable_items = Vec::new();
         for (item, tbl) in items.iter().zip(assessment.tables.iter()) {
             if cancel.is_cancelled() {
-                self.update_item_failed(item.id, "任务已取消")?;
+                self.update_item_failed(item.id, MigrationMsg::TaskCancelled.text())?;
                 continue;
             }
             match self
@@ -638,7 +643,11 @@ impl MigrationEngine {
                 let cancel = cancel.clone();
                 async move {
                     if cancel.is_cancelled() {
-                        let _ = update_item_failed_in_store(&store, item.id, "任务已取消");
+                        let _ = update_item_failed_in_store(
+                            &store,
+                            item.id,
+                            MigrationMsg::TaskCancelled.text(),
+                        );
                         return;
                     }
                     let _ = update_item_running_in_store(&store, item.id);
@@ -735,7 +744,9 @@ impl MigrationEngine {
             .await?;
 
         if source_details.is_empty() {
-            return Err(ZqlError::bad_request("源库未找到可导出的数据表"));
+            return Err(ZqlError::bad_request(
+                MigrationMsg::NoExportableTables.text(),
+            ));
         }
 
         let migrations_dir = self.store.home().migrations_dir();
@@ -796,7 +807,7 @@ impl MigrationEngine {
                 op_key.clone(),
                 OperationKind::Migration,
                 Some(req.source_connection_id),
-                format!("导出迁移包 {file_name}"),
+                i18n::format_export_job_title(&file_name),
                 source_details.len() as u64,
             )
             .await?;
@@ -848,7 +859,7 @@ impl MigrationEngine {
             })?;
 
             if cancel.is_cancelled() {
-                self.update_item_failed(item.id, "导出已取消")?;
+                self.update_item_failed(item.id, MigrationMsg::ExportCancelled.text())?;
                 items.push(item);
                 continue;
             }
@@ -878,7 +889,7 @@ impl MigrationEngine {
 
             loop {
                 if cancel.is_cancelled() {
-                    table_err = Some("导出已取消".to_string());
+                    table_err = Some(MigrationMsg::ExportCancelled.text().to_string());
                     break;
                 }
                 let paged_sql =
@@ -919,9 +930,13 @@ impl MigrationEngine {
                 self.update_item_failed(item.id, &err_msg)?;
                 self.finalize_job_counts(job.id, cancel.is_cancelled())?;
                 return Err(if cancel.is_cancelled() {
-                    ZqlError::new(409, ErrorCode::SqlCancelled, "导出已取消。")
+                    ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        MigrationMsg::ExportCancelledSentence.text(),
+                    )
                 } else {
-                    ZqlError::internal(format!("迁移包导出失败，未发布不完整文件：{err_msg}"))
+                    ZqlError::internal(i18n::format_export_incomplete_failed(&err_msg))
                 });
             } else {
                 let meta = tbl_stream.finish()?;
@@ -938,7 +953,11 @@ impl MigrationEngine {
 
         if cancel.is_cancelled() {
             self.finalize_job_counts(job.id,true)?;
-            return Err(ZqlError::new(409,ErrorCode::SqlCancelled,"导出已取消。"));
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                MigrationMsg::ExportCancelledSentence.text(),
+            ));
         }
         let manifest: PackageManifest = writer.finish()?;
         let (checksum,file_size)=artifacts::file_digest(&artifact_path)?;
@@ -1062,7 +1081,9 @@ impl MigrationEngine {
             .await?;
 
         if assessment.tables.is_empty() {
-            return Err(ZqlError::bad_request("迁移包中未找到可导入的数据表"));
+            return Err(ZqlError::bad_request(
+                MigrationMsg::NoImportableTables.text(),
+            ));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -1146,7 +1167,7 @@ impl MigrationEngine {
                 op_key.clone(),
                 OperationKind::Migration,
                 Some(req.target_connection_id),
-                format!("导入迁移包 {} -> {}", artifact.name, target_conn.name),
+                i18n::format_import_job_title(&artifact.name, &target_conn.name),
                 assessment.tables.len() as u64,
             )
             .await?;
@@ -1158,7 +1179,7 @@ impl MigrationEngine {
         let mut work_items = Vec::new();
         for (item, tbl) in items.iter().zip(assessment.tables.iter()) {
             if cancel.is_cancelled() {
-                self.update_item_failed(item.id, "任务已取消")?;
+                self.update_item_failed(item.id, MigrationMsg::TaskCancelled.text())?;
                 continue;
             }
             match self
@@ -1202,7 +1223,11 @@ impl MigrationEngine {
                 let cancel = cancel.clone();
                 async move {
                     if cancel.is_cancelled() {
-                        let _ = update_item_failed_in_store(&store, item.id, "任务已取消");
+                        let _ = update_item_failed_in_store(
+                            &store,
+                            item.id,
+                            MigrationMsg::TaskCancelled.text(),
+                        );
                         return;
                     }
                     let _ = update_item_running_in_store(&store, item.id);
@@ -1302,31 +1327,39 @@ impl MigrationEngine {
             .collect();
 
         if failed_items.is_empty() {
-            return Err(ZqlError::bad_request(format!(
-                "迁移任务 #{job_id} 没有需要重试的失败项"
-            )));
+            return Err(ZqlError::bad_request(
+                i18n::format_retry_no_failed_items(job_id),
+            ));
         }
 
         let target_conn_id = job.target_connection_id.ok_or_else(|| {
-            ZqlError::bad_request("仅支持对包含目标连接的迁移任务执行失败项重试")
+            ZqlError::bad_request(MigrationMsg::RetryRequiresTarget.text())
         })?;
         let target_conn = self.store.get_connection(target_conn_id)?;
-        let mut options: MigrationOptions =
-            serde_json::from_str(&job.options_json).map_err(|_|ZqlError::bad_request("原任务配置无效。"))?;
-        options.production_confirmation=confirmation;
+        let mut options: MigrationOptions = serde_json::from_str(&job.options_json)
+            .map_err(|_| ZqlError::bad_request(MigrationMsg::InvalidJobOptions.text()))?;
+        options.production_confirmation = confirmation;
         enforce_target_write_policy(&target_conn, &options)?;
 
         let assessment: MigrationAssessment = job
             .assessment_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
-            .ok_or_else(|| ZqlError::bad_request("任务缺少评估元数据，无法重试"))?;
+            .ok_or_else(|| {
+                ZqlError::bad_request(MigrationMsg::MissingAssessmentMetadata.text())
+            })?;
         let retry_source = if job.source_kind == "ARTIFACT" {
-            let id = job.source_artifact_id.ok_or_else(|| ZqlError::bad_request("缺少源迁移包 ID"))?;
+            let id = job
+                .source_artifact_id
+                .ok_or_else(|| ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text()))?;
             self.load_source_from_artifact(id, &[])?;
             None
         } else {
-            let id = job.source_connection_id.ok_or_else(|| ZqlError::bad_request("缺少源连接 ID"))?;
+            let id = job
+                .source_connection_id
+                .ok_or_else(|| {
+                    ZqlError::bad_request(MigrationMsg::MissingSourceConnectionId.text())
+                })?;
             let source = self.store.get_connection(id)?;
             ExecutionGuard::check_production(&source, source_confirmation.as_deref())?;
             self.reject_overlapping_tables(
@@ -1341,12 +1374,19 @@ impl MigrationEngine {
             .map(|t| (t.source_name.clone(), t))
             .collect();
 
-        let conflict_mode: MigrationConflictMode = serde_json::from_value(serde_json::Value::String(job.conflict_mode.clone()))
-            .map_err(|_| ZqlError::bad_request("无法识别原迁移任务的冲突策略。"))?;
-        let guard = self.coordinator.register_guarded(
-            format!("migration-job-{job_id}"), OperationKind::Migration, Some(target_conn_id),
-            format!("重试迁移 #{job_id}"), failed_items.len() as u64,
-        ).await?;
+        let conflict_mode: MigrationConflictMode =
+            serde_json::from_value(serde_json::Value::String(job.conflict_mode.clone()))
+                .map_err(|_| ZqlError::bad_request(MigrationMsg::InvalidConflictMode.text()))?;
+        let guard = self
+            .coordinator
+            .register_guarded(
+                format!("migration-job-{job_id}"),
+                OperationKind::Migration,
+                Some(target_conn_id),
+                i18n::format_retry_job_title(job_id),
+                failed_items.len() as u64,
+            )
+            .await?;
         let cancel = guard.cancel_token();
         self.store.with_conn(|conn| {
             conn.execute(
@@ -1389,7 +1429,9 @@ impl MigrationEngine {
             let res = if job.source_kind == "ARTIFACT" {
                 let artifact_id = job
                     .source_artifact_id
-                    .ok_or_else(|| ZqlError::bad_request("缺少源迁移包 ID"))?;
+                    .ok_or_else(|| {
+                        ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text())
+                    })?;
                 let artifact = self.get_artifact(artifact_id)?;
                 import_table_from_artifact(
                     &self.engine,
@@ -1405,8 +1447,9 @@ impl MigrationEngine {
                 .await
                 .map(|(r, b, _)| (r, b))
             } else {
-                let src_conn = retry_source.as_ref()
-                    .ok_or_else(|| ZqlError::bad_request("缺少源连接 ID"))?;
+                let src_conn = retry_source.as_ref().ok_or_else(|| {
+                    ZqlError::bad_request(MigrationMsg::MissingSourceConnectionId.text())
+                })?;
                 copy_table_direct(
                     &self.engine,
                     &self.dialects,
@@ -1467,10 +1510,16 @@ impl MigrationEngine {
         level: VerificationLevel,
     ) -> ZqlResult<MigrationVerificationReport> {
         let job = self.get_job(job_id)?;
-        let guard = self.coordinator.register_guarded(
-            format!("migration-job-{job_id}"), OperationKind::Migration, job.target_connection_id,
-            format!("校验迁移 #{job_id}"), job.total_items as u64,
-        ).await?;
+        let guard = self
+            .coordinator
+            .register_guarded(
+                format!("migration-job-{job_id}"),
+                OperationKind::Migration,
+                job.target_connection_id,
+                i18n::format_verify_job_title(job_id),
+                job.total_items as u64,
+            )
+            .await?;
         guard.update_progress(Some("VERIFY"), 0, None).await;
         self.verify_with_token(job_id, level, &guard.cancel_token()).await
     }
@@ -1503,7 +1552,7 @@ impl MigrationEngine {
         let job = self.get_job(job_id)?;
         let items = self.list_job_items(job_id)?;
         let target_conn_id = job.target_connection_id.ok_or_else(|| {
-            ZqlError::bad_request("仅支持对包含目标连接的迁移任务执行校验")
+            ZqlError::bad_request(MigrationMsg::VerifyRequiresTarget.text())
         })?;
         let target_conn = self.store.get_connection(target_conn_id)?;
         let target_dialect = self
@@ -1571,7 +1620,9 @@ impl MigrationEngine {
                 self.compute_table_verification(src.id, src_dialect.as_ref(), &src_qualified, level, cancel)
                     .await?
             } else {
-                return Err(ZqlError::bad_request("无法定位迁移校验源端"));
+                return Err(ZqlError::bad_request(
+                    MigrationMsg::VerifyMissingSource.text(),
+                ));
             };
 
             let (target_rows, target_digest) = self
@@ -1594,14 +1645,13 @@ impl MigrationEngine {
                 all_passed = false;
             }
             let message = if passed {
-                format!("校验通过 ({}, {} 行)", level.as_str(), target_rows)
+                i18n::format_verify_passed(level.as_str(), target_rows)
             } else if !count_match {
-                format!("行数不一致: 源={source_rows}, 目标={target_rows}")
+                i18n::format_verify_row_mismatch(source_rows, target_rows)
             } else {
-                format!(
-                    "行摘要不一致: 源={}, 目标={}",
+                i18n::format_verify_digest_mismatch(
                     source_digest.as_deref().unwrap_or("-"),
-                    target_digest.as_deref().unwrap_or("-")
+                    target_digest.as_deref().unwrap_or("-"),
                 )
             };
 
@@ -1659,64 +1709,7 @@ impl MigrationEngine {
             .verify_report_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
-
-        let mut md = String::new();
-        md.push_str(&format!("# 数据迁移报告 (Job #{})\n\n", job.id));
-        md.push_str(&format!("- **模式**: `{}`\n", job.mode));
-        md.push_str(&format!(
-            "- **源端 -> 目标端**: `{}` -> `{}`\n",
-            job.source_db_type, job.target_db_type
-        ));
-        md.push_str(&format!("- **状态**: `{}`\n", job.status));
-        md.push_str(&format!(
-            "- **表进度**: {}/{} 成功，{} 失败\n",
-            job.completed_items, job.total_items, job.failed_items
-        ));
-        md.push_str(&format!(
-            "- **迁移行数 / 字节数**: {} 行 / {} 字节\n",
-            job.migrated_rows, job.migrated_bytes
-        ));
-        if let Some(vs) = &job.verify_status {
-            md.push_str(&format!("- **校验状态**: `{vs}`\n"));
-        }
-        md.push_str(&format!("- **执行人**: {}\n\n", job.actor));
-
-        md.push_str("## 表级迁移明细\n\n");
-        md.push_str("| 源表 | 目标表 | 状态 | 迁移行数 | 字节数 | 校验状态 | 备注 |\n");
-        md.push_str("| --- | --- | --- | ---: | ---: | --- | --- |\n");
-        for item in &items {
-            md.push_str(&format!(
-                "| `{}` | `{}` | {} | {} | {} | {} | {} |\n",
-                item.source_name,
-                item.target_name,
-                item.status,
-                item.migrated_rows,
-                item.migrated_bytes,
-                item.verify_status.as_deref().unwrap_or("-"),
-                item.error_message.as_deref().unwrap_or("-")
-            ));
-        }
-
-        if let Some(vr) = report {
-            md.push_str(&format!(
-                "\n## 校验详情 ({})\n\n",
-                vr.level.as_str()
-            ));
-            md.push_str("| 源表 | 目标表 | 源行数 | 目标行数 | 摘要匹配 | 说明 |\n");
-            md.push_str("| --- | --- | ---: | ---: | --- | --- |\n");
-            for t in vr.tables {
-                md.push_str(&format!(
-                    "| `{}` | `{}` | {} | {} | {} | {} |\n",
-                    t.source_name,
-                    t.target_name,
-                    t.source_rows,
-                    t.target_rows,
-                    if t.passed { "PASS" } else { "FAIL" },
-                    t.message
-                ));
-            }
-        }
-        Ok(md)
+        Ok(i18n::format_markdown_report(&job, &items, report.as_ref()))
     }
 
     pub fn get_job(&self, job_id: i64) -> ZqlResult<MigrationJobRecord> {
@@ -1731,7 +1724,7 @@ impl MigrationEngine {
                 params![job_id],
                 map_job_row,
             )
-            .map_err(|_| ZqlError::new(404, ErrorCode::NotFound, format!("迁移任务 #{job_id} 不存在")))
+            .map_err(|_| ZqlError::new(404, ErrorCode::NotFound, i18n::format_job_not_found(job_id)))
         })
     }
 
@@ -1786,7 +1779,7 @@ impl MigrationEngine {
                 ZqlError::new(
                     404,
                     ErrorCode::NotFound,
-                    format!("迁移包 #{artifact_id} 不存在"),
+                    i18n::format_artifact_not_found(artifact_id),
                 )
             })
         })
@@ -1838,10 +1831,7 @@ impl MigrationEngine {
                 kind.as_str(),
                 "VIEW" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE"
             ) {
-                program_warnings.push(format!(
-                    "程序对象 {kind} `{}` 需要跨库人工复核语法兼容性",
-                    o.name
-                ));
+                program_warnings.push(i18n::format_program_object_warning(&kind, &o.name));
             }
         }
 
@@ -1918,7 +1908,7 @@ impl MigrationEngine {
                 MigrationConflictMode::Fail => {
                     return Err(ZqlError::conflict(
                         ErrorCode::SchemaObjectAlreadyExists,
-                        format!("目标表 `{}` 已存在 (conflict_mode=FAIL)", tbl.target_name),
+                        i18n::format_target_table_exists_fail(&tbl.target_name),
                     ));
                 }
                 MigrationConflictMode::Skip => {
@@ -2112,7 +2102,11 @@ enum TablePrepOutcome {
 
 fn check_verification_cancelled(cancel: &CancellationToken) -> ZqlResult<()> {
     if cancel.is_cancelled() {
-        return Err(ZqlError::new(409, ErrorCode::SqlCancelled, "迁移校验已取消。"));
+        return Err(ZqlError::new(
+            409,
+            ErrorCode::SqlCancelled,
+            MigrationMsg::VerifyCancelled.text(),
+        ));
     }
     Ok(())
 }
@@ -2150,9 +2144,11 @@ fn build_table_assessment(
             } else {
                 let mapped = map_type_to_dialect(&canonical, target_db_type);
                 if canonical.kind == CanonicalTypeKind::Unknown {
-                    warnings.push(format!(
-                        "列 `{}.{}` 源类型 `{}` 未识别，回退映射为 `{}`",
-                        detail.name, col.name, col.type_name, mapped
+                    warnings.push(i18n::format_unknown_type_fallback(
+                        &detail.name,
+                        &col.name,
+                        &col.type_name,
+                        &mapped,
                     ));
                 }
                 (mapped, false)
@@ -2269,7 +2265,11 @@ async fn copy_table_direct(
 
     loop {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(499, ErrorCode::SqlCancelled, "迁移任务已取消"));
+            return Err(ZqlError::new(
+                499,
+                ErrorCode::SqlCancelled,
+                MigrationMsg::MigrationCancelled.text(),
+            ));
         }
         let paged_sql = source_dialect.page_query(&base_sql, MIGRATION_READ_CHUNK_SIZE, offset);
         let pooled = engine.pools.borrow(source.id).await?;
@@ -2354,7 +2354,11 @@ async fn import_table_from_artifact(
 
     for part_path in part_paths {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(499, ErrorCode::SqlCancelled, "导入已取消"));
+            return Err(ZqlError::new(
+                499,
+                ErrorCode::SqlCancelled,
+                MigrationMsg::ImportCancelled.text(),
+            ));
         }
         let rows = reader.read_part_rows(&part_path)?;
         let (r, b) = write_rows_lob_batched(
@@ -2412,7 +2416,11 @@ async fn write_rows_lob_batched(
 
     for row in rows {
         if cancel.is_cancelled() {
-            return Err(ZqlError::new(499, ErrorCode::SqlCancelled, "迁移任务已取消"));
+            return Err(ZqlError::new(
+                499,
+                ErrorCode::SqlCancelled,
+                MigrationMsg::MigrationCancelled.text(),
+            ));
         }
         let row_bytes: usize = row.iter().map(ZqlbCell::approx_bytes).sum();
         let max_rows_now = if multi_row { MAX_BATCH_ROWS } else { 1 };
@@ -2598,9 +2606,9 @@ fn format_cell_sql_literal(
         ZqlbCell::Decimal(s) => {
             let trimmed = s.trim();
             if !is_valid_sql_decimal(trimmed) {
-                return Err(ZqlError::bad_request(format!(
-                    "迁移数据包含非法十进制字面量（已拒绝以防注入）：{trimmed}"
-                )));
+                return Err(ZqlError::bad_request(
+                    i18n::format_invalid_decimal_literal(trimmed),
+                ));
             }
             Ok(trimmed.to_string())
         }
@@ -3070,7 +3078,7 @@ fn sqlite_err(err: rusqlite::Error) -> ZqlError {
     ZqlError::new(
         500,
         ErrorCode::InternalError,
-        format!("迁移元数据读写错误: {err}"),
+        i18n::format_metadata_sqlite_err(err),
     )
 }
 
@@ -3078,7 +3086,7 @@ fn io_err(err: std::io::Error) -> ZqlError {
     ZqlError::new(
         500,
         ErrorCode::InternalError,
-        format!("迁移文件 I/O 错误: {err}"),
+        i18n::format_migration_io_err(err),
     )
 }
 

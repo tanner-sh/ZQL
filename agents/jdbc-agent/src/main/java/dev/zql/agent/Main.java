@@ -77,33 +77,37 @@ public final class Main {
     @SuppressWarnings("unchecked")
     static void handleFrame(String frame, JdbcSessionManager manager, PrintStream rpcOut) {
         Object id = null;
+        I18n.Locale errorLocale = manager.getDefaultLocale();
         try {
             Object parsed = JsonCodec.parse(frame);
             if (!(parsed instanceof Map<?, ?> rawMap)) {
-                writeError(rpcOut, null, -32600, 400, "JSON-RPC 请求必须为对象");
+                writeError(rpcOut, null, -32600, 400, I18n.jsonRpcRequestMustBeObject(errorLocale), errorLocale);
                 return;
             }
             Map<String, Object> req = (Map<String, Object>) rawMap;
             id = req.get("id");
-            Object methodObj = req.get("method");
-            if (!(methodObj instanceof String method) || method.isBlank()) {
-                writeError(rpcOut, id, -32600, 400, "缺少 JSON-RPC method 字段");
-                return;
-            }
             Map<String, Object> params = req.get("params") instanceof Map<?, ?> m
                 ? (Map<String, Object>) m
                 : Collections.emptyMap();
+            I18n.Locale topLevelLocale = I18n.parseOptional(req.get("locale"));
+            errorLocale = manager.resolveLocale(params, topLevelLocale);
 
-            Object result = manager.dispatch(method, params);
+            Object methodObj = req.get("method");
+            if (!(methodObj instanceof String method) || method.isBlank()) {
+                writeError(rpcOut, id, -32600, 400, I18n.jsonRpcMissingMethod(errorLocale), errorLocale);
+                return;
+            }
+
+            Object result = manager.dispatch(method, params, topLevelLocale);
             writeResult(rpcOut, id, result);
         } catch (JdbcSessionManager.RpcException rpcEx) {
-            writeError(rpcOut, id, rpcEx.code, rpcEx.httpStatus, rpcEx.getMessage());
+            writeError(rpcOut, id, rpcEx.code, rpcEx.httpStatus, rpcEx.getMessage(), errorLocale);
         } catch (Throwable ex) {
             String msg = ex.getMessage();
             if (msg == null || msg.isBlank()) {
                 msg = ex.getClass().getSimpleName();
             }
-            writeError(rpcOut, id, -32603, 500, msg);
+            writeError(rpcOut, id, -32603, 500, msg, errorLocale);
         }
     }
 
@@ -115,10 +119,17 @@ public final class Main {
         emitLine(out, JsonCodec.stringify(resp));
     }
 
-    private static void writeError(PrintStream out, Object id, int code, int httpStatus, String message) {
+    private static void writeError(
+        PrintStream out,
+        Object id,
+        int code,
+        int httpStatus,
+        String message,
+        I18n.Locale locale
+    ) {
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("code", code);
-        err.put("message", message == null ? "未知错误" : message);
+        err.put("message", message == null ? I18n.unknownError(locale) : message);
         err.put("data", Map.of("httpStatus", httpStatus));
 
         Map<String, Object> resp = new LinkedHashMap<>();

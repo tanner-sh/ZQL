@@ -30,10 +30,7 @@ fn check_format(format: Option<&str>) -> ApiResult<()> {
             up.as_str(),
             "SQL" | "PG_DUMP" | "PGDUMP" | "DUMP" | "ORACLE_DMP" | "DMP" | "MYSQL"
         ) {
-            return Err(ZqlError::bad_request(
-                "不支持的恢复文件格式（支持 SQL / PG_DUMP / ORACLE_DMP / MYSQL）。",
-            )
-            .into());
+            return Err(ZqlError::bad_request(ApiMsg::RestoreFormatUnsupported.text()).into());
         }
     }
     Ok(())
@@ -44,9 +41,8 @@ fn parse_conflict_mode(raw: Option<&str>) -> ApiResult<(RestoreConflictMode, Str
     if text == "FAIL" || text.is_empty() {
         return Ok((RestoreConflictMode::Safe, "SAFE".into()));
     }
-    let parsed = RestoreConflictMode::from_str(&text).map_err(|_| {
-        ZqlError::bad_request("不支持的恢复冲突策略（支持 SAFE / APPEND / OVERWRITE）。")
-    })?;
+    let parsed = RestoreConflictMode::from_str(&text)
+        .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreConflictModeUnsupported.text()))?;
     let label = match parsed {
         RestoreConflictMode::Safe => "SAFE",
         RestoreConflictMode::Append => "APPEND",
@@ -68,14 +64,14 @@ pub(super) async fn post_restore_upload(
         (name, body, q.source_db_type)
     } else {
         let req: JsonUpload = serde_json::from_slice(&body)
-            .map_err(|_| ZqlError::bad_request("上传恢复文件需要 filename 或 JSON 文件数据。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreUploadRequiresFilenameOrJson.text()))?;
         let raw = BASE64
             .decode(req.content_base64.trim())
-            .map_err(|_| ZqlError::bad_request("恢复文件 Base64 无效。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreUploadInvalidBase64.text()))?;
         (req.original_name, Bytes::from(raw), req.source_db_type)
     };
     if name.trim().is_empty() || bytes.is_empty() {
-        return Err(ZqlError::bad_request("恢复文件及文件名不能为空。").into());
+        return Err(ZqlError::bad_request(ApiMsg::RestoreFileAndNameEmpty.text()).into());
     }
     let upload = state.services.ops.restore.register_upload(
         name.trim(),
@@ -148,7 +144,7 @@ impl RestoreRequest {
         )?;
         check_format(self.file_format.as_deref())?;
         if self.tool_path.is_some() || self.extra_args.is_some() {
-            return Err(ZqlError::bad_request("远程恢复禁止指定本机程序路径和参数。").into());
+            return Err(ZqlError::bad_request(ApiMsg::RemoteRestoreNoLocalToolPath.text()).into());
         }
         let (conflict_enum, mode) = parse_conflict_mode(self.conflict_mode.as_deref())?;
         let (kind, id) = match (
@@ -160,7 +156,7 @@ impl RestoreRequest {
             (Some(src), None, None, None) => (src.kind.as_str(), src.id),
             (None, Some(id), None, None) => ("UPLOAD", id),
             (None, None, Some(kind), Some(id)) => (kind.as_str(), id),
-            _ => return Err(ZqlError::bad_request("请指定唯一的恢复来源。").into()),
+            _ => return Err(ZqlError::bad_request(ApiMsg::RestoreSingleSourceRequired.text()).into()),
         };
         let owner = ctx.user.as_ref().map(|u| u.id);
         let materialized = None;
@@ -170,14 +166,14 @@ impl RestoreRequest {
                 if file.owner_user_id != owner {
                     return Err(ZqlError::forbidden(
                         ErrorCode::RestoreUploadNotOwned,
-                        "该文件属于其他用户。",
+                        ApiMsg::RestoreFileBelongsToOtherUser.text(),
                     )
                     .into());
                 }
                 if chrono::DateTime::parse_from_rfc3339(&file.expires_at)
                     .map_or(true, |d| d <= Utc::now())
                 {
-                    return Err(ZqlError::bad_request("上传文件已过期。").into());
+                    return Err(ZqlError::bad_request(ApiMsg::RestoreUploadExpired.text()).into());
                 }
                 (
                     "UPLOAD",
@@ -190,7 +186,9 @@ impl RestoreRequest {
                 let file = store.get_backup_history(id)?;
                 ctx.require_permissions(store, file.connection_id, &[Perm::BackupRestore])?;
                 if file.status != "SUCCESS" {
-                    return Err(ZqlError::bad_request("只能恢复成功的备份历史。").into());
+                    return Err(
+                        ZqlError::bad_request(ApiMsg::RestoreHistorySuccessOnly.text()).into(),
+                    );
                 }
                 let cached_path = state
                     .services
@@ -206,23 +204,29 @@ impl RestoreRequest {
                 let path = cached_path.display().to_string();
                 ("HISTORY", name, path, file.checksum_sha256)
             }
-            _ => return Err(ZqlError::bad_request("恢复来源应为 UPLOAD 或 HISTORY。").into()),
+            _ => {
+                return Err(
+                    ZqlError::bad_request(ApiMsg::RestoreSourceMustBeUploadOrHistory.text()).into(),
+                );
+            }
         };
         let root = store
             .home()
             .backups_dir()
             .canonicalize()
-            .map_err(|_| ZqlError::bad_request("备份目录不存在。"))?;
-        let path =
-            std::fs::canonicalize(path).map_err(|_| ZqlError::bad_request("找不到恢复文件。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::BackupDirNotFound.text()))?;
+        let path = std::fs::canonicalize(path)
+            .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreFileNotFound.text()))?;
         if !path.starts_with(root) || !path.is_file() {
-            return Err(
-                ZqlError::forbidden(ErrorCode::AccessDenied, "恢复文件超出允许范围。").into(),
-            );
+            return Err(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                ApiMsg::RestoreFileOutOfScope.text(),
+            )
+            .into());
         }
         let (checksum, _) = zql_ops::sql_file::compute_file_checksum_and_charset(&path)?;
         if expected.is_some_and(|e| !e.eq_ignore_ascii_case(&checksum)) {
-            return Err(ZqlError::bad_request("恢复文件校验失败，请重新上传或备份。").into());
+            return Err(ZqlError::bad_request(ApiMsg::RestoreFileChecksumFailed.text()).into());
         }
         let request = RestoreStartRequest {
             source_kind: kind.into(),
@@ -290,7 +294,7 @@ pub(super) async fn post_restore_preflight(
         if plans.len() >= 1024 {
             return Err(ZqlError::conflict(
                 ErrorCode::RestoreQueueFull,
-                "待执行的恢复计划过多，请稍后再试。",
+                ApiMsg::RestoreQueueTooManyPlans.text(),
             )
             .into());
         }
@@ -325,7 +329,7 @@ pub(super) async fn post_restore_start(
         {
             return Err(ZqlError::conflict(
                 ErrorCode::RestoreConfirmationRequired,
-                "恢复预检已过期、已使用或与本次请求不一致。",
+                ApiMsg::RestorePreflightInvalidOrExpired.text(),
             )
             .into());
         }

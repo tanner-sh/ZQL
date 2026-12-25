@@ -1,5 +1,10 @@
 use super::*;
 use crate::auth::AuthContext;
+use crate::i18n::api::{
+    format_flush_sql_file_failed, format_publish_sql_file_failed,
+    format_read_upload_stream_failed, format_update_sql_file_mode_failed,
+    format_write_sql_file_failed,
+};
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use std::sync::Arc;
@@ -35,7 +40,7 @@ pub(super) fn check_file(
     if rec.actor != ctx.actor && !ctx.is_admin() {
         return Err(ZqlError::forbidden(
             ErrorCode::AccessDenied,
-            "无权查看或操作他人的任务。",
+            ApiMsg::CannotAccessOthersTask.text(),
         ));
     }
     ctx.require_permissions(&state.services.store, rec.connection_id, &[Perm::Query])
@@ -94,7 +99,7 @@ pub(super) async fn persist_script(
     let dir = state.services.store.home().sql_files_dir();
     tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|_| ZqlError::internal("无法创建 SQL 文件目录。"))?;
+        .map_err(|_| ZqlError::internal(ApiMsg::CreateSqlDirFailed.text()))?;
     let path = dir.join(format!("script_{}.sql", Uuid::new_v4()));
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create_new(true).write(true);
@@ -103,10 +108,10 @@ pub(super) async fn persist_script(
     let mut file = opts
         .open(&path)
         .await
-        .map_err(|_| ZqlError::internal("无法创建 SQL 文件。"))?;
+        .map_err(|_| ZqlError::internal(ApiMsg::CreateSqlFileFailed.text()))?;
     if file.write_all(sql.as_bytes()).await.is_err() || file.sync_all().await.is_err() {
         let _ = tokio::fs::remove_file(&path).await;
-        return Err(ZqlError::internal("无法完整写入 SQL 文件。"));
+        return Err(ZqlError::internal(ApiMsg::WriteSqlFileIncomplete.text()));
     }
     Ok(path)
 }
@@ -200,13 +205,13 @@ pub(super) async fn upload_sql_file(
             .as_ref()
             .is_some_and(|d| d.len() > 16 || d.trim().is_empty())
     {
-        return Err(ZqlError::bad_request("文件名或分隔符不合法。").into());
+        return Err(ZqlError::bad_request(ApiMsg::InvalidFileNameOrDelimiter.text()).into());
     }
 
     let dir = store.home().sql_files_dir();
     tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|_| ZqlError::internal("无法创建 SQL 文件目录。"))?;
+        .map_err(|_| ZqlError::internal(ApiMsg::CreateSqlDirFailed.text()))?;
     let part_path = dir.join(format!(".upload_{}.part", Uuid::new_v4()));
     let final_path = dir.join(format!("script_{}.sql", Uuid::new_v4()));
 
@@ -217,7 +222,7 @@ pub(super) async fn upload_sql_file(
     let mut file = open_opts
         .open(&part_path)
         .await
-        .map_err(|_| ZqlError::internal("无法创建 SQL 临时文件。"))?;
+        .map_err(|_| ZqlError::internal(ApiMsg::CreateSqlTempFileFailed.text()))?;
 
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
@@ -228,48 +233,51 @@ pub(super) async fn upload_sql_file(
             Err(e) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(ZqlError::bad_request(format!("读取上传数据流失败：{e}")).into());
+                return Err(ZqlError::bad_request(format_read_upload_stream_failed(e)).into());
             }
         };
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         if total_bytes > MAX_STREAMING_SQL_UPLOAD_BYTES {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(ZqlError::bad_request("SQL 文件超过 512 MiB 上限。").into());
+            return Err(ZqlError::bad_request(ApiMsg::SqlFileTooLarge512MiB.text()).into());
         }
         hasher.update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(ZqlError::internal(format!("写入 SQL 文件失败：{e}")).into());
+            return Err(ZqlError::internal(format_write_sql_file_failed(e)).into());
         }
     }
     if let Err(e) = file.sync_all().await {
         drop(file);
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(ZqlError::internal(format!("刷盘 SQL 文件失败：{e}")).into());
+        return Err(ZqlError::internal(format_flush_sql_file_failed(e)).into());
     }
     drop(file);
 
     if total_bytes == 0 {
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(ZqlError::bad_request("上传的 SQL 文件不能为空。").into());
+        return Err(ZqlError::bad_request(ApiMsg::SqlFileEmpty.text()).into());
     }
 
     if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(ZqlError::internal(format!("发布 SQL 文件失败：{e}")).into());
+        return Err(ZqlError::internal(format_publish_sql_file_failed(e)).into());
     }
 
     let checksum = format!("{:x}", hasher.finalize());
     let scan_path = final_path.clone();
     let db_type = profile.db_type;
     let delim_owned = q.delimiter.clone();
+    let req_locale = current_locale();
     let scan_res = tokio::task::spawn_blocking(move || {
-        scan_sql_file_streaming(&scan_path, db_type, delim_owned.as_deref())
+        with_locale(req_locale, || {
+            scan_sql_file_streaming(&scan_path, db_type, delim_owned.as_deref())
+        })
     })
     .await
-    .map_err(|_| ZqlError::internal("流式扫描 SQL 文件任务失败。"))?;
+    .map_err(|_| ZqlError::internal(ApiMsg::ScanSqlFileTaskFailed.text()))?;
 
     let scan = match scan_res {
         Ok(v) => v,
@@ -280,7 +288,7 @@ pub(super) async fn upload_sql_file(
     };
     if scan.stmt_count == 0 {
         let _ = tokio::fs::remove_file(&final_path).await;
-        return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
+        return Err(ZqlError::bad_request(ApiMsg::NoExecutableStatements.text()).into());
     }
     if let Err(err) = ctx.require_permissions(
         store,
@@ -341,7 +349,7 @@ pub(super) async fn upload_import_file<const FORMAT: u8>(
         || name.contains(['/', '\\', '\0'])
         || q.delimiter.is_some()
     {
-        return Err(ZqlError::bad_request("文件名或分隔符不合法。").into());
+        return Err(ZqlError::bad_request(ApiMsg::InvalidFileNameOrDelimiter.text()).into());
     }
 
     let req = ImportRequest {
@@ -350,7 +358,7 @@ pub(super) async fn upload_import_file<const FORMAT: u8>(
         table_name: q
             .table_name
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| ZqlError::bad_request("请指定导入目标表。"))?,
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::ImportTargetTableRequired.text()))?,
         format: if FORMAT == 1 {
             ImportFormat::Csv
         } else {
@@ -368,12 +376,12 @@ pub(super) async fn upload_import_file<const FORMAT: u8>(
         .generate_import_script(&req)
         .await?;
     if sql.len() > 64 * 1024 * 1024 {
-        return Err(ZqlError::bad_request("SQL 超过 64 MiB。").into());
+        return Err(ZqlError::bad_request(ApiMsg::SqlExceeds64MiB.text()).into());
     }
     authorize_sql(&s, &ctx, id, &sql, None)?;
     let spans = SqlSplitter::split(&sql, profile.db_type, None);
     if spans.is_empty() {
-        return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
+        return Err(ZqlError::bad_request(ApiMsg::NoExecutableStatements.text()).into());
     }
     let path = persist_script(&s, &sql).await?;
     let rec = store.create_sql_file_execution(&SqlFileExecutionRecord {
@@ -426,7 +434,7 @@ impl ClaimGuard {
         if !guard.insert(id) {
             return Err(ZqlError::conflict(
                 ErrorCode::SqlFileNotReady,
-                "该任务已在启动或执行中。",
+                ApiMsg::TaskAlreadyStartingOrRunning.text(),
             ));
         }
         Ok(Self {
@@ -462,7 +470,7 @@ pub(super) async fn start_file(
     let rec = store.get_sql_file_execution(id)?;
     check_file(&s, &ctx, &rec)?;
     if rec.status != "READY" || rec.actor != ctx.actor || rec.cancel_requested {
-        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, "该任务不能启动。").into());
+        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into());
     }
     if req.transaction_mode == ScriptTransactionMode::Script {
         ctx.require_permissions(store, rec.connection_id, &[Perm::DataWrite])?;
@@ -474,39 +482,45 @@ pub(super) async fn start_file(
     // Re-read after acquiring claim guard to confirm still READY
     let rec = store.get_sql_file_execution(id)?;
     if rec.status != "READY" || rec.cancel_requested {
-        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, "该任务不能启动。").into());
+        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into());
     }
 
     let path = std::path::Path::new(&rec.file_path).to_path_buf();
     let meta = tokio::fs::symlink_metadata(&path)
         .await
-        .map_err(|_| ZqlError::bad_request("SQL 文件不存在。"))?;
+        .map_err(|_| ZqlError::bad_request(ApiMsg::SqlFileNotFound.text()))?;
     if !meta.is_file()
         || meta.len() > MAX_STREAMING_SQL_UPLOAD_BYTES
         || path.parent() != Some(store.home().sql_files_dir().as_path())
     {
-        return Err(ZqlError::bad_request("SQL 文件路径或大小异常。").into());
+        return Err(ZqlError::bad_request(ApiMsg::SqlFilePathOrSizeInvalid.text()).into());
     }
 
     let profile = store.get_connection(rec.connection_id)?;
     let path_for_verify = path.clone();
     let delim_for_verify = rec.statement_delimiter.clone();
     let db_type = profile.db_type;
+    let req_locale = current_locale();
     let (checksum, scan) =
         tokio::task::spawn_blocking(move || -> ZqlResult<(String, SqlFileScanSummary)> {
-            let (csum, _) = compute_file_checksum_and_charset(&path_for_verify)?;
-            let summary =
-                scan_sql_file_streaming(&path_for_verify, db_type, delim_for_verify.as_deref())?;
-            Ok((csum, summary))
+            with_locale(req_locale, || {
+                let (csum, _) = compute_file_checksum_and_charset(&path_for_verify)?;
+                let summary = scan_sql_file_streaming(
+                    &path_for_verify,
+                    db_type,
+                    delim_for_verify.as_deref(),
+                )?;
+                Ok((csum, summary))
+            })
         })
         .await
-        .map_err(|_| ZqlError::internal("流式校验 SQL 文件失败。"))??;
+        .map_err(|_| ZqlError::internal(ApiMsg::VerifySqlFileTaskFailed.text()))??;
 
     if !checksum.eq_ignore_ascii_case(&rec.checksum_sha256) {
-        return Err(ZqlError::bad_request("SQL 文件已变化，请重新上传。").into());
+        return Err(ZqlError::bad_request(ApiMsg::SqlFileChangedReupload.text()).into());
     }
     if scan.stmt_count == 0 {
-        return Err(ZqlError::bad_request("文件中没有可执行的语句。").into());
+        return Err(ZqlError::bad_request(ApiMsg::NoExecutableStatements.text()).into());
     }
 
     ctx.require_permissions(
@@ -535,9 +549,12 @@ pub(super) async fn start_file(
                 "UPDATE sql_file_execution SET transaction_mode = ?1, end_of_file_action = ?2 WHERE id = ?3 AND status = 'READY'",
                 (&tx_mode_str, &eof_str, id),
             )
-            .map_err(|e| ZqlError::internal(format!("更新 SQL 文件执行模式失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(format_update_sql_file_mode_failed(e)))?;
         if updated != 1 {
-            return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, "该任务不能启动。"));
+            return Err(ZqlError::conflict(
+                ErrorCode::SqlFileNotReady,
+                ApiMsg::TaskCannotStart.text(),
+            ));
         }
         Ok(())
     })?;
@@ -566,7 +583,7 @@ pub(super) async fn start_file(
     let file_path_bg = path;
     let delim_bg = rec.statement_delimiter.clone();
 
-    tokio::spawn(async move {
+    tokio::spawn(with_locale_async(req_locale, async move {
         let result = state_bg
             .services
             .ops
@@ -595,13 +612,15 @@ pub(super) async fn start_file(
         if let Some(done_rec) = final_rec {
             let store_sync = state_bg.services.store.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                sync_command_logs_for_streamed_file(
-                    &store_sync,
-                    &done_rec,
-                    &file_path_bg,
-                    db_type,
-                    delim_bg.as_deref(),
-                );
+                with_locale(req_locale, || {
+                    sync_command_logs_for_streamed_file(
+                        &store_sync,
+                        &done_rec,
+                        &file_path_bg,
+                        db_type,
+                        delim_bg.as_deref(),
+                    );
+                });
             })
             .await;
         }
@@ -620,7 +639,7 @@ pub(super) async fn start_file(
                 .unwrap_or_else(|e| e.into_inner());
             claiming.remove(&id);
         }
-    });
+    }));
 
     Ok((StatusCode::ACCEPTED, Json(file_view(&preview))))
 }
@@ -657,7 +676,7 @@ fn sync_command_logs_for_streamed_file(
                 Some(stmt.start_line),
                 Some(stmt.end_line),
                 None,
-                "执行成功",
+                ApiMsg::ExecutionSucceeded.text(),
             );
             logged += 1;
         } else if done_rec.status == "FAILED" {
@@ -670,7 +689,10 @@ fn sync_command_logs_for_streamed_file(
                 Some(stmt.start_line),
                 Some(stmt.end_line),
                 None,
-                done_rec.message.as_deref().unwrap_or("执行失败"),
+                done_rec
+                    .message
+                    .as_deref()
+                    .unwrap_or_else(|| ApiMsg::ExecutionFailed.text()),
             );
             logged += 1;
             break;

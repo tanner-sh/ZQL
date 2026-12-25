@@ -3,6 +3,7 @@
 //! for Export and Optimistic Concurrency Conflict Resolution.
 
 use crate::{
+    i18n::ModalMsg,
     layout::{action_bar, form_row, labeled_field},
     primitives::{
         OVERLAY_WORKSPACE_PRIORITY, animate_drawer_panel, animate_modal_card,
@@ -33,6 +34,7 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 use zql_core::CellValue;
+use zql_core::i18n::{Locale, current_locale};
 
 /// Shared close/dismiss callback for [`ModalShell`] and [`DrawerShell`].
 pub type OverlayCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -63,6 +65,7 @@ pub struct ModalShell {
     focus_handle: Option<FocusHandle>,
     on_close: Option<OverlayCloseCallback>,
     dismissible: bool,
+    locale: Option<Locale>,
 }
 
 impl ModalShell {
@@ -91,6 +94,7 @@ impl ModalShell {
             focus_handle: None,
             on_close: None,
             dismissible: true,
+            locale: None,
         }
     }
 
@@ -177,8 +181,14 @@ impl ModalShell {
         self
     }
 
+    pub fn locale(mut self, locale: Locale) -> Self {
+        self.locale = Some(locale);
+        self
+    }
+
     pub fn render(self, window: &Window, tokens: &ThemeTokens) -> Deferred {
         let id = self.id;
+        let locale = self.locale.unwrap_or_else(current_locale);
         let dismissible = self.dismissible;
         let close_backdrop = self.on_close.clone();
         let close_action = self.on_close.clone();
@@ -204,7 +214,7 @@ impl ModalShell {
                     ComponentIconName::Close,
                 )
                 .disabled(!dismissible)
-                .tooltip("关闭 (Esc)")
+                .tooltip(ModalMsg::CloseEscTooltip.get(locale))
                 .on_click(move |_, window, cx| {
                     if dismissible {
                         cb(window, cx);
@@ -354,6 +364,7 @@ pub struct DrawerShell {
     focus_handle: Option<FocusHandle>,
     on_close: Option<OverlayCloseCallback>,
     dismissible: bool,
+    locale: Option<Locale>,
 }
 
 impl DrawerShell {
@@ -377,6 +388,7 @@ impl DrawerShell {
             focus_handle: None,
             on_close: None,
             dismissible: true,
+            locale: None,
         }
     }
 
@@ -435,8 +447,14 @@ impl DrawerShell {
         self
     }
 
+    pub fn locale(mut self, locale: Locale) -> Self {
+        self.locale = Some(locale);
+        self
+    }
+
     pub fn render(self, window: &Window, tokens: &ThemeTokens) -> Deferred {
         let id = self.id;
+        let locale = self.locale.unwrap_or_else(current_locale);
         let dismissible = self.dismissible;
         let close_backdrop = self.on_close.clone();
         let close_action = self.on_close.clone();
@@ -458,7 +476,7 @@ impl DrawerShell {
                     ComponentIconName::Close,
                 )
                 .disabled(!dismissible)
-                .tooltip("关闭 (Esc)")
+                .tooltip(ModalMsg::CloseEscTooltip.get(locale))
                 .on_click(move |_, window, cx| {
                     if dismissible {
                         cb(window, cx);
@@ -612,10 +630,12 @@ pub struct ExportModalSpec {
     pub on_confirm: ExportConfirmCallback,
 }
 
-/// Render the canonical Export Modal on top of [`ModalShell`], unifying layout, 2-column form
-/// grid, `gpui-kit` `Switch` for CSV UTF-8 BOM, inline feedback banners, and 52px sticky footer.
-pub fn render_export_modal(
+/// Render the canonical Export Modal on top of [`ModalShell`] in the requested [`Locale`],
+/// unifying layout, 2-column form grid, `gpui-kit` `Switch` for CSV UTF-8 BOM, inline feedback
+/// banners, and 52px sticky footer.
+pub fn render_export_modal_for(
     spec: ExportModalSpec,
+    locale: Locale,
     window: &Window,
     tokens: &ThemeTokens,
 ) -> Deferred {
@@ -680,13 +700,13 @@ pub fn render_export_modal(
                                 .text_size(px(FONT_MD))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(ThemeTokens::color(tokens.text))
-                                .child("写入 UTF-8 BOM 头"),
+                                .child(ModalMsg::ExportCsvBomTitle.get(locale)),
                         )
                         .child(
                             div()
                                 .text_size(px(FONT_SM))
                                 .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child("开启后 Excel 直接打开中文 CSV 不会乱码"),
+                                .child(ModalMsg::ExportCsvBomHint.get(locale)),
                         ),
                 )
                 .child(div().flex_shrink_0().child(bom_switch)),
@@ -720,7 +740,7 @@ pub fn render_export_modal(
         .child(
             Button::new(SharedString::from(format!("{id}-cancel")))
                 .ghost()
-                .label("取消")
+                .label(ModalMsg::CancelButton.get(locale))
                 .disabled(exporting)
                 .on_click(move |_, window, cx| close_cancel(window, cx)),
         )
@@ -736,6 +756,7 @@ pub fn render_export_modal(
         .into_any_element();
 
     let mut shell = ModalShell::new(id, IconName::Download, spec.title)
+        .locale(locale)
         .width(MODAL_FORM_WIDTH)
         .dismissible(!exporting)
         .body(body)
@@ -746,6 +767,15 @@ pub fn render_export_modal(
         shell = shell.focus_handle(fh);
     }
     shell.render(window, tokens)
+}
+
+/// Render the canonical Export Modal on top of [`ModalShell`] using [`current_locale`].
+pub fn render_export_modal(
+    spec: ExportModalSpec,
+    window: &Window,
+    tokens: &ThemeTokens,
+) -> Deferred {
+    render_export_modal_for(spec, current_locale(), window, tokens)
 }
 
 // ============================================================================
@@ -858,9 +888,11 @@ fn render_conflict_cell_val(val: &ConflictCellDisplay, fg: u32, tokens: &ThemeTo
     }
 }
 
-/// Render the canonical 3-way Optimistic Concurrency Conflict Modal on top of [`ModalShell`].
-pub fn render_conflict_modal(
+/// Render the canonical 3-way Optimistic Concurrency Conflict Modal on top of [`ModalShell`]
+/// in the requested [`Locale`].
+pub fn render_conflict_modal_for(
     spec: ConflictModalSpec,
+    locale: Locale,
     window: &Window,
     tokens: &ThemeTokens,
 ) -> Deferred {
@@ -926,7 +958,7 @@ pub fn render_conflict_modal(
                         div()
                             .truncate()
                             .text_color(ThemeTokens::color(tokens.danger))
-                            .child("（已被其他会话删除）"),
+                            .child(ModalMsg::ConflictDeletedRemotely.get(locale)),
                     );
             } else {
                 let latest_val = entry.latest.unwrap_or_else(ConflictCellDisplay::null);
@@ -999,7 +1031,11 @@ pub fn render_conflict_modal(
                         .child(entry.column),
                 )
                 .when(is_true_conflict, |d| {
-                    d.child(tinted_badge("冲突", tokens.danger, tokens))
+                    d.child(tinted_badge(
+                        ModalMsg::ConflictBadge.get(locale),
+                        tokens.danger,
+                        tokens,
+                    ))
                 }),
         )
         .child(
@@ -1050,7 +1086,12 @@ pub fn render_conflict_modal(
                 .text_size(px(FONT_SM))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(div().w(px(140.0)).flex_shrink_0().child("列名"))
+                .child(
+                    div()
+                        .w(px(140.0))
+                        .flex_shrink_0()
+                        .child(ModalMsg::ConflictColName.get(locale)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1064,7 +1105,7 @@ pub fn render_conflict_modal(
                             tokens.text_secondary,
                             tokens.surface_inset,
                         ))
-                        .child("原始值"),
+                        .child(ModalMsg::ConflictColOriginal.get(locale)),
                 )
                 .child(
                     div()
@@ -1075,7 +1116,7 @@ pub fn render_conflict_modal(
                         .gap(px(SPACE_XS))
                         .overflow_hidden()
                         .child(tinted_badge("MINE", tokens.primary, tokens))
-                        .child("我的修改"),
+                        .child(ModalMsg::ConflictColMine.get(locale)),
                 )
                 .child(
                     div()
@@ -1090,7 +1131,7 @@ pub fn render_conflict_modal(
                             accent,
                             tokens,
                         ))
-                        .child("数据库最新值"),
+                        .child(ModalMsg::ConflictColLatest.get(locale)),
                 ),
         )
         .child(
@@ -1112,7 +1153,7 @@ pub fn render_conflict_modal(
     let cancel_left = spec.on_cancel.clone();
     let footer_left = Button::new(SharedString::from(format!("{id}-cancel")))
         .ghost()
-        .label("取消")
+        .label(ModalMsg::CancelButton.get(locale))
         .on_click(move |_, window, cx| cancel_left(window, cx))
         .into_any_element();
     let footer_right = div()
@@ -1123,6 +1164,7 @@ pub fn render_conflict_modal(
         .into_any_element();
 
     ModalShell::new(id, IconName::TriangleAlert, spec.title)
+        .locale(locale)
         .width(MODAL_WIDE_WIDTH)
         .max_height(620.0)
         .top_rail(accent)
@@ -1132,4 +1174,14 @@ pub fn render_conflict_modal(
         .footer(Some(footer_left), Some(footer_right))
         .on_close(spec.on_cancel)
         .render(window, tokens)
+}
+
+/// Render the canonical 3-way Optimistic Concurrency Conflict Modal on top of [`ModalShell`]
+/// using [`current_locale`].
+pub fn render_conflict_modal(
+    spec: ConflictModalSpec,
+    window: &Window,
+    tokens: &ThemeTokens,
+) -> Deferred {
+    render_conflict_modal_for(spec, current_locale(), window, tokens)
 }

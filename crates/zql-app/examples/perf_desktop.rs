@@ -1,12 +1,17 @@
 //! 真实窗口的工作台 CPU 基准。用法和测量边界见 docs/reviews/2026-12-22-workbench-performance.md。
 #![allow(clippy::result_large_err)]
 
+#[path = "../src/i18n.rs"]
+mod i18n;
 #[path = "../src/log_filter.rs"]
 mod log_filter;
 #[path = "../src/menus.rs"]
 mod menus;
 #[path = "../src/runtime.rs"]
 mod runtime;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "../src/tray.rs"]
+mod tray;
 #[path = "../src/updates.rs"]
 mod updates;
 #[path = "../src/visual_script.rs"]
@@ -235,10 +240,12 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let initial_state = AppState::new(Some(prefs));
+            let initial_locale = initial_state.locale();
             zql_ui_shell::register_keybindings(cx);
-            menus::register_menus(cx);
+            menus::register_menus(initial_locale, cx);
             zql_ui_shell::sync_gpui_theme(ThemeMode::Light, cx);
-            let state = cx.new(|_| AppState::new(Some(prefs)));
+            let state = cx.new(|_| initial_state);
             let editor = watch::<SqlEditorView>(cx);
             let table = watch::<TableState<EditableTableDelegate>>(cx);
             let results = watch::<TableState<SqlResultTableDelegate>>(cx);

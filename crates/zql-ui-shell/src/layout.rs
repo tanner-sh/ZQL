@@ -696,3 +696,30 @@ pub fn format_byte_size(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_well_preserves_three_tier_surface_depth_in_both_modes() {
+        let light = ThemeTokens::light();
+        let dark = ThemeTokens::dark();
+        assert_ne!(
+            control_well_bg(&light),
+            ThemeTokens::color(light.surface_subtle)
+        );
+        assert_ne!(
+            control_well_bg(&dark),
+            ThemeTokens::color(dark.surface_subtle)
+        );
+    }
+
+    #[test]
+    fn formats_byte_sizes_across_b_kb_mb_gb_boundaries() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2.0 KB");
+        assert_eq!(format_byte_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+}

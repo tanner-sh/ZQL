@@ -42,6 +42,32 @@
 9. **空态与加载态**：空态居中、图标 `ICON_LG` + `FONT_LG` 主文案 + `FONT_SM` 次文案；空结果不占据大面积空白（结果区无结果时收起为引导条）。
 10. **文字截断**：长连接名、表名、URL 必须 `.truncate()` 并给出 tooltip；列表副行展示精简信息（如 `类型 · host:port/db`）而非完整 JDBC URL。
 
+### 1.2 多语言（i18n）开发、热切换与防溢出规范
+
+1. **三语词典 `src/i18n/` 分域自治**：
+   - 每个 UI crate（`zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-app`）在自身 `src/i18n/`（或 `src/i18n.rs`）内使用 `zql_core::define_messages!` 维护分域编译期静态词典，搭配强类型插值与 `zql_core::i18n::en_plural` 复数格式化函数；
+   - **禁止拼接零散动词片段**（必须写成完整三语整句，避免英文语序错位）；繁体统一使用台湾技术术语（資料庫、資料表、欄位、資料列、主鍵、外鍵、索引、連線、查詢、交易、匯出、匯入、預存程序、觸發程序、檢視表、唯讀、正式環境、偏好設定等）；
+   - 生产源码禁止残留裸中文（由 `assert_messages_valid`、动态格式化函数英文 `!contains_cjk` 单测及全仓裸中文守卫强制检查）；
+   - 所有本地化 `InputState` / `TextareaState` 须按 `app_state.read(cx).locale()` 初始化 placeholder 并订阅 `WorkbenchEvent::LanguageChanged(locale)` 调用 `set_placeholder(..., window, cx)` 热更新；自定义 `SelectItem`、表格委托（`SqlResultTableDelegate` / `EditableTableDelegate`）、`HeaderDock`、编辑器诊断/补全与 `ExplorerWatchFingerprint` / `ExplorerTreeCacheKey` 均须感知 `locale` 变化。上游内置控件经 `gpui_kit::component::set_locale(locale.code())` 同步（`gpui-component 1.0.0` 仅 `zh-TW` 下 `Input.Whole Word` 与 `Table.SortPriority` 两项上游回退英文）。
+2. **32px `Select` 表单下拉与 `Esc` 键位兜底分层**：
+   - 系统设置「通用 → 界面语言」（`crates/zql-ui-mgmt/src/settings_panels.rs`）采用默认尺寸（`Size::Medium` / `CONTROL_MD = 32px` / `FONT_MD = 14px`）的 `gpui_kit::component::select::Select` + `SelectState<SearchableVec<LanguageSelectItem>>`（`.searchable(false)`、宽 `220px`、深色模式用 `control_well_bg`），紧邻父容器**禁止套 `overflow_hidden()`** 以防下拉弹层被裁切；4 项按 `LanguagePreference::ALL` 顺序展示（跟随系统括号内标出 OS 命中语种 + 简体中文 / 繁體中文 / English），通过 `SelectEvent::Confirm` 调用 `app_state.set_language_preference(...)`，并同时监听 `WorkbenchEvent::LanguageChanged` 与 `cx.observe_in(&app_state)` 同步文案与选中值。
+   - `Esc` 键位优先级分层（`crates/zql-ui-shell/src/shortcuts.rs`）：全局兜底动作 `view.close_modal`（`CloseModal`）归入 `fallback_bindings`，经 `merge_binding_layers` 按 `fallback_bindings` → `preserved`（`gpui-component` / `zql_app`）→ `shell_bindings`（其余可自定义 `zql_shell::*`）顺序注册。由此确保 `Select` / `PopupMenu` 展开时按下 `Esc` 优先收起弹层，而非误关底层设置或弹窗标签页。
+3. **严禁中文子串业务逻辑**：
+   - 禁止通过展示文案中的中文子串（如 `contains("运行")`、`contains("失败")`、`starts_with("正在")`、中文 `.replace(...)`）推导运行状态、错误分类、徽标语义色或 UI 行为分支；
+   - 一律使用显式结构化枚举或机器错误码：`HeaderDock` 使用 `DockBadgeTone` + `set_header_dock_with_tone`，大文件与导出弹窗分别使用 `FileStatusNotice` / `ExportPhase`，断连与 `501` 诊断优先基于 HTTP 状态码与结构化 `ErrorCode` / 原生驱动错误码（如 `ORA-17008`、`08006`）。
+4. **英文宽屏 `HeaderDockView` 短动词与窄屏图标收口**：
+   - 宽屏（`>= 1200px`）`HeaderDockView` 的英文主操作与危险操作统一使用极短动词（如 `Run`、`Stop`、`Cancel`、`Commit (N)`、`Rollback`、`Discard`、`Save`、`Read-only`）；`badge_text` 保持紧凑格式（如 `Tx (3) · 1.2s`、`Ln 7`）并约束 `max_w(220px)` + `.truncate()` + Tooltip；
+   - 窄屏（`< 1200px`）行内工具栏将次要按钮（格式化、历史、片段、执行计划、导出、刷新、导入、表结构、清空日志等）收口为纯图标 + 完整 Tooltip，避免英文按钮在 `overflow_hidden` 内被裁切；
+   - 弹出菜单与窄列预留英文宽度：`PopupMenu.min_w` 不低于 `184px`（含快捷键或长项放宽至 `200–320px`）；表设计器/列详情等固定窄列表头英文使用通用缩写（`#` / `PK` / `NN` / `AI` / `NULL`）并补 `.truncate()` 与 Tooltip；状态栏采用紧凑英文格式（`Ln 1, Col 1 (Sel 5)`、`Tx · 3`）。
+5. **严禁通过缩小字号迁就英文长度**：
+   - 任何界面均**禁止通过调小字号或引入 `.xsmall()` 来塞下长英文文案**（始终守住 `REM_BASE = 16`、`FONT_MD = 14`、可交互文字 `>= FONT_SM = 13`、中文字号 `>= FONT_XS = 11`）；遇到英文偏长时，须通过精简短动词、放宽容器/菜单宽度、收口次要按钮为图标 + Tooltip 或合理 `.truncate()` + Tooltip 解决。
+6. **繁中/简中 `FontFallbacks` 跨平台说明（含 Linux Fontconfig 限制）**：
+   - `WorkbenchRootView` 根节点按当前生效 `Locale` 注入 `.font_fallbacks(gpui::FontFallbacks::from_fonts(...))`：
+     - `Locale::ZhTw`：macOS `["PingFang TC", "Hiragino Sans CNS"]`，Windows `["Microsoft JhengHei UI", "Microsoft JhengHei"]`；
+     - `Locale::ZhCn`：macOS `["PingFang SC"]`，Windows `["Microsoft YaHei UI", "Microsoft YaHei"]`；
+     - `Locale::En`：沿用默认系统字体回退。
+   - **Linux 平台限制**：`gpui 0.3.0` 在 Linux 下的 CJK 字体回退受系统 Fontconfig 规则主导，显式 `FontFallbacks` 无法覆盖宿主缺失的字体或系统级匹配优先级；Linux 下的简/繁中字形一致性需依赖系统正确安装 Noto Sans CJK 等字体并配置 Fontconfig。
+
 ---
 
 ## 2. `gpui-kit 1.1.0`（`gpui 0.3.0`）避坑、统一规范原语与高频 API 备忘
@@ -92,10 +118,11 @@ GPUI 底层 Taffy Flexbox 默认 `min-width: auto` 且 `overflow: visible`，缺
 
 写 UI 需求、评审或做收口验收时，使用「**对象 + 可量测条件 + 现有参照**」，按改动范围逐项核对：
 
-1. **明确运行环境**：记录提交基线、平台、窗口尺寸（含 `>=1200px` 宽屏与 `<1200px` 窄窗）及主题（`ZQL_THEME=light` 与 `dark`）。
+1. **明确运行环境**：记录提交基线、平台、窗口尺寸（含 `>=1200px` 宽屏与 `<1200px` 窄窗）、主题（`ZQL_THEME=light` 与 `dark`）及界面语言（`ZQL_LANG=zh-CN` / `zh-TW` / `en` 或 `ZQL_VISUAL_SCRIPT` `lang:<tag>`）。
 2. **遍历状态清单**：
    - 无连接空态、空结果集（无多余筛选/分页条）、加载态、错误态（不用空列表掩盖错误）、生产/只读确认弹窗；
    - 长连接名 / 长表名截断、宽窄窗口切换、分栏拖拽调整与溢出滚动；
+   - 三语热切换与排版：系统设置 32px 语言下拉展开后按 `Esc` 仅收起下拉不误关设置页；切换 `zh-CN` / `zh-TW` / `en` 后原生菜单、系统托盘、标签页、输入框占位符、网格右键菜单与 `HeaderDock` 均即时更新且无英文裁切溢出、无残留裸中文，繁中字形清晰无异体混排；
    - SQL 智能补全在首行、窗口中部、底部和滚动后均避开光标所在行。检查上下键选中行始终可见，Tab、回车和鼠标单击仅替换一次，Esc、移动光标与失焦收起菜单，Ctrl+空格可重新触发。检查侧栏分页或过滤后仍能补全当前查询 Schema 的表名。
    - 核心快捷键（`⌘↵`、`⌘⇧F`、`⌘B`、`⌘K`、`⌘P`、`⌘S`、`Esc` 关闭浮层后焦点恢复）。
 3. **以真实桌面宿主为准**：最后一次代码修改后必须运行真实 `zql-app` 窗口核验交互与渲染；纯单元测试通过或仅静态读代码**不得宣称桌面视觉验收通过**。

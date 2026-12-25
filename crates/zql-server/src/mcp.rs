@@ -28,6 +28,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{BackgroundScriptSpec, parse_export_format, spawn_background_script};
 use crate::auth::{ServerState, extract_bearer_token};
+use crate::i18n::mcp::{
+    McpMsg, format_agent_conn_level_insufficient, format_agent_conn_mgmt_denied,
+    format_agent_conn_unauthorized, format_agent_prod_denied, format_agent_script_cancel_denied,
+    format_agent_script_query_denied, format_create_prod_confirm_required,
+    format_delete_confirm_mismatch, format_export_size_exceeded, format_invalid_environment,
+    format_invalid_eof_action, format_invalid_object_key, format_invalid_transaction_mode,
+    format_missing_required_int, format_missing_required_str, format_origin_not_allowed,
+    format_sql_too_long, format_truncation_max_cell_chars, format_truncation_max_cells,
+    format_truncation_max_text_chars, format_unknown_tool, format_unsupported_db_type,
+    format_unsupported_driver_mode, format_unsupported_object_kind,
+    format_update_prod_confirm_required,
+};
 use crate::lifecycle::SERVER_VERSION;
 use crate::security::append_audit_with_context;
 
@@ -91,7 +103,7 @@ fn authenticate_mcp(
         return Err(ZqlError::new(
             503,
             ErrorCode::AccessDenied,
-            "MCP 服务当前已禁用。",
+            McpMsg::ServiceDisabled.text(),
         ));
     }
 
@@ -102,17 +114,13 @@ fn authenticate_mcp(
         if !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
-                format!("来源 Origin「{origin}」未在 MCP 允许列表中。"),
+                format_origin_not_allowed(origin),
             ));
         }
     }
 
     let api_key = extract_bearer_token(headers).ok_or_else(|| {
-        ZqlError::new(
-            401,
-            ErrorCode::AuthRequired,
-            "缺少 MCP Bearer API Key。",
-        )
+        ZqlError::new(401, ErrorCode::AuthRequired, McpMsg::MissingApiKey.text())
     })?;
 
     let agent = state
@@ -123,7 +131,7 @@ fn authenticate_mcp(
             ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
-                "MCP API Key 无效或对应代理已禁用。",
+                McpMsg::InvalidApiKeyOrDisabled.text(),
             )
         })?;
 
@@ -152,7 +160,7 @@ fn require_mcp_session<'a>(
         return Err(ZqlError::new(
             404,
             ErrorCode::SessionRequired,
-            "缺少 Mcp-Session-Id 请求头，请先执行 initialize 建立会话。",
+            McpMsg::MissingSessionHeader.text(),
         ));
     };
     state
@@ -178,7 +186,7 @@ async fn handle_mcp_get(
             StatusCode::METHOD_NOT_ALLOWED,
             Json(json!({
                 "code": "METHOD_NOT_ALLOWED",
-                "message": "GET /mcp 仅支持 Accept: text/event-stream 的 SSE 会话流协商，普通 JSON-RPC 请求请使用 POST /mcp。",
+                "message": McpMsg::GetOnlySse.text(),
                 "protocolVersion": MCP_PROTOCOL_VERSION,
             })),
         )
@@ -460,10 +468,7 @@ fn agent_access_level(agent: &McpAgentRecord, connection_id: i64) -> ZqlResult<M
         .ok_or_else(|| {
             ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
-                format!(
-                    "MCP 代理「{}」未获授权访问连接 #{connection_id}。",
-                    agent.agent_id
-                ),
+                format_agent_conn_unauthorized(&agent.agent_id, connection_id),
             )
         })
 }
@@ -478,20 +483,14 @@ fn require_connection_level(
     if granted < required {
         return Err(ZqlError::forbidden(
             ErrorCode::ConnectionAccessDenied,
-            format!(
-                "MCP 代理「{}」对连接 #{connection_id} 的权限为 {:?}，需要 {:?}。",
-                agent.agent_id, granted, required
-            ),
+            format_agent_conn_level_insufficient(&agent.agent_id, connection_id, granted, required),
         ));
     }
     let profile = state.services.engine.get_connection(connection_id)?;
     if profile.environment == Environment::Prod && !agent.allow_production {
         return Err(ZqlError::forbidden(
             ErrorCode::ProductionAccessDenied,
-            format!(
-                "MCP 代理「{}」禁止访问生产环境连接「{}」。",
-                agent.agent_id, profile.name
-            ),
+            format_agent_prod_denied(&agent.agent_id, &profile.name),
         ));
     }
     Ok(profile)
@@ -501,7 +500,7 @@ fn require_connection_management(agent: &McpAgentRecord) -> ZqlResult<()> {
     if !agent.allow_connection_management {
         return Err(ZqlError::forbidden(
             ErrorCode::ConnectionManagementDenied,
-            format!("MCP 代理「{}」未开启连接管理权限。", agent.agent_id),
+            format_agent_conn_mgmt_denied(&agent.agent_id),
         ));
     }
     Ok(())
@@ -557,7 +556,7 @@ fn reject_self_metadata_url(state: &ServerState, jdbc_url: &str) -> ZqlResult<()
     {
         return Err(ZqlError::forbidden(
             ErrorCode::AccessDenied,
-            "禁止通过 MCP 连接 ZQL 应用自身的内部元数据库或密钥目录。",
+            McpMsg::SelfMetadataForbidden.text(),
         ));
     }
     Ok(())
@@ -566,9 +565,7 @@ fn reject_self_metadata_url(state: &ServerState, jdbc_url: &str) -> ZqlResult<()
 fn check_sql_len(sql: &str, settings: &McpSettings) -> ZqlResult<()> {
     let max_chars = settings.max_sql_chars.max(1) as usize;
     if sql.chars().count() > max_chars {
-        return Err(ZqlError::bad_request(format!(
-            "SQL 长度超过 MCP 限制（上限 {max_chars} 字符）。"
-        )));
+        return Err(ZqlError::bad_request(format_sql_too_long(max_chars)));
     }
     Ok(())
 }
@@ -576,7 +573,7 @@ fn check_sql_len(sql: &str, settings: &McpSettings) -> ZqlResult<()> {
 fn arg_i64(args: &Value, key: &str) -> ZqlResult<i64> {
     args.get(key)
         .and_then(Value::as_i64)
-        .ok_or_else(|| ZqlError::bad_request(format!("缺少必填整数字段 `{key}`。")))
+        .ok_or_else(|| ZqlError::bad_request(format_missing_required_int(key)))
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> ZqlResult<&'a str> {
@@ -584,7 +581,7 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> ZqlResult<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ZqlError::bad_request(format!("缺少必填字符串字段 `{key}`。")))
+        .ok_or_else(|| ZqlError::bad_request(format_missing_required_str(key)))
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -624,7 +621,7 @@ fn apply_mcp_result_limits(
     for row in rows {
         if col_count > 0 && cell_total + col_count > max_cells {
             truncated = true;
-            reason = Some(format!("达到 MCP 单元格上限 ({max_cells})"));
+            reason = Some(format_truncation_max_cells(max_cells));
             break;
         }
         let mut json_row = Vec::with_capacity(row.len());
@@ -650,7 +647,7 @@ fn apply_mcp_result_limits(
                         row_chars += clipped.len();
                         truncated = true;
                         if reason.is_none() {
-                            reason = Some(format!("部分单元格超过上限 ({max_cell_chars} 字符) 已截断"));
+                            reason = Some(format_truncation_max_cell_chars(max_cell_chars));
                         }
                         Value::String(clipped)
                     } else {
@@ -663,7 +660,7 @@ fn apply_mcp_result_limits(
         }
         if char_total + row_chars > max_text_chars && !out_rows.is_empty() {
             truncated = true;
-            reason = Some(format!("达到 MCP 结果文本上限 ({max_text_chars} 字符)"));
+            reason = Some(format_truncation_max_text_chars(max_text_chars));
             break;
         }
         char_total += row_chars;
@@ -1055,10 +1052,9 @@ async fn dispatch_mcp_tool(
 
             let max_bytes = (settings.export_max_kilobytes.max(1) as usize) * 1024;
             if artifact.bytes.len() > max_bytes {
-                return Err(ZqlError::bad_request(format!(
-                    "导出结果大小（{} 字节）超过 MCP 上限（{} KB）。",
+                return Err(ZqlError::bad_request(format_export_size_exceeded(
                     artifact.bytes.len(),
-                    settings.export_max_kilobytes
+                    settings.export_max_kilobytes,
                 )));
             }
 
@@ -1142,7 +1138,7 @@ async fn dispatch_mcp_tool(
             {
                 return Err(ZqlError::conflict(
                     ErrorCode::StaleSchemaObject,
-                    "对象源码版本已发生变化，请重新读取后再操作。",
+                    McpMsg::StaleSchemaObjectSource.text(),
                 ));
             }
 
@@ -1255,8 +1251,8 @@ async fn dispatch_mcp_tool(
                 "SCRIPT" => ScriptTransactionMode::Script,
                 "AUTOCOMMIT" | "BATCH" => ScriptTransactionMode::Autocommit,
                 other => {
-                    return Err(ZqlError::bad_request(format!(
-                        "无效的 transactionMode「{other}」（支持 AUTOCOMMIT | BATCH | SCRIPT）。"
+                    return Err(ZqlError::bad_request(format_invalid_transaction_mode(
+                        other,
                     )));
                 }
             };
@@ -1264,9 +1260,7 @@ async fn dispatch_mcp_tool(
                 "COMMIT" => ScriptEofAction::Commit,
                 "ROLLBACK" => ScriptEofAction::Rollback,
                 other => {
-                    return Err(ZqlError::bad_request(format!(
-                        "无效的 endOfFileAction「{other}」（支持 COMMIT | ROLLBACK）。"
-                    )));
+                    return Err(ZqlError::bad_request(format_invalid_eof_action(other)));
                 }
             };
 
@@ -1342,10 +1336,7 @@ async fn dispatch_mcp_tool(
             if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    format!(
-                        "MCP 代理「{}」无权查询非本代理提交的脚本任务 #{task_id}。",
-                        agent.agent_id
-                    ),
+                    format_agent_script_query_denied(&agent.agent_id, task_id),
                 ));
             }
 
@@ -1358,7 +1349,7 @@ async fn dispatch_mcp_tool(
                             return Err(ZqlError::new(
                                 409,
                                 ErrorCode::SqlCancelled,
-                                "MCP 脚本状态轮询已被取消。",
+                                McpMsg::ScriptPollCancelled.text(),
                             ));
                         }
                     }
@@ -1376,10 +1367,7 @@ async fn dispatch_mcp_tool(
             if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    format!(
-                        "MCP 代理「{}」无权取消非本代理提交的脚本任务 #{task_id}。",
-                        agent.agent_id
-                    ),
+                    format_agent_script_cancel_denied(&agent.agent_id, task_id),
                 ));
             }
             let mapped_op = state
@@ -1418,7 +1406,7 @@ async fn dispatch_mcp_tool(
                 reject_self_metadata_url(state, jdbc_url)?;
                 let db_type = match opt_str(args, "dbType") {
                     Some(raw) => DbType::from_str(raw)
-                        .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{raw}」。")))?,
+                        .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(raw)))?,
                     None => infer_db_type_from_url(jdbc_url),
                 };
                 let env_val = opt_str(args, "environment")
@@ -1428,12 +1416,12 @@ async fn dispatch_mcp_tool(
                 if env_val == Environment::Prod && !agent.allow_production {
                     return Err(ZqlError::forbidden(
                         ErrorCode::ProductionAccessDenied,
-                        "当前 MCP 代理禁止操作生产环境连接。",
+                        McpMsg::ProdOperateDenied.text(),
                     ));
                 }
                 let driver_mode = match opt_str(args, "driverMode") {
                     Some(raw) => DriverMode::from_str(raw)
-                        .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                        .map_err(|_| ZqlError::bad_request(format_unsupported_driver_mode(raw)))?,
                     None => DriverMode::Auto,
                 };
                 state
@@ -1466,7 +1454,7 @@ async fn dispatch_mcp_tool(
             let jdbc_url = arg_str(args, "jdbcUrl")?;
             reject_self_metadata_url(state, jdbc_url)?;
             let db_type = DbType::from_str(db_type_raw)
-                .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{db_type_raw}」。")))?;
+                .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(db_type_raw)))?;
             let environment = opt_str(args, "environment")
                 .map(parse_env)
                 .transpose()?
@@ -1475,14 +1463,14 @@ async fn dispatch_mcp_tool(
                 if !agent.allow_production {
                     return Err(ZqlError::forbidden(
                         ErrorCode::ProductionAccessDenied,
-                        "当前 MCP 代理禁止创建生产环境连接。",
+                        McpMsg::ProdCreateDenied.text(),
                     ));
                 }
                 let confirm = opt_str(args, "productionConfirmation");
                 if confirm != Some(name) {
                     return Err(ZqlError::conflict(
                         ErrorCode::ProductionConfirmationRequired,
-                        format!("创建生产连接「{name}」需要传入 productionConfirmation=\"{name}\"。"),
+                        format_create_prod_confirm_required(name),
                     )
                     .with_confirmation_text(name));
                 }
@@ -1491,7 +1479,7 @@ async fn dispatch_mcp_tool(
             let auto_grant = opt_bool(args, "autoGrant").unwrap_or(true);
             let driver_mode = match opt_str(args, "driverMode") {
                 Some(raw) => DriverMode::from_str(raw)
-                    .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                    .map_err(|_| ZqlError::bad_request(format_unsupported_driver_mode(raw)))?,
                 None => DriverMode::Auto,
             };
 
@@ -1560,13 +1548,13 @@ async fn dispatch_mcp_tool(
             if existing.readonly && !next_readonly {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    "MCP 禁止将只读连接修改为可写连接。",
+                    McpMsg::ReadonlyDowngradeForbidden.text(),
                 ));
             }
             if existing.environment == Environment::Prod && next_env != Environment::Prod {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
-                    "MCP 禁止将生产环境连接降级为非生产环境。",
+                    McpMsg::ProdDowngradeForbidden.text(),
                 ));
             }
 
@@ -1582,7 +1570,7 @@ async fn dispatch_mcp_tool(
             let user_changed = next_username != existing.username;
             if (url_changed || user_changed) && args.get("password").and_then(Value::as_str).is_none() {
                 return Err(ZqlError::bad_request(
-                    "通过 MCP 修改 jdbcUrl 或 username 时必须重新提供 password。",
+                    McpMsg::PasswordRequiredOnUrlOrUserChange.text(),
                 ));
             }
 
@@ -1593,7 +1581,7 @@ async fn dispatch_mcp_tool(
                 if !agent.allow_production {
                     return Err(ZqlError::forbidden(
                         ErrorCode::ProductionAccessDenied,
-                        "当前 MCP 代理禁止修改生产环境连接。",
+                        McpMsg::ProdUpdateDenied.text(),
                     ));
                 }
                 let confirm = opt_str(args, "productionConfirmation");
@@ -1603,9 +1591,7 @@ async fn dispatch_mcp_tool(
                 if next_env == Environment::Prod && confirm != Some(next_name.as_str()) {
                     return Err(ZqlError::conflict(
                         ErrorCode::ProductionConfirmationRequired,
-                        format!(
-                            "修改或提升为生产连接「{next_name}」需要传入 productionConfirmation=\"{next_name}\"。"
-                        ),
+                        format_update_prod_confirm_required(&next_name),
                     )
                     .with_confirmation_text(&next_name));
                 }
@@ -1613,13 +1599,13 @@ async fn dispatch_mcp_tool(
 
             let next_db_type = match opt_str(args, "dbType") {
                 Some(raw) => DbType::from_str(raw)
-                    .map_err(|_| ZqlError::bad_request(format!("不支持的 dbType「{raw}」。")))?,
+                    .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(raw)))?,
                 None => existing.db_type,
             };
 
             let next_driver_mode = match opt_str(args, "driverMode") {
                 Some(raw) => DriverMode::from_str(raw)
-                    .map_err(|_| ZqlError::bad_request(format!("不支持的 driverMode「{raw}」。")))?,
+                    .map_err(|_| ZqlError::bad_request(format_unsupported_driver_mode(raw)))?,
                 None => existing.driver_mode,
             };
 
@@ -1682,10 +1668,7 @@ async fn dispatch_mcp_tool(
             if confirm_name != existing.name {
                 return Err(ZqlError::conflict(
                     ErrorCode::DeleteConfirmationRequired,
-                    format!(
-                        "删除连接需要 confirmName 与连接名「{}」完全一致。",
-                        existing.name
-                    ),
+                    format_delete_confirm_mismatch(&existing.name),
                 )
                 .with_confirmation_text(&existing.name));
             }
@@ -1703,7 +1686,7 @@ async fn dispatch_mcp_tool(
 
         unknown => Err(ZqlError::not_found(
             ErrorCode::NotFound,
-            format!("未知的 MCP 工具「{unknown}」。"),
+            format_unknown_tool(unknown),
         )),
     }
 }
@@ -1754,7 +1737,7 @@ fn parse_schema_object_kind(raw: &str) -> ZqlResult<SchemaObjectKind> {
         other => Err(ZqlError::new(
             400,
             ErrorCode::SchemaObjectKindUnsupported,
-            format!("不支持的对象类型「{other}」。"),
+            format_unsupported_object_kind(other),
         )),
     }
 }
@@ -1762,9 +1745,7 @@ fn parse_schema_object_kind(raw: &str) -> ZqlResult<SchemaObjectKind> {
 pub(crate) fn parse_object_key(key: &str) -> ZqlResult<(SchemaObjectKind, Option<String>, String)> {
     let parts: Vec<&str> = key.splitn(3, ':').collect();
     if parts.len() != 3 || parts[2].trim().is_empty() {
-        return Err(ZqlError::bad_request(format!(
-            "无效的 objectKey「{key}」（格式应为 KIND:SCHEMA:NAME）。"
-        )));
+        return Err(ZqlError::bad_request(format_invalid_object_key(key)));
     }
     let kind = parse_schema_object_kind(parts[0])?;
     let schema = if parts[1].trim().is_empty() {
@@ -1780,9 +1761,7 @@ fn parse_env(raw: &str) -> ZqlResult<Environment> {
         "dev" | "development" => Ok(Environment::Dev),
         "test" | "staging" => Ok(Environment::Test),
         "prod" | "production" => Ok(Environment::Prod),
-        other => Err(ZqlError::bad_request(format!(
-            "无效的环境名称「{other}」（支持 dev | test | prod）。"
-        ))),
+        other => Err(ZqlError::bad_request(format_invalid_environment(other))),
     }
 }
 

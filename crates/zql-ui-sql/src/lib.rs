@@ -8,6 +8,7 @@ pub mod drawers;
 pub mod editor;
 pub mod explain;
 pub mod export_modal;
+pub mod i18n;
 pub mod params_modal;
 pub mod result_grid;
 pub mod style;
@@ -488,6 +489,7 @@ mod tests {
         };
 
         let mut ws_slot = None;
+        let mut state_slot = None;
         let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
             let state = cx.new(|_| AppState::new(None));
             let tab_id = state.update(cx, |s, cx| {
@@ -505,10 +507,12 @@ mod tests {
                     cx,
                 )
             });
+            state_slot = Some(state);
             ws_slot = Some(ws.clone());
             Root::new(ws, window, cx)
         });
         let ws = ws_slot.unwrap();
+        let state = state_slot.unwrap();
 
         // 1. Load results + narrow-screen toolbar (< 1200px) + open column filter builder (Select + SegmentedControl) + conflict modal
         cx.update_window(window.into(), |_, window, cx| {
@@ -552,7 +556,7 @@ mod tests {
                 rg.conflict_modal = None;
                 cx.notify();
             });
-            let param_modal = cx.new(|cx| SqlParameterModal::new(cx.new(|_| AppState::new(None)), cx));
+            let param_modal = cx.new(|cx| SqlParameterModal::new(state.clone(), cx));
             param_modal.update(cx, |m, cx| {
                 m.open_for_params(
                     &["uid".into()],
@@ -572,7 +576,7 @@ mod tests {
 
             // Also verify SqlExportModal directly with selected rows + format/scope Selects + BOM Switch
             let exp = cx.new(|cx| {
-                SqlExportModal::new(engine.clone(), cx.new(|_| AppState::new(None)), window, cx)
+                SqlExportModal::new(engine.clone(), state.clone(), window, cx)
             });
             exp.update(cx, |m, cx| {
                 m.open_for(
@@ -592,6 +596,16 @@ mod tests {
                 cx.notify();
             });
             window.render_frame(cx);
+
+            // Exercise live trilingual hot-switching (`LanguageChanged`) across all unified Select/Modal/Drawer views
+            for pref in [
+                zql_core::i18n::LanguagePreference::En,
+                zql_core::i18n::LanguagePreference::ZhTw,
+                zql_core::i18n::LanguagePreference::ZhCn,
+            ] {
+                state.update(cx, |s, cx| s.set_language_preference(pref, cx));
+                window.render_frame(cx);
+            }
             window.remove_window();
         })
         .unwrap();

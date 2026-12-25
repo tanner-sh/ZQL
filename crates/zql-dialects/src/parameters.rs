@@ -43,7 +43,7 @@ impl SqlParameters {
 
         for (start, end, name) in spans {
             let val = params.get(&name).ok_or_else(|| {
-                ZqlError::bad_request(format!("缺少 SQL 参数值：:{name}"))
+                ZqlError::bad_request(crate::i18n::format_missing_sql_param(&name))
             })?;
             out.push_str(&sql[cursor..start]);
             values.push(val.clone());

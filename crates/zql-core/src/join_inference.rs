@@ -1,3 +1,4 @@
+use crate::i18n::{CoreMsg, messages};
 use crate::models::{MinedTableRelation, TableRelationPair};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -178,7 +179,7 @@ fn from_knowledge(
             &rel.right_column,
             JoinReason::Confirmed,
             100.0,
-            "已确认的关联".into(),
+            CoreMsg::JoinConfirmedRelation.text().into(),
         );
     }
     for rel in &knowledge.mined {
@@ -189,7 +190,7 @@ fn from_knowledge(
             &rel.right_column,
             JoinReason::History,
             82.0 + (rel.hits.min(12) as f64),
-            format!("执行历史里用过 {} 次", rel.hits),
+            messages::format_join_history_hits(rel.hits),
         );
     }
     results
@@ -245,7 +246,7 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
                         &ref_col.name,
                         JoinReason::SameNameKey,
                         if both_keys { 70.0 } else { 90.0 },
-                        format!("{}.{} 与 {} 的主键同名", referrer.name, ref_col.name, owner.name),
+                        messages::format_join_same_name_pk(&referrer.name, &ref_col.name, &owner.name),
                     );
                 }
             }
@@ -285,7 +286,7 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
                 &col.name,
                 JoinReason::IdSuffix,
                 if owner_key.is_some() { 80.0 } else { 60.0 },
-                format!("{}.{} 指向 {}（按 {}_id 命名推断）", referrer.name, col.name, owner.name, stem),
+                messages::format_join_id_suffix(&referrer.name, &col.name, &owner.name, &stem),
             );
         }
     }

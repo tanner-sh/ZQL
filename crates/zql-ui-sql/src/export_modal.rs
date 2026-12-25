@@ -1,3 +1,4 @@
+use crate::i18n::{ExportMsg, modals as i18n_export};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window,
@@ -9,6 +10,7 @@ use gpui_kit::{
     },
     div, px,
 };
+use zql_core::i18n::Locale;
 use zql_core::{
     CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
     sql_export::{ExportOptions, export_result_to_file},
@@ -17,7 +19,7 @@ use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec,
     FONT_MD, FONT_SM, NotificationKind, OverlayCloseCallback, SPACE_LG, SPACE_SM, ThemeTokens,
-    labeled_field, render_export_modal, status_beacon,
+    WorkbenchEvent, labeled_field, render_export_modal_for, status_beacon,
 };
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -86,23 +88,30 @@ struct ScopeSelectItem {
 }
 
 impl ScopeSelectItem {
-    fn for_selected_count(selected_count: usize) -> Vec<Self> {
+    fn for_selected_count(selected_count: usize, locale: Locale) -> Vec<Self> {
         let mut items = Vec::with_capacity(3);
         if selected_count > 0 {
             items.push(Self {
                 scope: SqlExportScope::SelectedRows,
-                label: format!("已选行 ({selected_count})").into(),
+                label: i18n_export::format_scope_selected_rows(selected_count, locale).into(),
             });
         }
         items.push(Self {
             scope: SqlExportScope::LoadedBatch,
-            label: "当前已加载批次".into(),
+            label: ExportMsg::ScopeLoadedBatch.get(locale).into(),
         });
         items.push(Self {
             scope: SqlExportScope::FullQuery,
-            label: "重新执行完整查询（最多 10 万行）".into(),
+            label: ExportMsg::ScopeFullQuery.get(locale).into(),
         });
         items
+    }
+
+    fn index_of(items: &[Self], scope: SqlExportScope) -> usize {
+        items
+            .iter()
+            .position(|item| item.scope == scope)
+            .unwrap_or(0)
     }
 }
 
@@ -128,14 +137,36 @@ impl SearchableListItem for ScopeSelectItem {
     }
 }
 
-fn validate_complete_export(truncated: bool, row_limit: Option<usize>) -> Result<(), String> {
+fn validate_complete_export_for(
+    truncated: bool,
+    row_limit: Option<usize>,
+    locale: Locale,
+) -> Result<(), String> {
     if truncated {
-        return Err(format!(
-            "完整导出失败：查询结果超过 {} 行上限，未写入文件。请缩小查询范围。",
-            row_limit.unwrap_or(FULL_EXPORT_LIMIT)
+        return Err(i18n_export::format_full_export_limit_exceeded(
+            row_limit.unwrap_or(FULL_EXPORT_LIMIT),
+            locale,
         ));
     }
     Ok(())
+}
+
+/// Structured lifecycle phase for [`SqlExportModal`] status banners (eliminating localized
+/// substring inspection on message strings).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+enum ExportPhase {
+    #[default]
+    Idle,
+    Running(String),
+    AwaitingConfirm(String),
+    Success(String),
+    Error(String),
+}
+
+impl ExportPhase {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +203,7 @@ pub struct SqlExportModal {
     sql: String,
     loaded_result: Option<Arc<SqlResult>>,
     selected_rows: Vec<Vec<CellValue>>,
-    exporting: bool,
-    last_message: Option<String>,
+    phase: ExportPhase,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,6 +214,7 @@ impl SqlExportModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_locale = app_state.read(cx).locale();
         let format_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(FormatSelectItem::all()),
@@ -194,7 +225,7 @@ impl SqlExportModal {
         });
         let scope_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(ScopeSelectItem::for_selected_count(0)),
+                SearchableVec::new(ScopeSelectItem::for_selected_count(0, initial_locale)),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -202,7 +233,7 @@ impl SqlExportModal {
         });
         let table_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("目标表名 (SQL INSERT 模式)")
+                .placeholder(ExportMsg::TargetTablePlaceholder.get(initial_locale))
                 .default_value("exported_table")
         });
         let sub_format = cx.subscribe_in(
@@ -225,6 +256,29 @@ impl SqlExportModal {
                 }
             },
         );
+        let lang_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+                    let loc = *locale;
+                    this.table_input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            ExportMsg::TargetTablePlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
+                    });
+                    let items = ScopeSelectItem::for_selected_count(this.selected_rows.len(), loc);
+                    let sel_ix = ScopeSelectItem::index_of(&items, this.scope);
+                    this.scope_select.update(cx, |s, cx| {
+                        s.set_items(SearchableVec::new(items), window, cx);
+                        s.set_selected_index(Some(IndexPath::new(sel_ix)), window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -242,9 +296,8 @@ impl SqlExportModal {
             sql: String::new(),
             loaded_result: None,
             selected_rows: Vec::new(),
-            exporting: false,
-            last_message: None,
-            _subscriptions: vec![sub_format, sub_scope, obs],
+            phase: ExportPhase::Idle,
+            _subscriptions: vec![sub_format, sub_scope, lang_sub, obs],
         }
     }
 
@@ -267,7 +320,8 @@ impl SqlExportModal {
         } else {
             SqlExportScope::LoadedBatch
         };
-        let scope_items = ScopeSelectItem::for_selected_count(selected_count);
+        let locale = self.app_state.read(cx).locale();
+        let scope_items = ScopeSelectItem::for_selected_count(selected_count, locale);
         self.scope_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(scope_items), window, cx);
             s.set_selected_index(Some(IndexPath::new(0)), window, cx);
@@ -278,8 +332,7 @@ impl SqlExportModal {
         });
         self.selected_rows = export_ctx.selected_rows;
         self.loaded_result = Some(export_ctx.result);
-        self.exporting = false;
-        self.last_message = None;
+        self.phase = ExportPhase::Idle;
         self.open = true;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -291,7 +344,7 @@ impl SqlExportModal {
     }
 
     fn export_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting {
+        if self.phase.is_running() {
             return;
         }
         let format = self.format;
@@ -360,18 +413,21 @@ impl SqlExportModal {
                     csv_bom,
                     sheet_name: Some("Results".to_string()),
                 };
+                let locale = self.app_state.read(cx).locale();
                 match export_result_to_file(&file_path, format, &res.columns, rows, &opts) {
                     Ok(byte_len) => {
                         let path_str = file_path.display().to_string();
-                        let msg = format!(
-                            "已导出 {} 行 ({byte_len} 字节) 到 {path_str}",
+                        let msg = i18n_export::format_exported_rows(
                             rows.len(),
+                            byte_len,
+                            &path_str,
+                            locale,
                         );
-                        self.last_message = Some(msg.clone());
+                        self.phase = ExportPhase::Success(msg.clone());
                         self.app_state.update(cx, |s, cx| {
                             s.push_notification(
                                 NotificationKind::Success,
-                                "导出查询结果",
+                                ExportMsg::NotifExportTitle.get(locale),
                                 msg,
                                 Some(path_str),
                                 cx,
@@ -379,7 +435,9 @@ impl SqlExportModal {
                         });
                     }
                     Err(e) => {
-                        self.last_message = Some(format!("导出失败: {}", e.message));
+                        self.phase = ExportPhase::Error(i18n_export::format_export_failed(
+                            &e.message, locale,
+                        ));
                     }
                 }
                 cx.notify();
@@ -399,8 +457,8 @@ impl SqlExportModal {
         prod_confirm: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.exporting = true;
-        self.last_message = Some("正在执行完整查询导出...".to_string());
+        let locale = self.app_state.read(cx).locale();
+        self.phase = ExportPhase::Running(ExportMsg::RunningFullExport.get(locale).to_string());
         cx.notify();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
@@ -434,11 +492,13 @@ impl SqlExportModal {
             match result {
                 Ok(Ok(summary)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.exporting = false;
-                        if let Err(msg) =
-                            validate_complete_export(summary.truncated, summary.row_limit)
-                        {
-                            this.last_message = Some(msg.clone());
+                        let cur_locale = app_state.read(cx).locale();
+                        if let Err(msg) = validate_complete_export_for(
+                            summary.truncated,
+                            summary.row_limit,
+                            cur_locale,
+                        ) {
+                            this.phase = ExportPhase::Error(msg.clone());
                             app_state.update(cx, |s, cx| {
                                 s.set_status(
                                     WorkspaceStatus {
@@ -451,15 +511,16 @@ impl SqlExportModal {
                             });
                         } else {
                             let path_str = file_path.display().to_string();
-                            let msg = format!(
-                                "完整导出完成：{} 行 -> {path_str}",
-                                summary.row_count
+                            let msg = i18n_export::format_full_export_done(
+                                summary.row_count,
+                                &path_str,
+                                cur_locale,
                             );
-                            this.last_message = Some(msg.clone());
+                            this.phase = ExportPhase::Success(msg.clone());
                             app_state.update(cx, |s, cx| {
                                 s.push_notification(
                                     NotificationKind::Success,
-                                    "完整查询导出",
+                                    ExportMsg::NotifFullExportTitle.get(cur_locale),
                                     msg,
                                     Some(path_str),
                                     cx,
@@ -470,18 +531,22 @@ impl SqlExportModal {
                     });
                 }
                 Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let prompt = ConfirmationPrompt::Production {
-                        connection_name: e
-                            .confirmation_text
-                            .clone()
-                            .unwrap_or_else(|| conn_name.clone()),
-                        action_label: "完整查询导出".to_string(),
-                        detail: Some(e.message.clone()),
-                    };
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
-                        this.exporting = false;
-                        this.last_message = Some("等待生产环境确认...".to_string());
+                        let cur_locale = app_state.read(cx).locale();
+                        let prompt = ConfirmationPrompt::Production {
+                            connection_name: e
+                                .confirmation_text
+                                .clone()
+                                .unwrap_or_else(|| conn_name.clone()),
+                            action_label: ExportMsg::ConfirmFullExportAction
+                                .get(cur_locale)
+                                .to_string(),
+                            detail: Some(e.message.clone()),
+                        };
+                        this.phase = ExportPhase::AwaitingConfirm(
+                            ExportMsg::AwaitingProdConfirm.get(cur_locale).to_string(),
+                        );
                         app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
                         cx.notify();
                     });
@@ -496,19 +561,35 @@ impl SqlExportModal {
                                 cx,
                             );
                         });
+                    } else {
+                        let _ = this.update(cx, |this, cx| {
+                            if matches!(this.phase, ExportPhase::AwaitingConfirm(_)) {
+                                this.phase = ExportPhase::Idle;
+                                cx.notify();
+                            }
+                        });
                     }
                 }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.exporting = false;
-                        this.last_message = Some(format!("[{}] 导出失败: {}", e.code, e.message));
+                        let cur_locale = app_state.read(cx).locale();
+                        this.phase = ExportPhase::Error(
+                            i18n_export::format_export_failed_with_code(
+                                &e.code.to_string(),
+                                &e.message,
+                                cur_locale,
+                            ),
+                        );
                         cx.notify();
                     });
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.exporting = false;
-                        this.last_message = Some(format!("任务异常: {e}"));
+                        let cur_locale = app_state.read(cx).locale();
+                        this.phase = ExportPhase::Error(i18n_export::format_task_exception(
+                            &e.to_string(),
+                            cur_locale,
+                        ));
                         cx.notify();
                     });
                 }
@@ -524,24 +605,28 @@ impl Render for SqlExportModal {
         if !self.open {
             return div().into_any_element();
         }
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, locale) = {
+            let s = self.app_state.read(cx);
+            (s.tokens(), s.locale())
+        };
+        let exporting = self.phase.is_running();
         let format_control = Select::new(&self.format_select)
             .id("sql-exp-format-select")
             .menu_width(px(EXPORT_SELECT_MENU_WIDTH))
-            .disabled(self.exporting)
+            .disabled(exporting)
             .into_any_element();
         let scope_control = Select::new(&self.scope_select)
             .id("sql-exp-scope-select")
             .menu_width(px(EXPORT_SELECT_MENU_WIDTH))
-            .disabled(self.exporting)
+            .disabled(exporting)
             .into_any_element();
 
         let mut extra_fields = Vec::new();
         if self.format == ExportFormat::Sql {
             extra_fields.push(
                 labeled_field(
-                    "目标表名",
-                    Input::new(&self.table_input).disabled(self.exporting).into_any_element(),
+                    ExportMsg::LabelTargetTable.get(locale),
+                    Input::new(&self.table_input).disabled(exporting).into_any_element(),
                     None,
                     &tokens,
                 )
@@ -551,8 +636,9 @@ impl Render for SqlExportModal {
 
         let mut status_message = None;
         let mut error_message = None;
-        if let Some(msg) = self.last_message.clone() {
-            if self.exporting || msg.starts_with("正在") || msg.starts_with("等待") {
+        match &self.phase {
+            ExportPhase::Idle => {}
+            ExportPhase::Running(msg) | ExportPhase::AwaitingConfirm(msg) => {
                 let (fg, bg, border) = tokens.badge_tint(tokens.primary);
                 extra_fields.push(
                     div()
@@ -566,31 +652,29 @@ impl Render for SqlExportModal {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(status_beacon(tokens.primary, 12.0, &tokens))
-                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg))
+                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg.clone()))
                         .into_any_element(),
                 );
-            } else {
-                let is_err = msg.contains("失败")
-                    || msg.contains("异常")
-                    || msg.contains("二进制格式")
-                    || msg.starts_with('[');
-                if is_err {
-                    error_message = Some(msg.into());
-                } else {
-                    status_message = Some(msg.into());
-                }
+            }
+            ExportPhase::Success(msg) => {
+                status_message = Some(msg.clone().into());
+            }
+            ExportPhase::Error(msg) => {
+                error_message = Some(msg.clone().into());
             }
         }
 
         let footer_hint: Option<SharedString> = match self.scope {
             SqlExportScope::SelectedRows => {
-                Some(format!("将导出已选 {} 行", self.selected_rows.len()).into())
+                Some(i18n_export::format_footer_selected_rows(self.selected_rows.len(), locale).into())
             }
             SqlExportScope::LoadedBatch => self
                 .loaded_result
                 .as_ref()
-                .map(|r| format!("当前批次 {} 行", r.rows.len()).into()),
-            SqlExportScope::FullQuery => Some("完整查询上限 100,000 行".into()),
+                .map(|r| i18n_export::format_footer_loaded_batch(r.rows.len(), locale).into()),
+            SqlExportScope::FullQuery => {
+                Some(ExportMsg::FooterFullQueryLimit.get(locale).into())
+            }
         };
 
         let weak_bom = cx.weak_entity();
@@ -611,13 +695,17 @@ impl Render for SqlExportModal {
             let _ = weak_confirm.update(cx, |this, cx| this.export_to_file(window, cx));
         });
 
-        render_export_modal(
+        render_export_modal_for(
             ExportModalSpec {
                 id: "sql-export".into(),
-                title: "导出查询结果".into(),
-                format_label: "导出格式".into(),
+                title: ExportMsg::ModalTitle.get(locale).into(),
+                format_label: ExportMsg::LabelFormat.get(locale).into(),
                 format_control,
-                secondary_field: Some(("导出范围".into(), scope_control, None)),
+                secondary_field: Some((
+                    ExportMsg::LabelScope.get(locale).into(),
+                    scope_control,
+                    None,
+                )),
                 show_csv_bom: self.format == ExportFormat::Csv,
                 csv_bom: self.csv_bom,
                 on_toggle_csv_bom: Some(on_toggle_csv_bom),
@@ -625,13 +713,14 @@ impl Render for SqlExportModal {
                 status_message,
                 error_message,
                 footer_hint,
-                confirm_label: "选择路径并导出…".into(),
-                exporting: self.exporting,
+                confirm_label: ExportMsg::ChoosePathAndExport.get(locale).into(),
+                exporting,
                 can_export: self.loaded_result.is_some(),
                 focus_handle: Some(self.focus_handle.clone()),
                 on_close,
                 on_confirm,
             },
+            locale,
             window,
             &tokens,
         )
@@ -653,12 +742,31 @@ fn format_ext(format: ExportFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zql_core::i18n::contains_cjk;
 
     #[test]
     fn exact_limit_is_complete_but_overflow_blocks_writing() {
-        assert_eq!(validate_complete_export(false, Some(100_000)), Ok(()));
-        let error = validate_complete_export(true, Some(100_000)).unwrap_err();
-        assert!(error.contains("100000"));
-        assert!(error.contains("未写入文件"));
+        for &locale in Locale::ALL {
+            assert_eq!(validate_complete_export_for(false, Some(100_000), locale), Ok(()));
+            let error = validate_complete_export_for(true, Some(100_000), locale).unwrap_err();
+            assert!(error.contains("100000"));
+            match locale {
+                Locale::ZhCn => assert!(error.contains("未写入文件")),
+                Locale::ZhTw => assert!(error.contains("未寫入檔案")),
+                Locale::En => {
+                    assert!(error.contains("no file was written"));
+                    assert!(!contains_cjk(&error));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_phase_distinguishes_running_confirm_success_and_error_without_substring_checks() {
+        assert!(!ExportPhase::Idle.is_running());
+        assert!(ExportPhase::Running("Running".into()).is_running());
+        assert!(!ExportPhase::AwaitingConfirm("Waiting".into()).is_running());
+        assert!(!ExportPhase::Success("Exported 10 rows".into()).is_running());
+        assert!(!ExportPhase::Error("Permission denied".into()).is_running());
     }
 }

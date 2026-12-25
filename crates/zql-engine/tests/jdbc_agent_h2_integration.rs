@@ -85,7 +85,11 @@ async fn jdbc_agent_reports_actionable_501_when_vendor_jar_missing() {
         })
         .await;
     assert!(!resp.ok);
-    assert!(resp.message.contains("达梦"), "msg={}", resp.message);
+    assert!(
+        resp.message.contains(DbType::Dameng.label()),
+        "msg={}",
+        resp.message
+    );
     assert!(resp.message.contains("dm.internal:5236"), "msg={}", resp.message);
 
     let _ = std::fs::remove_dir_all(&dir);

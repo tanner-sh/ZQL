@@ -1,5 +1,6 @@
 //! JDBC and native URL parsers for Oracle, OceanBase-Oracle, Dameng DM8, and H2.
 
+use crate::i18n::{self, Locale};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,9 +75,14 @@ impl OracleConnectTarget {
 
 /// Parse Oracle Thin, TNS descriptor, or OceanBase-Oracle JDBC URLs.
 pub fn parse_oracle_url(raw_url: &str) -> Result<OracleConnectTarget, String> {
+    parse_oracle_url_for(raw_url, i18n::current_locale())
+}
+
+/// Parse Oracle Thin, TNS descriptor, or OceanBase-Oracle JDBC URLs with explicit locale.
+pub fn parse_oracle_url_for(raw_url: &str, locale: Locale) -> Result<OracleConnectTarget, String> {
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err("Oracle / OceanBase-Oracle 连接 URL 不能为空".into());
+        return Err(i18n::oracle_url_empty(locale).into());
     }
     let stripped = url.strip_prefix("jdbc:").unwrap_or(url);
 
@@ -157,7 +163,7 @@ pub fn parse_oracle_url(raw_url: &str) -> Result<OracleConnectTarget, String> {
         });
     }
 
-    Err(format!("无法识别的 Oracle / OceanBase-Oracle 连接串：{raw_url}"))
+    Err(i18n::oracle_url_unrecognized(locale, raw_url))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,15 +176,20 @@ pub struct DmEndpoint {
 
 /// Parse Dameng DM8 URL: `jdbc:dm://host:port[/schema][?k=v&...]` or `dm://host:port`.
 pub fn parse_dm_url(raw_url: &str) -> Result<DmEndpoint, String> {
+    parse_dm_url_for(raw_url, i18n::current_locale())
+}
+
+/// Parse Dameng DM8 URL with explicit locale.
+pub fn parse_dm_url_for(raw_url: &str, locale: Locale) -> Result<DmEndpoint, String> {
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err("达梦 DM8 连接 URL 不能为空".into());
+        return Err(i18n::dm_url_empty(locale).into());
     }
     let stripped = url.strip_prefix("jdbc:").unwrap_or(url);
     let rest = stripped
         .strip_prefix("dm://")
         .or_else(|| stripped.strip_prefix("dameng://"))
-        .ok_or_else(|| format!("无法识别的达梦 DM8 连接串：{raw_url}"))?;
+        .ok_or_else(|| i18n::dm_url_unrecognized(locale, raw_url))?;
 
     let (path_part, query_params) = split_query(rest);
     let after_auth = strip_userinfo(path_part);
@@ -225,9 +236,14 @@ pub enum H2Endpoint {
 
 /// Parse H2 URL into PostgreSQL wire, TCP server, or embedded mode.
 pub fn parse_h2_url(raw_url: &str) -> Result<H2Endpoint, String> {
+    parse_h2_url_for(raw_url, i18n::current_locale())
+}
+
+/// Parse H2 URL into PostgreSQL wire, TCP server, or embedded mode with explicit locale.
+pub fn parse_h2_url_for(raw_url: &str, locale: Locale) -> Result<H2Endpoint, String> {
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err("H2 连接 URL 不能为空".into());
+        return Err(i18n::h2_url_empty(locale).into());
     }
     let stripped = url.strip_prefix("jdbc:").unwrap_or(url);
     let lower = stripped.to_ascii_lowercase();
@@ -275,7 +291,7 @@ pub fn parse_h2_url(raw_url: &str) -> Result<H2Endpoint, String> {
         });
     }
 
-    Err(format!("无法识别的 H2 连接串：{raw_url}"))
+    Err(i18n::h2_url_unrecognized(locale, raw_url))
 }
 
 fn split_query(s: &str) -> (&str, HashMap<String, String>) {

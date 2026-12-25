@@ -56,7 +56,7 @@ fn normalized_options(v: &Value) -> ZqlResult<zql_ops::MigrationOptions> {
     }
     if v["includeData"] == false {
         return Err(ZqlError::bad_request(
-            "当前不支持仅迁移表结构，可下载计划 DDL。",
+            ApiMsg::MigrationSchemaOnlyUnsupported.text(),
         ));
     }
     if v["includeIndexes"].is_boolean() {
@@ -72,7 +72,8 @@ fn normalized_options(v: &Value) -> ZqlResult<zql_ops::MigrationOptions> {
             v => v,
         });
     }
-    serde_json::from_value(options).map_err(|_| ZqlError::bad_request("迁移选项无效。"))
+    serde_json::from_value(options)
+        .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationOptionsInvalid.text()))
 }
 
 fn table_view(t: &TableAssessment) -> Value {
@@ -102,7 +103,7 @@ pub(super) async fn post_migration_assess(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
     if !raw.is_object() {
-        return Err(ZqlError::bad_request("迁移请求无效。").into());
+        return Err(ZqlError::bad_request(ApiMsg::MigrationRequestInvalid.text()).into());
     }
     let options = raw
         .get("options")
@@ -110,7 +111,7 @@ pub(super) async fn post_migration_assess(
         .cloned()
         .unwrap_or_else(|| json!({}));
     if !options.is_object() {
-        return Err(ZqlError::bad_request("迁移选项必须为对象。").into());
+        return Err(ZqlError::bad_request(ApiMsg::MigrationOptionsMustBeObject.text()).into());
     }
     raw["options"] = json!(normalized_options(&options)?);
     if let Some(t) = options.get("selectedTables").filter(|v| !v.is_null()) {
@@ -127,7 +128,7 @@ pub(super) async fn post_migration_assess(
         })
         .to_owned();
     let mut request: MigrationAssessRequest = serde_json::from_value(raw)
-        .map_err(|_| ZqlError::bad_request("请检查连接、表和迁移选项。"))?;
+        .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationCheckInputs.text()))?;
     let versions = authorize_plan(&s, &ctx, &request)?;
     match (
         mode.as_str(),
@@ -142,7 +143,7 @@ pub(super) async fn post_migration_assess(
         }
         _ => {
             return Err(
-                ZqlError::bad_request("迁移模式、来源和目标不匹配或目标与来源相同。").into(),
+                ZqlError::bad_request(ApiMsg::MigrationModeSourceTargetMismatch.text()).into(),
             );
         }
     }
@@ -173,7 +174,7 @@ pub(super) async fn post_migration_assess(
         return Err(ZqlError::new(
             429,
             ErrorCode::AccessDenied,
-            "迁移评估缓存已满，请稍后重试。",
+            ApiMsg::MigrationPlanCacheFull.text(),
         )
         .into());
     }
@@ -200,11 +201,16 @@ async fn load_plan(s: &ServerState, ctx: &AuthContext, token: &str) -> ZqlResult
         .get(token)
         .cloned()
         .filter(|p| p.expires > Utc::now().timestamp() && p.owner == caller(ctx))
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, "迁移计划不存在或已过期。"))?;
+        .ok_or_else(|| {
+            ZqlError::not_found(
+                ErrorCode::NotFound,
+                ApiMsg::MigrationPlanNotFoundOrExpired.text(),
+            )
+        })?;
     if authorize_plan(s, ctx, &plan.request)? != plan.versions {
         return Err(ZqlError::conflict(
             ErrorCode::StaleTableDesign,
-            "迁移连接或文件已更改，请重新评估。",
+            ApiMsg::MigrationInputsChangedReassess.text(),
         ));
     }
     Ok(plan)
@@ -223,7 +229,9 @@ pub(super) async fn plan_table(
             .iter()
             .find(|t| t.source_name == table)
             .map(table_view)
-            .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, "计划中没有此表。"))?,
+            .ok_or_else(|| {
+                ZqlError::not_found(ErrorCode::NotFound, ApiMsg::MigrationPlanTableNotFound.text())
+            })?,
     ))
 }
 pub(super) async fn plan_ddl(
@@ -268,7 +276,7 @@ pub(super) async fn start_migration(
     let ctx = resolve_auth_context(&s, &h, true)?;
     let Some(token) = body["planToken"].as_str() else {
         let direct = serde_json::from_value(body)
-            .map_err(|_| ZqlError::bad_request("请先执行迁移评估。"))?;
+            .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationAssessRequired.text()))?;
         return Ok(post_migration_direct(State(s), h, Json(direct))
             .await?
             .into_response());
@@ -278,19 +286,19 @@ pub(super) async fn start_migration(
     if let Some(opts) = body.get("options").filter(|o| !o.is_null()) {
         for (k, v) in opts
             .as_object()
-            .ok_or_else(|| ZqlError::bad_request("迁移选项格式无效。"))?
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::MigrationOptionsFormatInvalid.text()))?
         {
             if !v.is_null() && plan.options.get(k) != Some(v) {
                 return Err(ZqlError::conflict(
                     ErrorCode::StaleTableDesign,
-                    "迁移选项已变化，请重新评估。",
+                    ApiMsg::MigrationOptionsChangedReassess.text(),
                 )
                 .into());
             }
         }
     }
     if plan.assessment.tables.is_empty() {
-        return Err(ZqlError::bad_request("没有选中可迁移的数据表。").into());
+        return Err(ZqlError::bad_request(ApiMsg::MigrationNoTablesSelected.text()).into());
     }
     let opts = &plan.options;
     let conflict_mode: MigrationConflictMode = serde_json::from_value(
@@ -299,7 +307,7 @@ pub(super) async fn start_migration(
             .cloned()
             .unwrap_or_else(|| json!("FAIL")),
     )
-    .map_err(|_| ZqlError::bad_request("不支持的冲突处理策略。"))?;
+    .map_err(|_| ZqlError::bad_request(ApiMsg::MigrationConflictModeUnsupported.text()))?;
     let header = extract_production_confirmation(&h);
     r.options.source_production_confirmation = body["sourceProductionConfirmation"]
         .as_str()
@@ -330,9 +338,11 @@ pub(super) async fn start_migration(
     }
     let fresh = s.services.ops.migration.assess(&r).await?;
     if json!(fresh.tables) != json!(plan.assessment.tables) || !fresh.ready {
-        return Err(
-            ZqlError::conflict(ErrorCode::StaleTableDesign, "迁移评估已变化或未就绪。").into(),
-        );
+        return Err(ZqlError::conflict(
+            ErrorCode::StaleTableDesign,
+            ApiMsg::MigrationPlanStaleOrNotReady.text(),
+        )
+        .into());
     }
     let actor = ctx.actor;
     let task = match (
@@ -369,10 +379,14 @@ pub(super) async fn start_migration(
             options: r.options,
             actor,
         }),
-        _ => return Err(ZqlError::bad_request("迁移来源无效。").into()),
+        _ => return Err(ZqlError::bad_request(ApiMsg::MigrationSourceInvalid.text()).into()),
     };
     if s.migration_plans.lock().await.remove(token).is_none() {
-        return Err(ZqlError::conflict(ErrorCode::StaleTableDesign, "该计划已经使用。").into());
+        return Err(ZqlError::conflict(
+            ErrorCode::StaleTableDesign,
+            ApiMsg::MigrationPlanAlreadyUsed.text(),
+        )
+        .into());
     }
     let job = s.services.ops.migration.submit(task).await?;
     Ok((StatusCode::ACCEPTED, Json(job_view(&job))).into_response())

@@ -7,6 +7,7 @@ use crate::{
         SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
     },
     governance_panels::AuditLogPanelView,
+    i18n::settings::{SettingsMsg, format_drawer_needs_conn_title},
     mcp_panel::McpPanelView,
     migration_panel::MigrationPanelView,
     ops_panels::{ServerInfoPanelView, SessionsPanelView},
@@ -29,13 +30,14 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection};
 use zql_ops::AppServices;
 use zql_ui_shell::{
     AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT,
     PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
     SegmentedOption, SettingsSection, ThemeTokens, WorkspaceToolKind, connection_avatar,
-    connection_env_badge, readonly_badge,
+    connection_env_badge, readonly_badge_for,
 };
 
 /// Width of the System Settings left navigation rail (`docs/agents/gpui.md` §1).
@@ -63,7 +65,7 @@ pub struct NavGroupSpec {
 /// (`Mcp`); operational & audit tools live in standalone `WorkspaceToolView` tabs.
 pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[NavGroupSpec {
     id: "integrations",
-    label: "外部集成",
+    label: SettingsMsg::NavGroupIntegrations.get(Locale::ZhCn),
     entries: &[NavEntrySpec {
         id: "mcp",
         label: "MCP Server",
@@ -83,47 +85,51 @@ fn settings_section_icon(section: SettingsSection) -> IconName {
     }
 }
 
-pub fn section_label(section: ManagementSection) -> &'static str {
+pub const fn section_label_for(section: ManagementSection, locale: Locale) -> &'static str {
     match section {
-        ManagementSection::Connections => "连接管理",
-        ManagementSection::Backups => "备份与恢复",
-        ManagementSection::Sessions => "活动会话与锁链",
-        ManagementSection::ServerInfo => "服务器信息",
-        ManagementSection::Pool => "连接池监控",
-        ManagementSection::SchemaDiff => "结构对比",
-        ManagementSection::SchemaSnapshots => "结构快照与漂移",
-        ManagementSection::DataDiff => "数据对比",
-        ManagementSection::SchemaExport => "Schema 批量导出",
-        ManagementSection::ScheduledExports => "定时查询导出",
-        ManagementSection::DataTransfer => "跨连接传输",
-        ManagementSection::DatabaseMigration => "异构数据库迁移",
-        ManagementSection::DataSearch => "全库数据检索",
-        ManagementSection::Mcp => "MCP Server",
-        ManagementSection::Audit => "审计日志",
-        ManagementSection::Users => "用户管理",
-        ManagementSection::Access => "访问策略与 PAT",
+        ManagementSection::Connections => SettingsMsg::SecConnections.get(locale),
+        ManagementSection::Backups => SettingsMsg::SecBackups.get(locale),
+        ManagementSection::Sessions => SettingsMsg::SecSessions.get(locale),
+        ManagementSection::ServerInfo => SettingsMsg::SecServerInfo.get(locale),
+        ManagementSection::Pool => SettingsMsg::SecPool.get(locale),
+        ManagementSection::SchemaDiff => SettingsMsg::SecSchemaDiff.get(locale),
+        ManagementSection::SchemaSnapshots => SettingsMsg::SecSchemaSnapshots.get(locale),
+        ManagementSection::DataDiff => SettingsMsg::SecDataDiff.get(locale),
+        ManagementSection::SchemaExport => SettingsMsg::SecSchemaExport.get(locale),
+        ManagementSection::ScheduledExports => SettingsMsg::SecScheduledExports.get(locale),
+        ManagementSection::DataTransfer => SettingsMsg::SecDataTransfer.get(locale),
+        ManagementSection::DatabaseMigration => SettingsMsg::SecDatabaseMigration.get(locale),
+        ManagementSection::DataSearch => SettingsMsg::SecDataSearch.get(locale),
+        ManagementSection::Mcp => SettingsMsg::SecMcp.get(locale),
+        ManagementSection::Audit => SettingsMsg::SecAudit.get(locale),
+        ManagementSection::Users => SettingsMsg::SecUsers.get(locale),
+        ManagementSection::Access => SettingsMsg::SecAccess.get(locale),
     }
 }
 
-fn section_subtitle(section: ManagementSection) -> &'static str {
+pub fn section_label(section: ManagementSection) -> &'static str {
+    section_label_for(section, current_locale())
+}
+
+pub const fn section_subtitle_for(section: ManagementSection, locale: Locale) -> &'static str {
     match section {
-        ManagementSection::Connections => "管理数据库连接配置、SSH 隧道、分级驱动运行时与加密归档",
-        ManagementSection::Backups => "配置定时备份策略、SHA-256 完整性校验、恢复预检与远程文件存储",
-        ManagementSection::Sessions => "查看实时活动会话、死锁环与锁等待阻塞链",
-        ManagementSection::ServerInfo => "探测目标数据库方言版本与可编程对象能力矩阵",
-        ManagementSection::Pool => "监控活跃连接池状态并调整全局单池上限",
-        ManagementSection::SchemaDiff => "对比两个连接或 Schema 的表结构差异并生成迁移 DDL",
-        ManagementSection::SchemaSnapshots => "捕获去重结构快照、定时基线并诊断结构漂移",
-        ManagementSection::DataDiff => "基于主键哈希对比两张表的行级差异并生成同步脚本",
-        ManagementSection::SchemaExport => "按拓扑依赖顺序批量导出 Schema 对象 DDL",
-        ManagementSection::ScheduledExports => "配置 Cron 定时查询导出任务与历史产物下载",
-        ManagementSection::DataTransfer => "跨连接流式表数据或查询结果传输与后台执行",
-        ManagementSection::DatabaseMigration => "11 种方言异构迁移评估、在线直迁与 .zqlpkg 迁移包",
-        ManagementSection::DataSearch => "在指定连接与 Schema 下检索匹配数据并一键钻取查询",
-        ManagementSection::Mcp => "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与连接授权",
-        ManagementSection::Audit => "检索不可篡改审计日志、校验 SHA-256 哈希链与导出 CSV",
-        ManagementSection::Users => "管理本地系统用户与角色权限",
-        ManagementSection::Access => "管理用户组、连接级细粒度访问策略与个人访问令牌",
+        ManagementSection::Connections => SettingsMsg::SecConnectionsSub.get(locale),
+        ManagementSection::Backups => SettingsMsg::SecBackupsSub.get(locale),
+        ManagementSection::Sessions => SettingsMsg::SecSessionsSub.get(locale),
+        ManagementSection::ServerInfo => SettingsMsg::SecServerInfoSub.get(locale),
+        ManagementSection::Pool => SettingsMsg::SecPoolSub.get(locale),
+        ManagementSection::SchemaDiff => SettingsMsg::SecSchemaDiffSub.get(locale),
+        ManagementSection::SchemaSnapshots => SettingsMsg::SecSchemaSnapshotsSub.get(locale),
+        ManagementSection::DataDiff => SettingsMsg::SecDataDiffSub.get(locale),
+        ManagementSection::SchemaExport => SettingsMsg::SecSchemaExportSub.get(locale),
+        ManagementSection::ScheduledExports => SettingsMsg::SecScheduledExportsSub.get(locale),
+        ManagementSection::DataTransfer => SettingsMsg::SecDataTransferSub.get(locale),
+        ManagementSection::DatabaseMigration => SettingsMsg::SecDatabaseMigrationSub.get(locale),
+        ManagementSection::DataSearch => SettingsMsg::SecDataSearchSub.get(locale),
+        ManagementSection::Mcp => SettingsMsg::SecMcpSub.get(locale),
+        ManagementSection::Audit => SettingsMsg::SecAuditSub.get(locale),
+        ManagementSection::Users => SettingsMsg::SecUsersSub.get(locale),
+        ManagementSection::Access => SettingsMsg::SecAccessSub.get(locale),
     }
 }
 
@@ -261,9 +267,9 @@ impl ManagementDrawerView {
 
 impl Render for ManagementDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (section, tokens) = {
+        let (section, tokens, locale) = {
             let st = self.app_state.read(cx);
-            (st.settings_section, st.tokens())
+            (st.settings_section, st.tokens(), st.locale())
         };
         let is_dark = tokens.mode.is_dark();
 
@@ -278,12 +284,15 @@ impl Render for ManagementDrawerView {
         let nav_scroll = div()
             .id("mgmt-nav-scroll")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
             .px(px(SPACE_SM))
             .py(px(SPACE_MD))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_2XS))
@@ -292,6 +301,8 @@ impl Render for ManagementDrawerView {
                         let mut row = div()
                             .id(("settings-nav-item", ix))
                             .relative()
+                            .w_full()
+                            .min_w_0()
                             .h(px(CONTROL_MD))
                             .px(px(SPACE_MD))
                             .rounded(ThemeTokens::radius_md())
@@ -367,7 +378,7 @@ impl Render for ManagementDrawerView {
                                 } else {
                                     tokens.text_secondary
                                 }))
-                                .child(sec.label()),
+                                .child(sec.label_for(locale)),
                         )
                     })),
             );
@@ -413,7 +424,7 @@ impl Render for ManagementDrawerView {
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
-                            .child(section.label()),
+                            .child(section.label_for(locale)),
                     )
                     .child(
                         div()
@@ -423,7 +434,7 @@ impl Render for ManagementDrawerView {
                             .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(section.subtitle()),
+                            .child(section.subtitle_for(locale)),
                     ),
             );
 
@@ -654,11 +665,12 @@ impl WorkspaceToolView {
 
 impl Render for WorkspaceToolView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (section, tokens, active_conn_id, active_conn) = {
+        let (section, tokens, locale, active_conn_id, active_conn) = {
             let st = self.app_state.read(cx);
             (
                 st.active_tool_section(self.tool_kind),
                 st.tokens(),
+                st.locale(),
                 st.active_connection_id,
                 st.active_connection().cloned(),
             )
@@ -675,7 +687,7 @@ impl Render for WorkspaceToolView {
                     let is_active = sec == section;
                     let disabled = section_requires_active_connection(sec) && !has_active_conn;
                     let st = app_state_seg.clone();
-                    SegmentedOption::new(("tool-seg", i), section_label(sec))
+                    SegmentedOption::new(("tool-seg", i), section_label_for(sec, locale))
                         .selected(is_active)
                         .disabled(disabled)
                         .on_select(move |_, cx| {
@@ -710,14 +722,14 @@ impl Render for WorkspaceToolView {
                 .gap(px(SPACE_LG))
                 .child(PanelEmpty::render(
                     IconName::Database,
-                    format!("「{}」需要先选择一个活动数据库连接", section_label(section)),
-                    Some("请先在「连接管理」中创建或切换到一个数据库连接。".into()),
+                    format_drawer_needs_conn_title(section_label_for(section, locale), locale),
+                    Some(SettingsMsg::DrawerNeedsConnSubtitle.get(locale).into()),
                     &tokens,
                 ))
                 .child(
                     Button::new("tool-goto-conns")
                         .primary()
-                        .label("打开连接管理")
+                        .label(SettingsMsg::DrawerOpenConnections.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_state.update(cx, |s, cx| {
                                 s.open_tool(WorkspaceToolKind::Connections, None, cx);
@@ -756,7 +768,7 @@ impl Render for WorkspaceToolView {
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
-                            .child(section_label(section)),
+                            .child(section_label_for(section, locale)),
                     )
                     .child(
                         div()
@@ -766,7 +778,7 @@ impl Render for WorkspaceToolView {
                             .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(section_subtitle(section)),
+                            .child(section_subtitle_for(section, locale)),
                     ),
             )
             .when_some(active_conn.filter(|_| show_conn_badge), |d, conn| {
@@ -808,7 +820,7 @@ impl Render for WorkspaceToolView {
                         &tokens,
                     ));
                 if conn.readonly {
-                    pill = pill.child(readonly_badge(&tokens));
+                    pill = pill.child(readonly_badge_for(locale, &tokens));
                 }
                 d.child(pill)
             });
@@ -908,5 +920,41 @@ mod tests {
         assert!(!section_requires_active_connection(ManagementSection::DataSearch));
         assert!(section_requires_active_connection(ManagementSection::Backups));
         assert!(section_requires_active_connection(ManagementSection::Sessions));
+    }
+
+    #[test]
+    fn section_labels_and_subtitles_are_trilingual_with_zero_cjk_in_english() {
+        use zql_core::i18n::contains_cjk;
+        let all_sections = [
+            ManagementSection::Connections,
+            ManagementSection::Backups,
+            ManagementSection::Sessions,
+            ManagementSection::ServerInfo,
+            ManagementSection::Pool,
+            ManagementSection::SchemaDiff,
+            ManagementSection::SchemaSnapshots,
+            ManagementSection::DataDiff,
+            ManagementSection::SchemaExport,
+            ManagementSection::ScheduledExports,
+            ManagementSection::DataTransfer,
+            ManagementSection::DatabaseMigration,
+            ManagementSection::DataSearch,
+            ManagementSection::Mcp,
+            ManagementSection::Audit,
+            ManagementSection::Users,
+            ManagementSection::Access,
+        ];
+        for sec in all_sections {
+            for &loc in Locale::ALL {
+                let lbl = section_label_for(sec, loc);
+                let sub = section_subtitle_for(sec, loc);
+                assert!(!lbl.is_empty());
+                assert!(!sub.is_empty());
+                if loc == Locale::En {
+                    assert!(!contains_cjk(lbl), "EN label has CJK: {lbl}");
+                    assert!(!contains_cjk(sub), "EN subtitle has CJK: {sub}");
+                }
+            }
+        }
     }
 }
