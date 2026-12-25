@@ -1,4 +1,5 @@
 //! 托盘菜单在原生主线程创建，事件交回 GPUI，退出仍经过工作台确认。
+use crate::i18n::{self, AppMsg};
 use crate::menus::{CheckUpdates, InstallZqlCli, OpenDataDir, OpenLogsDir, QuitApp};
 use gpui_kit::{App, Window};
 use std::sync::Arc;
@@ -6,8 +7,27 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
+use zql_core::i18n::Locale;
 
 const TRAY_ICON_SIZE: usize = 44;
+
+enum TraySignal {
+    MenuAction(String),
+    RefreshLocale(Locale),
+}
+
+/// Thread-safe handle allowing `WorkbenchRootView` to request live tray menu & tooltip rebuilds
+/// on the GPUI main thread whenever the UI language changes.
+#[derive(Clone)]
+pub struct TrayHandle {
+    tx: tokio::sync::mpsc::UnboundedSender<TraySignal>,
+}
+
+impl TrayHandle {
+    pub fn set_locale(&self, locale: Locale) {
+        let _ = self.tx.send(TraySignal::RefreshLocale(locale));
+    }
+}
 
 /// 射线法判断点 `(px, py)` 是否落在闭合多边形内。
 fn point_in_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
@@ -186,44 +206,84 @@ fn icon() -> Result<Icon, tray_icon::BadIcon> {
     Icon::from_rgba(pixels, TRAY_ICON_SIZE as u32, TRAY_ICON_SIZE as u32)
 }
 
-fn create(address: &str) -> Result<TrayIcon, Box<dyn std::error::Error>> {
+#[allow(dead_code)]
+fn tray_menu_labels(locale: Locale) -> [(&'static str, &'static str); 6] {
+    [
+        ("show", AppMsg::TrayShowZql.get(locale)),
+        ("home", AppMsg::MenuOpenDataDir.get(locale)),
+        ("logs", AppMsg::MenuOpenLogsDir.get(locale)),
+        ("cli", AppMsg::MenuInstallZqlCli.get(locale)),
+        ("check", AppMsg::MenuCheckUpdates.get(locale)),
+        ("quit", AppMsg::MenuQuitZql.get(locale)),
+    ]
+}
+
+#[allow(dead_code)]
+fn build_menu(address: &str, locale: Locale) -> Result<Menu, Box<dyn std::error::Error>> {
     let item = |id: &str, label: &str| MenuItem::with_id(id, label, true, None);
-    let status = format!("MCP · {address}/mcp");
+    let status = i18n::format_tray_mcp_status(address, locale);
     let menu = Menu::with_items(&[
-        &item("show", "显示 ZQL"),
+        &item("show", AppMsg::TrayShowZql.get(locale)),
         &MenuItem::new(&status, false, None),
         &PredefinedMenuItem::separator(),
-        &item("home", "打开数据目录"),
-        &item("logs", "打开日志目录"),
-        &item("cli", "安装 zql CLI"),
-        &item("check", "检查更新…"),
+        &item("home", AppMsg::MenuOpenDataDir.get(locale)),
+        &item("logs", AppMsg::MenuOpenLogsDir.get(locale)),
+        &item("cli", AppMsg::MenuInstallZqlCli.get(locale)),
+        &item("check", AppMsg::MenuCheckUpdates.get(locale)),
         &PredefinedMenuItem::separator(),
-        &item("quit", "退出 ZQL"),
+        &item("quit", AppMsg::MenuQuitZql.get(locale)),
     ])?;
+    Ok(menu)
+}
+
+#[allow(dead_code)]
+fn apply_locale(tray: &TrayIcon, address: &str, locale: Locale) {
+    match build_menu(address, locale) {
+        Ok(menu) => tray.set_menu(Some(Box::new(menu))),
+        Err(error) => {
+            tracing::warn!(target: "zql_app", %error, "Failed to rebuild system tray menu");
+        }
+    }
+    let tooltip = i18n::format_tray_tooltip(address, locale);
+    if let Err(error) = tray.set_tooltip(Some(tooltip)) {
+        tracing::warn!(target: "zql_app", %error, "Failed to update system tray tooltip");
+    }
+}
+
+#[allow(dead_code)]
+fn create(address: &str, locale: Locale) -> Result<TrayIcon, Box<dyn std::error::Error>> {
+    let menu = build_menu(address, locale)?;
     let builder = TrayIconBuilder::new();
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(icon()?);
     #[cfg(target_os = "windows")]
     let builder = builder.with_icon(icon()?);
     Ok(builder
-        .with_tooltip(format!("ZQL · {status}"))
+        .with_tooltip(i18n::format_tray_tooltip(address, locale))
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(cfg!(target_os = "macos"))
         .build()?)
 }
 
-pub fn install(window: &Window, cx: &mut App, address: &str) -> bool {
-    let tray = match create(address) {
+#[allow(dead_code)]
+pub fn install(
+    window: &Window,
+    cx: &mut App,
+    address: &str,
+    initial_locale: Locale,
+) -> Option<TrayHandle> {
+    let tray = match create(address, initial_locale) {
         Ok(tray) => tray,
         Err(error) => {
-            tracing::warn!("系统托盘创建失败：{error}");
-            return false;
+            tracing::warn!(target: "zql_app", %error, "Failed to create system tray icon");
+            return None;
         }
     };
-    let (send, mut events) = tokio::sync::mpsc::channel::<String>(32);
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel::<TraySignal>();
+    let handle = TrayHandle { tx: send.clone() };
     let menu_send = send.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |e| {
-        let _ = menu_send.try_send(e.id.0);
+        let _ = menu_send.send(TraySignal::MenuAction(e.id.0));
     })));
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
@@ -232,34 +292,44 @@ pub fn install(window: &Window, cx: &mut App, address: &str) -> bool {
             ..
         } = event
         {
-            let _ = send.try_send("show".to_string());
+            let _ = send.send(TraySignal::MenuAction("show".to_string()));
         }
     }));
+    let address = address.to_string();
     window
         .spawn(cx, async move |cx| {
-            let _tray = tray;
-            while let Some(id) = events.recv().await {
-                if cx
-                    .update(|window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
-                        match id.as_str() {
-                            "quit" => window.dispatch_action(Box::new(QuitApp), cx),
-                            "logs" => window.dispatch_action(Box::new(OpenLogsDir), cx),
-                            "home" => window.dispatch_action(Box::new(OpenDataDir), cx),
-                            "cli" => window.dispatch_action(Box::new(InstallZqlCli), cx),
-                            "check" => window.dispatch_action(Box::new(CheckUpdates), cx),
-                            _ => {}
+            // `tray` stays owned on the GPUI foreground (main) thread for its entire lifetime,
+            // so `set_menu` and `set_tooltip` always execute safely on the macOS/Windows UI thread.
+            let tray = tray;
+            while let Some(signal) = events.recv().await {
+                match signal {
+                    TraySignal::RefreshLocale(locale) => {
+                        apply_locale(&tray, &address, locale);
+                    }
+                    TraySignal::MenuAction(id) => {
+                        if cx
+                            .update(|window, cx| {
+                                cx.activate(true);
+                                window.activate_window();
+                                match id.as_str() {
+                                    "quit" => window.dispatch_action(Box::new(QuitApp), cx),
+                                    "logs" => window.dispatch_action(Box::new(OpenLogsDir), cx),
+                                    "home" => window.dispatch_action(Box::new(OpenDataDir), cx),
+                                    "cli" => window.dispatch_action(Box::new(InstallZqlCli), cx),
+                                    "check" => window.dispatch_action(Box::new(CheckUpdates), cx),
+                                    _ => {}
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
                         }
-                    })
-                    .is_err()
-                {
-                    break;
+                    }
                 }
             }
         })
         .detach();
-    true
+    Some(handle)
 }
 
 #[cfg(test)]
@@ -291,5 +361,33 @@ mod tests {
         let idx = 4 * (z_center_y * TRAY_ICON_SIZE + z_center_x);
         assert_eq!(&win_rgba[idx..idx + 4], &[255, 255, 255, 255]);
         assert!(icon().is_ok());
+    }
+
+    #[test]
+    fn tray_menu_labels_and_tooltips_are_trilingual_and_english_is_cjk_free() {
+        for &loc in Locale::ALL {
+            let labels = tray_menu_labels(loc);
+            assert_eq!(labels.len(), 6);
+            for (id, label) in labels {
+                assert!(!id.is_empty());
+                assert!(!label.trim().is_empty());
+                if loc == Locale::En {
+                    assert!(
+                        !zql_core::i18n::contains_cjk(label),
+                        "English tray label for {id} contains CJK: {label:?}"
+                    );
+                }
+            }
+            let tooltip = i18n::format_tray_tooltip("http://127.0.0.1:15173", loc);
+            assert!(tooltip.contains("ZQL"));
+            assert!(tooltip.contains("/mcp"));
+            if loc == Locale::En {
+                assert!(!zql_core::i18n::contains_cjk(&tooltip), "{tooltip}");
+            }
+        }
+        assert_ne!(
+            i18n::format_tray_tooltip("http://127.0.0.1:15173", Locale::ZhCn),
+            i18n::format_tray_tooltip("http://127.0.0.1:15173", Locale::En)
+        );
     }
 }

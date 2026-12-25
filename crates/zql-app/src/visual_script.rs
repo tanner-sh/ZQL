@@ -7,14 +7,18 @@
 //! - `sql:<text>`：新开 SQL 标签页并填入脚本（不会自动执行）；
 //! - `cmd:<id>`：执行命令面板命令（如 `sql.execute`、`sql.history`，执行路径与 UI 完全一致，仍经由 `ExecutionGuard`）；
 //! - `mgmt:<section>`：打开管理分区；
+//! - `settings:<section>`：打开系统设置分类；
+//! - `lang:<tag>`：实时切换界面语言偏好（如 `lang:zh-CN`、`lang:zh-TW`、`lang:en`、`lang:system`）；
 //! - `palette` / `objsearch`：打开命令面板 / 对象检索；
 //! - `sidebar`：切换侧栏。
 //!
 //! 钩子只复用既有 `AppState` 入口与 `WorkbenchEvent`，不提供任何绕过安全门禁的能力。
 
+use crate::i18n::AppMsg;
 use crate::menus::parse_management_section;
 use gpui_kit::{Context, Entity};
 use std::time::Duration;
+use zql_core::i18n::LanguagePreference;
 use zql_ui_shell::{AppState, DocumentTab, DocumentTabId, SettingsSection, WorkbenchEvent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +30,7 @@ pub enum VisualStep {
     Command(String),
     Management(String),
     Settings(String),
+    Lang(String),
     Palette,
     ObjectSearch,
     ToggleSidebar,
@@ -48,6 +53,7 @@ pub fn parse_visual_script(raw: &str) -> Vec<VisualStep> {
                 "cmd" if !arg.is_empty() => Some(VisualStep::Command(arg)),
                 "mgmt" if !arg.is_empty() => Some(VisualStep::Management(arg)),
                 "settings" => Some(VisualStep::Settings(arg)),
+                "lang" if !arg.is_empty() => Some(VisualStep::Lang(arg)),
                 "palette" => Some(VisualStep::Palette),
                 "objsearch" => Some(VisualStep::ObjectSearch),
                 "sidebar" => Some(VisualStep::ToggleSidebar),
@@ -121,10 +127,11 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
         }
         VisualStep::Sql(sql) => {
             if let Some(cid) = cid {
+                let title = AppMsg::VisualScriptTabTitle.get(s.locale()).to_string();
                 cx.emit(WorkbenchEvent::OpenSqlWithScript {
                     connection_id: cid,
                     schema,
-                    title: "视觉验收".into(),
+                    title,
                     sql: sql.clone(),
                 });
             }
@@ -149,6 +156,9 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
             };
             s.open_settings(sec, cx);
         }
+        VisualStep::Lang(tag) => {
+            s.set_language_preference(LanguagePreference::parse(tag), cx);
+        }
         VisualStep::Palette => s.open_command_palette(cx),
         VisualStep::ObjectSearch => s.open_object_search(cx),
         VisualStep::ToggleSidebar => s.toggle_explorer(cx),
@@ -162,10 +172,16 @@ mod tests {
 
     #[test]
     fn parses_visual_script_steps_and_skips_unknown() {
-        let steps = parse_visual_script("table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1");
+        let steps = parse_visual_script(
+            "settings:general; lang:zh-TW; lang:en; lang:system; lang:; table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1",
+        );
         assert_eq!(
             steps,
             vec![
+                VisualStep::Settings("general".into()),
+                VisualStep::Lang("zh-TW".into()),
+                VisualStep::Lang("en".into()),
+                VisualStep::Lang("system".into()),
                 VisualStep::Table("orders".into()),
                 VisualStep::Wait(300),
                 VisualStep::Command("sql.execute".into()),

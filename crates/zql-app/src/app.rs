@@ -83,9 +83,10 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
             }
             // Bind app-level and shell-level shortcuts BEFORE building OS menus so every
             // native NSMenuItem picks up its effective key equivalent (⌘Q, ⌘W, ⌘,, ⌘H, ⌘M…).
+            let initial_locale = initial_state.locale();
             register_app_keybindings(cx);
             register_keybindings_with_overrides(&initial_state.custom_shortcuts, cx);
-            sync_menus(cx);
+            sync_menus(initial_locale, cx);
             sync_gpui_theme_with_typography(
                 initial_state.theme_mode,
                 initial_state.editor_font_family.as_deref(),
@@ -327,11 +328,21 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
                     crate::updates::request(window, cx, false);
                 }
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let tray_available = std::env::var("ZQL_TRAY").as_deref() != Ok("0")
-                    && crate::tray::install(window, cx, &url_for_win);
+                let tray_handle = if std::env::var("ZQL_TRAY").as_deref() != Ok("0") {
+                    let tray_locale = app_state.read(cx).locale();
+                    crate::tray::install(window, cx, &url_for_win, tray_locale)
+                } else {
+                    None
+                };
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let tray_available = tray_handle.is_some();
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let tray_available = false;
-                root.update(cx, |r, _| r.set_tray_available(tray_available));
+                root.update(cx, |r, _| {
+                    r.set_tray_available(tray_available);
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    r.set_tray_handle(tray_handle);
+                });
 
                 let shutdown_for_close = shutdown_for_win.clone();
                 window.on_window_should_close(cx, move |_window, cx| {

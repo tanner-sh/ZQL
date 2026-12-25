@@ -1,8 +1,10 @@
+use crate::i18n::{self, AppMsg};
 use gpui_kit::{
     Action, App, KeyBinding, Menu, MenuItem, OsAction,
     component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
 };
 use zql_core::ManagementSection;
+use zql_core::i18n::{Locale, current_locale};
 use zql_ui_shell::shortcuts::{
     CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
     ToggleExplorer, ToggleTheme,
@@ -83,79 +85,86 @@ pub fn register_app_keybindings(cx: &mut App) {
     }
 }
 
-/// Synchronize the native OS menu bar against the currently active keymap so every menu item
-/// displays and triggers its effective shortcut (including after runtime shortcut customization).
-pub fn sync_menus(cx: &mut App) {
-    cx.set_menus(vec![
+/// Build the localized native OS menu bar definition for `locale`.
+/// Brand menu `"ZQL"` stays invariant across all locales.
+pub(crate) fn build_menus(locale: Locale) -> Vec<Menu> {
+    vec![
         Menu::new("ZQL").items(vec![
-            MenuItem::action("关于 ZQL", AboutZql),
-            MenuItem::action("检查更新…", CheckUpdates),
+            MenuItem::action(AppMsg::MenuAboutZql.get(locale), AboutZql),
+            MenuItem::action(AppMsg::MenuCheckUpdates.get(locale), CheckUpdates),
             MenuItem::separator(),
-            MenuItem::action("系统设置…", OpenManagementCenter),
+            MenuItem::action(AppMsg::MenuSettings.get(locale), OpenManagementCenter),
             MenuItem::separator(),
-            MenuItem::action("打开数据目录", OpenDataDir),
-            MenuItem::action("打开日志目录", OpenLogsDir),
-            MenuItem::action("安装 zql CLI", InstallZqlCli),
+            MenuItem::action(AppMsg::MenuOpenDataDir.get(locale), OpenDataDir),
+            MenuItem::action(AppMsg::MenuOpenLogsDir.get(locale), OpenLogsDir),
+            MenuItem::action(AppMsg::MenuInstallZqlCli.get(locale), InstallZqlCli),
             MenuItem::separator(),
-            MenuItem::action("隐藏 ZQL", HideApp),
-            MenuItem::action("隐藏其他", HideOtherApps),
-            MenuItem::action("全部显示", ShowAllApps),
+            MenuItem::action(AppMsg::MenuHideZql.get(locale), HideApp),
+            MenuItem::action(AppMsg::MenuHideOthers.get(locale), HideOtherApps),
+            MenuItem::action(AppMsg::MenuShowAll.get(locale), ShowAllApps),
             MenuItem::separator(),
-            MenuItem::action("退出 ZQL", QuitApp),
+            MenuItem::action(AppMsg::MenuQuitZql.get(locale), QuitApp),
         ]),
-        Menu::new("文件").items(vec![
-            MenuItem::action("新建 SQL 标签", NewSqlTab),
-            MenuItem::action("新建命令窗口", NewCommandWindow),
+        Menu::new(AppMsg::MenuFile.get(locale)).items(vec![
+            MenuItem::action(AppMsg::MenuNewSqlTab.get(locale), NewSqlTab),
+            MenuItem::action(AppMsg::MenuNewCommandWindow.get(locale), NewCommandWindow),
             MenuItem::separator(),
-            MenuItem::action("关闭标签", CloseActiveTab),
-            MenuItem::action("关闭窗口", CloseWindow),
+            MenuItem::action(AppMsg::MenuCloseTab.get(locale), CloseActiveTab),
+            MenuItem::action(AppMsg::MenuCloseWindow.get(locale), CloseWindow),
         ]),
-        Menu::new("编辑").items(vec![
-            MenuItem::os_action("撤销", Undo, OsAction::Undo),
-            MenuItem::os_action("重做", Redo, OsAction::Redo),
+        Menu::new(AppMsg::MenuEdit.get(locale)).items(vec![
+            MenuItem::os_action(AppMsg::MenuUndo.get(locale), Undo, OsAction::Undo),
+            MenuItem::os_action(AppMsg::MenuRedo.get(locale), Redo, OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action("剪切", Cut, OsAction::Cut),
-            MenuItem::os_action("复制", Copy, OsAction::Copy),
-            MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+            MenuItem::os_action(AppMsg::MenuCut.get(locale), Cut, OsAction::Cut),
+            MenuItem::os_action(AppMsg::MenuCopy.get(locale), Copy, OsAction::Copy),
+            MenuItem::os_action(AppMsg::MenuPaste.get(locale), Paste, OsAction::Paste),
             MenuItem::separator(),
-            MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(AppMsg::MenuSelectAll.get(locale), SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("视图").items(vec![
-            MenuItem::action("切换资源浏览器", ToggleExplorer),
-            MenuItem::action("切换浅色 / 深色主题", ToggleTheme),
+        Menu::new(AppMsg::MenuView.get(locale)).items(vec![
+            MenuItem::action(AppMsg::MenuToggleExplorer.get(locale), ToggleExplorer),
+            MenuItem::action(AppMsg::MenuToggleTheme.get(locale), ToggleTheme),
             MenuItem::separator(),
-            MenuItem::action("对象搜索", OpenObjectSearch),
-            MenuItem::action("命令面板", OpenCommandPalette),
+            MenuItem::action(AppMsg::MenuObjectSearch.get(locale), OpenObjectSearch),
+            MenuItem::action(AppMsg::MenuCommandPalette.get(locale), OpenCommandPalette),
         ]),
-        Menu::new("工具").items(vec![
-            MenuItem::action("连接管理", OpenConnectionsMgmt),
-            MenuItem::action("新建命令窗口", NewCommandWindow),
+        Menu::new(AppMsg::MenuTools.get(locale)).items(vec![
+            MenuItem::action(AppMsg::MenuToolConnections.get(locale), OpenConnectionsMgmt),
+            MenuItem::action(AppMsg::MenuNewCommandWindow.get(locale), NewCommandWindow),
             MenuItem::separator(),
-            MenuItem::action("全库数据检索", OpenDataSearchMgmt),
-            MenuItem::action("对比与漂移", OpenSchemaDiffMgmt),
-            MenuItem::action("导出与迁移", OpenMigrationMgmt),
-            MenuItem::action("备份与恢复", OpenBackupsMgmt),
-            MenuItem::action("运行诊断", OpenDiagnosticsMgmt),
-            MenuItem::action("审计日志", OpenAuditMgmt),
+            MenuItem::action(AppMsg::MenuToolDataSearch.get(locale), OpenDataSearchMgmt),
+            MenuItem::action(AppMsg::MenuToolCompareDrift.get(locale), OpenSchemaDiffMgmt),
+            MenuItem::action(AppMsg::MenuToolExportMigration.get(locale), OpenMigrationMgmt),
+            MenuItem::action(AppMsg::MenuToolBackupRestore.get(locale), OpenBackupsMgmt),
+            MenuItem::action(AppMsg::MenuToolDiagnostics.get(locale), OpenDiagnosticsMgmt),
+            MenuItem::action(AppMsg::MenuToolAuditLog.get(locale), OpenAuditMgmt),
             MenuItem::separator(),
-            MenuItem::action("MCP Server", OpenMcpMgmt),
+            MenuItem::action(AppMsg::MenuToolMcpServer.get(locale), OpenMcpMgmt),
         ]),
-        Menu::new("窗口").items(vec![
-            MenuItem::action("最小化", MinimizeWindow),
-            MenuItem::action("缩放", ZoomWindow),
+        Menu::new(AppMsg::MenuWindow.get(locale)).items(vec![
+            MenuItem::action(AppMsg::MenuMinimize.get(locale), MinimizeWindow),
+            MenuItem::action(AppMsg::MenuZoom.get(locale), ZoomWindow),
         ]),
-    ]);
+    ]
+}
+
+/// Synchronize the native OS menu bar against `locale` and the currently active keymap so every
+/// menu item displays and triggers its effective shortcut (including after runtime language or
+/// shortcut changes).
+pub fn sync_menus(locale: Locale, cx: &mut App) {
+    cx.set_menus(build_menus(locale));
 }
 
 /// Register desktop-only shortcut bindings and populate the native OS menu bar.
 #[allow(dead_code)]
-pub fn register_menus(cx: &mut App) {
+pub fn register_menus(locale: Locale, cx: &mut App) {
     register_app_keybindings(cx);
-    sync_menus(cx);
+    sync_menus(locale, cx);
 }
 
 /// Open a local directory in the OS file manager (Finder / Explorer / xdg-open).
-pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
+pub fn open_directory_in_os_for(path: &Path, locale: Locale) -> Result<(), String> {
     let _ = std::fs::create_dir_all(path);
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open").arg(path).status();
@@ -166,23 +175,30 @@ pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
 
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("打开目录失败 (退出码 {:?})", s.code())),
-        Err(e) => Err(format!("无法启动文件管理器: {e}")),
+        Ok(s) => Err(i18n::format_open_dir_failed(s.code(), locale)),
+        Err(e) => Err(i18n::format_launch_file_manager_failed(e, locale)),
     }
 }
 
+#[allow(dead_code)]
+pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
+    open_directory_in_os_for(path, current_locale())
+}
+
 /// Locate the sibling `zql` CLI binary and symlink it into `~/.local/bin/zql` (or `/usr/local/bin/zql`).
-pub fn install_zql_cli() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+pub fn install_zql_cli_for(locale: Locale) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| i18n::format_cli_current_exe_failed(e, locale))?;
     let exe_dir = exe
         .parent()
-        .ok_or_else(|| "无法解析程序所在目录".to_string())?;
+        .ok_or_else(|| AppMsg::CliResolveDirFailed.get(locale).to_string())?;
     let cli_name = if cfg!(windows) { "zql.exe" } else { "zql" };
     let candidate = exe_dir.join(cli_name);
     if !candidate.exists() {
-        return Err(format!(
-            "未在 {} 找到 {cli_name} 可执行文件，请先运行 `cargo build -p zql-cli`",
-            exe_dir.display()
+        return Err(i18n::format_cli_binary_not_found(
+            &exe_dir.display().to_string(),
+            cli_name,
+            locale,
         ));
     }
 
@@ -190,25 +206,34 @@ pub fn install_zql_cli() -> Result<String, String> {
     {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| "HOME 环境变量未设置".to_string())?;
+            .ok_or_else(|| AppMsg::CliHomeNotSet.get(locale).to_string())?;
         let target_dir = home.join(".local").join("bin");
-        std::fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("无法创建 {}: {e}", target_dir.display()))?;
+        std::fs::create_dir_all(&target_dir).map_err(|e| {
+            i18n::format_cli_create_dir_failed(&target_dir.display().to_string(), e, locale)
+        })?;
         let link_path = target_dir.join("zql");
         if link_path.exists() || link_path.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&link_path);
         }
         std::os::unix::fs::symlink(&candidate, &link_path)
-            .map_err(|e| format!("创建符号链接失败: {e}"))?;
-        Ok(format!(
-            "已将 zql CLI 链接到 {} (请确保 ~/.local/bin 在 PATH 中)",
-            link_path.display()
+            .map_err(|e| i18n::format_cli_symlink_failed(e, locale))?;
+        Ok(i18n::format_cli_linked(
+            &link_path.display().to_string(),
+            locale,
         ))
     }
     #[cfg(not(unix))]
     {
-        Ok(format!("zql CLI 位于 {}", candidate.display()))
+        Ok(i18n::format_cli_located(
+            &candidate.display().to_string(),
+            locale,
+        ))
     }
+}
+
+#[allow(dead_code)]
+pub fn install_zql_cli() -> Result<String, String> {
+    install_zql_cli_for(current_locale())
 }
 
 /// Parse `ZQL_OPEN_MGMT=<section>` into a `ManagementSection`.
@@ -233,5 +258,57 @@ pub fn parse_management_section(raw: &str) -> Option<ManagementSection> {
         "mcp" => Some(ManagementSection::Mcp),
         "audit" => Some(ManagementSection::Audit),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::i18n::contains_cjk;
+
+    #[test]
+    fn native_menus_keep_brand_invariant_and_localize_all_groups_and_items() {
+        for &loc in Locale::ALL {
+            let menus = build_menus(loc);
+            assert_eq!(menus.len(), 6, "expected 6 top-level menu groups");
+            assert_eq!(menus[0].name.as_ref(), "ZQL", "brand menu must stay ZQL");
+
+            let mut action_count = 0usize;
+            for (idx, menu) in menus.iter().enumerate() {
+                assert!(!menu.name.trim().is_empty());
+                if idx > 0 && loc == Locale::En {
+                    assert!(
+                        !contains_cjk(menu.name.as_ref()),
+                        "English menu title contains CJK: {:?}",
+                        menu.name
+                    );
+                }
+                for item in &menu.items {
+                    if let MenuItem::Action { name, .. } = item {
+                        action_count += 1;
+                        assert!(!name.trim().is_empty());
+                        if loc == Locale::En {
+                            assert!(
+                                !contains_cjk(name.as_ref()),
+                                "English menu item contains CJK: {:?}",
+                                name
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(action_count, 35, "expected 35 action items across 6 groups");
+        }
+
+        // Verify distinct localized group titles
+        let cn = build_menus(Locale::ZhCn);
+        let tw = build_menus(Locale::ZhTw);
+        let en = build_menus(Locale::En);
+        assert_eq!(cn[1].name.as_ref(), "文件");
+        assert_eq!(tw[1].name.as_ref(), "檔案");
+        assert_eq!(en[1].name.as_ref(), "File");
+        assert_eq!(cn[5].name.as_ref(), "窗口");
+        assert_eq!(tw[5].name.as_ref(), "視窗");
+        assert_eq!(en[5].name.as_ref(), "Window");
     }
 }

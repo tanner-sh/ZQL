@@ -1,6 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 mod app;
+mod i18n;
 mod log_filter;
 mod menus;
 mod runtime;
@@ -11,16 +12,50 @@ mod updates;
 mod visual_script;
 
 use runtime::DesktopRuntime;
+use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
+
+/// Resolve an early startup locale before `AppState` initializes so fatal boot errors
+/// (e.g. single-instance lock conflict) honor `ZQL_LANG`, persisted preferences, or POSIX env.
+fn resolve_early_startup_locale() -> Option<Locale> {
+    if let Ok(raw) = std::env::var("ZQL_LANG")
+        && let Some(loc) = Locale::from_bcp47_tag(&raw)
+    {
+        return Some(loc);
+    }
+    if let Ok(home) = zql_store::AppHome::resolve()
+        && let Ok(prefs) = zql_store::PreferencesStore::new(home.preferences_path()).load()
+    {
+        match prefs.language_preference() {
+            LanguagePreference::ZhCn => return Some(Locale::ZhCn),
+            LanguagePreference::ZhTw => return Some(Locale::ZhTw),
+            LanguagePreference::En => return Some(Locale::En),
+            LanguagePreference::System => {}
+        }
+    }
+    let env_tags: Vec<String> = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    Locale::from_bcp47_tags(&env_tags)
+}
 
 fn main() {
     // Must be installed before any TLS connection (mysql_async / tokio-postgres-rustls / tiberius / suppaftp)
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    if let Some(locale) = resolve_early_startup_locale() {
+        set_default_locale(locale);
+    }
+
     let runtime = match DesktopRuntime::boot() {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("ZQL 启动失败 [{}]: {}", err.code, err.message);
+            eprintln!(
+                "{}",
+                i18n::format_startup_failed(err.code, &err.message, current_locale())
+            );
             std::process::exit(1);
         }
     };

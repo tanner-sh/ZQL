@@ -1,13 +1,14 @@
+use crate::i18n::{self, AppMsg};
 use crate::menus::{
     AboutZql, CheckUpdates, CloseWindow, HideApp, HideOtherApps, InstallZqlCli, MinimizeWindow,
     NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir,
     OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
-    OpenSchemaDiffMgmt, QuitApp, ShowAllApps, ZoomWindow, install_zql_cli, open_directory_in_os,
-    parse_management_section, sync_menus,
+    OpenSchemaDiffMgmt, QuitApp, ShowAllApps, ZoomWindow, install_zql_cli_for,
+    open_directory_in_os_for, parse_management_section, sync_menus,
 };
 use crate::runtime::DesktopShutdownHandle;
 use gpui_kit::{
-    App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable, FontFallbacks,
     InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window,
@@ -17,6 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::{ManagementDrawerView, WorkspaceToolView};
@@ -28,7 +30,8 @@ use zql_ui_shell::{
     ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal,
     WorkbenchEvent, WorkspaceStatusBarView, connection_avatar, connection_env_badge,
-    is_staging_tags, is_system_schema, kbd_chip, readonly_badge,
+    i18n::explorer::format_table_structure_tab_title, i18n::shell::format_sql_tab_title,
+    is_staging_tags, is_system_schema, kbd_chip, readonly_badge_for,
     resolve_effective_default_schema, zql_brand_emblem,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
@@ -66,22 +69,145 @@ struct CloseGuard {
 }
 
 impl CloseGuard {
+    #[allow(dead_code)]
     fn reasons(&self) -> Vec<String> {
+        self.reasons_for(current_locale())
+    }
+
+    fn reasons_for(&self, locale: Locale) -> Vec<String> {
         let mut reasons = Vec::new();
         if self.dirty > 0 {
-            reasons.push(format!("{} 个标签页包含未保存的修改，关闭将放弃这些修改", self.dirty));
+            reasons.push(i18n::format_close_guard_dirty(self.dirty, locale));
         }
         if self.running > 0 {
-            reasons.push(format!("{} 个 SQL 查询正在执行，关闭将请求取消", self.running));
+            reasons.push(i18n::format_close_guard_running(self.running, locale));
         }
         if self.transactions > 0 {
-            reasons.push(format!("{} 个未结束的手动 SQL 事务，关闭将回滚", self.transactions));
+            reasons.push(i18n::format_close_guard_transactions(
+                self.transactions,
+                locale,
+            ));
         }
         if self.submitting > 0 {
-            reasons.push(format!("{} 个标签页正在提交数据或切换事务状态", self.submitting));
+            reasons.push(i18n::format_close_guard_submitting(self.submitting, locale));
         }
         reasons
     }
+}
+
+/// Resolve locale-aware CJK fallback font families injected at `WorkbenchRootView::render`
+/// so Simplified and Traditional Chinese glyphs render with region-appropriate typefaces.
+///
+/// Note: On Linux, GPUI 0.3.0 delegates glyph fallback directly to system Fontconfig, so no
+/// explicit fallback override list is injected on non-macOS/non-Windows platforms.
+pub(crate) fn locale_font_fallbacks(locale: Locale) -> Option<FontFallbacks> {
+    let fonts: &[&str] = match locale {
+        Locale::ZhTw => {
+            #[cfg(target_os = "macos")]
+            {
+                &["PingFang TC", "Hiragino Sans CNS"]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                &["Microsoft JhengHei UI", "Microsoft JhengHei"]
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                &[]
+            }
+        }
+        Locale::ZhCn => {
+            #[cfg(target_os = "macos")]
+            {
+                &["PingFang SC"]
+            }
+            #[cfg(target_os = "windows")]
+            {
+                &["Microsoft YaHei UI", "Microsoft YaHei"]
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                &[]
+            }
+        }
+        Locale::En => &[],
+    };
+    if fonts.is_empty() {
+        None
+    } else {
+        Some(FontFallbacks::from_fonts(
+            fonts.iter().map(|s| (*s).to_string()).collect(),
+        ))
+    }
+}
+
+/// Re-localize system-generated workbench tab titles (such as `CommandWindow`, `ObjectDetail`,
+/// default generated `Sql` tabs, and visual-script tabs) when the active UI locale changes.
+/// User-renamed tabs and bare database object names are left untouched.
+pub(crate) fn refresh_dynamic_tab_titles(tabs: &mut [DocumentTab], locale: Locale) -> bool {
+    let mut changed = false;
+    for tab in tabs {
+        let next_title = match &tab.id {
+            DocumentTabId::CommandWindow(_) => {
+                if Locale::ALL
+                    .iter()
+                    .any(|&loc| tab.title == AppMsg::TabCommandWindow.get(loc))
+                {
+                    Some(AppMsg::TabCommandWindow.get(locale).to_string())
+                } else {
+                    i18n::strip_cmd_window_routine_prefix(&tab.title)
+                        .map(|routine| i18n::format_cmd_window_routine_title(routine, locale))
+                }
+            }
+            DocumentTabId::ObjectDetail { name, .. } => {
+                let is_dot_structure = Locale::ALL
+                    .iter()
+                    .any(|&loc| tab.title == format_table_structure_tab_title(name, loc));
+                let is_parens_structure = Locale::ALL
+                    .iter()
+                    .any(|&loc| tab.title == i18n::format_object_detail_parens_title(name, loc));
+                if is_dot_structure {
+                    Some(format_table_structure_tab_title(name, locale))
+                } else if is_parens_structure {
+                    Some(i18n::format_object_detail_parens_title(name, locale))
+                } else {
+                    None
+                }
+            }
+            DocumentTabId::Sql(_) => {
+                if Locale::ALL
+                    .iter()
+                    .any(|&loc| tab.title == AppMsg::VisualScriptTabTitle.get(loc))
+                {
+                    Some(AppMsg::VisualScriptTabTitle.get(locale).to_string())
+                } else {
+                    parse_default_sql_tab_seq(&tab.title)
+                        .map(|seq| format_sql_tab_title(seq, locale))
+                }
+            }
+            _ => None,
+        };
+        if let Some(title) = next_title
+            && tab.title != title
+        {
+            tab.title = title;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn parse_default_sql_tab_seq(title: &str) -> Option<usize> {
+    for &loc in Locale::ALL {
+        let sample = format_sql_tab_title(0, loc);
+        if let Some(prefix) = sample.strip_suffix('0')
+            && let Some(rest) = title.strip_prefix(prefix)
+            && let Ok(seq) = rest.parse::<usize>()
+        {
+            return Some(seq);
+        }
+    }
+    None
 }
 
 impl TabView {
@@ -126,6 +252,8 @@ pub struct WorkbenchRootView {
     resizing_explorer: bool,
     force_quit_confirmed: bool,
     tray_available: bool,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    tray_handle: Option<crate::tray::TrayHandle>,
     stale_focus_candidate: Option<FocusHandle>,
     prev_overlay_open: bool,
     prev_explorer_collapsed: bool,
@@ -187,6 +315,8 @@ impl WorkbenchRootView {
             resizing_explorer: false,
             force_quit_confirmed: false,
             tray_available: false,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            tray_handle: None,
             stale_focus_candidate: None,
             prev_overlay_open: false,
             prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
@@ -291,10 +421,11 @@ impl WorkbenchRootView {
 
     pub fn quit_guard_reasons(&self, cx: &App) -> Vec<String> {
         let state = self.app_state.read(cx);
-        let mut reasons = self.close_guard(state.tabs.iter(), cx).reasons();
+        let locale = state.locale();
+        let mut reasons = self.close_guard(state.tabs.iter(), cx).reasons_for(locale);
         let active_ops = state.active_operations.count();
         if active_ops > 0 {
-            reasons.push(format!("仍有 {active_ops} 个后台任务正在运行"));
+            reasons.push(i18n::format_quit_guard_active_ops(active_ops, locale));
         }
         reasons
     }
@@ -302,6 +433,12 @@ impl WorkbenchRootView {
     #[allow(dead_code)]
     pub fn set_tray_available(&mut self, available: bool) {
         self.tray_available = available;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[allow(dead_code)]
+    pub fn set_tray_handle(&mut self, handle: Option<crate::tray::TrayHandle>) {
+        self.tray_handle = handle;
     }
 
     pub fn request_close_window_or_hide(
@@ -345,13 +482,11 @@ impl WorkbenchRootView {
             return false;
         }
 
+        let locale = self.app_state.read(cx).locale();
         let prompt = ConfirmationPrompt::NoticeConfirm {
-            title: "确认退出 ZQL？".to_string(),
-            description: format!(
-                "检测到以下未完成操作：\n• {}\n\n退出将中断正在运行的任务并回滚未提交事务。",
-                reasons.join("\n• ")
-            ),
-            confirm_label: "确认退出".to_string(),
+            title: AppMsg::QuitConfirmTitle.get(locale).to_string(),
+            description: i18n::format_quit_confirm_description(&reasons, locale),
+            confirm_label: AppMsg::QuitConfirmAction.get(locale).to_string(),
             danger: true,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -419,7 +554,8 @@ impl WorkbenchRootView {
             }
             Err(e) => {
                 self.app_state.update(cx, |s, cx| {
-                    s.push_error("启动加载连接", Some(e.code.to_string()), e.message, cx);
+                    let src = AppMsg::ErrSourceBootConnections.get(s.locale());
+                    s.push_error(src, Some(e.code.to_string()), e.message, cx);
                 });
             }
         }
@@ -610,23 +746,25 @@ impl WorkbenchRootView {
                     state.set_catalog(connection_id, cat, cx);
                 }
                 Ok(Err(err)) => {
+                    let locale = state.locale();
                     let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
                     cat.loading = false;
                     cat.loading_more = false;
                     cat.error = Some(err.message.clone());
                     state.set_catalog(connection_id, cat, cx);
                     state.push_error(
-                        "元数据加载",
+                        AppMsg::ErrSourceMetadataLoad.get(locale),
                         Some(err.code.to_string()),
                         err.message,
                         cx,
                     );
                 }
                 Err(e) => {
+                    let locale = state.locale();
                     let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
                     cat.loading = false;
                     cat.loading_more = false;
-                    cat.error = Some(format!("元数据任务异常: {e}"));
+                    cat.error = Some(i18n::format_metadata_task_error(e, locale));
                     state.set_catalog(connection_id, cat, cx);
                 }
             });
@@ -639,31 +777,29 @@ impl WorkbenchRootView {
     }
 
     fn request_close_tabs_guarded(&mut self, ids: Vec<DocumentTabId>, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
         let tabs = self.app_state.read(cx).tabs.iter().filter(|tab| ids.contains(&tab.id));
         let guard = self.close_guard(tabs, cx);
         if guard.submitting > 0 {
             self.app_state.update(cx, |s, cx| {
                 s.set_status(WorkspaceStatus {
                     kind: StatusKind::Info,
-                    text: "正在提交数据或切换事务状态，请在完成后关闭标签页".into(),
+                    text: AppMsg::CloseTabsSubmittingBusy.get(locale).into(),
                     detail: None,
                 }, cx);
             });
             return;
         }
-        let reasons = guard.reasons();
+        let reasons = guard.reasons_for(locale);
         if reasons.is_empty() {
             self.close_confirmed_tabs(ids, cx);
             return;
         }
         // 每批关闭共用一次轻量确认，无需手动输入确认词。取消时连同未修改的标签也保持原样。
         let prompt = ConfirmationPrompt::NoticeConfirm {
-            title: format!("关闭 {} 个标签页？", ids.len()),
-            description: format!(
-                "• {}\n\n若要先提交修改，请取消并返回标签页提交。",
-                reasons.join("\n• ")
-            ),
-            confirm_label: "放弃并关闭".to_string(),
+            title: i18n::format_close_tabs_title(ids.len(), locale),
+            description: i18n::format_close_tabs_description(&reasons, locale),
+            confirm_label: AppMsg::CloseTabsConfirmAction.get(locale).to_string(),
             danger: false,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -987,11 +1123,12 @@ impl WorkbenchRootView {
                     s.set_explorer_table_columns_error(connection_id, schema, &table, e.message, cx);
                 }
                 Err(e) => {
+                    let locale = s.locale();
                     s.set_explorer_table_columns_error(
                         connection_id,
                         schema,
                         &table,
-                        format!("加载字段失败: {e}"),
+                        i18n::format_load_columns_failed(e, locale),
                         cx,
                     );
                 }
@@ -1091,15 +1228,15 @@ impl WorkbenchRootView {
     }
 
     fn open_new_command_window_action(&mut self, cx: &mut Context<Self>) {
-        let (cid, schema) = {
+        let (cid, schema, locale) = {
             let s = self.app_state.read(cx);
-            (s.active_connection_id, s.explorer_schema.clone())
+            (s.active_connection_id, s.explorer_schema.clone(), s.locale())
         };
         if let Some(cid) = cid {
             let id = DocumentTabId::CommandWindow(format!("cmd-{}", uuid::Uuid::new_v4().simple()));
             let tab = DocumentTab {
                 id,
-                title: "命令窗口".to_string(),
+                title: AppMsg::TabCommandWindow.get(locale).to_string(),
                 connection_id: cid,
                 execution_schema: schema,
                 dirty: false,
@@ -1153,11 +1290,12 @@ impl WorkbenchRootView {
                 }
                 Some(TabView::Sql(_)) => {
                     self.app_state.update(cx, |s, cx| {
+                        let locale = s.locale();
                         s.mark_sql_tab_saved(&id, cx);
                         s.set_status(
                             WorkspaceStatus {
                                 kind: StatusKind::Success,
-                                text: "已保存当前 SQL 标签页草稿".to_string(),
+                                text: AppMsg::StatusSqlDraftSaved.get(locale).to_string(),
                                 detail: None,
                             },
                             cx,
@@ -1283,7 +1421,21 @@ impl WorkbenchRootView {
                 self.invalidate_and_refresh(*connection_id, schema.clone(), cx);
             }
             WorkbenchEvent::KeybindingsChanged => {
-                sync_menus(cx);
+                let locale = self.app_state.read(cx).locale();
+                sync_menus(locale, cx);
+            }
+            WorkbenchEvent::LanguageChanged(locale) => {
+                sync_menus(*locale, cx);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if let Some(ref tray) = self.tray_handle {
+                    tray.set_locale(*locale);
+                }
+                self.app_state.update(cx, |s, cx| {
+                    if refresh_dynamic_tab_titles(&mut s.tabs, *locale) {
+                        cx.notify();
+                    }
+                });
+                cx.notify();
             }
             WorkbenchEvent::RestoreFocus => {
                 window.focus(&self.focus_handle, cx);
@@ -1304,19 +1456,19 @@ impl WorkbenchRootView {
                 self.load_explorer_table_columns(*connection_id, schema.clone(), table.clone(), cx);
             }
             WorkbenchEvent::DuplicateSqlTab(src_id) => {
-                let src = self
-                    .app_state
-                    .read(cx)
-                    .tabs
-                    .iter()
-                    .find(|t| &t.id == src_id)
-                    .cloned();
+                let (src, locale) = {
+                    let s = self.app_state.read(cx);
+                    (
+                        s.tabs.iter().find(|t| &t.id == src_id).cloned(),
+                        s.locale(),
+                    )
+                };
                 if let Some(tab) = src {
                     let sql_text = match self.tab_views.get(src_id) {
                         Some(TabView::Sql(sv)) => Some(sv.read(cx).current_sql(cx)),
                         _ => tab.initial_sql.clone(),
                     };
-                    let title = format!("{} (副本)", tab.title);
+                    let title = i18n::format_duplicate_tab_title(&tab.title, locale);
                     self.app_state.update(cx, |s, cx| {
                         s.open_new_sql_tab(
                             tab.connection_id,
@@ -1366,10 +1518,11 @@ impl WorkbenchRootView {
                 if !inserted {
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
                     self.app_state.update(cx, |s, cx| {
+                        let locale = s.locale();
                         s.set_status(
                             WorkspaceStatus {
                                 kind: StatusKind::Info,
-                                text: format!("已复制「{text}」到剪贴板"),
+                                text: i18n::format_copied_to_clipboard(text, locale),
                                 detail: None,
                             },
                             cx,
@@ -1424,37 +1577,45 @@ impl WorkbenchRootView {
                 );
             }
             WorkbenchEvent::OpenDataDir => {
+                let locale = self.app_state.read(cx).locale();
                 let dir = self.services.store.home().root().to_path_buf();
-                if let Err(err) = open_directory_in_os(&dir) {
-                    self.app_state
-                        .update(cx, |s, cx| s.push_error("打开数据目录", None, err, cx));
+                if let Err(err) = open_directory_in_os_for(&dir, locale) {
+                    self.app_state.update(cx, |s, cx| {
+                        s.push_error(AppMsg::MenuOpenDataDir.get(locale), None, err, cx);
+                    });
                 }
             }
             WorkbenchEvent::OpenLogsDir => {
+                let locale = self.app_state.read(cx).locale();
                 let dir = self.services.store.home().logs_dir();
-                if let Err(err) = open_directory_in_os(&dir) {
-                    self.app_state
-                        .update(cx, |s, cx| s.push_error("打开日志目录", None, err, cx));
-                }
-            }
-            WorkbenchEvent::InstallZqlCli => match install_zql_cli() {
-                Ok(msg) => {
+                if let Err(err) = open_directory_in_os_for(&dir, locale) {
                     self.app_state.update(cx, |s, cx| {
-                        s.set_status(
-                            WorkspaceStatus {
-                                kind: StatusKind::Success,
-                                text: msg,
-                                detail: None,
-                            },
-                            cx,
-                        );
+                        s.push_error(AppMsg::MenuOpenLogsDir.get(locale), None, err, cx);
                     });
                 }
-                Err(err) => {
-                    self.app_state
-                        .update(cx, |s, cx| s.push_error("安装 zql CLI", None, err, cx));
+            }
+            WorkbenchEvent::InstallZqlCli => {
+                let locale = self.app_state.read(cx).locale();
+                match install_zql_cli_for(locale) {
+                    Ok(msg) => {
+                        self.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: msg,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        self.app_state.update(cx, |s, cx| {
+                            s.push_error(AppMsg::MenuInstallZqlCli.get(locale), None, err, cx);
+                        });
+                    }
                 }
-            },
+            }
             WorkbenchEvent::CheckUpdates => {
                 crate::updates::request(window, cx, true);
             }
@@ -1503,10 +1664,22 @@ impl WorkbenchRootView {
                             );
                         }
                         Ok(Err(e)) => {
-                            s.push_error("生成 DDL", Some(e.code.to_string()), e.message, cx);
+                            let locale = s.locale();
+                            s.push_error(
+                                AppMsg::ErrSourceGenerateDdl.get(locale),
+                                Some(e.code.to_string()),
+                                e.message,
+                                cx,
+                            );
                         }
                         Err(e) => {
-                            s.push_error("生成 DDL", None, format!("任务异常: {e}"), cx);
+                            let locale = s.locale();
+                            s.push_error(
+                                AppMsg::ErrSourceGenerateDdl.get(locale),
+                                None,
+                                i18n::format_task_error(e, locale),
+                                cx,
+                            );
                         }
                     });
                 })
@@ -1597,7 +1770,12 @@ impl WorkbenchRootView {
         }
     }
 
-    fn render_welcome_empty(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_welcome_empty(
+        &self,
+        tokens: &ThemeTokens,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (has_any_conns, quick_conns, fav_ids) = {
             let s = self.app_state.read(cx);
             (
@@ -1668,6 +1846,8 @@ impl WorkbenchRootView {
                         .flex()
                         .items_center()
                         .gap(px(SPACE_MD))
+                        .min_w_0()
+                        .flex_1()
                         .child(
                             Icon::new(icon)
                                 .size(px(ICON_MD))
@@ -1680,6 +1860,8 @@ impl WorkbenchRootView {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(FONT_MD))
                                 .font_weight(if emphasize {
                                     gpui_kit::FontWeight::MEDIUM
@@ -1694,7 +1876,7 @@ impl WorkbenchRootView {
                                 .child(label),
                         ),
                 )
-                .children(keys.map(|k| kbd_chip(k, tokens)))
+                .children(keys.map(|k| div().flex_shrink_0().child(kbd_chip(k, tokens))))
         };
 
         if !has_any_conns {
@@ -1723,14 +1905,14 @@ impl WorkbenchRootView {
                         .text_size(px(FONT_LG))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text))
-                        .child("尚未配置数据库连接"),
+                        .child(AppMsg::WelcomeNoConnTitle.get(locale)),
                 )
                 .child(
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .text_center()
-                        .child("新建或导入连接后，自动打开 SQL 工作台"),
+                        .child(AppMsg::WelcomeNoConnSubtitle.get(locale)),
                 );
 
             let first_run_commands = div()
@@ -1740,7 +1922,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-open-conn",
                     IconName::Plus,
-                    "新建数据库连接",
+                    AppMsg::WelcomeNewConn.get(locale),
                     None,
                     true,
                     Box::new(|this, _, cx| {
@@ -1753,7 +1935,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-cmd-palette",
                     IconName::Search,
-                    "命令面板",
+                    AppMsg::WelcomeCmdPalette.get(locale),
                     Some("⌘K"),
                     false,
                     Box::new(|this, _, cx| {
@@ -1765,7 +1947,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-toggle-sidebar",
                     IconName::PanelLeft,
-                    "显示或隐藏侧栏",
+                    AppMsg::WelcomeToggleSidebar.get(locale),
                     Some("⌘B"),
                     false,
                     Box::new(|this, _, cx| {
@@ -1803,7 +1985,7 @@ impl WorkbenchRootView {
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child("最近连接"),
+                        .child(AppMsg::WelcomeRecentConns.get(locale)),
                 );
             for (ix, conn) in quick_conns.into_iter().enumerate() {
                 let cid = conn.id;
@@ -1818,7 +2000,7 @@ impl WorkbenchRootView {
                         div()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(conn.db_type.label()),
+                            .child(conn.db_type.label_for(locale)),
                     );
                 if conn.environment != Environment::Dev || is_staging_tags(&conn.tags) {
                     badges = badges.child(connection_env_badge(
@@ -1828,7 +2010,7 @@ impl WorkbenchRootView {
                     ));
                 }
                 if conn.readonly {
-                    badges = badges.child(readonly_badge(tokens));
+                    badges = badges.child(readonly_badge_for(locale, tokens));
                 }
                 block = block.child(
                     div()
@@ -1867,6 +2049,7 @@ impl WorkbenchRootView {
                                 ))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(px(FONT_MD))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -1897,8 +2080,10 @@ impl WorkbenchRootView {
                     .flex()
                     .items_baseline()
                     .gap(px(SPACE_SM))
+                    .min_w_0()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(FONT_LG))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
@@ -1906,9 +2091,11 @@ impl WorkbenchRootView {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child("数据库工作台"),
+                            .child(AppMsg::WelcomeSubtitle.get(locale)),
                     ),
             );
 
@@ -1919,7 +2106,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-new-sql",
                 IconName::FilePlus,
-                "新建 SQL 查询",
+                AppMsg::WelcomeNewSql.get(locale),
                 Some("⌥N"),
                 true,
                 Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
@@ -1928,7 +2115,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-obj-search",
                 IconName::Layers,
-                "跳转到对象",
+                AppMsg::WelcomeJumpToObject.get(locale),
                 Some("⌘P"),
                 false,
                 Box::new(|this, _, cx| {
@@ -1939,7 +2126,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-cmd-palette",
                 IconName::Search,
-                "命令面板",
+                AppMsg::WelcomeCmdPalette.get(locale),
                 Some("⌘K"),
                 false,
                 Box::new(|this, _, cx| {
@@ -1951,7 +2138,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-toggle-sidebar",
                 IconName::PanelLeft,
-                "显示或隐藏侧栏",
+                AppMsg::WelcomeToggleSidebar.get(locale),
                 Some("⌘B"),
                 false,
                 Box::new(|this, _, cx| {
@@ -1962,7 +2149,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-open-settings",
                 IconName::Settings,
-                "连接与管理中心",
+                AppMsg::WelcomeConnMgmt.get(locale),
                 Some("⌘,"),
                 false,
                 Box::new(|this, _, cx| {
@@ -2004,6 +2191,7 @@ impl Render for WorkbenchRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             tokens,
+            locale,
             explorer_collapsed,
             explorer_width,
             has_tabs,
@@ -2037,6 +2225,7 @@ impl Render for WorkbenchRootView {
             let test = !prod && !staging && exec_conn.is_some_and(|c| c.environment == Environment::Test);
             (
                 s.tokens(),
+                s.locale(),
                 s.explorer_collapsed,
                 s.explorer_width,
                 !s.tabs.is_empty(),
@@ -2156,7 +2345,7 @@ impl Render for WorkbenchRootView {
         {
             view.render_any()
         } else {
-            self.render_welcome_empty(&tokens, cx).into_any_element()
+            self.render_welcome_empty(&tokens, locale, cx).into_any_element()
         };
 
         let mut body_row = div()
@@ -2323,6 +2512,10 @@ impl Render for WorkbenchRootView {
             .bg(ThemeTokens::color(tokens.app_bg))
             .text_color(ThemeTokens::color(tokens.text))
             .text_size(px(FONT_MD))
+            .when_some(locale_font_fallbacks(locale), |mut d, fallbacks| {
+                d.text_style().font_fallbacks = Some(fallbacks);
+                d
+            })
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -2452,35 +2645,43 @@ impl Render for WorkbenchRootView {
                 crate::updates::request(window, cx, true);
             }))
             .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 let dir = this.services.store.home().root().to_path_buf();
-                if let Err(err) = open_directory_in_os(&dir) {
-                    this.app_state
-                        .update(cx, |s, cx| s.push_error("打开数据目录", None, err, cx));
+                if let Err(err) = open_directory_in_os_for(&dir, locale) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.push_error(AppMsg::MenuOpenDataDir.get(locale), None, err, cx);
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenLogsDir, _, cx| {
+                let locale = this.app_state.read(cx).locale();
                 let dir = this.services.store.home().logs_dir();
-                if let Err(err) = open_directory_in_os(&dir) {
-                    this.app_state
-                        .update(cx, |s, cx| s.push_error("打开日志目录", None, err, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &InstallZqlCli, _, cx| match install_zql_cli() {
-                Ok(msg) => {
+                if let Err(err) = open_directory_in_os_for(&dir, locale) {
                     this.app_state.update(cx, |s, cx| {
-                        s.set_status(
-                            WorkspaceStatus {
-                                kind: StatusKind::Success,
-                                text: msg,
-                                detail: None,
-                            },
-                            cx,
-                        );
+                        s.push_error(AppMsg::MenuOpenLogsDir.get(locale), None, err, cx);
                     });
                 }
-                Err(err) => {
-                    this.app_state
-                        .update(cx, |s, cx| s.push_error("安装 zql CLI", None, err, cx));
+            }))
+            .on_action(cx.listener(|this, _: &InstallZqlCli, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match install_zql_cli_for(locale) {
+                    Ok(msg) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: msg,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.push_error(AppMsg::MenuInstallZqlCli.get(locale), None, err, cx);
+                        });
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
@@ -2572,15 +2773,178 @@ fn map_active_op_to_summary(item: &ActiveOperationItem, state: &AppState) -> Bac
 #[cfg(test)]
 mod close_guard_tests {
     use super::*;
+    use zql_core::i18n::{contains_cjk, with_locale};
 
     #[test]
     fn closing_a_batch_accounts_for_all_unfinished_work_together() {
-        assert!(CloseGuard::default().reasons().is_empty());
-        let guard = CloseGuard { dirty: 3, running: 1, transactions: 1, submitting: 0 };
-        let reasons = guard.reasons();
-        assert_eq!(reasons.len(), 3);
-        assert!(reasons.iter().any(|s| s.contains("3 个标签页")));
-        assert!(reasons.iter().any(|s| s.contains("请求取消")));
-        assert!(reasons.iter().any(|s| s.contains("回滚")));
+        for &loc in Locale::ALL {
+            assert!(CloseGuard::default().reasons_for(loc).is_empty());
+        }
+
+        // Simplified Chinese
+        let guard = CloseGuard {
+            dirty: 3,
+            running: 1,
+            transactions: 1,
+            submitting: 0,
+        };
+        let cn = guard.reasons_for(Locale::ZhCn);
+        assert_eq!(cn.len(), 3);
+        assert!(cn.iter().any(|s| s.contains("3 个标签页")));
+        assert!(cn.iter().any(|s| s.contains("请求取消")));
+        assert!(cn.iter().any(|s| s.contains("回滚")));
+
+        // Traditional Chinese (Taiwan technical terms)
+        let tw = guard.reasons_for(Locale::ZhTw);
+        assert_eq!(tw.len(), 3);
+        assert!(tw.iter().any(|s| s.contains("3 個分頁")));
+        assert!(tw.iter().any(|s| s.contains("請求取消")));
+        assert!(tw.iter().any(|s| s.contains("交易") && s.contains("回滾")));
+
+        // English plural & singular forms + zero CJK
+        let en_plural_guard = CloseGuard {
+            dirty: 3,
+            running: 2,
+            transactions: 2,
+            submitting: 4,
+        };
+        let en_plural_reasons = en_plural_guard.reasons_for(Locale::En);
+        assert_eq!(en_plural_reasons.len(), 4);
+        assert!(en_plural_reasons[0].contains("3 tabs have"));
+        assert!(en_plural_reasons[1].contains("2 SQL queries are"));
+        assert!(en_plural_reasons[2].contains("2 open manual SQL transactions;"));
+        assert!(en_plural_reasons[3].contains("4 tabs are"));
+        for reason in &en_plural_reasons {
+            assert!(!contains_cjk(reason), "English reason contains CJK: {reason:?}");
+        }
+
+        let en_singular_guard = CloseGuard {
+            dirty: 1,
+            running: 1,
+            transactions: 1,
+            submitting: 1,
+        };
+        let en_singular_reasons = en_singular_guard.reasons_for(Locale::En);
+        assert_eq!(en_singular_reasons.len(), 4);
+        assert!(en_singular_reasons[0].contains("1 tab has"));
+        assert!(en_singular_reasons[1].contains("1 SQL query is"));
+        assert!(en_singular_reasons[2].contains("1 open manual SQL transaction;"));
+        assert!(en_singular_reasons[3].contains("1 tab is"));
+
+        // `reasons()` delegates to `current_locale()`
+        with_locale(Locale::En, || {
+            let delegated = en_singular_guard.reasons();
+            assert_eq!(delegated, en_singular_reasons);
+        });
+        with_locale(Locale::ZhTw, || {
+            let delegated = guard.reasons();
+            assert_eq!(delegated, tw);
+        });
+    }
+
+    #[test]
+    fn locale_font_fallbacks_match_platform_rules() {
+        assert!(locale_font_fallbacks(Locale::En).is_none());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                locale_font_fallbacks(Locale::ZhTw)
+                    .unwrap()
+                    .fallback_list(),
+                &["PingFang TC".to_string(), "Hiragino Sans CNS".to_string()]
+            );
+            assert_eq!(
+                locale_font_fallbacks(Locale::ZhCn)
+                    .unwrap()
+                    .fallback_list(),
+                &["PingFang SC".to_string()]
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                locale_font_fallbacks(Locale::ZhTw)
+                    .unwrap()
+                    .fallback_list(),
+                &[
+                    "Microsoft JhengHei UI".to_string(),
+                    "Microsoft JhengHei".to_string()
+                ]
+            );
+            assert_eq!(
+                locale_font_fallbacks(Locale::ZhCn)
+                    .unwrap()
+                    .fallback_list(),
+                &[
+                    "Microsoft YaHei UI".to_string(),
+                    "Microsoft YaHei".to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_dynamic_tab_titles_tracks_locale_without_touching_custom_titles() {
+        let mut tabs = vec![
+            DocumentTab {
+                id: DocumentTabId::CommandWindow("cmd-1".into()),
+                title: AppMsg::TabCommandWindow.get(Locale::ZhCn).into(),
+                connection_id: 1,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: DocumentTabId::CommandWindow("cmd-routine-1".into()),
+                title: i18n::format_cmd_window_routine_title("sp_sync", Locale::ZhCn),
+                connection_id: 1,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: DocumentTabId::ObjectDetail {
+                    connection_id: 1,
+                    schema: Some("public".into()),
+                    name: "orders".into(),
+                    object_type: "TABLE".into(),
+                },
+                title: format_table_structure_tab_title("orders", Locale::ZhCn),
+                connection_id: 1,
+                execution_schema: Some("public".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: DocumentTabId::Sql("sql-1".into()),
+                title: format_sql_tab_title(2, Locale::ZhCn),
+                connection_id: 1,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: DocumentTabId::Sql("sql-custom".into()),
+                title: "My Custom Report".into(),
+                connection_id: 1,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+        ];
+
+        assert!(refresh_dynamic_tab_titles(&mut tabs, Locale::En));
+        assert_eq!(tabs[0].title, "Command Console");
+        assert_eq!(tabs[1].title, "Console: sp_sync");
+        assert_eq!(tabs[2].title, "orders · Structure");
+        assert_eq!(tabs[3].title, "Query 2");
+        assert_eq!(tabs[4].title, "My Custom Report");
+
+        assert!(refresh_dynamic_tab_titles(&mut tabs, Locale::ZhTw));
+        assert_eq!(tabs[0].title, "命令視窗");
+        assert_eq!(tabs[1].title, "命令視窗: sp_sync");
+        assert_eq!(tabs[2].title, "orders · 結構");
+        assert_eq!(tabs[3].title, "查詢 2");
+        assert_eq!(tabs[4].title, "My Custom Report");
     }
 }

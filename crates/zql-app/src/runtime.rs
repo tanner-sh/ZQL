@@ -1,6 +1,8 @@
+use crate::i18n::{self, AppMsg};
 use chrono::{DateTime, Utc};
 use zql_core::cron_eval::{CronSchedule, parse_timezone};
 use std::collections::HashMap;
+use zql_core::i18n::current_locale;
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use zql_ops::AppServices;
 use zql_server::{ZqlServer, ServerHandle};
@@ -182,22 +184,30 @@ impl InstanceLock {
             .create(true)
             .truncate(false)
             .open(lock_path.with_extension("guard"))
-            .map_err(|err| ZqlError::internal(format!("无法打开实例锁：{err}")))?;
+            .map_err(|err| {
+                ZqlError::internal(i18n::format_runtime_open_lock_failed(err, current_locale()))
+            })?;
         match guard.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) if allow_multi => {
-                tracing::warn!(target: "zql_app", "已按配置允许同一目录多实例运行");
+                tracing::warn!(
+                    target: "zql_app",
+                    "Allowing multiple instances in the same data directory per ZQL_ALLOW_MULTI_INSTANCE"
+                );
                 return Ok(Self { path: lock_path, guard: None });
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(ZqlError::new(
                     409,
                     ErrorCode::InternalError,
-                    "ZQL 已在当前数据目录运行中，请切换至已打开窗口或退出后再试。",
+                    AppMsg::RuntimeAlreadyRunning.text(),
                 ));
             }
             Err(std::fs::TryLockError::Error(err)) => {
-                return Err(ZqlError::internal(format!("无法获取实例锁：{err}")));
+                return Err(ZqlError::internal(i18n::format_runtime_acquire_lock_failed(
+                    err,
+                    current_locale(),
+                )));
             }
         }
 
@@ -206,17 +216,26 @@ impl InstanceLock {
             started_at: Utc::now().to_rfc3339(),
             home: home.root().display().to_string(),
         };
-        let bytes = serde_json::to_vec_pretty(&payload)
-            .map_err(|e| ZqlError::internal(format!("序列化实例锁失败: {e}")))?;
+        let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| {
+            ZqlError::internal(i18n::format_runtime_serialize_lock_failed(
+                e,
+                current_locale(),
+            ))
+        })?;
 
         if let Err(err) = std::fs::remove_file(&lock_path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(ZqlError::internal(format!("清理实例信息失败：{err}")));
+            return Err(ZqlError::internal(i18n::format_runtime_clean_lock_failed(
+                err,
+                current_locale(),
+            )));
         }
         File::create_new(&lock_path)
             .and_then(|mut f| f.write_all(&bytes))
-            .map_err(|err| ZqlError::internal(format!("写入实例信息失败：{err}")))?;
+            .map_err(|err| {
+                ZqlError::internal(i18n::format_runtime_write_lock_failed(err, current_locale()))
+            })?;
         Ok(Self { path: lock_path, guard: Some(guard) })
     }
 
@@ -266,7 +285,9 @@ impl DesktopRuntime {
                 .enable_all()
                 .thread_name("zql-desktop-rt")
                 .build()
-                .map_err(|e| ZqlError::internal(format!("启动 Tokio 运行时失败: {e}")))?,
+                .map_err(|e| {
+                    ZqlError::internal(i18n::format_runtime_tokio_init_failed(e, current_locale()))
+                })?,
         );
 
         let services = AppServices::open(home.clone())?;
@@ -287,12 +308,12 @@ impl DesktopRuntime {
                         migration_jobs = report.migration_jobs,
                         migration_items = report.migration_items,
                         residual_files = report.residual_file_paths.len(),
-                        "桌面端启动恢复完成：已回收异常中断的后台任务与残留文件"
+                        "Desktop startup recovery completed: reclaimed interrupted background jobs and residual files"
                     );
                 } else {
                     tracing::info!(
                         target: "zql_app",
-                        "桌面端启动恢复检查完成：无残留中断任务"
+                        "Desktop startup recovery check completed: no interrupted jobs found"
                     );
                 }
             }
@@ -300,7 +321,7 @@ impl DesktopRuntime {
                 tracing::warn!(
                     target: "zql_app",
                     error = %err,
-                    "桌面端启动回收异常中断任务失败，将继续启动"
+                    "Failed to recover interrupted background jobs during desktop startup; continuing boot"
                 );
             }
         }
@@ -592,7 +613,7 @@ fn maybe_schedule_staging_cleanup(
                         removed_restore_uploads = report.removed_restore_uploads,
                         removed_restore_cache = report.removed_restore_cache,
                         removed_failed_staging = report.removed_failed_staging,
-                        "定时维护清理完成：已清理过期暂存与恢复缓存"
+                        "Periodic maintenance cleanup completed: removed expired staging and restore cache files"
                     );
                 }
             }
@@ -600,14 +621,14 @@ fn maybe_schedule_staging_cleanup(
                 tracing::warn!(
                     target: "zql_app",
                     error = %err,
-                    "定时维护清理过期暂存与恢复缓存失败"
+                    "Periodic maintenance cleanup of expired staging and restore cache failed"
                 );
             }
             Err(join_err) => {
                 tracing::warn!(
                     target: "zql_app",
                     error = %join_err,
-                    "定时维护清理任务异常中断"
+                    "Periodic maintenance cleanup task terminated unexpectedly"
                 );
             }
         }

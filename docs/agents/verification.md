@@ -38,7 +38,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### 桌面端无交互启动冒烟（含浅/深色与指定抽屉）
+### 桌面端无交互启动冒烟（含浅/深色、语言与指定抽屉）
 
 ```sh
 tmp_home=$(mktemp -d)
@@ -46,6 +46,7 @@ ZQL_HOME="$tmp_home" \
 ZQL_MASTER_KEY="zql-smoke-key" \
 ZQL_PORT=0 \
 ZQL_THEME=dark \
+ZQL_LANG=en \
 ZQL_OPEN_MGMT=connections \
 ZQL_QUIT_AFTER_MS=2500 \
 cargo run -p zql-app
@@ -53,17 +54,32 @@ cargo run -p zql-app
 
 ### 视觉验收脚本（`ZQL_VISUAL_SCRIPT`）
 
-无法模拟鼠标点击时（例如未授权辅助功能的自动化环境），可用 `ZQL_VISUAL_SCRIPT` 在启动后按顺序到达指定页面状态，再配合系统截图（macOS 可用 `screencapture -l <窗口号>` 仅截取 ZQL 窗口）逐屏核对。步骤以 `;` 分隔，每步间隔 `ZQL_VISUAL_STEP_MS`（默认 `900`）：`table:<表>`、`object:<表>`、`er`、`sql:<SQL>`、`cmd:<命令 id>`、`mgmt:<分区>`、`palette`、`objsearch`、`sidebar`、`wait:<毫秒>`。脚本只复用既有 `AppState` 入口与命令面板命令，`cmd:sql.execute` 与界面执行路径完全一致、仍经由 `ExecutionGuard`。
+无法模拟鼠标点击时（例如未授权辅助功能的自动化环境），可用 `ZQL_VISUAL_SCRIPT` 在启动后按顺序到达指定页面状态，再配合系统截图（macOS 可用 `screencapture -l <窗口号>` 仅截取 ZQL 窗口）逐屏核对。步骤以 `;` 分隔，每步间隔 `ZQL_VISUAL_STEP_MS`（默认 `900`）：`table:<表>`、`object:<表>`、`sql:<SQL>`、`cmd:<命令 id>`、`mgmt:<分区>`、`settings:<分类>`、`lang:<语种标签>`（如 `lang:zh-CN`、`lang:zh-TW`、`lang:en`、`lang:system`）、`palette`、`objsearch`、`sidebar`、`wait:<毫秒>`。脚本只复用既有 `AppState` 入口与命令面板命令，`cmd:sql.execute` 与界面执行路径完全一致、仍经由 `ExecutionGuard`。
 
 ```sh
 tmp_home=$(mktemp -d)
 ZQL_HOME="$tmp_home" ZQL_MASTER_KEY="zql-smoke-key" ZQL_PORT=0 \
 ZQL_WINDOW_SIZE=1440x900 \
-ZQL_VISUAL_SCRIPT="sql:SELECT 1;cmd:sql.execute;wait:1500" \
+ZQL_LANG=zh-CN \
+ZQL_VISUAL_SCRIPT="settings:general;wait:800;lang:zh-TW;wait:800;lang:en;sql:SELECT 1;cmd:sql.execute;wait:1500" \
 cargo run -p zql-app
 ```
 
-截图只使用隔离 `ZQL_HOME` 与模拟 SQLite 数据，每轮至少覆盖宽屏（`>=1200px`）与窄窗（`<1200px`）、浅色与深色。
+截图只使用隔离 `ZQL_HOME` 与模拟 SQLite 数据，每轮多语言视觉验收需覆盖 **3 语种（`zh-CN` / `zh-TW` / `en`）× 宽/窄窗（`>=1200px` 与 `<1200px`）× 浅/深双主题（`light` / `dark`）**。
+
+### 多语言专项验证矩阵
+
+涉及词典、热切换、HTTP Locale 路由、CLI / Web 控制台、外置 Agent 或 macOS 打包本地化改动时，除全仓 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings` 外，按层次补齐以下检查：
+
+| 检查项 | 命令与覆盖范围 | 关键断言 |
+| --- | --- | --- |
+| 全仓裸中文防漏译守卫 | `cargo test -p zql-app --test i18n_workspace_guard` | 扫描 12 个 crate 的 `crates/*/src/**/*.rs` 生产源码（剔除注释、`#[cfg(test)]` 与 `src/i18n/`、`src/i18n.rs`），剩余裸中文（汉字与中文全角标点）必须为 **0**；校验 `scripts/package_macos.sh` 含 `CFBundleLocalizations`（`zh_CN`/`zh_TW`/`en`）及 `crates/zql-server/src/web_ui/index.html` 含 `X-Zql-Lang`、`<select` 切换器且字典/内名外零裸中文 |
+| 词典完整性与英文零 CJK 守卫 | 各 crate `i18n` 单测（含 `cargo test --workspace`） | 全部 `define_messages!` 词典通过 `zql_core::i18n::assert_messages_valid`，全部动态格式化函数在 `Locale::En` 下满足 `!contains_cjk`，测试中通过 `with_locale` / `with_locale_async` 局部隔离，避免污染全局 `default_locale` |
+| `zql-server` 并发跨 `.await` 隔离回归 | `cargo test -p zql-server --test i18n_integration` | 单线程 Tokio 并发请求跨 `.await` 零语种串扰；`X-Zql-Lang` → `Accept-Language`（`q=` 权重与非中/英文兜底 `en`）→ 模式默认；MCP 20 英文工具、显式 `null`、本地化 `truncationReason` 与 `[ERROR_CODE]` + PAT `403`；审计 `detail` 跨语种不变性与 11 字段哈希链校验；`zql-web --lang`/`ZQL_LANG` 回归 |
+| `zql-cli` / `zql-web` 独立 Release 构建 | `cargo build --release -p zql-cli && cargo build --release -p zql-server --bin zql-web` | 验证独立二进制发布产物编译无误，并用 `--lang zh-CN\|zh-TW\|en --help` 与 `ZQL_LANG` 实测帮助、错误提示及 `X-Zql-Lang` 服务端联动 |
+| 外置驱动 Agent 三语测试 | `agents/native-agent`：`cargo clippy --all-targets -- -D warnings && cargo test` 及 `--all-features`；`agents/jdbc-agent`：`sh build.sh && mvn test` | 验证 `params.locale`、顶层 `locale`、会话缓存、单次覆写、`ZQL_LANG` 优先级、英文零 CJK 与原 JSON-RPC 错误码兼容（注：`--all-features` 仅覆盖 `oci`/`dpi` 编译期与单测，不等同真实 Oracle Instant Client / 达梦 DPI 动态库实测） |
+| macOS 打包本地化检查 | `bash -n scripts/package_macos.sh` 及生成 `Info.plist` 的 `plutil -lint` | 确认 `CFBundleLocalizations`（`zh_CN` / `zh_TW` / `en`）与 `zh-Hans.lproj` / `zh-Hant.lproj` / `en.lproj` 结构有效 |
+| 3 语种桌面真机视觉验收 | 隔离 `ZQL_HOME` 启动真实 `zql-app`（配合 `ZQL_LANG` / `ZQL_VISUAL_SCRIPT`） | 覆盖 `zh-CN` / `zh-TW` / `en` × 宽/窄窗 × 浅/深双主题，核验 32px 语言下拉与 `Esc` 键位分层、热切换即时生效（原生菜单/托盘/标签/占位符/表格/编辑器）、英文防裁切与繁中字形显示 |
 
 ---
 
