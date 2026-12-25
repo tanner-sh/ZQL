@@ -14,7 +14,7 @@
 
 ## 开发与验收规范（`docs/agents/`）
 
-- [GPUI 开发、API 避坑与视觉验收规范](agents/gpui.md)：`gpui-kit 1.1.0`（`gpui 0.3.0`）高频 API 备忘、版本破坏性变更、`zql-ui-shell` 统一规范组件层与单轨浮层规则、`ThemeTokens` 约束、多语言分域词典 / 32px `Select` 与 `Esc` 键位分层 / `FontFallbacks` / 英文防溢出规范、Taffy 布局陷阱与可量测视觉验收清单。
+- [GPUI 开发、API 避坑与视觉验收规范](agents/gpui.md)：`gpui-kit 1.1.0`（`gpui 0.3.0`）高频 API 备忘、版本破坏性变更、`zql-ui-shell` 统一规范组件层（含双轨下拉体系与 6 处浮层 `guard_overlay_backdrop` 单层关闭守卫）与单轨浮层规则、`ThemeTokens` 约束、多语言分域词典 / `Esc` 键位分层 / `FontFallbacks` / 英文防溢出规范、Taffy 布局陷阱与可量测视觉验收清单。
 - [验证矩阵与交付规范](agents/verification.md)：按改动分层的最小验证起点、隔离测试环境约定、桌面冒烟与 `ZQL_VISUAL_SCRIPT`（含 `lang:<tag>`）、多语言专项验证矩阵（全仓裸中文守卫、并发 Locale 隔离、外置 Agent 测试）与交付报告格式。
 
 ## 审查与历史基线

@@ -221,6 +221,9 @@ pub fn run_desktop_app(runtime: DesktopRuntime) {
             {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &CloseModal, cx: &mut App| {
+                    if gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
+                        return;
+                    }
                     if let Some(weak) = slot.borrow().as_ref() {
                         if let Some(win) = cx.active_window() {
                             let _ = win.update(cx, |_, window, cx| {

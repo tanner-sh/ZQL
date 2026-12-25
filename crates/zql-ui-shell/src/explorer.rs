@@ -132,6 +132,7 @@ pub(crate) struct ExplorerWatchFingerprint {
     pub(crate) connections_revision: u64,
     pub(crate) namespaces_revision: u64,
     pub(crate) explorer_schema: Option<String>,
+    pub(crate) explorer_show_comments: bool,
     pub(crate) catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
     pub(crate) columns_revision: u64,
     pub(crate) favorites_revision: u64,
@@ -268,7 +269,6 @@ pub struct ResourceExplorerView {
     expanded_kinds: HashSet<ExplorerObjectKind>,
     favorites_expanded: bool,
     favorites_only: bool,
-    show_comments: bool,
     expanded_tables: HashSet<TableColumnCacheKey>,
     local_tree_version: u64,
     last_watch: Option<ExplorerWatchFingerprint>,
@@ -337,6 +337,7 @@ impl ResourceExplorerView {
             connections_revision: state.connections_revision,
             namespaces_revision: state.namespaces_revision,
             explorer_schema: state.explorer_schema.clone(),
+            explorer_show_comments: state.explorer_show_comments,
             catalog_state,
             columns_revision: state.explorer_columns_revision,
             favorites_revision: state.favorites_revision,
@@ -465,7 +466,6 @@ impl ResourceExplorerView {
             expanded_kinds,
             favorites_expanded: true,
             favorites_only: false,
-            show_comments: true,
             expanded_tables: HashSet::new(),
             local_tree_version: 0,
             last_watch: Some(initial_watch),
@@ -657,12 +657,20 @@ impl Render for ResourceExplorerView {
 impl ResourceExplorerView {
     /// Row 1 (`SIDEBAR_HEAD_HEIGHT`): traffic-light safe area + sidebar toggle + drag region + explorer actions.
     fn render_sidebar_head(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let (locale, active_conn_id, explorer_schema, obj_search_sc, toggle_sidebar_sc) = {
+        let (
+            locale,
+            active_conn_id,
+            explorer_schema,
+            show_comments,
+            obj_search_sc,
+            toggle_sidebar_sc,
+        ) = {
             let s = self.app_state.read(cx);
             (
                 s.locale(),
                 s.active_connection_id,
                 s.explorer_schema.clone(),
+                s.explorer_show_comments,
                 s.effective_shortcut_display("view.object_search"),
                 s.effective_shortcut_display("view.toggle_explorer"),
             )
@@ -672,7 +680,6 @@ impl ResourceExplorerView {
         let state_for_more = self.app_state.clone();
         let view_weak = cx.entity().downgrade();
         let favorites_only = self.favorites_only;
-        let show_comments = self.show_comments;
         let obj_search_label = format_explorer_jump_label(&obj_search_sc, locale);
         let hide_sidebar_tip =
             format_shortcut_tooltip(ExplorerMsg::HideSidebar.get(locale), &toggle_sidebar_sc);
@@ -705,7 +712,7 @@ impl ResourceExplorerView {
                         let vw_exp = view_weak.clone();
                         let vw_col = view_weak.clone();
                         let vw_fav = view_weak.clone();
-                        let vw_cmt = view_weak.clone();
+                        let st_cmt = state_for_more.clone();
                         let st_jump = state_for_more.clone();
                         menu.min_w(px(220.0))
                             .item(
@@ -752,9 +759,8 @@ impl ResourceExplorerView {
                                     .checked(show_comments)
                                     .disabled(!has_conn)
                                     .on_click(move |_, _, cx| {
-                                        let _ = vw_cmt.update(cx, |this, cx| {
-                                            this.show_comments = !this.show_comments;
-                                            cx.notify();
+                                        st_cmt.update(cx, |s, cx| {
+                                            s.set_explorer_show_comments(!show_comments, cx);
                                         });
                                     }),
                             )
@@ -1390,12 +1396,13 @@ impl ResourceExplorerView {
             "explorer-virtual-list",
             row_count,
             cx.processor(move |this, visible_range: Range<usize>, _window, cx| {
-                let (tokens, locale, active_tab_id, raw_kw) = {
+                let (tokens, locale, active_tab_id, show_comments, raw_kw) = {
                     let st = this.app_state.read(cx);
                     (
                         st.tokens(),
                         st.locale(),
                         st.active_tab_id.clone(),
+                        st.explorer_show_comments,
                         this.debounced_keyword.clone(),
                     )
                 };
@@ -1406,6 +1413,7 @@ impl ResourceExplorerView {
                             vrow,
                             active_tab_id.as_ref(),
                             &raw_kw,
+                            show_comments,
                             locale,
                             &tokens,
                             cx,
@@ -1430,11 +1438,13 @@ impl ResourceExplorerView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_virtual_row(
         &self,
         vrow: ExplorerVirtualRow,
         active_tab_id: Option<&DocumentTabId>,
         search_kw: &str,
+        show_comments: bool,
         locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -1649,6 +1659,7 @@ impl ResourceExplorerView {
                     is_expanded,
                     active_tab_id,
                     search_kw,
+                    show_comments,
                     locale,
                     tokens,
                     cx,
@@ -1669,6 +1680,7 @@ impl ResourceExplorerView {
                         is_expanded,
                         active_tab_id,
                         search_kw,
+                        show_comments,
                         locale,
                         tokens,
                         cx,
@@ -1838,6 +1850,7 @@ impl ResourceExplorerView {
         is_expanded: bool,
         active_tab_id: Option<&DocumentTabId>,
         search_kw: &str,
+        show_comments: bool,
         locale: Locale,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -1943,7 +1956,7 @@ impl ResourceExplorerView {
                 is_active,
             ))
             .children(
-                self.show_comments
+                show_comments
                     .then(|| item.comment.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()))
                     .flatten()
                     .map(|c| {

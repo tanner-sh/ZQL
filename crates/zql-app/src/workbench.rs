@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
+use zql_engine::CompleteSchemaCatalog;
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::{ManagementDrawerView, WorkspaceToolView};
 use zql_ui_shell::{
@@ -31,7 +32,7 @@ use zql_ui_shell::{
     SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal,
     WorkbenchEvent, WorkspaceStatusBarView, connection_avatar, connection_env_badge,
     i18n::explorer::format_table_structure_tab_title, i18n::shell::format_sql_tab_title,
-    is_staging_tags, is_system_schema, kbd_chip, readonly_badge_for,
+    is_staging_tags, is_system_schema, kbd_chip, normalize_schema_key, readonly_badge_for,
     resolve_effective_default_schema, zql_brand_emblem,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
@@ -45,9 +46,156 @@ use zql_ui_table::{
     ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent, TableLifecycleMode,
     TableLifecyclePanel, TableWorkspaceView,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
+
+/// 将引擎层 `CompleteSchemaCatalog`（`objects` + 缓存的 `schema_objects`）聚合转换为无截断共享
+/// `SchemaCatalog`：零重复 `VIEW` 查库，O(N) `push_items_dedup` 去重，且始终置
+/// `objects_loaded = true`、`has_more = false`、`truncated = false`。
+pub(crate) fn build_schema_catalog_from_complete(
+    connection_id: i64,
+    active_schema: Option<String>,
+    schemas: Vec<String>,
+    complete: &CompleteSchemaCatalog,
+) -> SchemaCatalog {
+    let resolved_schema = active_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            complete
+                .schema_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            complete
+                .objects
+                .first()
+                .and_then(|o| o.schema_name.clone())
+        })
+        .or_else(|| {
+            complete
+                .schema_objects
+                .first()
+                .and_then(|o| o.schema_name.clone())
+        });
+
+    let mut cat = SchemaCatalog {
+        active_schema: resolved_schema.clone(),
+        schemas,
+        objects_loaded: true,
+        remarks_loaded: false,
+        truncated: false,
+        loading: false,
+        loading_more: false,
+        error: None,
+        page: 0,
+        page_size: 0,
+        total_count: 0,
+        has_more: false,
+        loaded_keyword: String::new(),
+        ..Default::default()
+    };
+
+    let mut items = Vec::with_capacity(complete.objects.len() + complete.schema_objects.len());
+    for obj in complete.objects.iter() {
+        let schema = obj.schema_name.clone().or_else(|| resolved_schema.clone());
+        let upper = obj.object_type.to_ascii_uppercase();
+        let kind = match upper.as_str() {
+            "VIEW" => Some(SchemaObjectKind::View),
+            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => Some(SchemaObjectKind::MaterializedView),
+            "SEQUENCE" => Some(SchemaObjectKind::Sequence),
+            "TRIGGER" => Some(SchemaObjectKind::Trigger),
+            "PROCEDURE" => Some(SchemaObjectKind::Procedure),
+            "FUNCTION" => Some(SchemaObjectKind::Function),
+            _ => None,
+        };
+        items.push(CatalogObjectItem {
+            connection_id,
+            schema,
+            name: obj.name.clone(),
+            object_type: obj.object_type.clone(),
+            kind,
+            comment: obj.remarks.clone(),
+        });
+    }
+    for sobj in complete.schema_objects.iter() {
+        let obj_type = match sobj.kind {
+            SchemaObjectKind::View => "VIEW",
+            SchemaObjectKind::MaterializedView => "MATERIALIZED_VIEW",
+            SchemaObjectKind::Sequence => "SEQUENCE",
+            SchemaObjectKind::Trigger => "TRIGGER",
+            SchemaObjectKind::Procedure => "PROCEDURE",
+            SchemaObjectKind::Function => "FUNCTION",
+        };
+        items.push(CatalogObjectItem {
+            connection_id,
+            schema: sobj.schema_name.clone().or_else(|| resolved_schema.clone()),
+            name: sobj.name.clone(),
+            object_type: obj_type.to_string(),
+            kind: Some(sobj.kind),
+            comment: sobj.subtype.clone(),
+        });
+    }
+    cat.push_items_dedup(items);
+    cat.total_count = cat.loaded_count();
+    cat
+}
+
+/// 仅依赖 `AppState::namespaces` 判断是否需要为连接拉取命名空间列表（绝不读取/构造空壳 `SchemaCatalog`）。
+/// 未加载或上次处于 `error` 状态且当前无在途请求时返回 `true`（切页签/切连接自动重试）。
+pub(crate) fn should_fetch_connection_namespaces(state: &AppState, connection_id: i64) -> bool {
+    match state.connection_namespaces(connection_id) {
+        None => true,
+        Some(ns) => !ns.loading && ns.error.is_some(),
+    }
+}
+
+/// 仅当侧栏「显示对象注释」开关打开、对应共享目录已加载对象、尚未回填注释且无在途请求时返回 `true`。
+pub(crate) fn should_load_explorer_object_remarks(
+    state: &AppState,
+    remarks_loading_keys: &HashSet<(i64, String)>,
+    connection_id: i64,
+    schema: Option<&str>,
+) -> bool {
+    if !state.explorer_show_comments {
+        return false;
+    }
+    let key = (connection_id, normalize_schema_key(schema));
+    if remarks_loading_keys.contains(&key) {
+        return false;
+    }
+    state
+        .schema_catalog_ref(connection_id, schema)
+        .is_some_and(|cat| {
+            cat.objects_loaded && !cat.remarks_loaded && !cat.loading && cat.error.is_none()
+        })
+}
+
+/// 判断收到 `MetadataInvalidated { connection_id, schema }` 后是否应当刷新左侧对象树：
+/// 仅当连接与左侧当前浏览连接一致，且（失效 `schema == None` 或与左侧当前浏览 Schema 规范化后匹配）时返回 `true`。
+pub(crate) fn should_refresh_explorer_on_invalidation(
+    active_connection_id: Option<i64>,
+    explorer_schema: Option<&str>,
+    active_catalog_schema: Option<&str>,
+    invalidated_connection_id: i64,
+    invalidated_schema: Option<&str>,
+) -> bool {
+    if active_connection_id != Some(invalidated_connection_id) {
+        return false;
+    }
+    let inv_key = normalize_schema_key(invalidated_schema);
+    if inv_key.is_empty() {
+        return true;
+    }
+    let exp_key = normalize_schema_key(explorer_schema.or(active_catalog_schema));
+    exp_key.is_empty() || exp_key == inv_key
+}
 
 /// Cached live GPUI view for an open workbench document tab.
 enum TabView {
@@ -249,6 +397,8 @@ pub struct WorkbenchRootView {
     _lifecycle_sub: Option<Subscription>,
 
     tab_views: HashMap<DocumentTabId, TabView>,
+    catalog_request_seq: HashMap<i64, u64>,
+    remarks_loading_keys: HashSet<(i64, String)>,
     resizing_explorer: bool,
     force_quit_confirmed: bool,
     tray_available: bool,
@@ -312,6 +462,8 @@ impl WorkbenchRootView {
             lifecycle_panel: None,
             _lifecycle_sub: None,
             tab_views: HashMap::new(),
+            catalog_request_seq: HashMap::new(),
+            remarks_loading_keys: HashSet::new(),
             resizing_explorer: false,
             force_quit_confirmed: false,
             tray_available: false,
@@ -561,33 +713,68 @@ impl WorkbenchRootView {
         }
     }
 
+    /// 加载指定连接与 Schema 的无截断全量共享目录，并按需在开启注释开关时异步回填表/视图注释。
     fn refresh_catalog(
         &mut self,
         connection_id: i64,
         requested_schema: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.load_catalog_page(connection_id, requested_schema, String::new(), 0, cx);
-    }
+        let req_seq = {
+            let entry = self.catalog_request_seq.entry(connection_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
 
-    fn load_catalog_page(
-        &mut self,
-        connection_id: i64,
-        requested_schema: Option<String>,
-        keyword: String,
-        page: usize,
-        cx: &mut Context<Self>,
-    ) {
-        const EXPLORER_PAGE_SIZE: usize = 200;
-        self.app_state.update(cx, |s, cx| {
-            let entry = s.catalogs.entry(connection_id).or_default();
-            if page == 0 {
-                entry.loading = true;
-            } else {
-                entry.loading_more = true;
+        // 若请求的明确 Schema 已在共享目录底座中完整加载且未失效，零查库即时复用并仅按需补注释。
+        if let Some(ref req_sc) = requested_schema {
+            let key = (connection_id, normalize_schema_key(Some(req_sc.as_str())));
+            let cached_arc = self
+                .app_state
+                .read(cx)
+                .schema_catalogs
+                .get(&key)
+                .filter(|c| c.objects_loaded && !c.loading && c.error.is_none())
+                .cloned();
+            if let Some(cached) = cached_arc {
+                let effective_sc = cached.active_schema.clone().or_else(|| Some(req_sc.clone()));
+                self.app_state.update(cx, |s, cx| {
+                    s.catalogs.insert(connection_id, (*cached).clone());
+                    if s.active_connection_id == Some(connection_id) && s.explorer_schema.is_none()
+                    {
+                        s.explorer_schema = effective_sc.clone();
+                    }
+                    cx.notify();
+                });
+                self.ensure_connection_namespaces(connection_id, cx);
+                self.maybe_load_explorer_object_remarks(connection_id, effective_sc, cx);
+                return;
             }
-            entry.error = None;
-            cx.notify();
+        }
+
+        let should_mark_ns_loading =
+            should_fetch_connection_namespaces(self.app_state.read(cx), connection_id);
+        self.app_state.update(cx, |s, cx| {
+            let existing_schemas = s.connection_schema_names(connection_id).to_vec();
+            // 用干净的加载占位槽替代旧 Schema 快照，防止 S1 的表在切换至 S2 加载期间串入 S2 查询。
+            s.catalogs.insert(
+                connection_id,
+                SchemaCatalog {
+                    active_schema: requested_schema.clone(),
+                    schemas: existing_schemas,
+                    objects_loaded: false,
+                    remarks_loaded: false,
+                    loading: true,
+                    loading_more: false,
+                    error: None,
+                    ..Default::default()
+                },
+            );
+            if should_mark_ns_loading {
+                s.set_connection_namespaces_loading(connection_id, cx);
+            } else {
+                cx.notify();
+            }
         });
 
         let services = self.services.clone();
@@ -598,17 +785,20 @@ impl WorkbenchRootView {
             .read(cx)
             .connection_by_id(connection_id)
             .cloned();
+        let requested_schema_for_err = requested_schema.clone();
 
-        cx.spawn(async move |_, cx| {
-            let kw_for_req = keyword.clone();
+        cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let schemas = services
+                    let ns_res = services
                         .engine
                         .metadata
-                        .list_namespaces(connection_id)
-                        .await
-                        .unwrap_or_default();
+                        .list_namespaces_shared(connection_id)
+                        .await;
+                    let (schemas, ns_err) = match ns_res {
+                        Ok(arc) => ((*arc).clone(), None),
+                        Err(err) => (Vec::new(), Some(err.message)),
+                    };
                     let active_schema = requested_schema
                         .as_deref()
                         .map(str::trim)
@@ -632,140 +822,174 @@ impl WorkbenchRootView {
                                 .cloned()
                         })
                         .or_else(|| schemas.first().cloned());
-                    let kw_opt = (!kw_for_req.trim().is_empty()).then_some(kw_for_req.as_str());
-                    let obj_page = services
+
+                    let complete = services
                         .engine
                         .metadata
-                        .list_objects_page(
-                            connection_id,
-                            active_schema.as_deref(),
-                            kw_opt,
-                            Some("TABLE"),
-                            page,
-                            EXPLORER_PAGE_SIZE,
-                        )
-                        .await?;
-                    let schema_objs = if page == 0 {
-                        services
-                            .engine
-                            .schema_objects
-                            .list_all_supported(
-                                connection_id,
-                                active_schema.as_deref(),
-                                kw_opt,
-                            )
-                            .await
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok::<_, zql_core::ZqlError>((schemas, active_schema, obj_page, schema_objs))
+                        .list_complete_schema_catalog(connection_id, active_schema.as_deref())
+                        .await;
+                    (schemas, ns_err, active_schema, complete)
                 })
                 .await;
 
-            app_state.update(cx, |state, cx| match res {
-                Ok(Ok((schemas, active_schema, obj_page, schema_objs))) => {
-                    let mut cat = if page == 0 {
-                        SchemaCatalog {
-                            active_schema: active_schema.clone(),
-                            schemas,
-                            ..Default::default()
-                        }
-                    } else {
-                        let mut existing = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
-                        if !schemas.is_empty() {
-                            existing.schemas = schemas;
-                        }
-                        if existing.active_schema.is_none() {
-                            existing.active_schema = active_schema.clone();
-                        }
-                        existing
-                    };
+            let _ = this.update(cx, |this, cx| {
+                let is_latest =
+                    this.catalog_request_seq.get(&connection_id).copied() == Some(req_seq);
+                let mut remarks_target: Option<Option<String>> = None;
 
-                    let mut items: Vec<CatalogObjectItem> = obj_page
-                        .items
-                        .into_iter()
-                        .map(|obj| {
-                            let schema = obj.schema_name.or_else(|| active_schema.clone());
-                            let upper = obj.object_type.to_ascii_uppercase();
-                            let kind = match upper.as_str() {
-                                "VIEW" => Some(SchemaObjectKind::View),
-                                "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => {
-                                    Some(SchemaObjectKind::MaterializedView)
-                                }
-                                "SEQUENCE" => Some(SchemaObjectKind::Sequence),
-                                "TRIGGER" => Some(SchemaObjectKind::Trigger),
-                                "PROCEDURE" => Some(SchemaObjectKind::Procedure),
-                                "FUNCTION" => Some(SchemaObjectKind::Function),
-                                _ => None,
-                            };
-                            CatalogObjectItem {
-                                connection_id,
-                                schema,
-                                name: obj.name,
-                                object_type: obj.object_type,
-                                kind,
-                                comment: obj.remarks,
-                            }
-                        })
-                        .collect();
+                app_state.update(cx, |state, cx| match res {
+                    Ok((schemas, ns_err, active_schema, Ok(complete))) => {
+                        if let Some(err_msg) = ns_err {
+                            state.set_connection_namespaces_error(connection_id, err_msg, cx);
+                        } else {
+                            state.set_connection_namespaces(connection_id, schemas.clone(), cx);
+                        }
 
-                    for sobj in schema_objs {
-                        let obj_type = match sobj.kind {
-                            SchemaObjectKind::View => "VIEW",
-                            SchemaObjectKind::MaterializedView => "MATERIALIZED_VIEW",
-                            SchemaObjectKind::Sequence => "SEQUENCE",
-                            SchemaObjectKind::Trigger => "TRIGGER",
-                            SchemaObjectKind::Procedure => "PROCEDURE",
-                            SchemaObjectKind::Function => "FUNCTION",
-                        };
-                        items.push(CatalogObjectItem {
+                        let cat = build_schema_catalog_from_complete(
                             connection_id,
-                            schema: sobj.schema_name.or_else(|| active_schema.clone()),
-                            name: sobj.name,
-                            object_type: obj_type.to_string(),
-                            kind: Some(sobj.kind),
-                            comment: sobj.subtype,
-                        });
-                    }
+                            active_schema.clone(),
+                            schemas,
+                            &complete,
+                        );
+                        let effective_schema = cat.active_schema.clone().or(active_schema);
 
-                    cat.merge_page(
-                        items,
-                        obj_page.page,
-                        obj_page.page_size,
-                        obj_page.total,
-                        obj_page.has_more,
-                        obj_page.loaded_keyword,
-                    );
+                        if is_latest
+                            && state.active_connection_id == Some(connection_id)
+                            && state.explorer_schema.is_none()
+                        {
+                            state.explorer_schema = effective_schema.clone();
+                        }
 
-                    if state.active_connection_id == Some(connection_id)
-                        && state.explorer_schema.is_none()
-                    {
-                        state.explorer_schema = active_schema;
+                        if is_latest
+                            && let Some(existing) = state.catalogs.get_mut(&connection_id)
+                            && existing.loading
+                            && existing.active_schema.is_none()
+                        {
+                            existing.loading = false;
+                            existing.active_schema = effective_schema.clone();
+                        }
+
+                        state.set_schema_catalog(
+                            connection_id,
+                            effective_schema.clone(),
+                            Arc::new(cat),
+                            cx,
+                        );
+                        remarks_target = Some(effective_schema);
                     }
-                    state.set_catalog(connection_id, cat, cx);
+                    Ok((schemas, ns_err, active_schema, Err(err))) => {
+                        if let Some(err_msg) = ns_err {
+                            state.set_connection_namespaces_error(connection_id, err_msg, cx);
+                        } else {
+                            state.set_connection_namespaces(connection_id, schemas, cx);
+                        }
+                        if !is_latest {
+                            return;
+                        }
+                        let locale = state.locale();
+                        let existing_schemas = state.connection_schema_names(connection_id).to_vec();
+                        state.catalogs.insert(
+                            connection_id,
+                            SchemaCatalog {
+                                active_schema: active_schema.or(requested_schema_for_err),
+                                schemas: existing_schemas,
+                                objects_loaded: false,
+                                remarks_loaded: false,
+                                loading: false,
+                                loading_more: false,
+                                error: Some(err.message.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        state.push_error(
+                            AppMsg::ErrSourceMetadataLoad.get(locale),
+                            Some(err.code.to_string()),
+                            err.message,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let locale = state.locale();
+                        let msg = i18n::format_metadata_task_error(e, locale);
+                        if state
+                            .connection_namespaces(connection_id)
+                            .is_some_and(|ns| ns.loading)
+                        {
+                            state.set_connection_namespaces_error(connection_id, msg.clone(), cx);
+                        }
+                        if !is_latest {
+                            return;
+                        }
+                        let existing_schemas = state.connection_schema_names(connection_id).to_vec();
+                        state.catalogs.insert(
+                            connection_id,
+                            SchemaCatalog {
+                                active_schema: requested_schema_for_err,
+                                schemas: existing_schemas,
+                                objects_loaded: false,
+                                remarks_loaded: false,
+                                loading: false,
+                                loading_more: false,
+                                error: Some(msg),
+                                ..Default::default()
+                            },
+                        );
+                        cx.notify();
+                    }
+                });
+
+                if let Some(effective_schema) = remarks_target {
+                    this.maybe_load_explorer_object_remarks(connection_id, effective_schema, cx);
                 }
-                Ok(Err(err)) => {
-                    let locale = state.locale();
-                    let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
-                    cat.loading = false;
-                    cat.loading_more = false;
-                    cat.error = Some(err.message.clone());
-                    state.set_catalog(connection_id, cat, cx);
-                    state.push_error(
-                        AppMsg::ErrSourceMetadataLoad.get(locale),
-                        Some(err.code.to_string()),
-                        err.message,
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    let locale = state.locale();
-                    let mut cat = state.catalogs.get(&connection_id).cloned().unwrap_or_default();
-                    cat.loading = false;
-                    cat.loading_more = false;
-                    cat.error = Some(i18n::format_metadata_task_error(e, locale));
-                    state.set_catalog(connection_id, cat, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 仅当侧栏「显示对象注释」开关打开且目标目录尚未回填注释时，非阻塞异步拉取并回填表/视图注释。
+    fn maybe_load_explorer_object_remarks(
+        &mut self,
+        connection_id: i64,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_load_explorer_object_remarks(
+            self.app_state.read(cx),
+            &self.remarks_loading_keys,
+            connection_id,
+            schema.as_deref(),
+        ) {
+            return;
+        }
+        let key = (connection_id, normalize_schema_key(schema.as_deref()));
+        self.remarks_loading_keys.insert(key.clone());
+
+        let services = self.services.clone();
+        let app_state = self.app_state.clone();
+        let rt = self.tokio_rt.clone();
+        let schema_for_req = schema.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    services
+                        .engine
+                        .metadata
+                        .list_object_remarks(connection_id, schema_for_req.as_deref())
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remarks_loading_keys.remove(&key);
+                if let Ok(Ok(remarks)) = res {
+                    app_state.update(cx, |state, cx| {
+                        state.set_schema_object_remarks(
+                            connection_id,
+                            schema.as_deref(),
+                            &remarks,
+                            cx,
+                        );
+                    });
                 }
             });
         })
@@ -985,10 +1209,10 @@ impl WorkbenchRootView {
                     cx.notify();
                 }
                 TableLifecycleEvent::Completed { .. } => {
+                    // `TableLifecyclePanel` 已在发出 Completed 前同步发射对应 Schema 的 `MetadataInvalidated`，
+                    // 此处仅关闭面板避免重复刷新或误用左侧 `explorer_schema`。
                     this.lifecycle_panel = None;
                     this._lifecycle_sub = None;
-                    let sc = this.app_state.read(cx).explorer_schema.clone();
-                    this.invalidate_and_refresh(connection_id, sc, cx);
                     cx.notify();
                 }
             },
@@ -1004,69 +1228,133 @@ impl WorkbenchRootView {
         schema: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.app_state
-            .update(cx, |s, _| s.invalidate_explorer_columns_for_connection(connection_id));
+        let should_evict_pool = schema.is_none()
+            || self
+                .app_state
+                .read(cx)
+                .catalogs
+                .get(&connection_id)
+                .is_some_and(|c| c.error.is_some());
+
+        if schema.is_none() {
+            self.remarks_loading_keys
+                .retain(|(cid, _)| *cid != connection_id);
+        } else {
+            let norm = normalize_schema_key(schema.as_deref());
+            self.remarks_loading_keys
+                .retain(|(cid, sc)| *cid != connection_id || (!sc.is_empty() && sc != &norm));
+        }
+
+        self.app_state.update(cx, |s, cx| {
+            if schema.is_none() {
+                s.invalidate_connection_catalogs(connection_id, cx);
+            } else {
+                s.invalidate_schema_catalog(connection_id, schema.as_deref(), cx);
+                let target_key = normalize_schema_key(schema.as_deref());
+                let before = s.explorer_table_columns.len();
+                s.explorer_table_columns.retain(|k, _| {
+                    if k.connection_id != connection_id {
+                        return true;
+                    }
+                    let col_key = normalize_schema_key(k.schema.as_deref());
+                    !col_key.is_empty() && col_key != target_key
+                });
+                if s.explorer_table_columns.len() != before {
+                    s.explorer_columns_revision = s.explorer_columns_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
+        });
+
         let services = self.services.clone();
         let rt = self.tokio_rt.clone();
+        let schema_for_backend = schema.clone();
         cx.spawn(async move |this, cx| {
             let _ = rt
                 .spawn(async move {
-                    // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
-                    // 重试前淘汰整个连接池，确保下一次元数据请求建立新会话。
-                    services.engine.pools.evict(connection_id).await;
-                    services
-                        .engine
-                        .metadata
-                        .invalidate_connection(connection_id)
-                        .await;
+                    if should_evict_pool {
+                        // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
+                        // 重试或全连接失效前淘汰连接池，确保下一次元数据请求建立新会话。
+                        services.engine.pools.evict(connection_id).await;
+                    }
+                    if schema_for_backend.is_none() {
+                        services
+                            .engine
+                            .metadata
+                            .invalidate_connection(connection_id)
+                            .await;
+                    } else {
+                        services
+                            .engine
+                            .metadata
+                            .invalidate_schema(connection_id, schema_for_backend.as_deref())
+                            .await;
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.refresh_catalog(connection_id, schema, cx);
+                let (active_cid, explorer_schema, active_catalog_schema) = {
+                    let s = this.app_state.read(cx);
+                    (
+                        s.active_connection_id,
+                        s.explorer_schema.clone(),
+                        s.catalogs
+                            .get(&connection_id)
+                            .and_then(|c| c.active_schema.clone()),
+                    )
+                };
+                if should_refresh_explorer_on_invalidation(
+                    active_cid,
+                    explorer_schema.as_deref(),
+                    active_catalog_schema.as_deref(),
+                    connection_id,
+                    schema.as_deref(),
+                ) {
+                    this.refresh_catalog(connection_id, explorer_schema, cx);
+                }
             });
         })
         .detach();
     }
 
-    /// Lazily populate `catalogs[connection_id].schemas` for a connection used by an independent
-    /// SQL tab without disturbing the sidebar's active browsing connection or object tree.
+    /// 懒加载独立页签所用连接的命名空间列表：仅写入 `AppState::namespaces`，
+    /// 绝不构造空对象 `SchemaCatalog` 污染 `app_state.catalogs`；失败态切换页签/连接时自动重试。
     fn ensure_connection_namespaces(&mut self, connection_id: i64, cx: &mut Context<Self>) {
-        let already_loaded = self
-            .app_state
-            .read(cx)
-            .catalogs
-            .get(&connection_id)
-            .is_some_and(|c| !c.schemas.is_empty() || c.loading);
-        if already_loaded {
+        if !should_fetch_connection_namespaces(self.app_state.read(cx), connection_id) {
             return;
         }
+        self.app_state.update(cx, |s, cx| {
+            s.set_connection_namespaces_loading(connection_id, cx);
+        });
         let services = self.services.clone();
         let app_state = self.app_state.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn(async move |_, cx| {
             let res = rt
-                .spawn(async move { services.engine.metadata.list_namespaces(connection_id).await })
+                .spawn(async move {
+                    services
+                        .engine
+                        .metadata
+                        .list_namespaces_shared(connection_id)
+                        .await
+                })
                 .await;
-            if let Ok(Ok(schemas)) = res
-                && !schemas.is_empty()
-            {
-                app_state.update(cx, |state, cx| {
-                    let mut cat = state
-                        .catalogs
-                        .get(&connection_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    if cat.schemas.is_empty() {
-                        cat.schemas = schemas;
-                        if cat.active_schema.is_none() {
-                            cat.active_schema = state
-                                .connection_by_id(connection_id)
-                                .and_then(|c| resolve_effective_default_schema(c, &cat.schemas));
-                        }
-                        state.set_catalog(connection_id, cat, cx);
-                    }
-                });
-            }
+            app_state.update(cx, |state, cx| match res {
+                Ok(Ok(schemas)) => {
+                    state.set_connection_namespaces(connection_id, (*schemas).clone(), cx);
+                }
+                Ok(Err(err)) => {
+                    state.set_connection_namespaces_error(connection_id, err.message, cx);
+                }
+                Err(e) => {
+                    let locale = state.locale();
+                    state.set_connection_namespaces_error(
+                        connection_id,
+                        i18n::format_metadata_task_error(e, locale),
+                        cx,
+                    );
+                }
+            });
         })
         .detach();
     }
@@ -1159,6 +1447,9 @@ impl WorkbenchRootView {
     }
 
     pub fn close_topmost_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
+            return;
+        }
         let has_pending_confirm = self.app_state.read(cx).pending_confirmation.is_some();
         if has_pending_confirm {
             self.app_state.update(cx, |s, cx| {
@@ -1381,10 +1672,24 @@ impl WorkbenchRootView {
             WorkbenchEvent::LoadMoreExplorerObjects {
                 connection_id,
                 schema,
-                keyword,
-                page,
+                ..
             } => {
-                self.load_catalog_page(*connection_id, schema.clone(), keyword.clone(), *page, cx);
+                // 全量目录模式下不再退回 200 切片分页或服务端关键字截断，直接确保完整目录已加载。
+                self.refresh_catalog(*connection_id, schema.clone(), cx);
+            }
+            WorkbenchEvent::ExplorerShowCommentsChanged(show) => {
+                if *show {
+                    let (cid_opt, sc) = {
+                        let s = self.app_state.read(cx);
+                        let sc = s.explorer_schema.clone().or_else(|| {
+                            s.active_catalog_ref().and_then(|c| c.active_schema.clone())
+                        });
+                        (s.active_connection_id, sc)
+                    };
+                    if let Some(cid) = cid_opt {
+                        self.maybe_load_explorer_object_remarks(cid, sc, cx);
+                    }
+                }
             }
             WorkbenchEvent::OpenSqlWithScript {
                 connection_id,
@@ -1697,8 +2002,12 @@ impl WorkbenchRootView {
                 }
                 "view.refresh_metadata" => {
                     if let Some(cid) = self.app_state.read(cx).active_connection_id {
-                        let sc = self.app_state.read(cx).explorer_schema.clone();
-                        self.invalidate_and_refresh(cid, sc, cx);
+                        self.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                connection_id: cid,
+                                schema: None,
+                            });
+                        });
                     }
                 }
                 "view.object_search" => self.app_state.update(cx, |s, cx| s.open_object_search(cx)),
@@ -2583,8 +2892,12 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &RefreshExplorer, _, cx| {
                 if let Some(cid) = this.app_state.read(cx).active_connection_id {
-                    let sc = this.app_state.read(cx).explorer_schema.clone();
-                    this.invalidate_and_refresh(cid, sc, cx);
+                    this.app_state.update(cx, |_, cx| {
+                        cx.emit(WorkbenchEvent::MetadataInvalidated {
+                            connection_id: cid,
+                            schema: None,
+                        });
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
@@ -2928,5 +3241,291 @@ mod close_guard_tests {
         assert_eq!(tabs[2].title, "orders · 結構");
         assert_eq!(tabs[3].title, "查詢 2");
         assert_eq!(tabs[4].title, "My Custom Report");
+    }
+
+    #[test]
+    fn build_schema_catalog_from_complete_loads_unthrottled_and_deduplicates_views() {
+        let mut raw_objects: Vec<zql_engine::RawObjectSummary> = (0..500usize)
+            .map(|i| zql_engine::RawObjectSummary {
+                schema_name: Some("sales".into()),
+                name: format!("tbl_{i:04}"),
+                object_type: "TABLE".into(),
+                remarks: None,
+            })
+            .collect();
+        raw_objects.push(zql_engine::RawObjectSummary {
+            schema_name: Some("sales".into()),
+            name: "v_orders".into(),
+            object_type: "VIEW".into(),
+            remarks: Some("订单视图".into()),
+        });
+        raw_objects.push(zql_engine::RawObjectSummary {
+            schema_name: Some("sales".into()),
+            name: "mv_daily".into(),
+            object_type: "MATERIALIZED_VIEW".into(),
+            remarks: None,
+        });
+
+        let complete = CompleteSchemaCatalog {
+            schema_name: Some("sales".into()),
+            objects: Arc::new(raw_objects),
+            schema_objects: Arc::new(vec![
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::View,
+                    schema_name: Some("sales".into()),
+                    name: "v_orders".into(),
+                    status: "VALID".into(),
+                    object_key: "View:sales:v_orders".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::MaterializedView,
+                    schema_name: Some("sales".into()),
+                    name: "mv_daily".into(),
+                    status: "VALID".into(),
+                    object_key: "MaterializedView:sales:mv_daily".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Function,
+                    schema_name: Some("sales".into()),
+                    name: "calc_tax".into(),
+                    status: "VALID".into(),
+                    object_key: "Function:sales:calc_tax".into(),
+                    subtype: Some("SCALAR".into()),
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Procedure,
+                    schema_name: Some("sales".into()),
+                    name: "sync_ledger".into(),
+                    status: "VALID".into(),
+                    object_key: "Procedure:sales:sync_ledger".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Sequence,
+                    schema_name: Some("sales".into()),
+                    name: "seq_id".into(),
+                    status: "VALID".into(),
+                    object_key: "Sequence:sales:seq_id".into(),
+                    subtype: None,
+                },
+                zql_engine::SchemaObjectSummary {
+                    kind: SchemaObjectKind::Trigger,
+                    schema_name: Some("sales".into()),
+                    name: "trg_audit".into(),
+                    status: "VALID".into(),
+                    object_key: "Trigger:sales:trg_audit".into(),
+                    subtype: None,
+                },
+            ]),
+        };
+
+        let cat = build_schema_catalog_from_complete(
+            7,
+            Some("sales".into()),
+            vec!["sales".into(), "analytics".into()],
+            &complete,
+        );
+
+        assert!(cat.objects_loaded);
+        assert!(!cat.remarks_loaded);
+        assert!(!cat.has_more, "无前端截断阈值下 has_more 必须为 false");
+        assert!(!cat.truncated);
+        assert_eq!(cat.active_schema.as_deref(), Some("sales"));
+        assert_eq!(cat.tables.len(), 500, "超过 200 张表也不应截断");
+        assert_eq!(cat.views.len(), 1, "VIEW 必须去重且保留原始 remarks");
+        assert_eq!(cat.views[0].comment.as_deref(), Some("订单视图"));
+        assert_eq!(cat.materialized_views.len(), 1, "MATERIALIZED_VIEW 必须去重");
+        assert_eq!(cat.functions.len(), 1);
+        assert_eq!(cat.functions[0].comment.as_deref(), Some("SCALAR"));
+        assert_eq!(cat.procedures.len(), 1);
+        assert_eq!(cat.sequences.len(), 1);
+        assert_eq!(cat.triggers.len(), 1);
+        assert_eq!(cat.total_count, 506);
+        assert_eq!(cat.loaded_count(), 506);
+    }
+
+    #[test]
+    fn namespace_fetch_isolation_and_error_retry_never_creates_empty_catalog_shell() {
+        let mut state = AppState::new(None);
+        // 首次连接未拉取命名空间：允许拉取
+        assert!(should_fetch_connection_namespaces(&state, 42));
+        assert!(!state.catalogs.contains_key(&42));
+
+        // 正在加载时阻止并发重复拉取
+        state.namespaces.insert(
+            42,
+            zql_ui_shell::NamespaceListState {
+                schemas: Vec::new(),
+                loading: true,
+                error: None,
+            },
+        );
+        assert!(!should_fetch_connection_namespaces(&state, 42));
+        assert!(!state.catalogs.contains_key(&42));
+
+        // 加载失败时允许在切换页签/连接后自动重试
+        state.namespaces.insert(
+            42,
+            zql_ui_shell::NamespaceListState {
+                schemas: Vec::new(),
+                loading: false,
+                error: Some("connection timeout".into()),
+            },
+        );
+        assert!(should_fetch_connection_namespaces(&state, 42));
+        assert!(!state.catalogs.contains_key(&42));
+
+        // 成功后写入 namespaces 且绝不在 catalogs / schema_catalogs 中制造空壳目录
+        let _ = state.apply_set_connection_namespaces(42, vec!["public".into(), "analytics".into()]);
+        assert!(!should_fetch_connection_namespaces(&state, 42));
+        assert_eq!(state.connection_schema_names(42), &["public", "analytics"]);
+        assert!(!state.catalogs.contains_key(&42));
+        assert!(state.schema_catalog_ref(42, Some("public")).is_none());
+
+        // 真实返回 0 个命名空间也不应死循环重复拉取
+        let _ = state.apply_set_connection_namespaces(99, Vec::new());
+        assert!(!should_fetch_connection_namespaces(&state, 99));
+    }
+
+    #[test]
+    fn explorer_object_remarks_load_only_when_enabled_and_unloaded() {
+        let mut state = AppState::new(None);
+        let mut cat = SchemaCatalog {
+            active_schema: Some("public".into()),
+            schemas: vec!["public".into()],
+            objects_loaded: true,
+            remarks_loaded: false,
+            ..Default::default()
+        };
+        cat.push_items_dedup(vec![CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: "users".into(),
+            object_type: "TABLE".into(),
+            kind: None,
+            comment: None,
+        }]);
+        state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
+
+        let mut in_flight = HashSet::new();
+        // 默认关闭注释开关：绝不触发慢注释查库
+        assert!(!state.explorer_show_comments);
+        assert!(!should_load_explorer_object_remarks(
+            &state,
+            &in_flight,
+            1,
+            Some("public")
+        ));
+
+        // 开启开关后：允许按需拉取
+        state.explorer_show_comments = true;
+        assert!(should_load_explorer_object_remarks(
+            &state,
+            &in_flight,
+            1,
+            Some("public")
+        ));
+
+        // 在途去重：同一 (cid, schema) 不重复触发
+        in_flight.insert((1, "public".to_string()));
+        assert!(!should_load_explorer_object_remarks(
+            &state,
+            &in_flight,
+            1,
+            Some("PUBLIC")
+        ));
+        in_flight.clear();
+
+        // 回填完成（remarks_loaded = true）后不再重复查询
+        let mut remarks = HashMap::new();
+        remarks.insert("users".to_string(), "用户表".to_string());
+        assert!(state.apply_schema_object_remarks(1, Some("public"), &remarks));
+        assert!(!should_load_explorer_object_remarks(
+            &state,
+            &in_flight,
+            1,
+            Some("public")
+        ));
+    }
+
+    #[test]
+    fn metadata_invalidation_only_refreshes_matching_sidebar_scope() {
+        // 不同连接不刷新左侧
+        assert!(!should_refresh_explorer_on_invalidation(
+            Some(1),
+            Some("s1"),
+            Some("s1"),
+            2,
+            Some("s1")
+        ));
+        // 同连接但后台 SQL 页签在 S2 执行 DDL，不覆盖左侧 S1 对象树
+        assert!(!should_refresh_explorer_on_invalidation(
+            Some(1),
+            Some("s1"),
+            Some("s1"),
+            1,
+            Some("s2")
+        ));
+        // 同连接同 Schema（忽略大小写与空白）才刷新左侧
+        assert!(should_refresh_explorer_on_invalidation(
+            Some(1),
+            Some("S1"),
+            Some("S1"),
+            1,
+            Some("  s1 ")
+        ));
+        // 同连接全连接失效（schema == None）刷新左侧
+        assert!(should_refresh_explorer_on_invalidation(
+            Some(1),
+            Some("s1"),
+            Some("s1"),
+            1,
+            None
+        ));
+        // explorer_schema 尚未显式设置时，按 active_catalog_schema 守卫不被 S2 覆盖
+        assert!(!should_refresh_explorer_on_invalidation(
+            Some(1),
+            None,
+            Some("s1"),
+            1,
+            Some("s2")
+        ));
+        assert!(should_refresh_explorer_on_invalidation(
+            Some(1),
+            None,
+            Some("s1"),
+            1,
+            Some("s1")
+        ));
+    }
+
+    #[test]
+    fn workbench_source_guards_enforce_unthrottled_catalog_and_deferred_modal_guard() {
+        let workbench_src = include_str!("workbench.rs");
+        let prod_end = workbench_src
+            .find("#[cfg(test)]")
+            .unwrap_or(workbench_src.len());
+        let prod = &workbench_src[..prod_end];
+        assert!(
+            !prod.contains("EXPLORER_PAGE_SIZE"),
+            "workbench.rs 生产代码不得残留 EXPLORER_PAGE_SIZE 前端分页切片"
+        );
+        assert!(
+            prod.contains("list_complete_schema_catalog"),
+            "workbench.rs 必须接入 list_complete_schema_catalog 全量共享目录"
+        );
+        assert!(
+            prod.contains("GlobalState::is_in_deferred_context(cx)"),
+            "close_topmost_modal 必须校验 GlobalState::is_in_deferred_context(cx)"
+        );
+
+        let app_src = include_str!("app.rs");
+        let app_prod_end = app_src.find("#[cfg(test)]").unwrap_or(app_src.len());
+        assert!(
+            app_src[..app_prod_end].contains("GlobalState::is_in_deferred_context(cx)"),
+            "app.rs 全局 CloseModal 入口必须校验 GlobalState::is_in_deferred_context(cx)"
+        );
     }
 }

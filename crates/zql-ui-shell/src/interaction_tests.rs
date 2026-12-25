@@ -1165,3 +1165,97 @@ fn resource_explorer_filters_immediately_without_debounce_at_or_below_2000_objec
         assert!(!view.has_load_more_or_server_search_row());
     });
 }
+
+#[test]
+fn explorer_show_comments_defaults_false_and_apply_schema_object_remarks_marks_loaded() {
+    let mut state = AppState::new(None);
+    assert!(
+        !state.explorer_show_comments,
+        "侧栏对象注释默认应关闭以保障首屏快路径"
+    );
+
+    let fp_off = ResourceExplorerView::compute_watch_fingerprint(&state);
+    state.explorer_show_comments = true;
+    let fp_on = ResourceExplorerView::compute_watch_fingerprint(&state);
+    assert_ne!(fp_off, fp_on, "注释开关变化必须刷新侧栏观察指纹");
+
+    state.active_connection_id = Some(1);
+    state.explorer_schema = Some("public".into());
+    let mut cat = SchemaCatalog {
+        active_schema: Some("public".into()),
+        schemas: vec!["public".into()],
+        objects_loaded: true,
+        ..Default::default()
+    };
+    cat.push_items_dedup(vec![
+        make_table(1, "public", "orders"),
+        CatalogObjectItem {
+            connection_id: 1,
+            schema: Some("public".into()),
+            name: "v_orders".into(),
+            object_type: "VIEW".into(),
+            kind: Some(SchemaObjectKind::View),
+            comment: None,
+        },
+    ]);
+    state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
+    let rev_initial = state.schema_catalog_ref(1, Some("public")).unwrap().revision;
+    assert!(!state.schema_catalog_ref(1, Some("public")).unwrap().remarks_loaded);
+
+    // Empty remarks map still sets `remarks_loaded = true` without bumping revision
+    let empty_remarks = std::collections::HashMap::new();
+    assert!(!state.apply_schema_object_remarks(1, Some("public"), &empty_remarks));
+    let after_empty = state.schema_catalog_ref(1, Some("public")).unwrap();
+    assert!(after_empty.remarks_loaded);
+    assert_eq!(after_empty.revision, rev_initial);
+
+    // Non-empty remarks (exact + case-insensitive) populate comments and bump revision once
+    let mut remarks = std::collections::HashMap::new();
+    remarks.insert("orders".to_string(), "订单主表".to_string());
+    remarks.insert("V_ORDERS".to_string(), "订单汇总视图".to_string());
+    assert!(state.apply_schema_object_remarks(1, Some("public"), &remarks));
+    let after_fill = state.schema_catalog_ref(1, Some("public")).unwrap();
+    assert!(after_fill.remarks_loaded);
+    assert!(after_fill.revision > rev_initial);
+    assert_eq!(after_fill.tables[0].comment.as_deref(), Some("订单主表"));
+    assert_eq!(after_fill.views[0].comment.as_deref(), Some("订单汇总视图"));
+    assert_eq!(
+        state.catalogs.get(&1).unwrap().tables[0].comment.as_deref(),
+        Some("订单主表")
+    );
+
+    // Re-applying identical remarks is idempotent and does not bump revision
+    let rev_after_fill = after_fill.revision;
+    assert!(!state.apply_schema_object_remarks(1, Some("public"), &remarks));
+    assert_eq!(
+        state.schema_catalog_ref(1, Some("public")).unwrap().revision,
+        rev_after_fill
+    );
+}
+
+#[gpui_kit::test]
+fn set_explorer_show_comments_emits_event_only_on_change(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let state = cx.new(|_| AppState::new(None));
+    let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    let emitted_cb = emitted.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&state, move |_, ev: &WorkbenchEvent, _| {
+            if let WorkbenchEvent::ExplorerShowCommentsChanged(v) = ev {
+                emitted_cb.borrow_mut().push(*v);
+            }
+        })
+    });
+
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            assert!(!s.explorer_show_comments);
+            s.set_explorer_show_comments(false, cx);
+            s.set_explorer_show_comments(true, cx);
+            s.set_explorer_show_comments(true, cx);
+            s.set_explorer_show_comments(false, cx);
+        });
+    });
+
+    assert_eq!(*emitted.borrow(), vec![true, false]);
+}

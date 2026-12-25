@@ -486,6 +486,8 @@ pub struct SchemaCatalog {
     pub functions: Vec<CatalogObjectItem>,
     /// 仅当对象清单真正从引擎加载完成后置为 `true`；仅拉取命名空间列表时保持 `false`。
     pub objects_loaded: bool,
+    /// 按需表/视图注释是否已通过 `list_object_remarks` 回填，避免同一 Schema 重复查慢注释。
+    pub remarks_loaded: bool,
     /// 后端引擎是否报告目录存在截断（常规全量加载下为 `false`）。
     pub truncated: bool,
     pub loading: bool,
@@ -619,6 +621,46 @@ impl SchemaCatalog {
         out.extend(self.procedures.iter());
         out.extend(self.functions.iter());
         out
+    }
+
+    /// 将按需拉取的表/视图注释回填到当前目录并标记 `remarks_loaded = true`；
+    /// 仅当至少一个对象的注释文本发生变化时返回 `true`。
+    pub fn apply_object_remarks(&mut self, remarks: &HashMap<String, String>) -> bool {
+        self.remarks_loaded = true;
+        if remarks.is_empty() {
+            return false;
+        }
+        let lower_map: HashMap<String, &str> = remarks
+            .iter()
+            .filter_map(|(k, v)| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| (k.to_ascii_lowercase(), trimmed))
+            })
+            .collect();
+        if lower_map.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for bucket in [
+            &mut self.tables,
+            &mut self.views,
+            &mut self.materialized_views,
+        ] {
+            for item in bucket.iter_mut() {
+                let found = remarks
+                    .get(&item.name)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| lower_map.get(&item.name.to_ascii_lowercase()).copied());
+                if let Some(remark) = found
+                    && item.comment.as_deref() != Some(remark)
+                {
+                    item.comment = Some(remark.to_string());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -837,6 +879,7 @@ pub enum WorkbenchEvent {
     OpenCommandPalette,
     OpenObjectSearch,
     ToggleExplorer,
+    ExplorerShowCommentsChanged(bool),
     ToggleTheme,
     RequestConfirmation {
         prompt: ConfirmationPrompt,
@@ -948,6 +991,8 @@ pub struct AppState {
     pub explorer_collapsed: bool,
     pub explorer_width: f32,
     pub explorer_schema: Option<String>,
+    /// 侧栏对象树是否显示表/视图注释（默认 `false`，首屏仅展示对象名、开启后按需异步回填注释）。
+    pub explorer_show_comments: bool,
     pub catalogs: HashMap<i64, SchemaCatalog>,
     /// Shared per-`(connection_id, normalized_schema)` read-only object catalog cache reused by
     /// Resource Explorer, SQL completion, and `ObjectSearchModal` (`⌘P`).
@@ -1088,6 +1133,7 @@ impl AppState {
             explorer_collapsed: prefs.explorer_collapsed,
             explorer_width: prefs.explorer_width.clamp(200.0, 560.0),
             explorer_schema: None,
+            explorer_show_comments: false,
             catalogs: HashMap::new(),
             schema_catalogs: HashMap::new(),
             namespaces: HashMap::new(),
@@ -1532,6 +1578,53 @@ impl AppState {
         cx.notify();
     }
 
+    /// 将按需拉取的表/视图注释回填到 `(connection_id, schema)` 共享目录与匹配的左侧目录缓存，
+    /// 置 `remarks_loaded = true` 防止重复查库；仅当注释内容实际变化时递增 `revision` 并返回 `true`。
+    pub fn apply_schema_object_remarks(
+        &mut self,
+        connection_id: i64,
+        schema: Option<&str>,
+        remarks: &HashMap<String, String>,
+    ) -> bool {
+        let key = normalize_schema_key(schema);
+        let mut comments_changed = false;
+        if let Some(arc) = self.schema_catalogs.get_mut(&(connection_id, key.clone())) {
+            let inner = Arc::make_mut(arc);
+            if inner.apply_object_remarks(remarks) {
+                comments_changed = true;
+            }
+        }
+        if comments_changed {
+            let rev = self.next_catalog_revision();
+            if let Some(arc) = self.schema_catalogs.get_mut(&(connection_id, key)) {
+                Arc::make_mut(arc).revision = rev;
+            }
+            if let Some(cat) = self.catalogs.get_mut(&connection_id)
+                && cat.matches_schema(schema)
+            {
+                cat.apply_object_remarks(remarks);
+                cat.revision = rev;
+            }
+        } else if let Some(cat) = self.catalogs.get_mut(&connection_id)
+            && cat.matches_schema(schema)
+        {
+            cat.remarks_loaded = true;
+        }
+        comments_changed
+    }
+
+    pub fn set_schema_object_remarks(
+        &mut self,
+        connection_id: i64,
+        schema: Option<&str>,
+        remarks: &HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_schema_object_remarks(connection_id, schema, remarks) {
+            cx.notify();
+        }
+    }
+
     pub fn apply_invalidate_schema_catalog(
         &mut self,
         connection_id: i64,
@@ -1812,6 +1905,14 @@ impl AppState {
         self.persist_preferences();
         cx.emit(WorkbenchEvent::ToggleExplorer);
         cx.notify();
+    }
+
+    pub fn set_explorer_show_comments(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.explorer_show_comments != show {
+            self.explorer_show_comments = show;
+            cx.emit(WorkbenchEvent::ExplorerShowCommentsChanged(show));
+            cx.notify();
+        }
     }
 
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
