@@ -131,10 +131,10 @@ impl AgentBackend for OracleAgentBackend {
             "tnsProbe": true,
             "ociFeatureCompiled": cfg!(feature = "oci"),
             "ociLibraryDetected": oci_lib.as_ref().map(|p| p.display().to_string()),
-            "multiResultSet": true,
-            "invokeRoutine": true,
-            "inspectRoutineParameters": true,
-            "dbmsOutput": true,
+            "multiResultSet": false,
+            "invokeRoutine": cfg!(feature = "oci"),
+            "inspectRoutineParameters": cfg!(feature = "oci"),
+            "dbmsOutput": false,
         })
     }
 
@@ -204,10 +204,15 @@ mod oci_dyn {
         RawObjectSummary, ResultColumn, RoutineInvokeParams, RoutineInvokeResult,
         RoutineParameterInfo, UpdateResponsePayload,
     };
+    use crate::sql_util::{
+        PlaceholderStyle, extract_bounded_c_string, format_qualified_routine_name,
+        namespace_candidates, quote_double_ident, rewrite_qmark_placeholders,
+    };
     use crate::url::OracleConnectTarget;
     use libloading::Library;
-    use std::ffi::{CStr, CString, c_char, c_int, c_short, c_uchar, c_uint, c_ushort, c_void};
+    use std::ffi::{CString, c_char, c_int, c_short, c_uchar, c_uint, c_ushort, c_void};
     use std::ptr;
+    use std::sync::Mutex as StdMutex;
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
 
@@ -219,19 +224,19 @@ mod oci_dyn {
     const OCI_HTYPE_ERROR: u32 = 2;
     const OCI_HTYPE_SVCCTX: u32 = 3;
     const OCI_HTYPE_STMT: u32 = 4;
-    const OCI_HTYPE_DESCRIBE: u32 = 14;
     const OCI_DTYPE_PARAM: u32 = 53;
 
     const OCI_NTV_SYNTAX: u32 = 1;
     const OCI_COMMIT_ON_SUCCESS: u32 = 0x20;
     const OCI_FETCH_NEXT: u16 = 0x02;
 
+    const OCI_ATTR_DATA_SIZE: u32 = 1;
+    const OCI_ATTR_DATA_TYPE: u32 = 2;
+    const OCI_ATTR_NAME: u32 = 4;
+    const OCI_ATTR_IS_NULL: u32 = 7;
+    const OCI_ATTR_ROW_COUNT: u32 = 9;
     const OCI_ATTR_PARAM_COUNT: u32 = 18;
     const OCI_ATTR_STMT_TYPE: u32 = 24;
-    const OCI_ATTR_ROW_COUNT: u32 = 9;
-    const OCI_ATTR_NAME: u32 = 4;
-    const OCI_ATTR_DATA_TYPE: u32 = 2;
-    const OCI_ATTR_IS_NULL: u32 = 7;
 
     const OCI_STMT_SELECT: u16 = 1;
     const SQLT_STR: u16 = 5;
@@ -239,6 +244,9 @@ mod oci_dyn {
     const OCI_SUCCESS: i32 = 0;
     const OCI_SUCCESS_WITH_INFO: i32 = 1;
     const OCI_NO_DATA: i32 = 100;
+    const ORA_TRUNCATED_RCODE: u16 = 1406;
+    const MIN_FETCH_BUF_BYTES: usize = 4096;
+    const MAX_FETCH_BUF_BYTES: usize = 65536;
 
     type FnOciEnvCreate = unsafe extern "C" fn(
         envhpp: *mut *mut c_void,
@@ -260,6 +268,7 @@ mod oci_dyn {
     ) -> i32;
 
     type FnOciHandleFree = unsafe extern "C" fn(hndlp: *mut c_void, htype: u32) -> i32;
+    type FnOciDescriptorFree = unsafe extern "C" fn(descp: *mut c_void, dtype: u32) -> i32;
 
     type FnOciErrorGet = unsafe extern "C" fn(
         hndlp: *mut c_void,
@@ -388,10 +397,11 @@ mod oci_dyn {
     type FnOciBreak = unsafe extern "C" fn(hndlp: *mut c_void, errhp: *mut c_void) -> i32;
 
     struct OciSymbols {
-        _lib: Library,
+        _lib: Option<Library>,
         env_create: FnOciEnvCreate,
         handle_alloc: FnOciHandleAlloc,
         handle_free: FnOciHandleFree,
+        descriptor_free: FnOciDescriptorFree,
         error_get: FnOciErrorGet,
         logon2: FnOciLogon2,
         logoff: FnOciLogoff,
@@ -428,6 +438,7 @@ mod oci_dyn {
                 let env_create = sym!(b"OCIEnvCreate\0", FnOciEnvCreate);
                 let handle_alloc = sym!(b"OCIHandleAlloc\0", FnOciHandleAlloc);
                 let handle_free = sym!(b"OCIHandleFree\0", FnOciHandleFree);
+                let descriptor_free = sym!(b"OCIDescriptorFree\0", FnOciDescriptorFree);
                 let error_get = sym!(b"OCIErrorGet\0", FnOciErrorGet);
                 let logon2 = sym!(b"OCILogon2\0", FnOciLogon2);
                 let logoff = sym!(b"OCILogoff\0", FnOciLogoff);
@@ -445,10 +456,11 @@ mod oci_dyn {
                 let oci_break = sym!(b"OCIBreak\0", FnOciBreak);
 
                 Ok(Self {
-                    _lib: lib,
+                    _lib: Some(lib),
                     env_create,
                     handle_alloc,
                     handle_free,
+                    descriptor_free,
                     error_get,
                     logon2,
                     logoff,
@@ -469,13 +481,80 @@ mod oci_dyn {
         }
     }
 
+    struct OciBreakHandles {
+        svchp: *mut c_void,
+        errhp: *mut c_void,
+        oci_break: FnOciBreak,
+    }
+
+    // SAFETY: OCI environment is initialized with `OCI_THREADED`, and `OCIBreak` is explicitly
+    // thread-safe for interrupting an active OCI call while `break_ctx` is cleared before logoff/free.
+    unsafe impl Send for OciBreakHandles {}
+
+    type SharedBreakCtx = Arc<StdMutex<Option<OciBreakHandles>>>;
+
+    async fn trigger_oci_break(break_ctx: &SharedBreakCtx) {
+        let ctx = break_ctx.clone();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                if let Ok(guard) = ctx.lock()
+                    && let Some(ref h) = *guard
+                {
+                    unsafe {
+                        let _ = (h.oci_break)(h.svchp, h.errhp);
+                    }
+                }
+            }),
+        )
+        .await;
+    }
+
+    struct OciStmtGuard<'a> {
+        state: &'a OciHandleState,
+        stmthp: *mut c_void,
+    }
+
+    impl Drop for OciStmtGuard<'_> {
+        fn drop(&mut self) {
+            if !self.stmthp.is_null() {
+                unsafe {
+                    let _ = (self.state.syms.stmt_release)(
+                        self.stmthp,
+                        self.state.errhp,
+                        ptr::null(),
+                        0,
+                        OCI_DEFAULT,
+                    );
+                }
+            }
+        }
+    }
+
+    struct OciParamGuard<'a> {
+        state: &'a OciHandleState,
+        parmp: *mut c_void,
+    }
+
+    impl Drop for OciParamGuard<'_> {
+        fn drop(&mut self) {
+            if !self.parmp.is_null() {
+                unsafe {
+                    let _ = (self.state.syms.descriptor_free)(self.parmp, OCI_DTYPE_PARAM);
+                }
+            }
+        }
+    }
+
     struct OciHandleState {
         syms: OciSymbols,
         envhp: *mut c_void,
         errhp: *mut c_void,
         svchp: *mut c_void,
+        logged_in: bool,
         in_tx: bool,
         closed: bool,
+        break_ctx: SharedBreakCtx,
     }
 
     // SAFETY: All access to OCI handles is serialized behind `tokio::sync::Mutex` and OCI is
@@ -497,10 +576,7 @@ mod oci_dyn {
                     OCI_HTYPE_ERROR,
                 );
                 if status == OCI_SUCCESS || status == OCI_SUCCESS_WITH_INFO {
-                    let msg = CStr::from_ptr(buf.as_ptr() as *const c_char)
-                        .to_string_lossy()
-                        .trim()
-                        .to_string();
+                    let msg = extract_bounded_c_string(&buf, None).trim().to_string();
                     if !msg.is_empty() {
                         return msg;
                     }
@@ -521,6 +597,27 @@ mod oci_dyn {
             }
         }
 
+        fn activate_schema(&self, namespace: &str, locale: Locale) -> RpcResult<()> {
+            let candidates = namespace_candidates(namespace, true);
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            let mut last_err = None;
+            for candidate in candidates {
+                let quoted = quote_double_ident(&candidate);
+                match self.execute_sql(
+                    &format!("ALTER SESSION SET CURRENT_SCHEMA = {quoted}"),
+                    &[],
+                    0,
+                    locale,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| RpcError::sql_error("failed to switch schema")))
+        }
+
         fn execute_sql(
             &self,
             sql: &str,
@@ -528,7 +625,7 @@ mod oci_dyn {
             max_rows: usize,
             locale: Locale,
         ) -> RpcResult<QueryResponsePayload> {
-            let rewritten = rewrite_qmark_to_oci_binds(sql);
+            let rewritten = rewrite_qmark_placeholders(sql, PlaceholderStyle::OciColon, true);
             let mut stmthp: *mut c_void = ptr::null_mut();
             let rc = unsafe {
                 (self.syms.stmt_prepare2)(
@@ -544,6 +641,10 @@ mod oci_dyn {
                 )
             };
             self.check(rc, i18n::oci_prepare_failed(locale), locale)?;
+            let stmt_guard = OciStmtGuard {
+                state: self,
+                stmthp,
+            };
 
             // Keep CString buffers alive across execute
             let mut bound_cstrings: Vec<CString> = Vec::with_capacity(params.len());
@@ -569,7 +670,7 @@ mod oci_dyn {
                 };
                 let brc = unsafe {
                     (self.syms.bind_by_pos)(
-                        stmthp,
+                        stmt_guard.stmthp,
                         &mut bindp,
                         self.errhp,
                         pos,
@@ -585,9 +686,6 @@ mod oci_dyn {
                     )
                 };
                 if brc != OCI_SUCCESS && brc != OCI_SUCCESS_WITH_INFO {
-                    unsafe {
-                        (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
-                    }
                     return Err(RpcError::sql_error(i18n::oci_bind_failed(
                         locale,
                         pos,
@@ -600,7 +698,7 @@ mod oci_dyn {
             unsafe {
                 let mut sz = std::mem::size_of::<u16>() as u32;
                 (self.syms.attr_get)(
-                    stmthp,
+                    stmt_guard.stmthp,
                     OCI_HTYPE_STMT,
                     &mut stmt_type as *mut u16 as *mut c_void,
                     &mut sz,
@@ -620,7 +718,7 @@ mod oci_dyn {
             let exec_rc = unsafe {
                 (self.syms.stmt_execute)(
                     self.svchp,
-                    stmthp,
+                    stmt_guard.stmthp,
                     self.errhp,
                     iters,
                     0,
@@ -630,11 +728,7 @@ mod oci_dyn {
                 )
             };
             if exec_rc != OCI_SUCCESS && exec_rc != OCI_SUCCESS_WITH_INFO {
-                let err_msg = self.last_error(locale);
-                unsafe {
-                    (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
-                }
-                return Err(RpcError::sql_error(err_msg));
+                return Err(RpcError::sql_error(self.last_error(locale)));
             }
 
             if !is_select {
@@ -642,14 +736,13 @@ mod oci_dyn {
                 unsafe {
                     let mut sz = std::mem::size_of::<u32>() as u32;
                     (self.syms.attr_get)(
-                        stmthp,
+                        stmt_guard.stmthp,
                         OCI_HTYPE_STMT,
                         &mut affected as *mut u32 as *mut c_void,
                         &mut sz,
                         OCI_ATTR_ROW_COUNT,
                         self.errhp,
                     );
-                    (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
                 }
                 return Ok(QueryResponsePayload {
                     columns: vec![],
@@ -661,12 +754,12 @@ mod oci_dyn {
                 });
             }
 
-            // Describe columns
+            // Describe columns (freeing each OCI_DTYPE_PARAM descriptor via OciParamGuard)
             let mut col_count: u32 = 0;
             unsafe {
                 let mut sz = std::mem::size_of::<u32>() as u32;
                 (self.syms.attr_get)(
-                    stmthp,
+                    stmt_guard.stmthp,
                     OCI_HTYPE_STMT,
                     &mut col_count as *mut u32 as *mut c_void,
                     &mut sz,
@@ -679,26 +772,31 @@ mod oci_dyn {
             let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(col_count as usize);
             let mut fetch_inds: Vec<c_short> = vec![0; col_count as usize];
             let mut fetch_lens: Vec<c_ushort> = vec![0; col_count as usize];
+            let mut fetch_rcodes: Vec<c_ushort> = vec![0; col_count as usize];
             let mut seen = std::collections::HashMap::<String, usize>::new();
 
             for pos in 1..=col_count {
                 let mut parmp: *mut c_void = ptr::null_mut();
-                unsafe {
+                let prc = unsafe {
                     (self.syms.param_get)(
-                        stmthp,
+                        stmt_guard.stmthp,
                         OCI_HTYPE_STMT,
                         self.errhp,
                         &mut parmp,
                         pos,
-                    );
-                }
+                    )
+                };
+                self.check(prc, "OCIParamGet", locale)?;
+                let param_guard = OciParamGuard { state: self, parmp };
+
                 let mut name_ptr: *mut c_char = ptr::null_mut();
                 let mut name_len: u32 = 0;
                 let mut dtype: u16 = 0;
+                let mut data_size: u16 = 0;
                 let mut is_null: u8 = 1;
                 unsafe {
                     (self.syms.attr_get)(
-                        parmp,
+                        param_guard.parmp,
                         OCI_DTYPE_PARAM,
                         &mut name_ptr as *mut *mut c_char as *mut c_void,
                         &mut name_len,
@@ -707,16 +805,25 @@ mod oci_dyn {
                     );
                     let mut dsz = std::mem::size_of::<u16>() as u32;
                     (self.syms.attr_get)(
-                        parmp,
+                        param_guard.parmp,
                         OCI_DTYPE_PARAM,
                         &mut dtype as *mut u16 as *mut c_void,
                         &mut dsz,
                         OCI_ATTR_DATA_TYPE,
                         self.errhp,
                     );
+                    let mut ssz = std::mem::size_of::<u16>() as u32;
+                    (self.syms.attr_get)(
+                        param_guard.parmp,
+                        OCI_DTYPE_PARAM,
+                        &mut data_size as *mut u16 as *mut c_void,
+                        &mut ssz,
+                        OCI_ATTR_DATA_SIZE,
+                        self.errhp,
+                    );
                     let mut nsz = std::mem::size_of::<u8>() as u32;
                     (self.syms.attr_get)(
-                        parmp,
+                        param_guard.parmp,
                         OCI_DTYPE_PARAM,
                         &mut is_null as *mut u8 as *mut c_void,
                         &mut nsz,
@@ -748,14 +855,19 @@ mod oci_dyn {
                     editable: false,
                 });
 
-                buffers.push(vec![0u8; 4096]);
+                // Size buffer generously (UTF-8 expansion + NUL) up to 64 KiB; truncation is explicitly detected below.
+                let buf_size = usize::from(data_size)
+                    .saturating_mul(4)
+                    .saturating_add(64)
+                    .clamp(MIN_FETCH_BUF_BYTES, MAX_FETCH_BUF_BYTES);
+                buffers.push(vec![0u8; buf_size]);
             }
 
             for (idx, buf) in buffers.iter_mut().enumerate() {
                 let mut defnp: *mut c_void = ptr::null_mut();
                 let rc = unsafe {
                     (self.syms.define_by_pos)(
-                        stmthp,
+                        stmt_guard.stmthp,
                         &mut defnp,
                         self.errhp,
                         (idx + 1) as u32,
@@ -764,14 +876,11 @@ mod oci_dyn {
                         SQLT_STR,
                         &mut fetch_inds[idx],
                         &mut fetch_lens[idx],
-                        ptr::null_mut(),
+                        &mut fetch_rcodes[idx],
                         OCI_DEFAULT,
                     )
                 };
                 if rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO {
-                    unsafe {
-                        (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
-                    }
                     return Err(RpcError::sql_error(i18n::oci_define_column_failed(
                         locale,
                         &self.last_error(locale),
@@ -782,18 +891,24 @@ mod oci_dyn {
             let mut rows = Vec::new();
             let mut has_more = false;
             loop {
+                fetch_inds.fill(0);
+                fetch_lens.fill(0);
+                fetch_rcodes.fill(0);
                 let frc = unsafe {
-                    (self.syms.stmt_fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT)
+                    (self.syms.stmt_fetch2)(
+                        stmt_guard.stmthp,
+                        self.errhp,
+                        1,
+                        OCI_FETCH_NEXT,
+                        0,
+                        OCI_DEFAULT,
+                    )
                 };
                 if frc == OCI_NO_DATA {
                     break;
                 }
                 if frc != OCI_SUCCESS && frc != OCI_SUCCESS_WITH_INFO {
-                    let err_msg = self.last_error(locale);
-                    unsafe {
-                        (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
-                    }
-                    return Err(RpcError::sql_error(err_msg));
+                    return Err(RpcError::sql_error(self.last_error(locale)));
                 }
                 if max_rows > 0 && rows.len() >= max_rows {
                     has_more = true;
@@ -801,22 +916,23 @@ mod oci_dyn {
                 }
                 let mut row = Vec::with_capacity(col_count as usize);
                 for idx in 0..(col_count as usize) {
-                    if fetch_inds[idx] == -1 {
+                    let ind = fetch_inds[idx];
+                    if ind == -1 {
                         row.push(CellValue::Null);
+                    } else if ind == -2 || ind > 0 || fetch_rcodes[idx] == ORA_TRUNCATED_RCODE {
+                        return Err(RpcError::sql_error(i18n::oci_column_truncated(
+                            locale,
+                            &columns[idx].label,
+                        )));
                     } else {
                         let len = (fetch_lens[idx] as usize).min(buffers[idx].len());
-                        let text = String::from_utf8_lossy(&buffers[idx][..len]).to_string();
+                        let text = extract_bounded_c_string(&buffers[idx], Some(len));
                         row.push(CellValue::String(text));
                     }
                 }
                 rows.push(row);
             }
 
-            unsafe {
-                (self.syms.stmt_release)(stmthp, self.errhp, ptr::null(), 0, OCI_DEFAULT);
-            }
-
-            let _ = OCI_HTYPE_DESCRIBE;
             Ok(QueryResponsePayload {
                 columns,
                 rows,
@@ -832,11 +948,15 @@ mod oci_dyn {
                 return;
             }
             self.closed = true;
+            if let Ok(mut guard) = self.break_ctx.lock() {
+                *guard = None;
+            }
             unsafe {
-                if !self.svchp.is_null() {
+                if self.logged_in && !self.svchp.is_null() {
                     let _ = (self.syms.logoff)(self.svchp, self.errhp);
-                    self.svchp = ptr::null_mut();
+                    self.logged_in = false;
                 }
+                self.svchp = ptr::null_mut();
                 if !self.errhp.is_null() {
                     let _ = (self.syms.handle_free)(self.errhp, OCI_HTYPE_ERROR);
                     self.errhp = ptr::null_mut();
@@ -859,6 +979,7 @@ mod oci_dyn {
         db_type: String,
         username: String,
         state: Arc<Mutex<OciHandleState>>,
+        break_ctx: SharedBreakCtx,
     }
 
     impl OciSession {
@@ -878,6 +999,8 @@ mod oci_dyn {
             } else {
                 req.db_type.clone()
             };
+            let break_ctx: SharedBreakCtx = Arc::new(StdMutex::new(None));
+            let break_ctx_init = break_ctx.clone();
 
             let state = tokio::task::spawn_blocking(move || -> RpcResult<OciHandleState> {
                 let syms = OciSymbols::load(&lib_path, locale)?;
@@ -911,12 +1034,22 @@ mod oci_dyn {
                     )));
                 }
 
-                let mut svchp: *mut c_void = ptr::null_mut();
+                let mut state = OciHandleState {
+                    syms,
+                    envhp,
+                    errhp,
+                    svchp: ptr::null_mut(),
+                    logged_in: false,
+                    in_tx: false,
+                    closed: false,
+                    break_ctx: break_ctx_init,
+                };
+
                 let rc = unsafe {
-                    (syms.logon2)(
-                        envhp,
-                        errhp,
-                        &mut svchp,
+                    (state.syms.logon2)(
+                        state.envhp,
+                        state.errhp,
+                        &mut state.svchp,
                         username.as_ptr(),
                         username.len() as u32,
                         password.as_ptr(),
@@ -926,28 +1059,29 @@ mod oci_dyn {
                         OCI_DEFAULT,
                     )
                 };
-                let state = OciHandleState {
-                    syms,
-                    envhp,
-                    errhp,
-                    svchp,
-                    in_tx: false,
-                    closed: false,
-                };
                 if rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO {
                     return Err(RpcError::bad_gateway(i18n::oci_login_failed(
                         locale,
                         &state.last_error(locale),
                     )));
                 }
+                state.logged_in = true;
+                if let Ok(mut guard) = state.break_ctx.lock() {
+                    *guard = Some(OciBreakHandles {
+                        svchp: state.svchp,
+                        errhp: state.errhp,
+                        oci_break: state.syms.oci_break,
+                    });
+                }
+
                 if let Some(ns) = default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let esc = ns.replace('"', "\"\"");
-                    let _ = state.execute_sql(
-                        &format!("ALTER SESSION SET CURRENT_SCHEMA = \"{esc}\""),
-                        &[],
-                        0,
-                        locale,
-                    );
+                    state.activate_schema(ns, locale).map_err(|err| {
+                        RpcError::bad_gateway(i18n::oci_default_schema_failed(
+                            locale,
+                            ns,
+                            &err.message,
+                        ))
+                    })?;
                 }
                 Ok(state)
             })
@@ -958,63 +1092,148 @@ mod oci_dyn {
                 db_type,
                 username: req.username.clone(),
                 state: Arc::new(Mutex::new(state)),
+                break_ctx,
             })
         }
+
+        async fn run_blocking<T, F>(&self, locale: Locale, f: F) -> RpcResult<T>
+        where
+            T: Send + 'static,
+            F: FnOnce(&mut OciHandleState) -> RpcResult<T> + Send + 'static,
+        {
+            let mut guard = self.state.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || f(&mut guard))
+                .await
+                .map_err(|e| RpcError::bad_gateway(i18n::oci_task_failed(locale, &e)))?
+        }
+
+        async fn run_blocking_cancellable<T, F>(
+            &self,
+            timeout_secs: u64,
+            cancel: CancellationToken,
+            locale: Locale,
+            is_routine: bool,
+            f: F,
+        ) -> RpcResult<T>
+        where
+            T: Send + 'static,
+            F: FnOnce(&mut OciHandleState) -> RpcResult<T> + Send + 'static,
+        {
+            let cancel_msg = || {
+                if is_routine {
+                    i18n::routine_cancelled(locale)
+                } else {
+                    i18n::sql_cancelled(locale)
+                }
+            };
+            if cancel.is_cancelled() {
+                return Err(RpcError::cancelled(cancel_msg()));
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+
+            let mut guard = tokio::select! {
+                g = self.state.clone().lock_owned() => g,
+                _ = cancel.cancelled() => return Err(RpcError::cancelled(cancel_msg())),
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(RpcError::timeout(i18n::sql_timeout(locale, timeout_secs)));
+                }
+            };
+
+            let mut task = tokio::task::spawn_blocking(move || f(&mut guard));
+            tokio::select! {
+                res = &mut task => {
+                    res.map_err(|e| RpcError::bad_gateway(i18n::oci_task_failed(locale, &e)))?
+                }
+                _ = cancel.cancelled() => {
+                    trigger_oci_break(&self.break_ctx).await;
+                    Err(RpcError::cancelled(cancel_msg()))
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    trigger_oci_break(&self.break_ctx).await;
+                    Err(RpcError::timeout(i18n::sql_timeout(locale, timeout_secs)))
+                }
+            }
+        }
+    }
+
+    fn owner_table_candidates(
+        namespace: Option<&str>,
+        fallback_username: &str,
+        table: &str,
+    ) -> Vec<(String, String)> {
+        let exact_owner = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_username.trim())
+            .to_string();
+        let exact_tbl = table.trim().to_string();
+        let upper_owner = exact_owner.to_ascii_uppercase();
+        let upper_tbl = exact_tbl.to_ascii_uppercase();
+        let mut out = vec![(exact_owner.clone(), exact_tbl.clone())];
+        if (upper_owner != exact_owner || upper_tbl != exact_tbl)
+            && !out.iter().any(|(o, t)| o == &upper_owner && t == &upper_tbl)
+        {
+            out.push((upper_owner, upper_tbl));
+        }
+        out
     }
 
     #[async_trait]
     impl AgentSessionHandle for OciSession {
         async fn ping(&self) -> RpcResult<()> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            guard.execute_sql("SELECT 1 FROM DUAL", &[], 1, locale)?;
-            Ok(())
+            self.run_blocking(locale, move |state| {
+                state.execute_sql("SELECT 1 FROM DUAL", &[], 1, locale)?;
+                Ok(())
+            })
+            .await
         }
 
         async fn server_info(&self) -> RpcResult<DatabaseServerInfo> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let mut buf = [0u8; 512];
-            let version = unsafe {
-                let rc = (guard.syms.server_version)(
-                    guard.svchp,
-                    guard.errhp,
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    OCI_HTYPE_SVCCTX as u8,
-                );
-                if rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO {
-                    CStr::from_ptr(buf.as_ptr() as *const c_char)
-                        .to_string_lossy()
-                        .trim()
-                        .to_string()
-                } else {
-                    "Oracle OCI".to_string()
-                }
-            };
-            let current_ns = guard
-                .execute_sql(
-                    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
-                    &[],
-                    1,
-                    locale,
-                )
-                .ok()
-                .and_then(|r| r.rows.into_iter().next())
-                .and_then(|r| r.into_iter().next())
-                .and_then(|v| v.as_text());
-            Ok(DatabaseServerInfo {
-                db_type: self.db_type.clone(),
-                product_name: if self.db_type == "oceanbase-oracle" {
-                    "OceanBase (Oracle Mode)".into()
-                } else {
-                    "Oracle".into()
-                },
-                product_version: version,
-                driver_name: "zql-agent-oracle (OCI dynamic)".into(),
-                current_namespace: current_ns,
-                current_user: Some(self.username.clone()),
+            let db_type = self.db_type.clone();
+            let username = self.username.clone();
+            self.run_blocking(locale, move |state| {
+                let mut buf = [0u8; 512];
+                let version = unsafe {
+                    let rc = (state.syms.server_version)(
+                        state.svchp,
+                        state.errhp,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        OCI_HTYPE_SVCCTX as u8,
+                    );
+                    if rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO {
+                        extract_bounded_c_string(&buf, None).trim().to_string()
+                    } else {
+                        "Oracle OCI".to_string()
+                    }
+                };
+                let current_ns = state
+                    .execute_sql(
+                        "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+                        &[],
+                        1,
+                        locale,
+                    )
+                    .ok()
+                    .and_then(|r| r.rows.into_iter().next())
+                    .and_then(|r| r.into_iter().next())
+                    .and_then(|v| v.as_text());
+                Ok(DatabaseServerInfo {
+                    product_name: if db_type == "oceanbase-oracle" {
+                        "OceanBase (Oracle Mode)".into()
+                    } else {
+                        "Oracle".into()
+                    },
+                    db_type,
+                    product_version: version,
+                    driver_name: "zql-agent-oracle (OCI dynamic)".into(),
+                    current_namespace: current_ns,
+                    current_user: Some(username),
+                })
             })
+            .await
         }
 
         async fn execute_query(
@@ -1022,138 +1241,167 @@ mod oci_dyn {
             sql: &str,
             params: &[CellValue],
             max_rows: usize,
-            _timeout_secs: u64,
+            timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<QueryResponsePayload> {
             let locale = i18n::current_locale();
-            if cancel.is_cancelled() {
-                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
-            }
-            let guard = self.state.lock().await;
-            let _ = &guard.syms.oci_break;
-            guard.execute_sql(sql, params, max_rows, locale)
+            let sql_owned = sql.to_string();
+            let params_owned = params.to_vec();
+            self.run_blocking_cancellable(timeout_secs, cancel, locale, false, move |state| {
+                state.execute_sql(&sql_owned, &params_owned, max_rows, locale)
+            })
+            .await
         }
 
         async fn execute_update(
             &self,
             sql: &str,
             params: &[CellValue],
-            _timeout_secs: u64,
+            timeout_secs: u64,
             cancel: CancellationToken,
         ) -> RpcResult<UpdateResponsePayload> {
             let locale = i18n::current_locale();
-            if cancel.is_cancelled() {
-                return Err(RpcError::cancelled(i18n::sql_cancelled(locale)));
-            }
-            let guard = self.state.lock().await;
-            let res = guard.execute_sql(sql, params, 0, locale)?;
-            Ok(UpdateResponsePayload {
-                affected_rows: res.affected_rows,
-                warnings: res.warnings,
+            let sql_owned = sql.to_string();
+            let params_owned = params.to_vec();
+            self.run_blocking_cancellable(timeout_secs, cancel, locale, false, move |state| {
+                let res = state.execute_sql(&sql_owned, &params_owned, 0, locale)?;
+                Ok(UpdateResponsePayload {
+                    affected_rows: res.affected_rows,
+                    warnings: res.warnings,
+                })
             })
+            .await
         }
 
         async fn execute_batch(&self, sql: &str) -> RpcResult<()> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            guard.execute_sql(sql, &[], 0, locale)?;
-            Ok(())
+            let sql_owned = sql.to_string();
+            self.run_blocking(locale, move |state| {
+                state.execute_sql(&sql_owned, &[], 0, locale)?;
+                Ok(())
+            })
+            .await
         }
 
         async fn begin_transaction(&self) -> RpcResult<()> {
-            let mut guard = self.state.lock().await;
-            guard.in_tx = true;
-            Ok(())
+            let locale = i18n::current_locale();
+            self.run_blocking(locale, |state| {
+                state.in_tx = true;
+                Ok(())
+            })
+            .await
         }
 
         async fn commit_transaction(&self) -> RpcResult<()> {
             let locale = i18n::current_locale();
-            let mut guard = self.state.lock().await;
-            let rc = unsafe { (guard.syms.trans_commit)(guard.svchp, guard.errhp, OCI_DEFAULT) };
-            guard.in_tx = false;
-            guard.check(rc, i18n::oci_commit_failed(locale), locale)
+            self.run_blocking(locale, move |state| {
+                let rc = unsafe { (state.syms.trans_commit)(state.svchp, state.errhp, OCI_DEFAULT) };
+                state.in_tx = false;
+                state.check(rc, i18n::oci_commit_failed(locale), locale)
+            })
+            .await
         }
 
         async fn rollback_transaction(&self) -> RpcResult<()> {
             let locale = i18n::current_locale();
-            let mut guard = self.state.lock().await;
-            let rc = unsafe { (guard.syms.trans_rollback)(guard.svchp, guard.errhp, OCI_DEFAULT) };
-            guard.in_tx = false;
-            guard.check(rc, i18n::oci_rollback_failed(locale), locale)
+            self.run_blocking(locale, move |state| {
+                let rc =
+                    unsafe { (state.syms.trans_rollback)(state.svchp, state.errhp, OCI_DEFAULT) };
+                state.in_tx = false;
+                state.check(rc, i18n::oci_rollback_failed(locale), locale)
+            })
+            .await
         }
 
         async fn current_namespace(&self) -> RpcResult<Option<String>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let res = guard.execute_sql(
-                "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
-                &[],
-                1,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next())
-                .and_then(|v| v.as_text()))
+            self.run_blocking(locale, move |state| {
+                let res = state.execute_sql(
+                    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+                    &[],
+                    1,
+                    locale,
+                )?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.into_iter().next())
+                    .and_then(|v| v.as_text()))
+            })
+            .await
         }
 
         async fn activate_namespace(&self, namespace: &str) -> RpcResult<()> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let esc = namespace.replace('"', "\"\"");
-            guard.execute_sql(
-                &format!("ALTER SESSION SET CURRENT_SCHEMA = \"{esc}\""),
-                &[],
-                0,
-                locale,
-            )?;
-            Ok(())
+            let ns_owned = namespace.to_string();
+            self.run_blocking(locale, move |state| state.activate_schema(&ns_owned, locale))
+                .await
         }
 
         async fn list_namespaces(&self) -> RpcResult<Vec<String>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let res = guard.execute_sql(
-                "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME",
-                &[],
-                2000,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .filter_map(|r| r.into_iter().next().and_then(|v| v.as_text()))
-                .collect())
+            self.run_blocking(locale, move |state| {
+                let res = state.execute_sql(
+                    "SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME",
+                    &[],
+                    2000,
+                    locale,
+                )?;
+                Ok(res
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next().and_then(|v| v.as_text()))
+                    .collect())
+            })
+            .await
         }
 
         async fn list_objects(&self, namespace: Option<&str>) -> RpcResult<Vec<RawObjectSummary>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = super::normalize_oracle_owner(namespace, &self.username);
-            let res = guard.execute_sql(
-                super::ORACLE_LIST_OBJECTS_SQL,
-                &[CellValue::String(owner.clone()), CellValue::String(owner)],
-                0,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .filter_map(|r| {
-                    let name = r.get(1)?.as_text()?;
-                    Some(RawObjectSummary {
-                        schema_name: r.first().and_then(CellValue::as_text),
-                        name,
-                        object_type: r
-                            .get(2)
-                            .and_then(CellValue::as_text)
-                            .unwrap_or_else(|| "TABLE".into()),
-                        remarks: None,
-                    })
-                })
-                .collect())
+            let ns_owned = namespace.map(ToString::to_string);
+            let username = self.username.clone();
+            self.run_blocking(locale, move |state| {
+                let exact_owner = ns_owned
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(username.trim())
+                    .to_string();
+                let upper_owner = super::normalize_oracle_owner(ns_owned.as_deref(), &username);
+                let mut owners = vec![exact_owner.clone()];
+                if upper_owner != exact_owner {
+                    owners.push(upper_owner);
+                }
+                for owner in owners {
+                    let res = state.execute_sql(
+                        super::ORACLE_LIST_OBJECTS_SQL,
+                        &[CellValue::String(owner.clone()), CellValue::String(owner)],
+                        0,
+                        locale,
+                    )?;
+                    if !res.rows.is_empty() {
+                        return Ok(res
+                            .rows
+                            .into_iter()
+                            .filter_map(|r| {
+                                let name = r.get(1)?.as_text()?;
+                                Some(RawObjectSummary {
+                                    schema_name: r.first().and_then(CellValue::as_text),
+                                    name,
+                                    object_type: r
+                                        .get(2)
+                                        .and_then(CellValue::as_text)
+                                        .unwrap_or_else(|| "TABLE".into()),
+                                    remarks: None,
+                                })
+                            })
+                            .collect());
+                    }
+                }
+                Ok(vec![])
+            })
+            .await
         }
 
         async fn inspect_columns(
@@ -1162,53 +1410,64 @@ mod oci_dyn {
             table: &str,
         ) -> RpcResult<Vec<ColumnInfo>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = namespace
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
-            let tbl = table.to_ascii_uppercase();
+            let candidates = owner_table_candidates(namespace, &self.username, table);
+            self.run_blocking(locale, move |state| {
+                for (owner, tbl) in candidates {
+                    let res = state.execute_sql(
+                        "SELECT col.COLUMN_NAME, col.DATA_TYPE, col.DATA_LENGTH, col.DATA_SCALE, col.NULLABLE, col.DATA_DEFAULT, com.COMMENTS FROM ALL_TAB_COLUMNS col LEFT JOIN ALL_COL_COMMENTS com ON com.OWNER = col.OWNER AND com.TABLE_NAME = col.TABLE_NAME AND com.COLUMN_NAME = col.COLUMN_NAME WHERE col.OWNER = ? AND col.TABLE_NAME = ? ORDER BY col.COLUMN_ID",
+                        &[CellValue::String(owner.clone()), CellValue::String(tbl.clone())],
+                        2000,
+                        locale,
+                    )?;
+                    if res.rows.is_empty() {
+                        continue;
+                    }
+                    let pk_res = state.execute_sql(
+                        "SELECT cc.COLUMN_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME WHERE c.CONSTRAINT_TYPE = 'P' AND c.OWNER = ? AND c.TABLE_NAME = ?",
+                        &[CellValue::String(owner), CellValue::String(tbl)],
+                        500,
+                        locale,
+                    )?;
+                    let pks: std::collections::HashSet<String> = pk_res
+                        .rows
+                        .into_iter()
+                        .filter_map(|r| r.into_iter().next().and_then(|v| v.as_text()))
+                        .collect();
 
-            let pk_res = guard.execute_sql(
-                "SELECT cc.COLUMN_NAME FROM ALL_CONSTRAINTS c JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME WHERE c.CONSTRAINT_TYPE = 'P' AND c.OWNER = ? AND c.TABLE_NAME = ?",
-                &[CellValue::String(owner.clone()), CellValue::String(tbl.clone())],
-                500,
-                locale,
-            )?;
-            let pks: std::collections::HashSet<String> = pk_res
-                .rows
-                .into_iter()
-                .filter_map(|r| r.into_iter().next().and_then(|v| v.as_text()))
-                .collect();
-
-            let res = guard.execute_sql(
-                "SELECT col.COLUMN_NAME, col.DATA_TYPE, col.DATA_LENGTH, col.DATA_SCALE, col.NULLABLE, col.DATA_DEFAULT, com.COMMENTS FROM ALL_TAB_COLUMNS col LEFT JOIN ALL_COL_COMMENTS com ON com.OWNER = col.OWNER AND com.TABLE_NAME = col.TABLE_NAME AND com.COLUMN_NAME = col.COLUMN_NAME WHERE col.OWNER = ? AND col.TABLE_NAME = ? ORDER BY col.COLUMN_ID",
-                &[CellValue::String(owner), CellValue::String(tbl)],
-                2000,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .filter_map(|r| {
-                    let name = r.first()?.as_text()?;
-                    let primary_key = pks.contains(&name);
-                    Some(ColumnInfo {
-                        name,
-                        type_name: r
-                            .get(1)
-                            .and_then(CellValue::as_text)
-                            .unwrap_or_else(|| "VARCHAR2".into()),
-                        column_size: r.get(2).and_then(CellValue::as_text).and_then(|s| s.parse().ok()),
-                        decimal_digits: r.get(3).and_then(CellValue::as_text).and_then(|s| s.parse().ok()),
-                        nullable: r.get(4).and_then(CellValue::as_text).as_deref() != Some("N"),
-                        default_value: r.get(5).and_then(CellValue::as_text),
-                        primary_key,
-                        auto_increment: false,
-                        remarks: r.get(6).and_then(CellValue::as_text),
-                        extra: None,
-                    })
-                })
-                .collect())
+                    return Ok(res
+                        .rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            let name = r.first()?.as_text()?;
+                            let primary_key = pks.contains(&name);
+                            Some(ColumnInfo {
+                                name,
+                                type_name: r
+                                    .get(1)
+                                    .and_then(CellValue::as_text)
+                                    .unwrap_or_else(|| "VARCHAR2".into()),
+                                column_size: r
+                                    .get(2)
+                                    .and_then(CellValue::as_text)
+                                    .and_then(|s| s.parse().ok()),
+                                decimal_digits: r
+                                    .get(3)
+                                    .and_then(CellValue::as_text)
+                                    .and_then(|s| s.parse().ok()),
+                                nullable: r.get(4).and_then(CellValue::as_text).as_deref()
+                                    != Some("N"),
+                                default_value: r.get(5).and_then(CellValue::as_text),
+                                primary_key,
+                                auto_increment: false,
+                                remarks: r.get(6).and_then(CellValue::as_text),
+                                extra: None,
+                            })
+                        })
+                        .collect());
+                }
+                Ok(vec![])
+            })
+            .await
         }
 
         async fn inspect_indexes(
@@ -1217,40 +1476,62 @@ mod oci_dyn {
             table: &str,
         ) -> RpcResult<Vec<IndexInfo>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = namespace
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
-            let tbl = table.to_ascii_uppercase();
-            let res = guard.execute_sql(
-                "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.OWNER = ic.INDEX_OWNER AND i.INDEX_NAME = ic.INDEX_NAME WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
-                &[CellValue::String(owner), CellValue::String(tbl)],
-                2000,
-                locale,
-            )?;
-            let mut map: Vec<IndexInfo> = Vec::new();
-            for r in res.rows {
-                let Some(idx_name) = r.first().and_then(CellValue::as_text) else {
-                    continue;
-                };
-                let Some(col_name) = r.get(3).and_then(CellValue::as_text) else {
-                    continue;
-                };
-                if let Some(existing) = map.iter_mut().find(|i| i.name == idx_name) {
-                    existing.columns.push(col_name);
-                } else {
-                    let unique = r.get(1).and_then(CellValue::as_text).as_deref() == Some("UNIQUE");
-                    let idx_type = r.get(2).and_then(CellValue::as_text);
-                    map.push(IndexInfo {
-                        name: idx_name,
-                        unique,
-                        columns: vec![col_name],
-                        index_type: idx_type,
-                        primary_key_backing: false,
-                    });
+            let candidates = owner_table_candidates(namespace, &self.username, table);
+            self.run_blocking(locale, move |state| {
+                for (owner, tbl) in candidates {
+                    let res = state.execute_sql(
+                        "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.OWNER = ic.INDEX_OWNER AND i.INDEX_NAME = ic.INDEX_NAME WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION",
+                        &[CellValue::String(owner.clone()), CellValue::String(tbl.clone())],
+                        2000,
+                        locale,
+                    )?;
+                    if res.rows.is_empty() {
+                        continue;
+                    }
+                    let pk_names: std::collections::HashSet<String> = state
+                        .execute_sql(
+                            "SELECT CONSTRAINT_NAME, INDEX_NAME FROM ALL_CONSTRAINTS WHERE CONSTRAINT_TYPE = 'P' AND OWNER = ? AND TABLE_NAME = ?",
+                            &[CellValue::String(owner), CellValue::String(tbl)],
+                            50,
+                            locale,
+                        )
+                        .map(|r| {
+                            r.rows
+                                .into_iter()
+                                .flat_map(|row| row.into_iter().filter_map(|v| v.as_text()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut map: Vec<IndexInfo> = Vec::new();
+                    for r in res.rows {
+                        let Some(idx_name) = r.first().and_then(CellValue::as_text) else {
+                            continue;
+                        };
+                        let Some(col_name) = r.get(3).and_then(CellValue::as_text) else {
+                            continue;
+                        };
+                        if let Some(existing) = map.iter_mut().find(|i| i.name == idx_name) {
+                            existing.columns.push(col_name);
+                        } else {
+                            let unique = r.get(1).and_then(CellValue::as_text).as_deref()
+                                == Some("UNIQUE");
+                            let idx_type = r.get(2).and_then(CellValue::as_text);
+                            let pk_backing = pk_names.contains(&idx_name);
+                            map.push(IndexInfo {
+                                name: idx_name,
+                                unique,
+                                columns: vec![col_name],
+                                index_type: idx_type,
+                                primary_key_backing: pk_backing,
+                            });
+                        }
+                    }
+                    return Ok(map);
                 }
-            }
-            Ok(map)
+                Ok(vec![])
+            })
+            .await
         }
 
         async fn inspect_foreign_keys(
@@ -1259,30 +1540,34 @@ mod oci_dyn {
             table: &str,
         ) -> RpcResult<Vec<ForeignKeyInfo>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = namespace
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
-            let tbl = table.to_ascii_uppercase();
-            let res = guard.execute_sql(
-                "SELECT a.CONSTRAINT_NAME, a.COLUMN_NAME, c_pk.OWNER, c_pk.TABLE_NAME, b.COLUMN_NAME FROM ALL_CONS_COLUMNS a JOIN ALL_CONSTRAINTS c ON a.OWNER = c.OWNER AND a.CONSTRAINT_NAME = c.CONSTRAINT_NAME JOIN ALL_CONSTRAINTS c_pk ON c.R_OWNER = c_pk.OWNER AND c.R_CONSTRAINT_NAME = c_pk.CONSTRAINT_NAME JOIN ALL_CONS_COLUMNS b ON c_pk.OWNER = b.OWNER AND c_pk.CONSTRAINT_NAME = b.CONSTRAINT_NAME AND a.POSITION = b.POSITION WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = ? AND c.TABLE_NAME = ? ORDER BY a.CONSTRAINT_NAME, a.POSITION",
-                &[CellValue::String(owner), CellValue::String(tbl)],
-                1000,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .filter_map(|r| {
-                    Some(ForeignKeyInfo {
-                        name: r.first().and_then(CellValue::as_text),
-                        column: r.get(1)?.as_text()?,
-                        referenced_schema: r.get(2).and_then(CellValue::as_text),
-                        referenced_table: r.get(3)?.as_text()?,
-                        referenced_column: r.get(4)?.as_text()?,
-                    })
-                })
-                .collect())
+            let candidates = owner_table_candidates(namespace, &self.username, table);
+            self.run_blocking(locale, move |state| {
+                for (owner, tbl) in candidates {
+                    let res = state.execute_sql(
+                        "SELECT a.CONSTRAINT_NAME, a.COLUMN_NAME, c_pk.OWNER, c_pk.TABLE_NAME, b.COLUMN_NAME FROM ALL_CONS_COLUMNS a JOIN ALL_CONSTRAINTS c ON a.OWNER = c.OWNER AND a.CONSTRAINT_NAME = c.CONSTRAINT_NAME JOIN ALL_CONSTRAINTS c_pk ON c.R_OWNER = c_pk.OWNER AND c.R_CONSTRAINT_NAME = c_pk.CONSTRAINT_NAME JOIN ALL_CONS_COLUMNS b ON c_pk.OWNER = b.OWNER AND c_pk.CONSTRAINT_NAME = b.CONSTRAINT_NAME AND a.POSITION = b.POSITION WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = ? AND c.TABLE_NAME = ? ORDER BY a.CONSTRAINT_NAME, a.POSITION",
+                        &[CellValue::String(owner), CellValue::String(tbl)],
+                        1000,
+                        locale,
+                    )?;
+                    if !res.rows.is_empty() {
+                        return Ok(res
+                            .rows
+                            .into_iter()
+                            .filter_map(|r| {
+                                Some(ForeignKeyInfo {
+                                    name: r.first().and_then(CellValue::as_text),
+                                    column: r.get(1)?.as_text()?,
+                                    referenced_schema: r.get(2).and_then(CellValue::as_text),
+                                    referenced_table: r.get(3)?.as_text()?,
+                                    referenced_column: r.get(4)?.as_text()?,
+                                })
+                            })
+                            .collect());
+                    }
+                }
+                Ok(vec![])
+            })
+            .await
         }
 
         async fn inspect_ddl(
@@ -1292,27 +1577,42 @@ mod oci_dyn {
             object_type: Option<&str>,
         ) -> RpcResult<Option<String>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = namespace
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
+            let candidates = owner_table_candidates(namespace, &self.username, object_name);
             let obj_type = object_type.unwrap_or("TABLE").to_ascii_uppercase();
-            let res = guard.execute_sql(
-                "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL",
-                &[
-                    CellValue::String(obj_type),
-                    CellValue::String(object_name.to_ascii_uppercase()),
-                    CellValue::String(owner),
-                ],
-                1,
-                locale,
-            )?;
-            Ok(res
-                .rows
-                .into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next())
-                .and_then(|v| v.as_text()))
+            self.run_blocking(locale, move |state| {
+                let mut last_err = None;
+                for (owner, obj) in candidates {
+                    match state.execute_sql(
+                        "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL",
+                        &[
+                            CellValue::String(obj_type.clone()),
+                            CellValue::String(obj),
+                            CellValue::String(owner),
+                        ],
+                        1,
+                        locale,
+                    ) {
+                        Ok(res) => {
+                            if let Some(ddl) = res
+                                .rows
+                                .into_iter()
+                                .next()
+                                .and_then(|r| r.into_iter().next())
+                                .and_then(|v| v.as_text())
+                            {
+                                return Ok(Some(ddl));
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(err) = last_err {
+                    Err(err)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
         }
 
         async fn invoke_routine(
@@ -1321,17 +1621,8 @@ mod oci_dyn {
             cancel: CancellationToken,
         ) -> RpcResult<RoutineInvokeResult> {
             let locale = i18n::current_locale();
-            if cancel.is_cancelled() {
-                return Err(RpcError::cancelled(i18n::routine_cancelled(locale)));
-            }
-            let started = std::time::Instant::now();
-            let guard = self.state.lock().await;
-            let _ = guard.execute_sql("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[], 0, locale);
-
-            let qualified = match req.schema_name.as_deref() {
-                Some(s) if !s.is_empty() => format!("\"{}\".{}", s.replace('"', "\"\""), req.name),
-                _ => req.name.clone(),
-            };
+            let qualified =
+                format_qualified_routine_name(req.schema_name.as_deref(), &req.name, locale)?;
             let is_fn = req.kind.eq_ignore_ascii_case("FUNCTION");
             let mut in_binds = Vec::new();
             let mut placeholders = Vec::new();
@@ -1342,26 +1633,32 @@ mod oci_dyn {
                 }
             }
             let args = placeholders.join(", ");
-            let (return_value, result_sets, affected_rows) = if is_fn {
-                let sql = format!("SELECT {qualified}({args}) AS RETURN_VALUE FROM DUAL");
-                let q = guard.execute_sql(&sql, &in_binds, req.max_rows, locale)?;
-                let ret = q.rows.first().and_then(|r| r.first()).cloned();
-                (ret, vec![], q.affected_rows)
-            } else {
-                let sql = format!("BEGIN {qualified}({args}); END;");
-                let q = guard.execute_sql(&sql, &in_binds, 0, locale)?;
-                (None, vec![], q.affected_rows)
-            };
+            let max_rows = req.max_rows;
+            let started = std::time::Instant::now();
 
-            Ok(RoutineInvokeResult {
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                return_value,
-                out_params: vec![],
-                result_sets,
-                output_lines: vec![],
-                warnings: vec![],
-                affected_rows,
+            self.run_blocking_cancellable(req.timeout_secs, cancel, locale, true, move |state| {
+                let (return_value, result_sets, affected_rows) = if is_fn {
+                    let sql = format!("SELECT {qualified}({args}) AS RETURN_VALUE FROM DUAL");
+                    let q = state.execute_sql(&sql, &in_binds, max_rows, locale)?;
+                    let ret = q.rows.first().and_then(|r| r.first()).cloned();
+                    (ret, vec![], q.affected_rows)
+                } else {
+                    let sql = format!("BEGIN {qualified}({args}); END;");
+                    let q = state.execute_sql(&sql, &in_binds, 0, locale)?;
+                    (None, vec![], q.affected_rows)
+                };
+
+                Ok(RoutineInvokeResult {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    return_value,
+                    out_params: vec![],
+                    result_sets,
+                    output_lines: vec![],
+                    warnings: vec![],
+                    affected_rows,
+                })
             })
+            .await
         }
 
         async fn inspect_routine_parameters(
@@ -1372,95 +1669,96 @@ mod oci_dyn {
             specific_name: Option<&str>,
         ) -> RpcResult<Vec<RoutineParameterInfo>> {
             let locale = i18n::current_locale();
-            let guard = self.state.lock().await;
-            let owner = schema_name
-                .map(|s| s.to_ascii_uppercase())
-                .unwrap_or_else(|| self.username.to_ascii_uppercase());
-            let (pkg_name, proc_name) = match name.split_once('.') {
-                Some((p, n)) => (Some(p.to_ascii_uppercase()), n.to_ascii_uppercase()),
-                None => (None, name.to_ascii_uppercase()),
-            };
-            let res = if let Some(pkg) = pkg_name {
-                guard.execute_sql(
-                    "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME = ? AND OBJECT_NAME = ? ORDER BY POSITION",
-                    &[CellValue::String(owner), CellValue::String(pkg), CellValue::String(proc_name)],
-                    500,
-                    locale,
-                )?
-            } else {
-                guard.execute_sql(
-                    "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME IS NULL AND OBJECT_NAME = ? ORDER BY POSITION",
-                    &[CellValue::String(owner), CellValue::String(proc_name)],
-                    500,
-                    locale,
-                )?
-            };
-
-            let mut out = Vec::new();
-            for r in res.rows {
-                let overload = r.get(6).and_then(CellValue::as_text);
-                if let Some(filter) = specific_name
-                    && overload.as_deref() != Some(filter)
-                {
-                    continue;
-                }
-                let pos: i32 = r
-                    .get(3)
-                    .and_then(CellValue::as_text)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let raw_name = r.first().and_then(CellValue::as_text);
-                let mode = if pos == 0 && raw_name.is_none() {
-                    "RETURN".to_string()
-                } else {
-                    match r.get(1).and_then(CellValue::as_text).as_deref() {
-                        Some("IN/OUT") => "INOUT".to_string(),
-                        Some("OUT") => "OUT".to_string(),
-                        _ => "IN".to_string(),
+            let candidates = owner_table_candidates(schema_name, &self.username, name);
+            let spec_filter = specific_name.map(ToString::to_string);
+            self.run_blocking(locale, move |state| {
+                for (owner, full_name) in candidates {
+                    let (pkg_name, proc_name) = match full_name.split_once('.') {
+                        Some((p, n)) => (Some(p.to_string()), n.to_string()),
+                        None => (None, full_name),
+                    };
+                    let res = if let Some(pkg) = pkg_name {
+                        state.execute_sql(
+                            "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME = ? AND OBJECT_NAME = ? ORDER BY POSITION",
+                            &[
+                                CellValue::String(owner),
+                                CellValue::String(pkg),
+                                CellValue::String(proc_name),
+                            ],
+                            500,
+                            locale,
+                        )?
+                    } else {
+                        state.execute_sql(
+                            "SELECT ARGUMENT_NAME, IN_OUT, DATA_TYPE, POSITION, DATA_PRECISION, DATA_SCALE, OVERLOAD FROM ALL_ARGUMENTS WHERE OWNER = ? AND PACKAGE_NAME IS NULL AND OBJECT_NAME = ? ORDER BY POSITION",
+                            &[CellValue::String(owner), CellValue::String(proc_name)],
+                            500,
+                            locale,
+                        )?
+                    };
+                    if res.rows.is_empty() {
+                        continue;
                     }
-                };
-                out.push(RoutineParameterInfo {
-                    name: raw_name.unwrap_or_else(|| "returnValue".to_string()),
-                    mode,
-                    type_name: r
-                        .get(2)
-                        .and_then(CellValue::as_text)
-                        .unwrap_or_else(|| "VARCHAR2".to_string()),
-                    jdbc_type: 12,
-                    ordinal_position: pos,
-                    nullable: true,
-                    precision: r.get(4).and_then(CellValue::as_text).and_then(|s| s.parse().ok()),
-                    scale: r.get(5).and_then(CellValue::as_text).and_then(|s| s.parse().ok()),
-                    specific_name: overload,
-                    remarks: None,
-                });
-            }
-            Ok(out)
+
+                    let mut out = Vec::new();
+                    for r in res.rows {
+                        let overload = r.get(6).and_then(CellValue::as_text);
+                        if let Some(ref filter) = spec_filter
+                            && overload.as_deref() != Some(filter.as_str())
+                        {
+                            continue;
+                        }
+                        let pos: i32 = r
+                            .get(3)
+                            .and_then(CellValue::as_text)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let raw_name = r.first().and_then(CellValue::as_text);
+                        let mode = if pos == 0 && raw_name.is_none() {
+                            "RETURN".to_string()
+                        } else {
+                            match r.get(1).and_then(CellValue::as_text).as_deref() {
+                                Some("IN/OUT") => "INOUT".to_string(),
+                                Some("OUT") => "OUT".to_string(),
+                                _ => "IN".to_string(),
+                            }
+                        };
+                        out.push(RoutineParameterInfo {
+                            name: raw_name.unwrap_or_else(|| "returnValue".to_string()),
+                            mode,
+                            type_name: r
+                                .get(2)
+                                .and_then(CellValue::as_text)
+                                .unwrap_or_else(|| "VARCHAR2".to_string()),
+                            jdbc_type: 12,
+                            ordinal_position: pos,
+                            nullable: true,
+                            precision: r
+                                .get(4)
+                                .and_then(CellValue::as_text)
+                                .and_then(|s| s.parse().ok()),
+                            scale: r
+                                .get(5)
+                                .and_then(CellValue::as_text)
+                                .and_then(|s| s.parse().ok()),
+                            specific_name: overload,
+                            remarks: None,
+                        });
+                    }
+                    return Ok(out);
+                }
+                Ok(vec![])
+            })
+            .await
         }
 
         async fn close(&self) {
-            let mut guard = self.state.lock().await;
-            guard.close_handles();
+            let mut guard = self.state.clone().lock_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                guard.close_handles();
+            })
+            .await;
         }
-    }
-
-    fn rewrite_qmark_to_oci_binds(sql: &str) -> String {
-        let mut out = String::with_capacity(sql.len() + 16);
-        let mut in_single = false;
-        let mut idx = 1usize;
-        for ch in sql.chars() {
-            if ch == '\'' {
-                in_single = !in_single;
-                out.push(ch);
-            } else if ch == '?' && !in_single {
-                out.push(':');
-                out.push_str(&idx.to_string());
-                idx += 1;
-            } else {
-                out.push(ch);
-            }
-        }
-        out
     }
 
     fn oci_type_name(dtype: u16) -> &'static str {
@@ -1478,6 +1776,224 @@ mod oci_dyn {
             180 => "TIMESTAMP",
             181 => "TIMESTAMP WITH TIME ZONE",
             _ => "OTHER",
+        }
+    }
+
+    #[cfg(test)]
+    mod ffi_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        static LOGOFF_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static HANDLE_FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DESC_FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static STMT_RELEASE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FETCH_IND_MODE: AtomicI32 = AtomicI32::new(0); // 0=ok, 1=truncated(-2)
+        static FETCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_env_create(
+            _: *mut *mut c_void, _: u32, _: *mut c_void, _: *mut c_void, _: *mut c_void,
+            _: *mut c_void, _: usize, _: *mut *mut c_void,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_handle_alloc(
+            _: *const c_void, _: *mut *mut c_void, _: u32, _: usize, _: *mut *mut c_void,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_handle_free(_: *mut c_void, _: u32) -> i32 {
+            HANDLE_FREE_CALLS.fetch_add(1, Ordering::SeqCst);
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_descriptor_free(_: *mut c_void, dtype: u32) -> i32 {
+            assert_eq!(dtype, OCI_DTYPE_PARAM);
+            DESC_FREE_CALLS.fetch_add(1, Ordering::SeqCst);
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_error_get(
+            _: *mut c_void, _: u32, _: *mut c_uchar, errcodep: *mut i32,
+            bufp: *mut c_uchar, bufsiz: u32, _: u32,
+        ) -> i32 {
+            // Intentionally fill entire buffer with NO NUL byte to verify bounded extraction safety!
+            unsafe {
+                *errcodep = 1017;
+                std::ptr::write_bytes(bufp, b'E', bufsiz as usize);
+            }
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_logon2(
+            _: *mut c_void, _: *mut c_void, _: *mut *mut c_void,
+            _: *const c_uchar, _: u32, _: *const c_uchar, _: u32, _: *const c_uchar, _: u32, _: u32,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_logoff(_: *mut c_void, _: *mut c_void) -> i32 {
+            LOGOFF_CALLS.fetch_add(1, Ordering::SeqCst);
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_server_version(
+            _: *mut c_void, _: *mut c_void, _: *mut c_uchar, _: u32, _: u8,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_stmt_prepare2(
+            _: *mut c_void, stmthp: *mut *mut c_void, _: *mut c_void,
+            _: *const c_uchar, _: u32, _: *const c_uchar, _: u32, _: u32, _: u32,
+        ) -> i32 {
+            unsafe { *stmthp = 0x1000 as *mut c_void; }
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_stmt_release(
+            _: *mut c_void, _: *mut c_void, _: *const c_uchar, _: u32, _: u32,
+        ) -> i32 {
+            STMT_RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_stmt_execute(
+            _: *mut c_void, _: *mut c_void, _: *mut c_void,
+            _: u32, _: u32, _: *const c_void, _: *mut c_void, _: u32,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_attr_get(
+            _: *const c_void, htype: u32, attrp: *mut c_void, sizep: *mut u32,
+            attrtype: u32, _: *mut c_void,
+        ) -> i32 {
+            unsafe {
+                if htype == OCI_HTYPE_STMT && attrtype == OCI_ATTR_STMT_TYPE {
+                    *(attrp as *mut u16) = OCI_STMT_SELECT;
+                } else if htype == OCI_HTYPE_STMT && attrtype == OCI_ATTR_PARAM_COUNT {
+                    *(attrp as *mut u32) = 1;
+                } else if htype == OCI_DTYPE_PARAM && attrtype == OCI_ATTR_NAME {
+                    static COL: &[u8] = b"BODY";
+                    *(attrp as *mut *const c_char) = COL.as_ptr() as *const c_char;
+                    *sizep = COL.len() as u32;
+                } else if htype == OCI_DTYPE_PARAM && attrtype == OCI_ATTR_DATA_TYPE {
+                    *(attrp as *mut u16) = 1;
+                } else if htype == OCI_DTYPE_PARAM && attrtype == OCI_ATTR_DATA_SIZE {
+                    *(attrp as *mut u16) = 4000;
+                } else if htype == OCI_DTYPE_PARAM && attrtype == OCI_ATTR_IS_NULL {
+                    *(attrp as *mut u8) = 1;
+                }
+            }
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_param_get(
+            _: *const c_void, _: u32, _: *mut c_void, parmdpp: *mut *mut c_void, _: u32,
+        ) -> i32 {
+            unsafe { *parmdpp = 0x2000 as *mut c_void; }
+            OCI_SUCCESS
+        }
+
+        static mut SAVED_IND_PTR: *mut c_short = ptr::null_mut();
+        static mut SAVED_LEN_PTR: *mut c_ushort = ptr::null_mut();
+        static mut SAVED_RCODE_PTR: *mut c_ushort = ptr::null_mut();
+        static mut SAVED_VAL_PTR: *mut u8 = ptr::null_mut();
+
+        unsafe extern "C" fn mock_define_by_pos(
+            _: *mut c_void, _: *mut *mut c_void, _: *mut c_void, _: u32,
+            valp: *mut c_void, _: c_int, _: c_ushort, indp: *mut c_short,
+            rlenp: *mut c_ushort, rcodep: *mut c_ushort, _: u32,
+        ) -> i32 {
+            unsafe {
+                SAVED_VAL_PTR = valp as *mut u8;
+                SAVED_IND_PTR = indp;
+                SAVED_LEN_PTR = rlenp;
+                SAVED_RCODE_PTR = rcodep;
+            }
+            OCI_SUCCESS
+        }
+        unsafe extern "C" fn mock_bind_by_pos(
+            _: *mut c_void, _: *mut *mut c_void, _: *mut c_void, _: u32,
+            _: *mut c_void, _: c_int, _: c_ushort, _: *mut c_short,
+            _: *mut c_ushort, _: *mut c_ushort, _: c_uint, _: *mut c_uint, _: u32,
+        ) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_stmt_fetch2(
+            _: *mut c_void, _: *mut c_void, _: u32, _: u16, _: i32, _: u32,
+        ) -> i32 {
+            if FETCH_COUNT.fetch_add(1, Ordering::SeqCst) > 0 {
+                return OCI_NO_DATA;
+            }
+            unsafe {
+                if FETCH_IND_MODE.load(Ordering::SeqCst) == 1 {
+                    *SAVED_IND_PTR = -2;
+                    *SAVED_RCODE_PTR = ORA_TRUNCATED_RCODE;
+                    OCI_SUCCESS_WITH_INFO
+                } else {
+                    std::ptr::copy_nonoverlapping(b"OK".as_ptr(), SAVED_VAL_PTR, 2);
+                    *SAVED_IND_PTR = 0;
+                    *SAVED_LEN_PTR = 2;
+                    *SAVED_RCODE_PTR = 0;
+                    OCI_SUCCESS
+                }
+            }
+        }
+        unsafe extern "C" fn mock_trans(_: *mut c_void, _: *mut c_void, _: u32) -> i32 { OCI_SUCCESS }
+        unsafe extern "C" fn mock_break(_: *mut c_void, _: *mut c_void) -> i32 { OCI_SUCCESS }
+
+        fn mock_syms() -> OciSymbols {
+            OciSymbols {
+                _lib: None,
+                env_create: mock_env_create,
+                handle_alloc: mock_handle_alloc,
+                handle_free: mock_handle_free,
+                descriptor_free: mock_descriptor_free,
+                error_get: mock_error_get,
+                logon2: mock_logon2,
+                logoff: mock_logoff,
+                server_version: mock_server_version,
+                stmt_prepare2: mock_stmt_prepare2,
+                stmt_release: mock_stmt_release,
+                stmt_execute: mock_stmt_execute,
+                attr_get: mock_attr_get,
+                param_get: mock_param_get,
+                define_by_pos: mock_define_by_pos,
+                bind_by_pos: mock_bind_by_pos,
+                stmt_fetch2: mock_stmt_fetch2,
+                trans_commit: mock_trans,
+                trans_rollback: mock_trans,
+                oci_break: mock_break,
+            }
+        }
+
+        #[test]
+        fn oci_drop_skips_logoff_when_not_logged_in_and_frees_param_descriptors_and_detects_truncation() {
+            LOGOFF_CALLS.store(0, Ordering::SeqCst);
+            HANDLE_FREE_CALLS.store(0, Ordering::SeqCst);
+            DESC_FREE_CALLS.store(0, Ordering::SeqCst);
+            STMT_RELEASE_CALLS.store(0, Ordering::SeqCst);
+
+            // 1. Failed login: logged_in == false must NOT invoke OCILogoff on Drop
+            {
+                let unlogged = OciHandleState {
+                    syms: mock_syms(),
+                    envhp: 0x10 as *mut c_void,
+                    errhp: 0x20 as *mut c_void,
+                    svchp: 0x30 as *mut c_void,
+                    logged_in: false,
+                    in_tx: false,
+                    closed: false,
+                    break_ctx: Arc::new(StdMutex::new(None)),
+                };
+                // Also verify last_error handles non-NUL-terminated buffer without UB
+                assert_eq!(unlogged.last_error(Locale::En).len(), 1024);
+            }
+            assert_eq!(LOGOFF_CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(HANDLE_FREE_CALLS.load(Ordering::SeqCst), 2);
+
+            // 2. Truncated column detection + OCIDescriptorFree + OCIStmtRelease
+            FETCH_COUNT.store(0, Ordering::SeqCst);
+            FETCH_IND_MODE.store(1, Ordering::SeqCst);
+            {
+                let logged = OciHandleState {
+                    syms: mock_syms(),
+                    envhp: 0x10 as *mut c_void,
+                    errhp: 0x20 as *mut c_void,
+                    svchp: 0x30 as *mut c_void,
+                    logged_in: true,
+                    in_tx: false,
+                    closed: false,
+                    break_ctx: Arc::new(StdMutex::new(None)),
+                };
+                let err = logged
+                    .execute_sql("SELECT BODY FROM T", &[], 10, Locale::En)
+                    .unwrap_err();
+                assert!(err.message.contains("BODY") && err.message.contains("truncated"), "err={err}");
+            }
+            assert_eq!(DESC_FREE_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(STMT_RELEASE_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(LOGOFF_CALLS.load(Ordering::SeqCst), 1);
         }
     }
 }

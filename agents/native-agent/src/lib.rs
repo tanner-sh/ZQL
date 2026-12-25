@@ -8,5 +8,6 @@ pub mod i18n;
 pub mod oracle_backend;
 pub mod protocol;
 pub mod server;
+pub mod sql_util;
 pub mod tns;
 pub mod url;

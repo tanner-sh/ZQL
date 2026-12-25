@@ -819,6 +819,7 @@ version = "1.0.3"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures-core",
  "libloading",
  "serde",
  "serde_json",

@@ -1,6 +1,9 @@
 package dev.zql.agent;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.Clob;
@@ -18,6 +21,9 @@ import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -40,6 +46,8 @@ public final class JdbcSessionManager {
     private static final int MAX_ROUTINE_RESULT_SETS = 20;
     private static final int MAX_WARNINGS = 50;
     private static final int MAX_DBMS_OUTPUT_LINES = 2000;
+    private static final int MAX_LOB_SIZE = 16 * 1024 * 1024;
+    private static final int MAX_UPDATE_BATCH_ITERATIONS = 1000;
     private static final int ORACLE_CURSOR_TYPE = -10;
     private static final Object MISSING_SCALAR_RETURN = new Object();
 
@@ -54,6 +62,9 @@ public final class JdbcSessionManager {
     public JdbcSessionManager(DriverLoader driverLoader, I18n.Locale defaultLocale) {
         this.driverLoader = driverLoader;
         this.defaultLocale = defaultLocale != null ? defaultLocale : I18n.Locale.EN;
+        if (this.driverLoader != null) {
+            this.driverLoader.setActiveSessionsChecker(() -> !this.sessions.isEmpty());
+        }
     }
 
     public I18n.Locale getDefaultLocale() {
@@ -133,10 +144,14 @@ public final class JdbcSessionManager {
     }
 
     public void closeAll() {
-        for (SessionHolder holder : sessions.values()) {
+        List<SessionHolder> snapshot = new ArrayList<>(sessions.values());
+        sessions.clear();
+        for (SessionHolder holder : snapshot) {
             holder.closeQuietly();
         }
-        sessions.clear();
+        if (driverLoader != null) {
+            driverLoader.close();
+        }
     }
 
     private SessionHolder requireSession(Map<String, Object> params, I18n.Locale locale) throws RpcException {
@@ -159,39 +174,41 @@ public final class JdbcSessionManager {
         String defaultSchema = str(params.get("defaultSchema"));
         int connectTimeoutSecs = intOrDefault(params.get("connectTimeoutSecs"), 10);
 
-        Connection conn;
-        try {
-            conn = driverLoader.openConnection(dbType, jdbcUrl, username, password, connectTimeoutSecs, locale);
-        } catch (DriverLoader.MissingDriverException e) {
-            throw new RpcException(-32001, 501, e.getMessage());
-        } catch (SQLException e) {
-            String errMsg = cleanSqlError(e);
-            if (errMsg.contains("ORA-17056") || errMsg.contains("orai18n.jar")) {
-                errMsg = errMsg + I18n.oracleOrai18nHint(locale);
-            }
-            throw new RpcException(-32002, 502, I18n.jdbcConnectFailed(locale, errMsg));
-        }
-
-        if (defaultSchema != null && !defaultSchema.isBlank()) {
+        try (AutoCloseable openLease = driverLoader.acquireOpenLease()) {
+            Connection conn;
             try {
-                activateConnectionNamespace(conn, dbType, defaultSchema, locale);
+                conn = driverLoader.openConnection(dbType, jdbcUrl, username, password, connectTimeoutSecs, locale);
+            } catch (DriverLoader.MissingDriverException e) {
+                throw new RpcException(-32001, 501, e.getMessage());
             } catch (SQLException e) {
-                try {
-                    conn.close();
-                } catch (SQLException closeError) {
-                    e.addSuppressed(closeError);
+                String errMsg = cleanSqlError(e);
+                if (errMsg.contains("ORA-17056") || errMsg.contains("orai18n.jar")) {
+                    errMsg = errMsg + I18n.oracleOrai18nHint(locale);
                 }
-                throw e;
+                throw new RpcException(-32002, 502, I18n.jdbcConnectFailed(locale, errMsg));
             }
+
+            if (defaultSchema != null && !defaultSchema.isBlank()) {
+                try {
+                    activateConnectionNamespace(conn, dbType, defaultSchema, locale);
+                } catch (SQLException e) {
+                    try {
+                        conn.close();
+                    } catch (SQLException closeError) {
+                        e.addSuppressed(closeError);
+                    }
+                    throw mapSqlException(e, locale);
+                }
+            }
+
+            String sessionId = "jdbc-" + UUID.randomUUID();
+            SessionHolder holder = new SessionHolder(sessionId, dbType, conn, locale);
+            sessions.put(sessionId, holder);
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("sessionId", sessionId);
+            return out;
         }
-
-        String sessionId = "jdbc-" + UUID.randomUUID();
-        SessionHolder holder = new SessionHolder(sessionId, dbType, conn, locale);
-        sessions.put(sessionId, holder);
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("sessionId", sessionId);
-        return out;
     }
 
     private Map<String, Object> closeSession(Map<String, Object> params) {
@@ -200,6 +217,9 @@ public final class JdbcSessionManager {
             SessionHolder removed = sessions.remove(sessionId);
             if (removed != null) {
                 removed.closeQuietly();
+            }
+            if (driverLoader != null) {
+                driverLoader.reclaimRetiredLoadersIfIdle();
             }
         }
         return Map.of("ok", true);
@@ -216,6 +236,7 @@ public final class JdbcSessionManager {
         }
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             try {
                 if (holder.conn.isValid(5)) {
                     return Map.of("ok", true);
@@ -226,6 +247,8 @@ public final class JdbcSessionManager {
             try (Statement st = holder.conn.createStatement()) {
                 st.setQueryTimeout(5);
                 st.execute(probe);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
             return Map.of("ok", true);
         }
@@ -234,23 +257,32 @@ public final class JdbcSessionManager {
     private Map<String, Object> serverInfo(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String product = safeMeta(() -> md.getDatabaseProductName(), holder.dbType);
-            String version = safeMeta(() -> md.getDatabaseProductVersion(), "unknown");
-            String driverName = safeMeta(() -> md.getDriverName(), "jdbc")
-                + " " + safeMeta(() -> md.getDriverVersion(), "");
-            String currentNs = detectCurrentNamespace(holder.conn, holder.dbType);
-            String currentUser = safeMeta(() -> md.getUserName(), null);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String product = safeMeta(() -> md.getDatabaseProductName(), holder.dbType);
+                String version = safeMeta(() -> md.getDatabaseProductVersion(), "unknown");
+                String driverName = safeMeta(() -> md.getDriverName(), "jdbc")
+                    + " " + safeMeta(() -> md.getDriverVersion(), "");
+                String currentNs = detectCurrentNamespace(holder.conn, holder.dbType);
+                String currentUser = safeMeta(() -> md.getUserName(), null);
 
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("dbType", holder.dbType);
-            out.put("productName", product);
-            out.put("productVersion", version);
-            out.put("driverName", "jdbc-agent (" + driverName.trim() + ")");
-            out.put("currentNamespace", currentNs);
-            out.put("currentUser", currentUser);
-            return out;
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("dbType", holder.dbType);
+                out.put("productName", product);
+                out.put("productVersion", version);
+                out.put("driverName", "jdbc-agent (" + driverName.trim() + ")");
+                out.put("currentNamespace", currentNs);
+                out.put("currentUser", currentUser);
+                return out;
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
         }
+    }
+
+    private static int safeMaxRowsLimit(int maxRows) {
+        return maxRows >= Integer.MAX_VALUE ? Integer.MAX_VALUE : maxRows + 1;
     }
 
     private Map<String, Object> executeQuery(Map<String, Object> params, I18n.Locale locale) throws Exception {
@@ -262,6 +294,7 @@ public final class JdbcSessionManager {
         int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
 
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             Statement stmt = null;
             try {
                 clearWarningsQuietly(holder.conn);
@@ -270,7 +303,7 @@ public final class JdbcSessionManager {
                     stmt = holder.conn.createStatement();
                     stmt.setQueryTimeout(timeoutSecs);
                     if (maxRows > 0) {
-                        stmt.setMaxRows(maxRows + 1);
+                        stmt.setMaxRows(safeMaxRowsLimit(maxRows));
                     }
                     clearWarningsQuietly(stmt);
                     holder.activeStatements.put(requestId, stmt);
@@ -280,7 +313,7 @@ public final class JdbcSessionManager {
                     stmt = ps;
                     ps.setQueryTimeout(timeoutSecs);
                     if (maxRows > 0) {
-                        ps.setMaxRows(maxRows + 1);
+                        ps.setMaxRows(safeMaxRowsLimit(maxRows));
                     }
                     clearWarningsQuietly(ps);
                     bindParameters(ps, bindParams);
@@ -376,17 +409,48 @@ public final class JdbcSessionManager {
         int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
 
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             Statement stmt = null;
             try {
                 clearWarningsQuietly(holder.conn);
-                long affected;
+                long affected = 0;
                 if (bindParams.isEmpty()) {
                     stmt = holder.conn.createStatement();
                     stmt.setQueryTimeout(timeoutSecs);
                     clearWarningsQuietly(stmt);
                     holder.activeStatements.put(requestId, stmt);
                     boolean isRs = stmt.execute(sql);
-                    affected = isRs ? 0 : Math.max(0, getSafeUpdateCount(stmt));
+                    if (isRs) {
+                        try (ResultSet ignoredRs = stmt.getResultSet()) {
+                            // Drain/close initial result set if any
+                        }
+                    } else {
+                        long uc = getSafeUpdateCount(stmt);
+                        if (uc > 0) {
+                            affected += uc;
+                        }
+                    }
+                    for (int iter = 0; iter < MAX_UPDATE_BATCH_ITERATIONS; iter++) {
+                        boolean nextIsRs;
+                        try {
+                            nextIsRs = stmt.getMoreResults();
+                        } catch (SQLException | UnsupportedOperationException ignored) {
+                            break;
+                        }
+                        if (nextIsRs) {
+                            try (ResultSet ignoredRs = stmt.getResultSet()) {
+                                // Drain/close any intermediate result set
+                            }
+                        } else {
+                            long nextUc = getSafeUpdateCount(stmt);
+                            if (nextUc == -1L) {
+                                break;
+                            }
+                            if (nextUc > 0) {
+                                affected += nextUc;
+                            }
+                        }
+                    }
                 } else {
                     PreparedStatement ps = holder.conn.prepareStatement(sql);
                     stmt = ps;
@@ -418,13 +482,27 @@ public final class JdbcSessionManager {
     private Map<String, Object> executeBatch(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         String sql = strOrDefault(params.get("sql"), "");
+        String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
+        int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
         synchronized (holder.lock) {
-            try (Statement stmt = holder.conn.createStatement()) {
-                stmt.setQueryTimeout(15);
+            holder.ensureOpen(locale);
+            Statement stmt = null;
+            try {
+                stmt = holder.conn.createStatement();
+                stmt.setQueryTimeout(timeoutSecs);
+                holder.activeStatements.put(requestId, stmt);
                 stmt.execute(sql);
                 return Map.of("ok", true);
             } catch (SQLException e) {
                 throw mapSqlException(e, locale);
+            } finally {
+                holder.activeStatements.remove(requestId);
+                if (stmt != null) {
+                    try {
+                        stmt.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         }
     }
@@ -460,36 +538,52 @@ public final class JdbcSessionManager {
     private Map<String, Object> beginTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
-            holder.conn.setAutoCommit(false);
-            return Map.of("ok", true);
+            holder.ensureOpen(locale);
+            try {
+                holder.conn.setAutoCommit(false);
+                return Map.of("ok", true);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
         }
     }
 
     private Map<String, Object> commitTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
-            if (!holder.conn.getAutoCommit()) {
-                holder.conn.commit();
-                holder.conn.setAutoCommit(true);
+            holder.ensureOpen(locale);
+            try {
+                if (!holder.conn.getAutoCommit()) {
+                    holder.conn.commit();
+                    holder.conn.setAutoCommit(true);
+                }
+                return Map.of("ok", true);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
-            return Map.of("ok", true);
         }
     }
 
     private Map<String, Object> rollbackTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
-            if (!holder.conn.getAutoCommit()) {
-                holder.conn.rollback();
-                holder.conn.setAutoCommit(true);
+            holder.ensureOpen(locale);
+            try {
+                if (!holder.conn.getAutoCommit()) {
+                    holder.conn.rollback();
+                    holder.conn.setAutoCommit(true);
+                }
+                return Map.of("ok", true);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
-            return Map.of("ok", true);
         }
     }
 
     private Map<String, Object> currentNamespace(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("namespace", detectCurrentNamespace(holder.conn, holder.dbType));
             return out;
@@ -500,8 +594,13 @@ public final class JdbcSessionManager {
         SessionHolder holder = requireSession(params, locale);
         String namespace = strOrDefault(params.get("namespace"), "");
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             if (!namespace.isBlank()) {
-                activateConnectionNamespace(holder.conn, holder.dbType, namespace, locale);
+                try {
+                    activateConnectionNamespace(holder.conn, holder.dbType, namespace, locale);
+                } catch (SQLException e) {
+                    throw mapSqlException(e, locale);
+                }
             }
             return Map.of("ok", true);
         }
@@ -510,40 +609,56 @@ public final class JdbcSessionManager {
     private Map<String, Object> listNamespaces(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         synchronized (holder.lock) {
-            List<String> namespaces = new ArrayList<>();
-            Set<String> seen = new HashSet<>();
-            DatabaseMetaData md = holder.conn.getMetaData();
-            boolean useCatalog = isCatalogNamespace(holder.dbType);
+            holder.ensureOpen(locale);
+            try {
+                List<String> namespaces = new ArrayList<>();
+                Set<String> seen = new HashSet<>();
+                DatabaseMetaData md = holder.conn.getMetaData();
+                boolean useCatalog = isCatalogNamespace(holder.dbType);
 
-            if (useCatalog) {
-                try (ResultSet rs = md.getCatalogs()) {
-                    while (rs.next()) {
-                        String cat = rs.getString(1);
-                        if (cat != null && !cat.isBlank() && seen.add(cat)) {
-                            namespaces.add(cat);
+                if (useCatalog) {
+                    try (ResultSet rs = md.getCatalogs()) {
+                        while (rs != null && rs.next()) {
+                            String cat = rs.getString(1);
+                            if (cat != null && !cat.isBlank() && seen.add(cat)) {
+                                namespaces.add(cat);
+                            }
+                        }
+                    } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                    } catch (SQLException e) {
+                        if (!isMetadataUnsupportedSqlException(e)) {
+                            logMetadataWarning("getCatalogs", e);
+                            throw mapSqlException(e, locale);
                         }
                     }
-                } catch (Throwable ignored) {
-                }
-            } else {
-                try (ResultSet rs = md.getSchemas()) {
-                    while (rs.next()) {
-                        String sch = rs.getString("TABLE_SCHEM");
-                        if (sch != null && !sch.isBlank() && seen.add(sch)) {
-                            namespaces.add(sch);
+                } else {
+                    try (ResultSet rs = md.getSchemas()) {
+                        while (rs != null && rs.next()) {
+                            // JDBC DatabaseMetaData.getSchemas(): 1 = TABLE_SCHEM
+                            String sch = rs.getString("TABLE_SCHEM");
+                            if (sch != null && !sch.isBlank() && seen.add(sch)) {
+                                namespaces.add(sch);
+                            }
+                        }
+                    } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                    } catch (SQLException e) {
+                        if (!isMetadataUnsupportedSqlException(e)) {
+                            logMetadataWarning("getSchemas", e);
+                            throw mapSqlException(e, locale);
                         }
                     }
-                } catch (Throwable ignored) {
                 }
-            }
 
-            if (namespaces.isEmpty()) {
-                String current = detectCurrentNamespace(holder.conn, holder.dbType);
-                if (current != null && !current.isBlank()) {
-                    namespaces.add(current);
+                if (namespaces.isEmpty()) {
+                    String current = detectCurrentNamespace(holder.conn, holder.dbType);
+                    if (current != null && !current.isBlank()) {
+                        namespaces.add(current);
+                    }
                 }
+                return Map.of("namespaces", namespaces);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
-            return Map.of("namespaces", namespaces);
         }
     }
 
@@ -552,64 +667,72 @@ public final class JdbcSessionManager {
         String ns = blankToNull(str(params.get("namespace")));
         boolean includeRemarks = Boolean.TRUE.equals(params.get("includeRemarks"));
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
-            String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-            String schemaPattern = escapeMetadataPattern(md, schema);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
+                String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+                String schemaPattern = escapeMetadataPattern(md, schema);
 
-            List<Map<String, Object>> objects = new ArrayList<>();
-            String[] types = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "BASE TABLE"};
-            boolean missingAnyRemarks = false;
-            try (ResultSet rs = md.getTables(catalog, schemaPattern, "%", types)) {
-                while (rs.next()) {
-                    String tableName = rs.getString("TABLE_NAME");
-                    if (tableName == null || tableName.isBlank()) {
-                        continue;
+                List<Map<String, Object>> objects = new ArrayList<>();
+                String[] types = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "BASE TABLE"};
+                boolean missingAnyRemarks = false;
+                try (ResultSet rs = md.getTables(catalog, schemaPattern, "%", types)) {
+                    while (rs != null && rs.next()) {
+                        // Strict ascending JDBC getTables column order:
+                        // 1: TABLE_CAT, 2: TABLE_SCHEM, 3: TABLE_NAME, 4: TABLE_TYPE, 5: REMARKS
+                        String tableCat = blankToNull(rs.getString("TABLE_CAT"));
+                        String tableSchem = blankToNull(rs.getString("TABLE_SCHEM"));
+                        String tableName = rs.getString("TABLE_NAME");
+                        String tableTypeRaw = rs.getString("TABLE_TYPE");
+                        String remarks = blankToNull(rs.getString("REMARKS"));
+                        if (tableName == null || tableName.isBlank()) {
+                            continue;
+                        }
+                        String objType = strOrDefault(tableTypeRaw, "TABLE").toUpperCase(Locale.ROOT);
+                        if (objType.contains("VIEW")) {
+                            objType = objType.contains("MATERIALIZED") ? "MATERIALIZED_VIEW" : "VIEW";
+                        } else {
+                            objType = "TABLE";
+                        }
+                        if (remarks == null) {
+                            missingAnyRemarks = true;
+                        }
+                        Map<String, Object> obj = new LinkedHashMap<>();
+                        obj.put("schemaName", isCatalogNamespace(holder.dbType) ? tableCat : tableSchem);
+                        obj.put("name", tableName);
+                        obj.put("objectType", objType);
+                        obj.put("remarks", remarks);
+                        objects.add(obj);
                     }
-                    String tableSchem = blankToNull(rs.getString("TABLE_SCHEM"));
-                    String tableCat = blankToNull(rs.getString("TABLE_CAT"));
-                    String objType = strOrDefault(rs.getString("TABLE_TYPE"), "TABLE").toUpperCase(Locale.ROOT);
-                    if (objType.contains("VIEW")) {
-                        objType = objType.contains("MATERIALIZED") ? "MATERIALIZED_VIEW" : "VIEW";
-                    } else {
-                        objType = "TABLE";
-                    }
-                    String remarks = blankToNull(rs.getString("REMARKS"));
-                    if (remarks == null) {
-                        missingAnyRemarks = true;
-                    }
-                    Map<String, Object> obj = new LinkedHashMap<>();
-                    obj.put("schemaName", isCatalogNamespace(holder.dbType) ? tableCat : tableSchem);
-                    obj.put("name", tableName);
-                    obj.put("objectType", objType);
-                    obj.put("remarks", remarks);
-                    objects.add(obj);
                 }
-            }
 
-            // Skip secondary full-schema ALL_TAB_COMMENTS query by default so initial object
-            // listing stays lightweight on large Oracle/DM schemas; only run when explicitly requested.
-            if (includeRemarks && missingAnyRemarks && isOracleOrDameng(holder.dbType) && !objects.isEmpty()) {
-                Map<String, String> tabComments = fetchOracleTableComments(holder.conn, schema);
-                if (!tabComments.isEmpty()) {
-                    for (Map<String, Object> obj : objects) {
-                        if (obj.get("remarks") == null) {
-                            String name = str(obj.get("name"));
-                            if (name != null) {
-                                String cmt = tabComments.get(name);
-                                if (cmt == null) {
-                                    cmt = tabComments.get(name.toUpperCase(Locale.ROOT));
-                                }
-                                if (cmt != null) {
-                                    obj.put("remarks", cmt);
+                // Skip secondary full-schema ALL_TAB_COMMENTS query by default so initial object
+                // listing stays lightweight on large Oracle/DM schemas; only run when explicitly requested.
+                if (includeRemarks && missingAnyRemarks && isOracleOrDameng(holder.dbType) && !objects.isEmpty()) {
+                    Map<String, String> tabComments = fetchOracleTableComments(holder.conn, schema);
+                    if (!tabComments.isEmpty()) {
+                        for (Map<String, Object> obj : objects) {
+                            if (obj.get("remarks") == null) {
+                                String name = str(obj.get("name"));
+                                if (name != null) {
+                                    String cmt = tabComments.get(name);
+                                    if (cmt == null) {
+                                        cmt = tabComments.get(name.toUpperCase(Locale.ROOT));
+                                    }
+                                    if (cmt != null) {
+                                        obj.put("remarks", cmt);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            return Map.of("objects", objects);
+                return Map.of("objects", objects);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
         }
     }
 
@@ -618,83 +741,98 @@ public final class JdbcSessionManager {
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
-            String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-            String schemaPattern = escapeMetadataPattern(md, schema);
-            String resolvedTable = resolveTableName(md, catalog, schema, table);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
+                String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+                String schemaPattern = escapeMetadataPattern(md, schema);
+                String resolvedTable = resolveTableName(md, catalog, schema, table);
 
-            Set<String> pkCols = new HashSet<>();
-            try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
-                while (rs.next()) {
-                    String col = rs.getString("COLUMN_NAME");
-                    if (col != null) {
-                        pkCols.add(col);
+                Set<String> pkCols = new HashSet<>();
+                try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
+                    while (rs != null && rs.next()) {
+                        // JDBC getPrimaryKeys column 4: COLUMN_NAME
+                        String col = rs.getString("COLUMN_NAME");
+                        if (col != null) {
+                            pkCols.add(col);
+                        }
+                    }
+                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (SQLException e) {
+                    if (!isMetadataUnsupportedSqlException(e)) {
+                        logMetadataWarning("getPrimaryKeys", e);
+                        throw mapSqlException(e, locale);
                     }
                 }
-            } catch (Throwable ignored) {
-            }
 
-            List<Map<String, Object>> columns = new ArrayList<>();
-            boolean missingAnyRemarks = false;
-            try (ResultSet rs = md.getColumns(catalog, schemaPattern, escapeMetadataPattern(md, resolvedTable), "%")) {
-                while (rs.next()) {
-                    String colName = rs.getString("COLUMN_NAME");
-                    if (colName == null) {
-                        continue;
-                    }
-                    String typeName = strOrDefault(rs.getString("TYPE_NAME"), "VARCHAR");
-                    int size = rs.getInt("COLUMN_SIZE");
-                    Integer colSize = rs.wasNull() ? null : size;
-                    int dec = rs.getInt("DECIMAL_DIGITS");
-                    Integer decDigits = rs.wasNull() ? null : dec;
-                    int nullableFlag = rs.getInt("NULLABLE");
-                    boolean nullable = nullableFlag != DatabaseMetaData.columnNoNulls;
-                    String defVal = rs.getString("COLUMN_DEF");
-                    String remarks = blankToNull(rs.getString("REMARKS"));
-                    if (remarks == null) {
-                        missingAnyRemarks = true;
-                    }
-                    String autoIncRaw = safeMeta(() -> rs.getString("IS_AUTOINCREMENT"), "NO");
-                    boolean autoInc = "YES".equalsIgnoreCase(autoIncRaw);
+                List<Map<String, Object>> columns = new ArrayList<>();
+                boolean missingAnyRemarks = false;
+                try (ResultSet rs = md.getColumns(catalog, schemaPattern, escapeMetadataPattern(md, resolvedTable), "%")) {
+                    while (rs != null && rs.next()) {
+                        // Strict ascending JDBC getColumns column order (avoids Oracle ORA-17027 when
+                        // reading COLUMN_DEF (13, LONG) before REMARKS (12)):
+                        // 4: COLUMN_NAME, 6: TYPE_NAME, 7: COLUMN_SIZE, 9: DECIMAL_DIGITS,
+                        // 11: NULLABLE, 12: REMARKS, 13: COLUMN_DEF, 23: IS_AUTOINCREMENT
+                        String colName = rs.getString("COLUMN_NAME");
+                        if (colName == null) {
+                            continue;
+                        }
+                        String typeName = strOrDefault(rs.getString("TYPE_NAME"), "VARCHAR");
+                        int size = rs.getInt("COLUMN_SIZE");
+                        Integer colSize = rs.wasNull() ? null : size;
+                        int dec = rs.getInt("DECIMAL_DIGITS");
+                        Integer decDigits = rs.wasNull() ? null : dec;
+                        int nullableFlag = rs.getInt("NULLABLE");
+                        boolean nullable = nullableFlag != DatabaseMetaData.columnNoNulls;
+                        String remarks = blankToNull(rs.getString("REMARKS"));
+                        String defVal = rs.getString("COLUMN_DEF");
+                        if (remarks == null) {
+                            missingAnyRemarks = true;
+                        }
+                        String autoIncRaw = safeMeta(() -> rs.getString("IS_AUTOINCREMENT"), "NO");
+                        boolean autoInc = "YES".equalsIgnoreCase(autoIncRaw);
 
-                    Map<String, Object> col = new LinkedHashMap<>();
-                    col.put("name", colName);
-                    col.put("typeName", typeName);
-                    col.put("columnSize", colSize);
-                    col.put("decimalDigits", decDigits);
-                    col.put("nullable", nullable);
-                    col.put("defaultValue", defVal);
-                    col.put("primaryKey", pkCols.contains(colName));
-                    col.put("autoIncrement", autoInc);
-                    col.put("remarks", remarks);
-                    col.put("extra", autoInc ? "AUTO_INCREMENT" : null);
-                    columns.add(col);
+                        Map<String, Object> col = new LinkedHashMap<>();
+                        col.put("name", colName);
+                        col.put("typeName", typeName);
+                        col.put("columnSize", colSize);
+                        col.put("decimalDigits", decDigits);
+                        col.put("nullable", nullable);
+                        col.put("defaultValue", defVal);
+                        col.put("primaryKey", pkCols.contains(colName));
+                        col.put("autoIncrement", autoInc);
+                        col.put("remarks", remarks);
+                        col.put("extra", autoInc ? "AUTO_INCREMENT" : null);
+                        columns.add(col);
+                    }
                 }
-            }
 
-            // Best-effort Oracle/DM column comments fallback when JDBC driver omitted REMARKS
-            if (missingAnyRemarks && isOracleOrDameng(holder.dbType) && !columns.isEmpty()) {
-                Map<String, String> colComments = fetchOracleColumnComments(holder.conn, schema, resolvedTable);
-                if (!colComments.isEmpty()) {
-                    for (Map<String, Object> col : columns) {
-                        if (col.get("remarks") == null) {
-                            String colName = str(col.get("name"));
-                            if (colName != null) {
-                                String cmt = colComments.get(colName);
-                                if (cmt == null) {
-                                    cmt = colComments.get(colName.toUpperCase(Locale.ROOT));
-                                }
-                                if (cmt != null) {
-                                    col.put("remarks", cmt);
+                // Best-effort Oracle/DM column comments fallback when JDBC driver omitted REMARKS
+                if (missingAnyRemarks && isOracleOrDameng(holder.dbType) && !columns.isEmpty()) {
+                    Map<String, String> colComments = fetchOracleColumnComments(holder.conn, schema, resolvedTable);
+                    if (!colComments.isEmpty()) {
+                        for (Map<String, Object> col : columns) {
+                            if (col.get("remarks") == null) {
+                                String colName = str(col.get("name"));
+                                if (colName != null) {
+                                    String cmt = colComments.get(colName);
+                                    if (cmt == null) {
+                                        cmt = colComments.get(colName.toUpperCase(Locale.ROOT));
+                                    }
+                                    if (cmt != null) {
+                                        col.put("remarks", cmt);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            return Map.of("columns", columns);
+                return Map.of("columns", columns);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
         }
     }
 
@@ -703,67 +841,83 @@ public final class JdbcSessionManager {
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
-            String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-            String resolvedTable = resolveTableName(md, catalog, schema, table);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
+                String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+                String resolvedTable = resolveTableName(md, catalog, schema, table);
 
-            Set<String> pkNames = new HashSet<>();
-            try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
-                while (rs.next()) {
-                    String pkName = rs.getString("PK_NAME");
-                    if (pkName != null) {
-                        pkNames.add(pkName);
+                Set<String> pkNames = new HashSet<>();
+                try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
+                    while (rs != null && rs.next()) {
+                        // JDBC getPrimaryKeys column 6: PK_NAME
+                        String pkName = rs.getString("PK_NAME");
+                        if (pkName != null) {
+                            pkNames.add(pkName);
+                        }
+                    }
+                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (SQLException e) {
+                    if (!isMetadataUnsupportedSqlException(e)) {
+                        logMetadataWarning("getPrimaryKeys", e);
+                        throw mapSqlException(e, locale);
                     }
                 }
-            } catch (Throwable ignored) {
-            }
 
-            Map<String, IndexAccum> accum = new LinkedHashMap<>();
-            try (ResultSet rs = md.getIndexInfo(catalog, schema, resolvedTable, false, true)) {
-                while (rs.next()) {
-                    short type = rs.getShort("TYPE");
-                    if (type == DatabaseMetaData.tableIndexStatistic) {
-                        continue;
+                Map<String, IndexAccum> accum = new LinkedHashMap<>();
+                try (ResultSet rs = md.getIndexInfo(catalog, schema, resolvedTable, false, true)) {
+                    while (rs != null && rs.next()) {
+                        // Strict ascending JDBC getIndexInfo column order (avoids Oracle ORA-17027):
+                        // 4: NON_UNIQUE, 6: INDEX_NAME, 7: TYPE, 8: ORDINAL_POSITION, 9: COLUMN_NAME
+                        boolean nonUnique = rs.getBoolean("NON_UNIQUE");
+                        String idxName = rs.getString("INDEX_NAME");
+                        short type = rs.getShort("TYPE");
+                        short ordinal = safeMeta(() -> rs.getShort("ORDINAL_POSITION"), (short) 0);
+                        String colName = rs.getString("COLUMN_NAME");
+                        if (type == DatabaseMetaData.tableIndexStatistic || idxName == null || colName == null) {
+                            continue;
+                        }
+                        boolean unique = !nonUnique;
+                        String idxType = mapIndexType(type);
+                        IndexAccum item = accum.computeIfAbsent(
+                            idxName,
+                            k -> new IndexAccum(
+                                k,
+                                unique,
+                                idxType,
+                                pkNames.contains(k) || k.toUpperCase(Locale.ROOT).startsWith("PRIMARY")
+                            )
+                        );
+                        item.orderedColumns.add(new OrderedColumn(ordinal, colName));
                     }
-                    String idxName = rs.getString("INDEX_NAME");
-                    String colName = rs.getString("COLUMN_NAME");
-                    if (idxName == null || colName == null) {
-                        continue;
+                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (SQLException e) {
+                    if (!isMetadataUnsupportedSqlException(e)) {
+                        logMetadataWarning("getIndexInfo", e);
+                        throw mapSqlException(e, locale);
                     }
-                    boolean unique = !rs.getBoolean("NON_UNIQUE");
-                    short ordinal = safeMeta(() -> rs.getShort("ORDINAL_POSITION"), (short) 0);
-                    String idxType = mapIndexType(type);
-                    IndexAccum item = accum.computeIfAbsent(
-                        idxName,
-                        k -> new IndexAccum(
-                            k,
-                            unique,
-                            idxType,
-                            pkNames.contains(k) || k.toUpperCase(Locale.ROOT).startsWith("PRIMARY")
-                        )
-                    );
-                    item.orderedColumns.add(new OrderedColumn(ordinal, colName));
                 }
-            } catch (Throwable ignored) {
-            }
 
-            List<Map<String, Object>> indexes = new ArrayList<>();
-            for (IndexAccum item : accum.values()) {
-                item.orderedColumns.sort(Comparator.comparingInt(c -> c.ordinal));
-                List<String> cols = new ArrayList<>(item.orderedColumns.size());
-                for (OrderedColumn oc : item.orderedColumns) {
-                    cols.add(oc.name);
+                List<Map<String, Object>> indexes = new ArrayList<>();
+                for (IndexAccum item : accum.values()) {
+                    item.orderedColumns.sort(Comparator.comparingInt(c -> c.ordinal));
+                    List<String> cols = new ArrayList<>(item.orderedColumns.size());
+                    for (OrderedColumn oc : item.orderedColumns) {
+                        cols.add(oc.name);
+                    }
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("name", item.name);
+                    m.put("unique", item.unique);
+                    m.put("columns", cols);
+                    m.put("indexType", item.indexType);
+                    m.put("primaryKeyBacking", item.pkBacking);
+                    indexes.add(m);
                 }
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("name", item.name);
-                m.put("unique", item.unique);
-                m.put("columns", cols);
-                m.put("indexType", item.indexType);
-                m.put("primaryKeyBacking", item.pkBacking);
-                indexes.add(m);
+                return Map.of("indexes", indexes);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
-            return Map.of("indexes", indexes);
         }
     }
 
@@ -772,35 +926,52 @@ public final class JdbcSessionManager {
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
-            String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-            String resolvedTable = resolveTableName(md, catalog, schema, table);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
+                String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+                String resolvedTable = resolveTableName(md, catalog, schema, table);
 
-            List<OrderedFk> rawFks = new ArrayList<>();
-            try (ResultSet rs = md.getImportedKeys(catalog, schema, resolvedTable)) {
-                while (rs.next()) {
-                    Map<String, Object> fk = new LinkedHashMap<>();
-                    String fkName = blankToNull(rs.getString("FK_NAME"));
-                    fk.put("name", fkName);
-                    fk.put("column", rs.getString("FKCOLUMN_NAME"));
-                    String refSchema = isCatalogNamespace(holder.dbType)
-                        ? blankToNull(rs.getString("PKTABLE_CAT"))
-                        : blankToNull(rs.getString("PKTABLE_SCHEM"));
-                    fk.put("referencedSchema", refSchema);
-                    fk.put("referencedTable", rs.getString("PKTABLE_NAME"));
-                    fk.put("referencedColumn", rs.getString("PKCOLUMN_NAME"));
-                    short keySeq = safeMeta(() -> rs.getShort("KEY_SEQ"), (short) 0);
-                    rawFks.add(new OrderedFk(fkName == null ? "" : fkName, keySeq, fk));
+                List<OrderedFk> rawFks = new ArrayList<>();
+                try (ResultSet rs = md.getImportedKeys(catalog, schema, resolvedTable)) {
+                    while (rs != null && rs.next()) {
+                        // Strict ascending JDBC getImportedKeys column order (avoids Oracle ORA-17027):
+                        // 1: PKTABLE_CAT, 2: PKTABLE_SCHEM, 3: PKTABLE_NAME, 4: PKCOLUMN_NAME,
+                        // 8: FKCOLUMN_NAME, 9: KEY_SEQ, 12: FK_NAME
+                        String refSchema = isCatalogNamespace(holder.dbType)
+                            ? blankToNull(rs.getString("PKTABLE_CAT"))
+                            : blankToNull(rs.getString("PKTABLE_SCHEM"));
+                        String refTable = rs.getString("PKTABLE_NAME");
+                        String refColumn = rs.getString("PKCOLUMN_NAME");
+                        String fkColumn = rs.getString("FKCOLUMN_NAME");
+                        short keySeq = safeMeta(() -> rs.getShort("KEY_SEQ"), (short) 0);
+                        String fkName = blankToNull(rs.getString("FK_NAME"));
+
+                        Map<String, Object> fk = new LinkedHashMap<>();
+                        fk.put("name", fkName);
+                        fk.put("column", fkColumn);
+                        fk.put("referencedSchema", refSchema);
+                        fk.put("referencedTable", refTable);
+                        fk.put("referencedColumn", refColumn);
+                        rawFks.add(new OrderedFk(fkName == null ? "" : fkName, keySeq, fk));
+                    }
+                } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+                } catch (SQLException e) {
+                    if (!isMetadataUnsupportedSqlException(e)) {
+                        logMetadataWarning("getImportedKeys", e);
+                        throw mapSqlException(e, locale);
+                    }
                 }
-            } catch (Throwable ignored) {
+                rawFks.sort(Comparator.comparing((OrderedFk f) -> f.name).thenComparingInt(f -> f.keySeq));
+                List<Map<String, Object>> fks = new ArrayList<>(rawFks.size());
+                for (OrderedFk item : rawFks) {
+                    fks.add(item.payload);
+                }
+                return Map.of("foreignKeys", fks);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
             }
-            rawFks.sort(Comparator.comparing((OrderedFk f) -> f.name).thenComparingInt(f -> f.keySeq));
-            List<Map<String, Object>> fks = new ArrayList<>(rawFks.size());
-            for (OrderedFk item : rawFks) {
-                fks.add(item.payload);
-            }
-            return Map.of("foreignKeys", fks);
         }
     }
 
@@ -810,10 +981,29 @@ public final class JdbcSessionManager {
         String objectName = strOrDefault(params.get("objectName"), "");
         String objectType = blankToNull(str(params.get("objectType")));
         synchronized (holder.lock) {
-            String nativeDdl = tryFetchNativeDdl(holder, ns, objectName, objectType);
+            holder.ensureOpen(locale);
+            String nativeDdl;
+            try {
+                nativeDdl = tryFetchNativeDdl(holder, ns, objectName, objectType, locale);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
             if (nativeDdl != null && !nativeDdl.isBlank()) {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("ddl", nativeDdl);
+                return out;
+            }
+            String normalizedType = objectType == null ? "TABLE" : objectType.trim().toUpperCase(Locale.ROOT);
+            if ("VIEW".equals(normalizedType) || "MATERIALIZED_VIEW".equals(normalizedType)) {
+                String viewDdl = tryFetchViewDdl(holder, ns, objectName);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ddl", viewDdl);
+                return out;
+            }
+            // Only synthesize CREATE TABLE DDL for tables; never fabricate CREATE TABLE for views/routines/sequences.
+            if (!"TABLE".equals(normalizedType) && !"BASE TABLE".equals(normalizedType)) {
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("ddl", null);
                 return out;
             }
             // Synthesize portable CREATE TABLE DDL from JDBC metadata as universal fallback
@@ -913,7 +1103,7 @@ public final class JdbcSessionManager {
             }
         }
 
-        String qualified = formatQualifiedRoutineName(schemaName, routineName);
+        String qualified = formatQualifiedRoutineName(schemaName, routineName, locale);
         StringBuilder placeholders = new StringBuilder();
         for (int i = 0; i < callArgs.size(); i++) {
             if (i > 0) {
@@ -927,6 +1117,7 @@ public final class JdbcSessionManager {
 
         long startedNanos = System.nanoTime();
         synchronized (holder.lock) {
+            holder.ensureOpen(locale);
             CallableStatement cs = null;
             try {
                 if (isOracleOrDameng(holder.dbType)) {
@@ -937,7 +1128,7 @@ public final class JdbcSessionManager {
                 cs = holder.conn.prepareCall(callSql);
                 cs.setQueryTimeout(timeoutSecs);
                 if (maxRows > 0) {
-                    cs.setMaxRows(maxRows + 1);
+                    cs.setMaxRows(safeMaxRowsLimit(maxRows));
                 }
                 clearWarningsQuietly(cs);
 
@@ -1018,9 +1209,12 @@ public final class JdbcSessionManager {
                                 returnValue = "<CURSOR: " + payload.rows.size() + " rows>";
                             }
                         } else {
-                            returnValue = decodeStandaloneValue(rawRet);
+                            returnValue = decodeStandaloneValue(rawRet, locale);
                         }
                     } catch (SQLException retErr) {
+                        if (retErr instanceof LobValidationException) {
+                            throw retErr;
+                        }
                         // Drivers like H2 materialize `{? = call fn(...)}` as a 1x1 ResultSet that was
                         // already drained above before reading OUT parameters.
                         Object extracted = extractScalarFunctionReturn(resultSets);
@@ -1050,7 +1244,7 @@ public final class JdbcSessionManager {
                             decodedOut = "<CURSOR: " + payload.rows.size() + " rows>";
                         }
                     } else {
-                        decodedOut = decodeStandaloneValue(rawOut);
+                        decodedOut = decodeStandaloneValue(rawOut, locale);
                     }
                     Map<String, Object> outEntry = new LinkedHashMap<>();
                     outEntry.put("name", spec.name);
@@ -1106,27 +1300,32 @@ public final class JdbcSessionManager {
         String specificName = blankToNull(str(params.get("specificName")));
 
         synchronized (holder.lock) {
-            DatabaseMetaData md = holder.conn.getMetaData();
-            String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
-            String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
+            holder.ensureOpen(locale);
+            try {
+                DatabaseMetaData md = holder.conn.getMetaData();
+                String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
+                String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
 
-            boolean preferFunction = "FUNCTION".equalsIgnoreCase(kind);
-            List<Map<String, Object>> parameters = new ArrayList<>();
-            if (preferFunction) {
-                parameters.addAll(queryFunctionColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
-                if (parameters.isEmpty()) {
-                    // Drivers such as H2 expose CREATE ALIAS functions via getProcedureColumns
-                    parameters.addAll(queryProcedureColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
-                }
-            } else {
-                parameters.addAll(queryProcedureColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
-                if (parameters.isEmpty()) {
+                boolean preferFunction = "FUNCTION".equalsIgnoreCase(kind);
+                List<Map<String, Object>> parameters = new ArrayList<>();
+                if (preferFunction) {
                     parameters.addAll(queryFunctionColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
+                    if (parameters.isEmpty()) {
+                        // Drivers such as H2 expose CREATE ALIAS functions via getProcedureColumns
+                        parameters.addAll(queryProcedureColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
+                    }
+                } else {
+                    parameters.addAll(queryProcedureColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
+                    if (parameters.isEmpty()) {
+                        parameters.addAll(queryFunctionColumnsWithCaseFallback(md, catalog, schema, routineName, specificName));
+                    }
                 }
-            }
 
-            parameters.sort(Comparator.comparingInt(p -> intOrDefault(p.get("ordinalPosition"), 0)));
-            return Map.of("parameters", parameters);
+                parameters.sort(Comparator.comparingInt(p -> intOrDefault(p.get("ordinalPosition"), 0)));
+                return Map.of("parameters", parameters);
+            } catch (SQLException e) {
+                throw mapSqlException(e, locale);
+            }
         }
     }
 
@@ -1136,7 +1335,7 @@ public final class JdbcSessionManager {
         String schema,
         String routineName,
         String specificName
-    ) {
+    ) throws SQLException {
         List<Map<String, Object>> res = queryProcedureColumns(md, catalog, schema, routineName, specificName);
         if (res.isEmpty()) {
             String upper = routineName.toUpperCase(Locale.ROOT);
@@ -1154,7 +1353,7 @@ public final class JdbcSessionManager {
         String schema,
         String routineName,
         String specificName
-    ) {
+    ) throws SQLException {
         List<Map<String, Object>> res = queryFunctionColumns(md, catalog, schema, routineName, specificName);
         if (res.isEmpty()) {
             String upper = routineName.toUpperCase(Locale.ROOT);
@@ -1172,28 +1371,34 @@ public final class JdbcSessionManager {
         String schema,
         String namePattern,
         String specificNameFilter
-    ) {
+    ) throws SQLException {
         List<Map<String, Object>> out = new ArrayList<>();
-        try (ResultSet rs = md.getProcedureColumns(catalog, schema, namePattern, "%")) {
-            while (rs.next()) {
+        String escapedSchema = escapeMetadataPattern(md, schema);
+        String escapedName = escapeMetadataPattern(md, namePattern);
+        try (ResultSet rs = md.getProcedureColumns(catalog, escapedSchema, escapedName, "%")) {
+            while (rs != null && rs.next()) {
+                // Strict ascending JDBC getProcedureColumns order:
+                // 4: COLUMN_NAME, 5: COLUMN_TYPE, 6: DATA_TYPE, 7: TYPE_NAME, 8: PRECISION,
+                // 10: SCALE, 12: NULLABLE, 13: REMARKS, 18: ORDINAL_POSITION, 20: SPECIFIC_NAME
+                String colName = blankToNull(safeMeta(() -> rs.getString("COLUMN_NAME"), null));
+                short colType = safeMeta(() -> rs.getShort("COLUMN_TYPE"), (short) DatabaseMetaData.procedureColumnUnknown);
+                int dataType = safeMeta(() -> rs.getInt("DATA_TYPE"), Types.OTHER);
+                String typeName = strOrDefault(safeMeta(() -> rs.getString("TYPE_NAME"), null), jdbcTypeToName(dataType));
+                Integer precision = getNullableInt(rs, "PRECISION");
+                Integer scale = getNullableInt(rs, "SCALE");
+                short nullableFlag = safeMeta(() -> rs.getShort("NULLABLE"), (short) DatabaseMetaData.procedureNullableUnknown);
+                String remarks = blankToNull(safeMeta(() -> rs.getString("REMARKS"), null));
+                int ordinal = safeMeta(() -> rs.getInt("ORDINAL_POSITION"), out.size() + 1);
                 String specName = blankToNull(safeMeta(() -> rs.getString("SPECIFIC_NAME"), null));
+
                 if (specificNameFilter != null && (specName == null || !specificNameFilter.equalsIgnoreCase(specName))) {
                     continue;
                 }
-                short colType = safeMeta(() -> rs.getShort("COLUMN_TYPE"), (short) DatabaseMetaData.procedureColumnUnknown);
                 String mode = mapProcedureColumnMode(colType);
-                String colName = blankToNull(safeMeta(() -> rs.getString("COLUMN_NAME"), null));
                 if (colName == null) {
                     colName = "RETURN".equals(mode) ? "returnValue" : "param";
                 }
-                int dataType = safeMeta(() -> rs.getInt("DATA_TYPE"), Types.OTHER);
-                String typeName = strOrDefault(safeMeta(() -> rs.getString("TYPE_NAME"), null), jdbcTypeToName(dataType));
-                int ordinal = safeMeta(() -> rs.getInt("ORDINAL_POSITION"), out.size() + 1);
-                short nullableFlag = safeMeta(() -> rs.getShort("NULLABLE"), (short) DatabaseMetaData.procedureNullableUnknown);
                 boolean nullable = nullableFlag != DatabaseMetaData.procedureNoNulls;
-                Integer precision = getNullableInt(rs, "PRECISION");
-                Integer scale = getNullableInt(rs, "SCALE");
-                String remarks = blankToNull(safeMeta(() -> rs.getString("REMARKS"), null));
 
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("name", colName);
@@ -1208,7 +1413,12 @@ public final class JdbcSessionManager {
                 item.put("remarks", remarks);
                 out.add(item);
             }
-        } catch (Throwable ignored) {
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+        } catch (SQLException e) {
+            if (!isMetadataUnsupportedSqlException(e)) {
+                logMetadataWarning("getProcedureColumns", e);
+                throw e;
+            }
         }
         return out;
     }
@@ -1219,28 +1429,34 @@ public final class JdbcSessionManager {
         String schema,
         String namePattern,
         String specificNameFilter
-    ) {
+    ) throws SQLException {
         List<Map<String, Object>> out = new ArrayList<>();
-        try (ResultSet rs = md.getFunctionColumns(catalog, schema, namePattern, "%")) {
-            while (rs.next()) {
+        String escapedSchema = escapeMetadataPattern(md, schema);
+        String escapedName = escapeMetadataPattern(md, namePattern);
+        try (ResultSet rs = md.getFunctionColumns(catalog, escapedSchema, escapedName, "%")) {
+            while (rs != null && rs.next()) {
+                // Strict ascending JDBC getFunctionColumns order:
+                // 4: COLUMN_NAME, 5: COLUMN_TYPE, 6: DATA_TYPE, 7: TYPE_NAME, 8: PRECISION,
+                // 10: SCALE, 12: NULLABLE, 13: REMARKS, 15: ORDINAL_POSITION, 17: SPECIFIC_NAME
+                String colName = blankToNull(safeMeta(() -> rs.getString("COLUMN_NAME"), null));
+                short colType = safeMeta(() -> rs.getShort("COLUMN_TYPE"), (short) DatabaseMetaData.functionColumnUnknown);
+                int dataType = safeMeta(() -> rs.getInt("DATA_TYPE"), Types.OTHER);
+                String typeName = strOrDefault(safeMeta(() -> rs.getString("TYPE_NAME"), null), jdbcTypeToName(dataType));
+                Integer precision = getNullableInt(rs, "PRECISION");
+                Integer scale = getNullableInt(rs, "SCALE");
+                short nullableFlag = safeMeta(() -> rs.getShort("NULLABLE"), (short) DatabaseMetaData.functionNullableUnknown);
+                String remarks = blankToNull(safeMeta(() -> rs.getString("REMARKS"), null));
+                int ordinal = safeMeta(() -> rs.getInt("ORDINAL_POSITION"), out.size() + 1);
                 String specName = blankToNull(safeMeta(() -> rs.getString("SPECIFIC_NAME"), null));
+
                 if (specificNameFilter != null && (specName == null || !specificNameFilter.equalsIgnoreCase(specName))) {
                     continue;
                 }
-                short colType = safeMeta(() -> rs.getShort("COLUMN_TYPE"), (short) DatabaseMetaData.functionColumnUnknown);
                 String mode = mapFunctionColumnMode(colType);
-                String colName = blankToNull(safeMeta(() -> rs.getString("COLUMN_NAME"), null));
                 if (colName == null) {
                     colName = "RETURN".equals(mode) ? "returnValue" : "param";
                 }
-                int dataType = safeMeta(() -> rs.getInt("DATA_TYPE"), Types.OTHER);
-                String typeName = strOrDefault(safeMeta(() -> rs.getString("TYPE_NAME"), null), jdbcTypeToName(dataType));
-                int ordinal = safeMeta(() -> rs.getInt("ORDINAL_POSITION"), out.size() + 1);
-                short nullableFlag = safeMeta(() -> rs.getShort("NULLABLE"), (short) DatabaseMetaData.functionNullableUnknown);
                 boolean nullable = nullableFlag != DatabaseMetaData.functionNoNulls;
-                Integer precision = getNullableInt(rs, "PRECISION");
-                Integer scale = getNullableInt(rs, "SCALE");
-                String remarks = blankToNull(safeMeta(() -> rs.getString("REMARKS"), null));
 
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("name", colName);
@@ -1255,7 +1471,12 @@ public final class JdbcSessionManager {
                 item.put("remarks", remarks);
                 out.add(item);
             }
-        } catch (Throwable ignored) {
+        } catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError ignored) {
+        } catch (SQLException e) {
+            if (!isMetadataUnsupportedSqlException(e)) {
+                logMetadataWarning("getFunctionColumns", e);
+                throw e;
+            }
         }
         return out;
     }
@@ -1311,39 +1532,99 @@ public final class JdbcSessionManager {
         return new ResultSetPayload(name, columns, rows, 0L, hasMore, collectWarnings(safeMeta(rs::getWarnings, null)));
     }
 
-    private String tryFetchNativeDdl(SessionHolder holder, String ns, String objectName, String objectType) {
+    private String tryFetchNativeDdl(
+        SessionHolder holder,
+        String ns,
+        String objectName,
+        String objectType,
+        I18n.Locale locale
+    ) throws SQLException {
         if (objectName.isBlank()) {
             return null;
         }
         String db = holder.dbType.toLowerCase(Locale.ROOT);
         String resolvedType = normalizeDdlObjectType(objectType);
-        try {
-            if ("oracle".equals(db) || "oceanbase-oracle".equals(db)) {
-                String owner = ns != null ? ns.toUpperCase(Locale.ROOT) : detectCurrentNamespace(holder.conn, holder.dbType);
-                try (PreparedStatement ps = holder.conn.prepareStatement(
-                    "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL"
-                )) {
-                    ps.setString(1, resolvedType);
-                    ps.setString(2, objectName.toUpperCase(Locale.ROOT));
-                    ps.setString(3, owner != null ? owner.toUpperCase(Locale.ROOT) : null);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            return rs.getString(1);
-                        }
+        if ("oracle".equals(db) || "oceanbase-oracle".equals(db) || "dm".equals(db)) {
+            String owner = ns != null ? ns : detectCurrentNamespace(holder.conn, holder.dbType);
+            // Try exact casing first (preserves quoted mixed/lower-case identifiers), then uppercase fallback.
+            String exact = queryDbmsMetadataDdl(holder.conn, resolvedType, objectName, owner, locale);
+            if (exact != null && !exact.isBlank()) {
+                return exact;
+            }
+            String upperName = objectName.toUpperCase(Locale.ROOT);
+            String upperOwner = owner != null ? owner.toUpperCase(Locale.ROOT) : null;
+            if (!upperName.equals(objectName) || (owner != null && !owner.equals(upperOwner))) {
+                return queryDbmsMetadataDdl(holder.conn, resolvedType, upperName, upperOwner, locale);
+            }
+        }
+        return null;
+    }
+
+    private static String queryDbmsMetadataDdl(
+        Connection conn,
+        String objType,
+        String objName,
+        String owner,
+        I18n.Locale locale
+    ) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL")) {
+            ps.setString(1, objType);
+            ps.setString(2, objName);
+            if (owner == null) {
+                ps.setNull(3, Types.VARCHAR);
+            } else {
+                ps.setString(3, owner);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    Object raw = rs.getObject(1);
+                    if (raw == null) {
+                        return null;
                     }
+                    if (raw instanceof Clob clob) {
+                        // Reuse readClobText (handles length <= 0, 16 MiB cap, and .free() in finally)
+                        // and NEVER re-read column 1 via rs.getString(1) (avoids Oracle ORA-17027).
+                        return readClobText(clob, locale);
+                    }
+                    return raw.toString();
                 }
-            } else if ("dm".equals(db)) {
-                String owner = ns != null ? ns : detectCurrentNamespace(holder.conn, holder.dbType);
-                try (PreparedStatement ps = holder.conn.prepareStatement(
-                    "SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL"
-                )) {
-                    ps.setString(1, resolvedType);
-                    ps.setString(2, objectName);
-                    ps.setString(3, owner);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            return rs.getString(1);
+            }
+        } catch (LobValidationException lobEx) {
+            throw lobEx;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String tryFetchViewDdl(SessionHolder holder, String ns, String objectName) {
+        if (objectName == null || objectName.isBlank()) {
+            return null;
+        }
+        String schema = ns != null ? ns : detectCurrentNamespace(holder.conn, holder.dbType);
+        String sql = schema != null
+            ? "SELECT VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS WHERE UPPER(TABLE_SCHEMA) = UPPER(?) AND UPPER(TABLE_NAME) = UPPER(?)"
+            : "SELECT VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS WHERE UPPER(TABLE_NAME) = UPPER(?)";
+        try (PreparedStatement ps = holder.conn.prepareStatement(sql)) {
+            if (schema != null) {
+                ps.setString(1, schema);
+                ps.setString(2, objectName);
+            } else {
+                ps.setString(1, objectName);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String def = blankToNull(rs.getString(1));
+                    if (def != null) {
+                        String trimmed = def.trim();
+                        if (trimmed.toUpperCase(Locale.ROOT).startsWith("CREATE ")) {
+                            return trimmed;
                         }
+                        StringBuilder sb = new StringBuilder("CREATE VIEW ");
+                        if (schema != null && !schema.isBlank()) {
+                            sb.append('"').append(schema.replace("\"", "\"\"")).append("\".");
+                        }
+                        sb.append('"').append(objectName.replace("\"", "\"\"")).append("\" AS\n").append(trimmed);
+                        return sb.toString();
                     }
                 }
             }
@@ -1545,7 +1826,7 @@ public final class JdbcSessionManager {
         }
     }
 
-    private static Object decodeStandaloneValue(Object obj) {
+    static Object decodeStandaloneValue(Object obj, I18n.Locale locale) throws SQLException {
         if (obj == null) {
             return null;
         }
@@ -1561,25 +1842,35 @@ public final class JdbcSessionManager {
         if (obj instanceof BigDecimal bd) {
             return bd.toPlainString();
         }
+        if (obj instanceof BigInteger bi) {
+            return bi.toString();
+        }
+        if (obj instanceof OffsetDateTime odt) {
+            return odt.toString();
+        }
+        if (obj instanceof ZonedDateTime zdt) {
+            return zdt.toOffsetDateTime().toString();
+        }
+        if (obj instanceof OffsetTime ot) {
+            return ot.toString();
+        }
+        if (obj instanceof Timestamp ts) {
+            return formatTimestamp(ts);
+        }
         if (obj instanceof byte[] bytes) {
+            if (bytes.length > MAX_LOB_SIZE) {
+                throw new LobValidationException(I18n.blobTooLarge(locale));
+            }
             return toHex(bytes);
         }
-        try {
-            if (obj instanceof Clob clob) {
-                long len = clob.length();
-                int readLen = (int) Math.min(len, 262144);
-                return clob.getSubString(1, readLen);
-            }
-            if (obj instanceof Blob blob) {
-                long len = blob.length();
-                int readLen = (int) Math.min(len, 65536);
-                String hex = toHex(blob.getBytes(1, readLen));
-                return len > readLen ? hex + "... (" + len + " bytes)" : hex;
-            }
-            if (obj instanceof SQLXML xml) {
-                return xml.getString();
-            }
-        } catch (Throwable ignored) {
+        if (obj instanceof Clob clob) {
+            return readClobText(clob, locale);
+        }
+        if (obj instanceof Blob blob) {
+            return readBlobHex(blob, locale);
+        }
+        if (obj instanceof SQLXML xml) {
+            return readSqlXmlText(xml, locale);
         }
         return obj.toString();
     }
@@ -1697,19 +1988,152 @@ public final class JdbcSessionManager {
         };
     }
 
-    private static String formatQualifiedRoutineName(String schemaName, String routineName) {
-        if (schemaName == null || schemaName.isBlank()) {
-            return routineName.trim();
+    static String formatQualifiedRoutineName(
+        String schemaName,
+        String routineName,
+        I18n.Locale locale
+    ) throws RpcException {
+        if (routineName == null || routineName.isBlank()) {
+            throw new RpcException(-32602, 400, I18n.routineNameEmpty(locale));
         }
-        String trimmedName = routineName.trim();
-        if (trimmedName.contains(".")) {
-            // Could be schema.proc or package.proc; prefix schema only if not already prefixed with same schema
-            String firstSeg = trimmedName.substring(0, trimmedName.indexOf('.')).replace("\"", "");
-            if (firstSeg.equalsIgnoreCase(schemaName.trim())) {
-                return trimmedName;
+        List<String> routineSegments = parseIdentifierSegments(routineName, 3, locale);
+        List<String> allSegments = new ArrayList<>(3);
+        if (schemaName != null && !schemaName.isBlank()) {
+            List<String> schemaSegments = parseIdentifierSegments(schemaName, 1, locale);
+            String schemaSeg = schemaSegments.get(0);
+            if (routineSegments.size() >= 2 && routineSegments.get(0).equalsIgnoreCase(schemaSeg)) {
+                allSegments.addAll(routineSegments);
+            } else {
+                allSegments.add(schemaSeg);
+                allSegments.addAll(routineSegments);
+            }
+        } else {
+            allSegments.addAll(routineSegments);
+        }
+        if (allSegments.isEmpty() || allSegments.size() > 3) {
+            throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "expected 1..3 identifier segments"));
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < allSegments.size(); i++) {
+            if (i > 0) {
+                sb.append('.');
+            }
+            sb.append('"').append(allSegments.get(i).replace("\"", "\"\"")).append('"');
+        }
+        return sb.toString();
+    }
+
+    private static List<String> parseIdentifierSegments(
+        String raw,
+        int maxSegments,
+        I18n.Locale locale
+    ) throws RpcException {
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "empty identifier"));
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '\0' || c == '\r' || c == '\n') {
+                throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "control characters are forbidden"));
             }
         }
-        return "\"" + schemaName.trim().replace("\"", "\"\"") + "\"." + trimmedName;
+
+        List<String> segments = new ArrayList<>();
+        int idx = 0;
+        int n = trimmed.length();
+        while (idx < n) {
+            while (idx < n && Character.isWhitespace(trimmed.charAt(idx))) {
+                idx++;
+            }
+            if (idx >= n) {
+                throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "trailing separator"));
+            }
+            String seg;
+            boolean quoted;
+            if (trimmed.charAt(idx) == '"') {
+                quoted = true;
+                idx++;
+                StringBuilder sb = new StringBuilder();
+                boolean closed = false;
+                while (idx < n) {
+                    char c = trimmed.charAt(idx++);
+                    if (c == '"') {
+                        if (idx < n && trimmed.charAt(idx) == '"') {
+                            sb.append('"');
+                            idx++;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        sb.append(c);
+                    }
+                }
+                if (!closed) {
+                    throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "unclosed double quote"));
+                }
+                seg = sb.toString();
+                while (idx < n && Character.isWhitespace(trimmed.charAt(idx))) {
+                    idx++;
+                }
+                if (idx < n) {
+                    if (trimmed.charAt(idx) != '.') {
+                        throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "unexpected trailing token"));
+                    }
+                    idx++;
+                    if (idx >= n) {
+                        throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "trailing dot"));
+                    }
+                }
+            } else {
+                quoted = false;
+                int start = idx;
+                while (idx < n && trimmed.charAt(idx) != '.') {
+                    if (trimmed.charAt(idx) == '"') {
+                        throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "unpaired double quote"));
+                    }
+                    idx++;
+                }
+                seg = trimmed.substring(start, idx).trim();
+                if (idx < n) {
+                    // Consume '.'
+                    idx++;
+                    if (idx >= n) {
+                        throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "trailing dot"));
+                    }
+                }
+            }
+
+            if (seg.isEmpty()) {
+                throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "empty identifier segment"));
+            }
+            validateIdentifierSegment(seg, quoted, locale);
+            segments.add(seg);
+            if (segments.size() > maxSegments) {
+                throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "too many identifier segments"));
+            }
+        }
+        return segments;
+    }
+
+    private static void validateIdentifierSegment(
+        String seg,
+        boolean quoted,
+        I18n.Locale locale
+    ) throws RpcException {
+        if (seg.contains(";") || seg.contains("--") || seg.contains("/*") || seg.contains("*/")
+            || seg.indexOf('{') >= 0 || seg.indexOf('}') >= 0) {
+            throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "forbidden SQL/escape delimiter"));
+        }
+        if (!quoted) {
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                if (Character.isWhitespace(c) || c == '\'' || c == '(' || c == ')' || c == '?' || c == '=' || c == ',') {
+                    throw new RpcException(-32602, 400, I18n.invalidRoutineName(locale, "illegal unquoted character '" + c + "'"));
+                }
+            }
+        }
     }
 
     private static List<RoutineParamSpec> parseRoutineParams(List<?> rawList) {
@@ -1743,8 +2167,132 @@ public final class JdbcSessionManager {
             && !upper.contains("(");
     }
 
+    static String formatTimestamp(Timestamp ts) {
+        String s = ts.toString();
+        if (s.endsWith(".0")) {
+            return s.substring(0, s.length() - 2);
+        }
+        return s;
+    }
+
+    private static String readBlobHex(Blob blob, I18n.Locale locale) throws SQLException {
+        try {
+            long declaredLen = -1;
+            try {
+                declaredLen = blob.length();
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            }
+            if (declaredLen > MAX_LOB_SIZE) {
+                throw new LobValidationException(I18n.blobTooLarge(locale));
+            }
+            try (var input = blob.getBinaryStream()) {
+                if (input == null) {
+                    return null;
+                }
+                int initCap = declaredLen > 0 ? (int) Math.min(declaredLen, 65536L) : 1024;
+                ByteArrayOutputStream out = new ByteArrayOutputStream(initCap);
+                byte[] buffer = new byte[8192];
+                int read;
+                long total = 0;
+                while ((read = input.read(buffer)) != -1) {
+                    total += read;
+                    if (total > MAX_LOB_SIZE) {
+                        throw new LobValidationException(I18n.blobTooLarge(locale));
+                    }
+                    out.write(buffer, 0, read);
+                }
+                if (declaredLen >= 0 && total != declaredLen) {
+                    throw new LobValidationException(I18n.blobLengthMismatch(locale));
+                }
+                return toHex(out.toByteArray());
+            } catch (IOException ioEx) {
+                throw new SQLException(I18n.lobReadFailed(locale), ioEx);
+            }
+        } finally {
+            freeQuietly(blob);
+        }
+    }
+
+    private static String readClobText(Clob clob, I18n.Locale locale) throws SQLException {
+        try {
+            long declaredLen = -1;
+            try {
+                declaredLen = clob.length();
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            }
+            if (declaredLen > MAX_LOB_SIZE) {
+                throw new LobValidationException(I18n.clobTooLarge(locale));
+            }
+            try (var reader = clob.getCharacterStream()) {
+                if (reader == null) {
+                    return null;
+                }
+                int initCap = declaredLen > 0 ? (int) Math.min(declaredLen, 65536L) : 1024;
+                StringBuilder value = new StringBuilder(initCap);
+                char[] buffer = new char[8192];
+                int count;
+                while ((count = reader.read(buffer)) != -1) {
+                    if (value.length() + count > MAX_LOB_SIZE) {
+                        throw new LobValidationException(I18n.clobTooLarge(locale));
+                    }
+                    value.append(buffer, 0, count);
+                }
+                if (declaredLen >= 0
+                    && value.length() != declaredLen
+                    && value.codePointCount(0, value.length()) != declaredLen) {
+                    throw new LobValidationException(I18n.clobLengthMismatch(locale));
+                }
+                return value.toString();
+            } catch (IOException ioEx) {
+                throw new SQLException(I18n.lobReadFailed(locale), ioEx);
+            }
+        } finally {
+            freeQuietly(clob);
+        }
+    }
+
+    private static String readSqlXmlText(SQLXML xml, I18n.Locale locale) throws SQLException {
+        try {
+            String value = xml.getString();
+            if (value != null && value.length() > MAX_LOB_SIZE) {
+                throw new LobValidationException(I18n.clobTooLarge(locale));
+            }
+            return value;
+        } finally {
+            freeQuietly(xml);
+        }
+    }
+
+    private static void freeQuietly(Blob blob) {
+        if (blob != null) {
+            try {
+                blob.free();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void freeQuietly(Clob clob) {
+        if (clob != null) {
+            try {
+                clob.free();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void freeQuietly(SQLXML xml) {
+        if (xml != null) {
+            try {
+                xml.free();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /**
-     * Resilient cell value decoder: never fails the entire row on exotic vendor column types.
+     * Type-preserving cell value decoder with timezone retention, TEMP LOB release,
+     * and structured error propagation.
      */
     private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx, I18n.Locale locale) throws SQLException {
         int jdbcType = rmd.getColumnType(idx);
@@ -1776,13 +2324,44 @@ public final class JdbcSessionManager {
                     Date d = rs.getDate(idx);
                     return d == null ? null : d.toString();
                 }
-                case Types.TIME, Types.TIME_WITH_TIMEZONE -> {
+                case Types.TIME -> {
                     Time t = rs.getTime(idx);
                     return t == null ? null : t.toString();
                 }
-                case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> {
+                case Types.TIME_WITH_TIMEZONE -> {
+                    try {
+                        OffsetTime ot = rs.getObject(idx, OffsetTime.class);
+                        return ot == null ? null : ot.toString();
+                    } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                        String raw = rs.getString(idx);
+                        if (raw != null || rs.wasNull()) {
+                            return raw;
+                        }
+                        Time t = rs.getTime(idx);
+                        return t == null ? null : t.toString();
+                    }
+                }
+                case Types.TIMESTAMP -> {
                     Timestamp ts = rs.getTimestamp(idx);
-                    return ts == null ? null : ts.toString();
+                    return ts == null ? null : formatTimestamp(ts);
+                }
+                case Types.TIMESTAMP_WITH_TIMEZONE -> {
+                    try {
+                        OffsetDateTime odt = rs.getObject(idx, OffsetDateTime.class);
+                        return odt == null ? null : odt.toString();
+                    } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                        try {
+                            ZonedDateTime zdt = rs.getObject(idx, ZonedDateTime.class);
+                            return zdt == null ? null : zdt.toOffsetDateTime().toString();
+                        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored2) {
+                            String raw = rs.getString(idx);
+                            if (raw != null || rs.wasNull()) {
+                                return raw;
+                            }
+                            Timestamp ts = rs.getTimestamp(idx);
+                            return ts == null ? null : formatTimestamp(ts);
+                        }
+                    }
                 }
                 case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> {
                     byte[] bytes = rs.getBytes(idx);
@@ -1790,63 +2369,52 @@ public final class JdbcSessionManager {
                 }
                 case Types.BLOB -> {
                     Blob blob = rs.getBlob(idx);
-                    if (blob == null) {
-                        return null;
-                    }
-                    long len = blob.length();
-                    if (len > 16 * 1024 * 1024) {
-                        throw new SQLException(I18n.blobTooLarge(locale));
-                    }
-                    try (var input = blob.getBinaryStream()) {
-                        byte[] bytes = input.readNBytes((int) len);
-                        if (bytes.length != len || input.read() != -1) {
-                            throw new SQLException(I18n.blobLengthMismatch(locale));
-                        }
-                        return toHex(bytes);
-                    }
+                    return blob == null ? null : readBlobHex(blob, locale);
                 }
                 case Types.CLOB, Types.NCLOB -> {
                     Clob clob = rs.getClob(idx);
-                    if (clob == null) {
-                        return null;
-                    }
-                    long len = clob.length();
-                    if (len > 16 * 1024 * 1024) {
-                        throw new SQLException(I18n.clobTooLarge(locale));
-                    }
-                    try (var reader = clob.getCharacterStream()) {
-                        StringBuilder value = new StringBuilder((int) len);
-                        char[] buffer = new char[8192];
-                        int count;
-                        while ((count = reader.read(buffer)) != -1) {
-                            value.append(buffer, 0, count);
-                            if (value.length() > 16 * 1024 * 1024) {
-                                throw new SQLException(I18n.clobTooLarge(locale));
-                            }
-                        }
-                        if (value.length() != len && value.codePointCount(0, value.length()) != len) {
-                            throw new SQLException(I18n.clobLengthMismatch(locale));
-                        }
-                        return value.toString();
-                    }
+                    return clob == null ? null : readClobText(clob, locale);
                 }
                 case Types.SQLXML -> {
                     SQLXML xml = rs.getSQLXML(idx);
-                    return xml == null ? null : xml.getString();
+                    return xml == null ? null : readSqlXmlText(xml, locale);
                 }
                 default -> {
                     Object obj = rs.getObject(idx);
                     if (obj == null) {
                         return null;
                     }
+                    if (obj instanceof OffsetDateTime odt) {
+                        return odt.toString();
+                    }
+                    if (obj instanceof ZonedDateTime zdt) {
+                        return zdt.toOffsetDateTime().toString();
+                    }
+                    if (obj instanceof OffsetTime ot) {
+                        return ot.toString();
+                    }
+                    if (obj instanceof Timestamp ts) {
+                        return formatTimestamp(ts);
+                    }
                     if (obj instanceof byte[] bytes) {
                         return toHex(bytes);
+                    }
+                    if (obj instanceof Clob clob) {
+                        return readClobText(clob, locale);
+                    }
+                    if (obj instanceof Blob blob) {
+                        return readBlobHex(blob, locale);
+                    }
+                    if (obj instanceof SQLXML xml) {
+                        return readSqlXmlText(xml, locale);
                     }
                     return obj.toString();
                 }
             }
+        } catch (LobValidationException lobEx) {
+            throw lobEx;
         } catch (Throwable fallbackErr) {
-            if (jdbcType == Types.BLOB || jdbcType == Types.CLOB || jdbcType == Types.NCLOB) {
+            if (jdbcType == Types.BLOB || jdbcType == Types.CLOB || jdbcType == Types.NCLOB || jdbcType == Types.SQLXML) {
                 throw new SQLException(I18n.lobReadFailed(locale), fallbackErr);
             }
             try {
@@ -1854,9 +2422,15 @@ public final class JdbcSessionManager {
                 if (text != null) {
                     return text;
                 }
+                if (rs.wasNull()) {
+                    return null;
+                }
             } catch (Throwable ignored) {
             }
-            return "<unreadable:" + fallbackErr.getClass().getSimpleName() + ">";
+            throw new SQLException(
+                I18n.cellReadFailed(locale, idx, fallbackErr.getClass().getSimpleName()),
+                fallbackErr
+            );
         }
     }
 
@@ -1874,7 +2448,24 @@ public final class JdbcSessionManager {
             Object v = params.get(i);
             int paramIdx = i + 1;
             if (v == null) {
-                ps.setObject(paramIdx, null);
+                int sqlType = Types.VARCHAR;
+                try {
+                    int metaType = ps.getParameterMetaData().getParameterType(paramIdx);
+                    if (metaType != Types.OTHER && metaType != Types.NULL) {
+                        sqlType = metaType;
+                    }
+                } catch (Throwable ignored) {
+                    // Drivers such as Oracle JDBC do not support ParameterMetaData.getParameterType.
+                }
+                try {
+                    ps.setNull(paramIdx, sqlType);
+                } catch (SQLException e) {
+                    if (sqlType != Types.VARCHAR) {
+                        ps.setNull(paramIdx, Types.VARCHAR);
+                    } else {
+                        throw e;
+                    }
+                }
             } else if (v instanceof Boolean b) {
                 ps.setBoolean(paramIdx, b);
             } else if (v instanceof Long l) {
@@ -1883,6 +2474,12 @@ public final class JdbcSessionManager {
                 ps.setInt(paramIdx, n);
             } else if (v instanceof Double d) {
                 ps.setDouble(paramIdx, d);
+            } else if (v instanceof Float f) {
+                ps.setFloat(paramIdx, f);
+            } else if (v instanceof BigDecimal bd) {
+                ps.setBigDecimal(paramIdx, bd);
+            } else if (v instanceof BigInteger bi) {
+                ps.setBigDecimal(paramIdx, new BigDecimal(bi));
             } else {
                 ps.setString(paramIdx, v.toString());
             }
@@ -1932,7 +2529,17 @@ public final class JdbcSessionManager {
         return new ArrayList<>(merged);
     }
 
-    private static String detectCurrentNamespace(Connection conn, String dbType) {
+    private static String querySingleStringQuietly(Connection conn, String sql) {
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            if (rs != null && rs.next()) {
+                return blankToNull(rs.getString(1));
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static String detectCurrentNamespace(Connection conn, String dbType) {
         if (isCatalogNamespace(dbType)) {
             return blankToNull(safeMeta(conn::getCatalog, null));
         }
@@ -1940,7 +2547,28 @@ public final class JdbcSessionManager {
         if (schema != null) {
             return schema;
         }
+        if (isOracleOrDameng(dbType)) {
+            String sqlSchema = querySingleStringQuietly(
+                conn,
+                "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL"
+            );
+            if (sqlSchema != null) {
+                return sqlSchema;
+            }
+        } else if ("h2".equalsIgnoreCase(dbType)) {
+            String sqlSchema = querySingleStringQuietly(conn, "SELECT SCHEMA()");
+            if (sqlSchema != null) {
+                return sqlSchema;
+            }
+        }
         return blankToNull(safeMeta(conn::getCatalog, null));
+    }
+
+    private static boolean namespaceMatches(String requested, String actual, boolean explicitlyQuoted) {
+        if (actual == null) {
+            return false;
+        }
+        return explicitlyQuoted ? requested.equals(actual) : requested.equalsIgnoreCase(actual);
     }
 
     private static void activateConnectionNamespace(
@@ -1949,32 +2577,72 @@ public final class JdbcSessionManager {
         String namespace,
         I18n.Locale locale
     ) throws SQLException {
+        String trimmed = namespace.trim();
+        boolean explicitlyQuoted = trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"");
+        String target = explicitlyQuoted
+            ? trimmed.substring(1, trimmed.length() - 1).replace("\"\"", "\"")
+            : trimmed;
+        boolean uppercaseFoldDialect = isOracleOrDameng(dbType) || "h2".equalsIgnoreCase(dbType);
         boolean catalog = isCatalogNamespace(dbType);
+
         try {
             if (catalog) {
-                conn.setCatalog(namespace);
+                conn.setCatalog(target);
             } else {
-                conn.setSchema(namespace);
+                // For Oracle/DM/H2, passing unquoted lowercase to setSchema may be treated literally by some drivers;
+                // try driver setSchema first and verify via detectCurrentNamespace (supports OB-Oracle/ojdbc6 fallback).
+                String candidate = (!explicitlyQuoted && uppercaseFoldDialect)
+                    ? target.toUpperCase(Locale.ROOT)
+                    : target;
+                conn.setSchema(candidate);
             }
-            // 某些驱动会静默忽略 setSchema，不能在默认库继续执行。
-            if (namespace.equals(catalog ? conn.getCatalog() : conn.getSchema())) {
+            String current = detectCurrentNamespace(conn, dbType);
+            if (namespaceMatches(target, current, explicitlyQuoted)) {
                 return;
             }
+            // If uppercase candidate did not match, try exact casing via setSchema when unquoted lowercase schema exists.
+            if (!catalog && !explicitlyQuoted && uppercaseFoldDialect && !target.equals(target.toUpperCase(Locale.ROOT))) {
+                conn.setSchema(target);
+                current = detectCurrentNamespace(conn, dbType);
+                if (namespaceMatches(target, current, false)) {
+                    return;
+                }
+            }
         } catch (SQLException | AbstractMethodError | UnsupportedOperationException ex) {
-            if (!isOracleLike(dbType) && !"h2".equalsIgnoreCase(dbType) && !"dm".equalsIgnoreCase(dbType)) {
+            if (!uppercaseFoldDialect) {
                 throw new SQLException(I18n.namespaceSwitchFailed(locale), ex);
             }
         }
-        String escaped = namespace.replace("\"", "\"\"");
-        try (Statement st = conn.createStatement()) {
-            if (isOracleLike(dbType)) {
-                st.execute("ALTER SESSION SET CURRENT_SCHEMA = \"" + escaped + "\"");
-            } else if ("h2".equalsIgnoreCase(dbType) || "dm".equalsIgnoreCase(dbType)) {
-                st.execute("SET SCHEMA \"" + escaped + "\"");
-            } else {
-                throw new SQLException(I18n.driverDidNotSwitchNamespace(locale));
+
+        if (!uppercaseFoldDialect) {
+            throw new SQLException(I18n.driverDidNotSwitchNamespace(locale));
+        }
+
+        List<String> candidates = new ArrayList<>(2);
+        if (explicitlyQuoted) {
+            candidates.add(target);
+        } else {
+            String upper = target.toUpperCase(Locale.ROOT);
+            candidates.add(upper);
+            if (!upper.equals(target)) {
+                candidates.add(target);
             }
         }
+
+        SQLException lastError = null;
+        for (String candidate : candidates) {
+            String escaped = candidate.replace("\"", "\"\"");
+            String sql = isOracleLike(dbType)
+                ? "ALTER SESSION SET CURRENT_SCHEMA = \"" + escaped + "\""
+                : "SET SCHEMA \"" + escaped + "\"";
+            try (Statement st = conn.createStatement()) {
+                st.execute(sql);
+                return;
+            } catch (SQLException ex) {
+                lastError = ex;
+            }
+        }
+        throw lastError != null ? lastError : new SQLException(I18n.driverDidNotSwitchNamespace(locale));
     }
 
     private static String resolveSchemaPattern(Connection conn, String dbType, String ns) {
@@ -2248,6 +2916,34 @@ public final class JdbcSessionManager {
         }
     }
 
+    private static boolean isMetadataUnsupportedSqlException(SQLException e) {
+        String state = e.getSQLState();
+        if (state != null && state.startsWith("0A")) {
+            return true;
+        }
+        String msg = e.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lower = msg.toLowerCase(Locale.ROOT);
+        return lower.contains("not supported") || lower.contains("unimplemented");
+    }
+
+    private static void logMetadataWarning(String operation, Throwable err) {
+        String msg = err.getMessage();
+        System.err.println(
+            "[zql-jdbc-agent] metadata " + operation + " failed: "
+                + err.getClass().getSimpleName()
+                + (msg != null && !msg.isBlank() ? ": " + msg : "")
+        );
+    }
+
+    private static final class LobValidationException extends SQLException {
+        LobValidationException(String reason) {
+            super(reason);
+        }
+    }
+
     private static final class SessionHolder {
         final String sessionId;
         final String dbType;
@@ -2255,6 +2951,7 @@ public final class JdbcSessionManager {
         final I18n.Locale locale;
         final Object lock = new Object();
         final ConcurrentHashMap<String, Statement> activeStatements = new ConcurrentHashMap<>();
+        volatile boolean closed = false;
 
         SessionHolder(String sessionId, String dbType, Connection conn, I18n.Locale locale) {
             this.sessionId = sessionId;
@@ -2263,21 +2960,33 @@ public final class JdbcSessionManager {
             this.locale = locale != null ? locale : I18n.Locale.EN;
         }
 
+        void ensureOpen(I18n.Locale reqLocale) throws RpcException {
+            if (closed) {
+                throw new RpcException(-32002, 502, I18n.sessionNotFound(reqLocale, sessionId));
+            }
+        }
+
         void closeQuietly() {
+            closed = true;
+            // Cancel in-flight statements first without holding `lock` so blocked JDBC calls unblock cleanly.
             for (Statement st : activeStatements.values()) {
                 try {
                     st.cancel();
                 } catch (Throwable ignored) {
                 }
+            }
+            synchronized (lock) {
+                for (Statement st : activeStatements.values()) {
+                    try {
+                        st.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                activeStatements.clear();
                 try {
-                    st.close();
+                    conn.close();
                 } catch (Throwable ignored) {
                 }
-            }
-            activeStatements.clear();
-            try {
-                conn.close();
-            } catch (Throwable ignored) {
             }
         }
     }

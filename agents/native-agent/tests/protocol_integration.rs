@@ -791,3 +791,113 @@ async fn trilingual_session_locale_caching_and_per_request_override() {
         srv.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn dispatcher_cleans_active_cancels_on_drop_and_cancels_on_session_close() {
+    let disp = Arc::new(AgentDispatcher::with_default_locale(
+        Arc::new(MockBackend),
+        Locale::En,
+    ));
+    let opened = disp
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "oracle",
+                "jdbcUrl": "jdbc:oracle:thin:@//localhost:1521/ORCL"
+            }),
+        )
+        .await
+        .unwrap();
+    let sid = opened["sessionId"].as_str().unwrap().to_string();
+
+    // 1. Dropping an in-flight request future must immediately clean up active_cancels via RAII guard
+    let disp_drop = disp.clone();
+    let sid_drop = sid.clone();
+    let handle = tokio::spawn(async move {
+        let _ = disp_drop
+            .dispatch(
+                "session.query",
+                json!({
+                    "sessionId": sid_drop,
+                    "requestId": "req-abort-1",
+                    "sql": "SELECT WAIT_CANCEL"
+                }),
+            )
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(disp.active_cancel_count(), 1);
+    handle.abort();
+    let _ = handle.await;
+    assert_eq!(disp.active_cancel_count(), 0);
+
+    // 2. Closing a session must cancel in-flight requests on that session
+    let disp_close = disp.clone();
+    let sid_close = sid.clone();
+    let slow_task = tokio::spawn(async move {
+        disp_close
+            .dispatch(
+                "session.query",
+                json!({
+                    "sessionId": sid_close,
+                    "requestId": "req-close-1",
+                    "sql": "SELECT WAIT_CANCEL"
+                }),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(disp.active_cancel_count(), 1);
+
+    let close_res = disp
+        .dispatch("session.close", json!({ "sessionId": sid }))
+        .await
+        .unwrap();
+    assert_eq!(close_res["ok"], true);
+
+    let slow_err = slow_task.await.unwrap().unwrap_err();
+    assert_eq!(slow_err.code, -32009);
+    assert_eq!(slow_err.http_status, 409);
+    assert_eq!(disp.active_cancel_count(), 0);
+}
+
+#[tokio::test]
+async fn backend_capabilities_are_honest_and_h2_rejects_unsupported_tls_mode() {
+    let ora = AgentDispatcher::with_default_locale(Arc::new(OracleAgentBackend::new()), Locale::En);
+    let ora_ping = ora.dispatch("ping", json!({})).await.unwrap();
+    assert_eq!(ora_ping["capabilities"]["multiResultSet"], false);
+    assert_eq!(ora_ping["capabilities"]["dbmsOutput"], false);
+    assert_eq!(
+        ora_ping["capabilities"]["invokeRoutine"],
+        cfg!(feature = "oci")
+    );
+
+    let dm = AgentDispatcher::with_default_locale(Arc::new(DmAgentBackend::new()), Locale::En);
+    let dm_ping = dm.dispatch("ping", json!({})).await.unwrap();
+    assert_eq!(dm_ping["capabilities"]["multiResultSet"], false);
+    assert_eq!(dm_ping["capabilities"]["inspectRoutineParameters"], false);
+    assert_eq!(
+        dm_ping["capabilities"]["invokeRoutine"],
+        cfg!(feature = "dpi")
+    );
+
+    let h2 = AgentDispatcher::with_default_locale(Arc::new(H2AgentBackend::new()), Locale::En);
+    let h2_ping = h2.dispatch("ping", json!({})).await.unwrap();
+    assert_eq!(h2_ping["capabilities"]["multiResultSet"], false);
+
+    let tls_err = h2
+        .dispatch(
+            "session.open",
+            json!({
+                "dbType": "h2",
+                "jdbcUrl": "jdbc:postgresql://127.0.0.1:5435/demo?sslmode=require",
+                "username": "sa",
+                "password": ""
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(tls_err.http_status, 501);
+    assert_eq!(tls_err.code, -32001);
+    assert!(tls_err.message.contains("TLS"), "msg={}", tls_err.message);
+}

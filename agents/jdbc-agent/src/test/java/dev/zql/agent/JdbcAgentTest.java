@@ -4,23 +4,33 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.io.StringReader;
 import java.lang.reflect.Proxy;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
+import java.sql.Blob;
 import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLWarning;
+import java.sql.SQLXML;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.OffsetDateTime;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -29,11 +39,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class JdbcAgentTest {
@@ -672,6 +684,23 @@ public class JdbcAgentTest {
                 assertNotNull(c2);
             }
             assertEquals(List.of("orai18n-23.26.4.0.0.jar"), loader.getScannedJarNames());
+            assertEquals(0, loader.getRetiredLoaderCountForTest());
+
+            // Simulate reload while a session is active -> old loader retired until sessions drain
+            AtomicBoolean activeSession = new AtomicBoolean(true);
+            loader.setActiveSessionsChecker(activeSession::get);
+            Path companion2 = tempDir.resolve("extra-companion.jar");
+            try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(companion2))) {
+                zos.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+                zos.write("Manifest-Version: 1.0\n".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+            loader.reloadIfNeeded(false);
+            assertEquals(1, loader.getRetiredLoaderCountForTest());
+            activeSession.set(false);
+            loader.reclaimRetiredLoadersIfIdle();
+            assertEquals(0, loader.getRetiredLoaderCountForTest());
+            loader.close();
         } finally {
             try (var stream = Files.walk(tempDir)) {
                 stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
@@ -749,6 +778,9 @@ public class JdbcAgentTest {
                 I18n.oracleOrai18nHint(loc),
                 I18n.jdbcConnectFailed(loc, "ORA-01017"),
                 I18n.routineNameEmpty(loc),
+                I18n.invalidRoutineName(loc, "bad"),
+                I18n.cellReadFailed(loc, 1, "SQLException"),
+                I18n.agentBusy(loc),
                 I18n.blobTooLarge(loc),
                 I18n.blobLengthMismatch(loc),
                 I18n.clobTooLarge(loc),
@@ -883,6 +915,933 @@ public class JdbcAgentTest {
         List<String> names = objs.stream().map(o -> String.valueOf(o.get("name"))).toList();
         assertTrue(names.contains("ONLY_UNDERSCORE"), "expected APP_A table: " + names);
         assertFalse(names.contains("ONLY_SIBLING"), "unescaped underscore matched sibling schema APPXA: " + names);
+    }
+
+    /**
+     * R-13: Strict ascending ResultSet column-order enforcement (simulating Oracle ORA-17027)
+     * across listObjects, inspectColumns, inspectIndexes, inspectForeignKeys, and inspectRoutineParameters,
+     * plus propagation of real driver SQLExceptions instead of silently swallowing them.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void metadataReadsFollowStrictAscendingColumnOrderAndPropagateRealErrors() throws Exception {
+        // 1. Strict ascending ResultSet factory that throws ORA-17027 if any column index goes backwards
+        DatabaseMetaData strictMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getTables" -> strictOrderedResultSet(
+                    Map.of("TABLE_CAT", 1, "TABLE_SCHEM", 2, "TABLE_NAME", 3, "TABLE_TYPE", 4, "REMARKS", 5),
+                    List.of(Map.of(
+                        "TABLE_CAT", "",
+                        "TABLE_SCHEM", "HR",
+                        "TABLE_NAME", "EMPLOYEES",
+                        "TABLE_TYPE", "TABLE",
+                        "REMARKS", "Employees table"
+                    ))
+                );
+                case "getPrimaryKeys" -> strictOrderedResultSet(
+                    Map.of("COLUMN_NAME", 4, "KEY_SEQ", 5, "PK_NAME", 6),
+                    List.of(Map.of("COLUMN_NAME", "ID", "KEY_SEQ", (short) 1, "PK_NAME", "PK_EMP"))
+                );
+                case "getColumns" -> strictOrderedResultSet(
+                    Map.of(
+                        "COLUMN_NAME", 4,
+                        "TYPE_NAME", 6,
+                        "COLUMN_SIZE", 7,
+                        "DECIMAL_DIGITS", 9,
+                        "NULLABLE", 11,
+                        "REMARKS", 12,
+                        "COLUMN_DEF", 13,
+                        "IS_AUTOINCREMENT", 23
+                    ),
+                    List.of(Map.of(
+                        "COLUMN_NAME", "ID",
+                        "TYPE_NAME", "NUMBER",
+                        "COLUMN_SIZE", 10,
+                        "DECIMAL_DIGITS", 0,
+                        "NULLABLE", DatabaseMetaData.columnNoNulls,
+                        "REMARKS", "Primary key",
+                        "COLUMN_DEF", "0",
+                        "IS_AUTOINCREMENT", "NO"
+                    ))
+                );
+                case "getIndexInfo" -> strictOrderedResultSet(
+                    Map.of("NON_UNIQUE", 4, "INDEX_NAME", 6, "TYPE", 7, "ORDINAL_POSITION", 8, "COLUMN_NAME", 9),
+                    List.of(Map.of(
+                        "NON_UNIQUE", false,
+                        "INDEX_NAME", "PK_EMP",
+                        "TYPE", DatabaseMetaData.tableIndexOther,
+                        "ORDINAL_POSITION", (short) 1,
+                        "COLUMN_NAME", "ID"
+                    ))
+                );
+                case "getImportedKeys" -> strictOrderedResultSet(
+                    Map.of(
+                        "PKTABLE_CAT", 1,
+                        "PKTABLE_SCHEM", 2,
+                        "PKTABLE_NAME", 3,
+                        "PKCOLUMN_NAME", 4,
+                        "FKCOLUMN_NAME", 8,
+                        "KEY_SEQ", 9,
+                        "FK_NAME", 12
+                    ),
+                    List.of(Map.of(
+                        "PKTABLE_SCHEM", "HR",
+                        "PKTABLE_NAME", "DEPARTMENTS",
+                        "PKCOLUMN_NAME", "DEPT_ID",
+                        "FKCOLUMN_NAME", "DEPT_ID",
+                        "KEY_SEQ", (short) 1,
+                        "FK_NAME", "FK_EMP_DEPT"
+                    ))
+                );
+                case "getProcedureColumns" -> strictOrderedResultSet(
+                    Map.of(
+                        "COLUMN_NAME", 4,
+                        "COLUMN_TYPE", 5,
+                        "DATA_TYPE", 6,
+                        "TYPE_NAME", 7,
+                        "PRECISION", 8,
+                        "SCALE", 10,
+                        "NULLABLE", 12,
+                        "REMARKS", 13,
+                        "ORDINAL_POSITION", 18,
+                        "SPECIFIC_NAME", 20
+                    ),
+                    List.of(Map.of(
+                        "COLUMN_NAME", "P_ID",
+                        "COLUMN_TYPE", (short) DatabaseMetaData.procedureColumnIn,
+                        "DATA_TYPE", Types.INTEGER,
+                        "TYPE_NAME", "NUMBER",
+                        "PRECISION", 10,
+                        "SCALE", 0,
+                        "NULLABLE", (short) DatabaseMetaData.procedureNullable,
+                        "REMARKS", "User id",
+                        "ORDINAL_POSITION", 1,
+                        "SPECIFIC_NAME", "PROC_OV1"
+                    ))
+                );
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        Connection strictConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> strictMd;
+                case "getSchema" -> "HR";
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        String sid = manager.registerSessionForTest("oracle", strictConn);
+        List<Map<String, Object>> objs = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.list_objects", Map.of("sessionId", sid, "namespace", "HR")
+        )).get("objects");
+        assertEquals(1, objs.size());
+        assertEquals("EMPLOYEES", objs.get(0).get("name"));
+
+        List<Map<String, Object>> cols = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.inspect_columns", Map.of("sessionId", sid, "namespace", "HR", "table", "EMPLOYEES")
+        )).get("columns");
+        assertEquals(1, cols.size());
+        assertEquals("Primary key", cols.get(0).get("remarks"));
+        assertEquals("0", cols.get(0).get("defaultValue"));
+        assertEquals(Boolean.TRUE, cols.get(0).get("primaryKey"));
+
+        List<Map<String, Object>> idxs = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.inspect_indexes", Map.of("sessionId", sid, "namespace", "HR", "table", "EMPLOYEES")
+        )).get("indexes");
+        assertEquals(1, idxs.size());
+        assertEquals("PK_EMP", idxs.get(0).get("name"));
+        assertEquals(Boolean.TRUE, idxs.get(0).get("primaryKeyBacking"));
+
+        List<Map<String, Object>> fks = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.inspect_foreign_keys", Map.of("sessionId", sid, "namespace", "HR", "table", "EMPLOYEES")
+        )).get("foreignKeys");
+        assertEquals(1, fks.size());
+        assertEquals("FK_EMP_DEPT", fks.get(0).get("name"));
+
+        List<Map<String, Object>> rparams = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.inspect_routine_parameters", Map.of("sessionId", sid, "schemaName", "HR", "name", "CALC_EMP")
+        )).get("parameters");
+        assertEquals(1, rparams.size());
+        assertEquals("P_ID", rparams.get(0).get("name"));
+
+        // 2. Real driver SQLException on getIndexInfo / getImportedKeys MUST propagate as RpcException (not empty list!)
+        DatabaseMetaData failingMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getTables", "getPrimaryKeys" -> strictOrderedResultSet(Map.of("TABLE_NAME", 3), List.of());
+                case "getIndexInfo" -> throw new SQLException("ORA-17027: Stream has already been closed", "99999");
+                case "getImportedKeys" -> throw new SQLException("ORA-00942: table or view does not exist", "42000");
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection failingConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> failingMd;
+                case "getSchema" -> "HR";
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String failSid = manager.registerSessionForTest("oracle", failingConn);
+        JdbcSessionManager.RpcException idxErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_indexes", Map.of("sessionId", failSid, "namespace", "HR", "table", "EMP"))
+        );
+        assertTrue(idxErr.getMessage().contains("ORA-17027"), idxErr.getMessage());
+
+        JdbcSessionManager.RpcException fkErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_foreign_keys", Map.of("sessionId", failSid, "namespace", "HR", "table", "EMP"))
+        );
+        assertTrue(fkErr.getMessage().contains("ORA-00942"), fkErr.getMessage());
+    }
+
+    /** P1-01: Routine name strict segment quoting and injection rejection. */
+    @Test
+    void formatQualifiedRoutineNameQuotesSegmentsAndRejectsInjection() throws Exception {
+        assertEquals(
+            "\"HR\".\"CALC_REPORT\"",
+            JdbcSessionManager.formatQualifiedRoutineName("HR", "CALC_REPORT", I18n.Locale.EN)
+        );
+        assertEquals(
+            "\"HR\".\"PKG\".\"PROC\"",
+            JdbcSessionManager.formatQualifiedRoutineName("HR", "PKG.PROC", I18n.Locale.EN)
+        );
+        assertEquals(
+            "\"HR\".\"CALC_REPORT\"",
+            JdbcSessionManager.formatQualifiedRoutineName("HR", "HR.CALC_REPORT", I18n.Locale.EN)
+        );
+        assertEquals(
+            "\"HR\".\"my \"\"special\"\" proc\"",
+            JdbcSessionManager.formatQualifiedRoutineName("HR", "\"my \"\"special\"\" proc\"", I18n.Locale.EN)
+        );
+
+        for (String bad : List.of(
+            "PROC); DELETE FROM USERS; --",
+            "PROC; DROP TABLE X",
+            "PROC\nDELETE FROM X",
+            "PROC/*comment*/",
+            "PROC--comment",
+            "PROC\"unclosed",
+            "\"unclosed",
+            "A..B",
+            ".FOO",
+            "FOO.",
+            "A.B.C.D",
+            "PROC}; CALL EVIL()"
+        )) {
+            JdbcSessionManager.RpcException ex = assertThrows(
+                JdbcSessionManager.RpcException.class,
+                () -> JdbcSessionManager.formatQualifiedRoutineName("HR", bad, I18n.Locale.EN),
+                "Expected rejection for routineName=" + bad
+            );
+            assertEquals(-32602, ex.code);
+            assertEquals(400, ex.httpStatus);
+        }
+    }
+
+    /** P1-08: bindParameters uses setNull(idx, Types.VARCHAR) instead of setObject(idx, null) (Oracle ORA-17004). */
+    @Test
+    void bindParametersUsesSetNullInsteadOfSetObjectNull() throws Exception {
+        AtomicInteger setNullSqlType = new AtomicInteger(-999);
+        AtomicBoolean setObjectCalledWithNull = new AtomicBoolean(false);
+
+        PreparedStatement oraclePs = (PreparedStatement) Proxy.newProxyInstance(
+            PreparedStatement.class.getClassLoader(),
+            new Class<?>[] {PreparedStatement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getParameterMetaData" -> throw new SQLFeatureNotSupportedException("ORA-17023");
+                case "setObject" -> {
+                    if (args[1] == null) {
+                        setObjectCalledWithNull.set(true);
+                        throw new SQLException("ORA-17004: Invalid column type: 1111");
+                    }
+                    yield null;
+                }
+                case "setNull" -> {
+                    setNullSqlType.set((Integer) args[1]);
+                    yield null;
+                }
+                case "executeLargeUpdate", "executeUpdate" -> 1L;
+                case "getWarnings" -> null;
+                case "clearWarnings", "setQueryTimeout", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        Connection oracleConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> oraclePs;
+                case "getWarnings" -> null;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        String sid = manager.registerSessionForTest("oracle", oracleConn);
+        List<Object> params = new ArrayList<>();
+        params.add(null);
+        params.add(42L);
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("sessionId", sid);
+        req.put("sql", "UPDATE EMP SET NOTE = ? WHERE ID = ?");
+        req.put("params", params);
+
+        manager.dispatch("session.update", req);
+        assertFalse(setObjectCalledWithNull.get(), "Must never call setObject(idx, null)");
+        assertEquals(Types.VARCHAR, setNullSqlType.get());
+    }
+
+    /**
+     * P1-09 + P-04: TIMESTAMP_WITH_TIMEZONE offset retention, Timestamp trailing .0 stripping,
+     * Clob/Blob/SQLXML .free() release, streaming length == -1 handling, and structured LOB error preservation.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void decodeCellAndStandalonePreserveOffsetsStripTrailingZeroFreeLobsAndSurfaceLobErrors() throws Exception {
+        // 1. Timestamp formatting strips whole-second .0 while retaining sub-second precision
+        assertEquals("2026-05-01 12:34:56", JdbcSessionManager.formatTimestamp(Timestamp.valueOf("2026-05-01 12:34:56.0")));
+        assertEquals("2026-05-01 12:34:56.123", JdbcSessionManager.formatTimestamp(Timestamp.valueOf("2026-05-01 12:34:56.123")));
+
+        // 2. Clob, Blob (streaming length = -1), SQLXML all call .free() and decode accurately; TSTZ keeps +08:00
+        AtomicBoolean clobFreed = new AtomicBoolean(false);
+        AtomicBoolean blobFreed = new AtomicBoolean(false);
+        AtomicBoolean xmlFreed = new AtomicBoolean(false);
+
+        Clob streamingClob = (Clob) Proxy.newProxyInstance(
+            Clob.class.getClassLoader(),
+            new Class<?>[] {Clob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> -1L;
+                case "getCharacterStream" -> new StringReader("hello-clob");
+                case "free" -> {
+                    clobFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Blob streamingBlob = (Blob) Proxy.newProxyInstance(
+            Blob.class.getClassLoader(),
+            new Class<?>[] {Blob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> -1L;
+                case "getBinaryStream" -> new ByteArrayInputStream(new byte[] {(byte) 0xDE, (byte) 0xAD});
+                case "free" -> {
+                    blobFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        SQLXML mockXml = (SQLXML) Proxy.newProxyInstance(
+            SQLXML.class.getClassLoader(),
+            new Class<?>[] {SQLXML.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getString" -> "<ok/>";
+                case "free" -> {
+                    xmlFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        AtomicInteger rowIdx = new AtomicInteger(0);
+        ResultSetMetaData rmd = (ResultSetMetaData) Proxy.newProxyInstance(
+            ResultSetMetaData.class.getClassLoader(),
+            new Class<?>[] {ResultSetMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getColumnCount" -> 5;
+                case "getColumnLabel", "getColumnName" -> "C" + args[0];
+                case "getColumnTypeName" -> "ANY";
+                case "getColumnType" -> switch ((Integer) args[0]) {
+                    case 1 -> Types.TIMESTAMP_WITH_TIMEZONE;
+                    case 2 -> Types.TIMESTAMP;
+                    case 3 -> Types.CLOB;
+                    case 4 -> Types.BLOB;
+                    case 5 -> Types.SQLXML;
+                    default -> Types.VARCHAR;
+                };
+                case "isNullable" -> ResultSetMetaData.columnNullable;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> rmd;
+                case "next" -> rowIdx.incrementAndGet() == 1;
+                case "getObject" -> {
+                    if (args.length == 2 && args[1] == OffsetDateTime.class) {
+                        yield OffsetDateTime.parse("2026-05-01T12:34:56+08:00");
+                    }
+                    yield null;
+                }
+                case "getTimestamp" -> Timestamp.valueOf("2026-05-01 08:00:00.0");
+                case "getClob" -> streamingClob;
+                case "getBlob" -> streamingBlob;
+                case "getSQLXML" -> mockXml;
+                case "wasNull" -> false;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Statement st = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "execute" -> true;
+                case "getResultSet" -> rs;
+                case "getMoreResults" -> false;
+                case "getLargeUpdateCount", "getUpdateCount" -> -1L;
+                case "clearWarnings", "setQueryTimeout", "setMaxRows", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection conn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "createStatement" -> st;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        String sid = manager.registerSessionForTest("oracle", conn);
+        Map<String, Object> q = (Map<String, Object>) manager.dispatch(
+            "session.query", Map.of("sessionId", sid, "sql", "SELECT 1")
+        );
+        List<Object> row0 = ((List<List<Object>>) q.get("rows")).get(0);
+        assertEquals("2026-05-01T12:34:56+08:00", row0.get(0));
+        assertEquals("2026-05-01 08:00:00", row0.get(1));
+        assertEquals("hello-clob", row0.get(2));
+        assertEquals("0xdead", row0.get(3));
+        assertEquals("<ok/>", row0.get(4));
+        assertTrue(clobFreed.get(), "Clob.free() must be called");
+        assertTrue(blobFreed.get(), "Blob.free() must be called");
+        assertTrue(xmlFreed.get(), "SQLXML.free() must be called");
+
+        // 3. Oversized >16MiB Clob surfaces exact clobTooLarge error (not generic lobReadFailed) AND still calls free()
+        AtomicBoolean oversizedFreed = new AtomicBoolean(false);
+        Clob oversizedClob = (Clob) Proxy.newProxyInstance(
+            Clob.class.getClassLoader(),
+            new Class<?>[] {Clob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> (16L * 1024 * 1024) + 1;
+                case "free" -> {
+                    oversizedFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        SQLException standaloneErr = assertThrows(
+            SQLException.class,
+            () -> JdbcSessionManager.decodeStandaloneValue(oversizedClob, I18n.Locale.EN)
+        );
+        assertEquals(I18n.clobTooLarge(I18n.Locale.EN), standaloneErr.getMessage());
+        assertTrue(oversizedFreed.get(), "Oversized Clob.free() must still be called");
+
+        // 4. Oversized Clob inside decodeCell (ResultSet) ALSO preserves exact clobTooLarge message (not swallowed)
+        AtomicBoolean rsOversizedFreed = new AtomicBoolean(false);
+        Clob rsOversizedClob = (Clob) Proxy.newProxyInstance(
+            Clob.class.getClassLoader(),
+            new Class<?>[] {Clob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> (16L * 1024 * 1024) + 1;
+                case "free" -> {
+                    rsOversizedFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        AtomicInteger rsRow = new AtomicInteger(0);
+        ResultSetMetaData lobRmd = (ResultSetMetaData) Proxy.newProxyInstance(
+            ResultSetMetaData.class.getClassLoader(),
+            new Class<?>[] {ResultSetMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getColumnCount" -> 1;
+                case "getColumnLabel", "getColumnName" -> "BIG_CLOB";
+                case "getColumnTypeName" -> "CLOB";
+                case "getColumnType" -> Types.CLOB;
+                case "isNullable" -> ResultSetMetaData.columnNullable;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        ResultSet lobRs = (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> lobRmd;
+                case "next" -> rsRow.incrementAndGet() == 1;
+                case "getClob" -> rsOversizedClob;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Statement lobSt = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "execute" -> true;
+                case "getResultSet" -> lobRs;
+                case "getMoreResults" -> false;
+                case "getLargeUpdateCount", "getUpdateCount" -> -1L;
+                case "clearWarnings", "setQueryTimeout", "setMaxRows", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection lobConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "createStatement" -> lobSt;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String lobSid = manager.registerSessionForTest("oracle", lobConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException cellLobErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.query", Map.of("sessionId", lobSid, "sql", "SELECT BIG_CLOB FROM T"))
+        );
+        assertEquals(I18n.clobTooLarge(I18n.Locale.EN), cellLobErr.getMessage());
+        assertTrue(rsOversizedFreed.get());
+
+        // 5. Unreadable non-LOB cell throws structured error instead of returning fake "<unreadable:...>" business data
+        AtomicInteger badRow = new AtomicInteger(0);
+        ResultSetMetaData badRmd = (ResultSetMetaData) Proxy.newProxyInstance(
+            ResultSetMetaData.class.getClassLoader(),
+            new Class<?>[] {ResultSetMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getColumnCount" -> 1;
+                case "getColumnLabel", "getColumnName" -> "EXOTIC";
+                case "getColumnTypeName" -> "STRUCT";
+                case "getColumnType" -> Types.STRUCT;
+                case "isNullable" -> ResultSetMetaData.columnNullable;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        ResultSet badRs = (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> badRmd;
+                case "next" -> badRow.incrementAndGet() == 1;
+                case "getObject", "getString" -> throw new SQLException("unsupported custom type");
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Statement badSt = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "execute" -> true;
+                case "getResultSet" -> badRs;
+                case "getMoreResults" -> false;
+                case "getLargeUpdateCount", "getUpdateCount" -> -1L;
+                case "clearWarnings", "setQueryTimeout", "setMaxRows", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection badConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "createStatement" -> badSt;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String badSid = manager.registerSessionForTest("oracle", badConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException badCellErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.query", Map.of("sessionId", badSid, "sql", "SELECT EXOTIC FROM T"))
+        );
+        assertFalse(badCellErr.getMessage().contains("<unreadable:"));
+        assertTrue(badCellErr.getMessage().contains("Failed to read value for column 1"), badCellErr.getMessage());
+    }
+
+    /**
+     * P1-10 + P-03: detectCurrentNamespace SYS_CONTEXT fallback for OB-Oracle,
+     * case-insensitive unquoted namespace activation, and openSession structured error (no HTTP 500).
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void namespaceDetectionFallbackCaseNormalizationAndOpenSessionErrorMapping() throws Exception {
+        // 1. OB-Oracle/ojdbc6 where conn.getSchema() throws AbstractMethodError -> falls back to SYS_CONTEXT
+        Connection obOracleConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSchema" -> throw new AbstractMethodError("ojdbc6 does not implement getSchema");
+                case "createStatement" -> (Statement) Proxy.newProxyInstance(
+                    Statement.class.getClassLoader(),
+                    new Class<?>[] {Statement.class},
+                    (p2, m2, a2) -> switch (m2.getName()) {
+                        case "executeQuery" -> {
+                            String sql = (String) a2[0];
+                            assertTrue(sql.contains("SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"));
+                            AtomicInteger r = new AtomicInteger(0);
+                            yield (ResultSet) Proxy.newProxyInstance(
+                                ResultSet.class.getClassLoader(),
+                                new Class<?>[] {ResultSet.class},
+                                (p3, m3, a3) -> switch (m3.getName()) {
+                                    case "next" -> r.incrementAndGet() == 1;
+                                    case "getString" -> "FINANCE_PROD";
+                                    case "close" -> null;
+                                    default -> defaultReturn(m3.getReturnType());
+                                }
+                            );
+                        }
+                        case "close" -> null;
+                        default -> defaultReturn(m2.getReturnType());
+                    }
+                );
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        assertEquals("FINANCE_PROD", JdbcSessionManager.detectCurrentNamespace(obOracleConn, "oceanbase-oracle"));
+
+        // 2. H2 unquoted lowercase schema activation maps to uppercase schema without error
+        String sid = openH2Session();
+        manager.dispatch("session.update", Map.of("sessionId", sid, "sql", "CREATE SCHEMA HR_LOWER_TEST"));
+        manager.dispatch("session.activate_namespace", Map.of("sessionId", sid, "namespace", "hr_lower_test"));
+        Map<String, Object> cur = (Map<String, Object>) manager.dispatch("session.current_namespace", Map.of("sessionId", sid));
+        assertEquals("HR_LOWER_TEST", cur.get("namespace"));
+
+        // 3. openSession with nonexistent defaultSchema throws RpcException (400 / -32000), NOT raw SQLException (500)
+        String dbName = "zql_bad_ns_" + UUID.randomUUID().toString().replace("-", "");
+        JdbcSessionManager.RpcException ex = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.open", Map.of(
+                "dbType", "h2",
+                "jdbcUrl", "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1",
+                "username", "sa",
+                "password", "",
+                "defaultSchema", "NON_EXISTENT_SCHEMA_XYZ"
+            ))
+        );
+        assertEquals(-32000, ex.code);
+        assertEquals(400, ex.httpStatus);
+    }
+
+    /** P2-01..P2-04: Endpoint password sanitization, JSON depth/BigInteger, View DDL, maxRows overflow, batch timeout. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void driverSanitizationJsonLimitsViewDdlAndBatchSafety() throws Exception {
+        // P2-02: Semicolon and userinfo password redaction
+        String sqlServerSummary = DriverLoader.extractEndpointSummary(
+            "jdbc:sqlserver://db.internal:1433;databaseName=prod;user=sa;password=TopSecret123!",
+            I18n.Locale.EN
+        );
+        assertFalse(sqlServerSummary.contains("TopSecret123"), sqlServerSummary);
+        assertTrue(sqlServerSummary.contains("db.internal:1433"), sqlServerSummary);
+
+        String pgSummary = DriverLoader.extractEndpointSummary(
+            "jdbc:postgresql://admin:MyPass@pg.internal:5432/appdb?password=Leak",
+            I18n.Locale.EN
+        );
+        assertFalse(pgSummary.contains("MyPass"), pgSummary);
+        assertFalse(pgSummary.contains("Leak"), pgSummary);
+        assertTrue(pgSummary.contains("pg.internal:5432/appdb"), pgSummary);
+
+        // P2-04: JsonCodec depth limit & BigInteger precision
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 140; i++) {
+            deep.append('[');
+        }
+        for (int i = 0; i < 140; i++) {
+            deep.append(']');
+        }
+        assertThrows(IllegalArgumentException.class, () -> JsonCodec.parse(deep.toString()));
+
+        String hugeInt = "999999999999999999999999999999123456789";
+        Object parsedHuge = JsonCodec.parse(hugeInt);
+        assertEquals(new BigInteger(hugeInt), parsedHuge);
+        assertEquals(hugeInt, JsonCodec.stringify(parsedHuge));
+
+        // P2-03 & P2-01 on H2: View DDL does not fabricate CREATE TABLE; maxRows=MAX_VALUE does not overflow; batch respects timeout
+        String sid = openH2Session();
+        manager.dispatch("session.update", Map.of("sessionId", sid, "sql", "CREATE TABLE V_BASE (ID INT PRIMARY KEY)"));
+        manager.dispatch("session.update", Map.of("sessionId", sid, "sql", "CREATE VIEW V_DEMO AS SELECT ID FROM V_BASE"));
+        Map<String, Object> viewDdl = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", sid,
+            "namespace", "PUBLIC",
+            "objectName", "V_DEMO",
+            "objectType", "VIEW"
+        ));
+        String ddlText = (String) viewDdl.get("ddl");
+        assertNotNull(ddlText);
+        assertFalse(ddlText.toUpperCase().startsWith("CREATE TABLE"), "View DDL must not be CREATE TABLE: " + ddlText);
+
+        Map<String, Object> procDdl = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", sid,
+            "namespace", "PUBLIC",
+            "objectName", "V_BASE",
+            "objectType", "PROCEDURE"
+        ));
+        assertNull(procDdl.get("ddl"), "Non-table objectType must not synthesize CREATE TABLE");
+
+        Map<String, Object> maxRowsRes = (Map<String, Object>) manager.dispatch("session.query", Map.of(
+            "sessionId", sid,
+            "sql", "SELECT 1",
+            "maxRows", Integer.MAX_VALUE
+        ));
+        assertEquals(1, ((List<?>) maxRowsRes.get("rows")).size());
+
+        // executeBatch respects custom timeoutSecs
+        AtomicInteger capturedTimeout = new AtomicInteger(-1);
+        Statement batchStmt = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "setQueryTimeout" -> {
+                    capturedTimeout.set((Integer) args[0]);
+                    yield null;
+                }
+                case "execute" -> false;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection batchConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "createStatement" -> batchStmt;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String bsid = manager.registerSessionForTest("h2", batchConn);
+        manager.dispatch("session.batch", Map.of("sessionId", bsid, "sql", "SET SCHEMA PUBLIC", "timeoutSecs", 45));
+        assertEquals(45, capturedTimeout.get());
+
+        // P2-03: getProcedureColumns escapes `_` wildcards
+        AtomicReference<String> capturedProcPattern = new AtomicReference<>();
+        AtomicReference<String> capturedSchemaPattern = new AtomicReference<>();
+        DatabaseMetaData escMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getProcedureColumns" -> {
+                    capturedSchemaPattern.set((String) args[1]);
+                    capturedProcPattern.set((String) args[2]);
+                    yield strictOrderedResultSet(Map.of("COLUMN_NAME", 4), List.of());
+                }
+                case "getFunctionColumns" -> strictOrderedResultSet(Map.of("COLUMN_NAME", 4), List.of());
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection escConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> escMd;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String esid = manager.registerSessionForTest("oracle", escConn);
+        manager.dispatch("session.inspect_routine_parameters", Map.of(
+            "sessionId", esid,
+            "kind", "PROCEDURE",
+            "schemaName", "APP_A",
+            "name", "CALC_V1"
+        ));
+        assertEquals("APP\\_A", capturedSchemaPattern.get());
+        assertEquals("CALC\\_V1", capturedProcPattern.get());
+    }
+
+    @Test
+    void driverLoaderOpenLeaseAndOracleAtRedactionAndDbmsMetadataSingleRead() throws Exception {
+        // 1. DriverLoader inFlightOpens lease protects activeClassLoader while sessions map is empty
+        Path jarDir = Files.createTempDirectory("zql-driver-lease-test");
+        try {
+            Path fakeJar = jarDir.resolve("dummy.jar");
+            try (var zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(fakeJar))) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("META-INF/MANIFEST.MF"));
+                zos.write("Manifest-Version: 1.0\n".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+            try (DriverLoader dl = new DriverLoader(jarDir, List.of())) {
+                dl.setActiveSessionsChecker(() -> false); // sessions map is empty!
+                try (AutoCloseable lease = dl.acquireOpenLease()) {
+                    dl.reloadIfNeeded(true);
+                    assertEquals(
+                        1,
+                        dl.getRetiredLoaderCountForTest(),
+                        "Reload during in-flight openConnection must defer closing old URLClassLoader"
+                    );
+                }
+                assertEquals(
+                    0,
+                    dl.getRetiredLoaderCountForTest(),
+                    "Releasing open lease while idle must immediately reclaim retired URLClassLoaders"
+                );
+            }
+        } finally {
+            Files.walk(jarDir)
+                .sorted(java.util.Comparator.reverseOrder())
+                .forEach(p -> p.toFile().delete());
+        }
+
+        // 2. Oracle inline password containing '@' and TNS (PASSWORD=...) with '@' must be fully redacted
+        String oraAt = DriverLoader.extractEndpointSummary(
+            "jdbc:oracle:thin:scott/p@ssw@rd@//ora.internal:1521/ORCL",
+            I18n.Locale.EN
+        );
+        assertFalse(oraAt.contains("scott"), "summary=" + oraAt);
+        assertFalse(oraAt.contains("ssw"), "summary=" + oraAt);
+        assertFalse(oraAt.contains("rd@"), "summary=" + oraAt);
+        assertTrue(oraAt.contains("ora.internal:1521/ORCL"), "summary=" + oraAt);
+
+        String oraTns = DriverLoader.extractEndpointSummary(
+            "jdbc:oracle:thin:scott/p@ss@(DESCRIPTION=(ADDRESS=(HOST=ora.db)(PORT=1521))(PASSWORD=x@y))",
+            I18n.Locale.EN
+        );
+        assertFalse(oraTns.contains("p@ss"), "summary=" + oraTns);
+        assertFalse(oraTns.contains("x@y"), "summary=" + oraTns);
+        assertTrue(oraTns.contains("HOST=ora.db"), "summary=" + oraTns);
+
+        // 3. queryDbmsMetadataDdl reads column 1 strictly once (never falls through to rs.getString(1)),
+        //    frees the Clob, and propagates oversized (>16MiB) LobValidationException!
+        AtomicBoolean clobFreed = new AtomicBoolean(false);
+        AtomicInteger getStringCalls = new AtomicInteger(0);
+        Clob oversizedClob = (Clob) Proxy.newProxyInstance(
+            Clob.class.getClassLoader(),
+            new Class<?>[] {Clob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> 17L * 1024L * 1024L;
+                case "free" -> {
+                    clobFreed.set(true);
+                    yield null;
+                }
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        ResultSet ddlRs = (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "next" -> true;
+                case "getObject" -> oversizedClob;
+                case "getString" -> {
+                    getStringCalls.incrementAndGet();
+                    throw new SQLException("ORA-17027: Stream has already been closed");
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        PreparedStatement ddlPs = (PreparedStatement) Proxy.newProxyInstance(
+            PreparedStatement.class.getClassLoader(),
+            new Class<?>[] {PreparedStatement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "executeQuery" -> ddlRs;
+                case "setString", "setNull", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection oraDdlConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> ddlPs;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String ddlSid = manager.registerSessionForTest("oracle", oraDdlConn);
+        JdbcSessionManager.RpcException lobErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", ddlSid,
+                "namespace", "HR",
+                "objectName", "HUGE_TABLE",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, lobErr.code);
+        assertTrue(clobFreed.get(), "Oversized DBMS_METADATA Clob must be freed in finally");
+        assertEquals(0, getStringCalls.get(), "queryDbmsMetadataDdl must never re-read column 1 via rs.getString(1)");
+    }
+
+    private static ResultSet strictOrderedResultSet(
+        Map<String, Integer> colPositions,
+        List<Map<String, Object>> rows
+    ) {
+        AtomicInteger rowIdx = new AtomicInteger(-1);
+        AtomicInteger lastReadCol = new AtomicInteger(0);
+        AtomicBoolean lastWasNull = new AtomicBoolean(false);
+        return (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> {
+                String name = method.getName();
+                if ("next".equals(name)) {
+                    lastReadCol.set(0);
+                    return rowIdx.incrementAndGet() < rows.size();
+                }
+                if ("wasNull".equals(name)) {
+                    return lastWasNull.get();
+                }
+                if ("close".equals(name)) {
+                    return null;
+                }
+                if (args != null && args.length == 1 && args[0] instanceof String colLabel) {
+                    Integer pos = colPositions.get(colLabel);
+                    if (pos == null) {
+                        throw new SQLException("Unknown column: " + colLabel);
+                    }
+                    int prev = lastReadCol.get();
+                    if (pos < prev) {
+                        throw new SQLException(
+                            "ORA-17027: Stream has already been closed (read col " + colLabel
+                                + "#" + pos + " after col #" + prev + ")"
+                        );
+                    }
+                    lastReadCol.set(pos);
+                    Object val = rows.get(rowIdx.get()).get(colLabel);
+                    lastWasNull.set(val == null);
+                    if ("getString".equals(name)) {
+                        return val == null ? null : val.toString();
+                    }
+                    if ("getInt".equals(name)) {
+                        return val instanceof Number n ? n.intValue() : 0;
+                    }
+                    if ("getShort".equals(name)) {
+                        return val instanceof Number n ? n.shortValue() : (short) 0;
+                    }
+                    if ("getBoolean".equals(name)) {
+                        return val instanceof Boolean b && b;
+                    }
+                    return val;
+                }
+                return defaultReturn(method.getReturnType());
+            }
+        );
     }
 
     private static boolean containsCjkOrFullwidth(String s) {

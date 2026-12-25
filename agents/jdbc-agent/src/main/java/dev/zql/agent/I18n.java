@@ -305,6 +305,22 @@ public final class I18n {
         );
     }
 
+    public static String invalidRoutineName(Locale locale, String detail) {
+        return switch (safe(locale)) {
+            case ZH_CN -> "例程名称包含非法字符或格式无效：" + detail;
+            case ZH_TW -> "常式名稱包含無效字元或格式不正確：" + detail;
+            case EN -> "Routine name contains invalid characters or syntax: " + detail;
+        };
+    }
+
+    public static String cellReadFailed(Locale locale, int columnIndex, String errorType) {
+        return switch (safe(locale)) {
+            case ZH_CN -> "第 " + columnIndex + " 列数据读取失败（" + errorType + "）";
+            case ZH_TW -> "第 " + columnIndex + " 欄資料讀取失敗（" + errorType + "）";
+            case EN -> "Failed to read value for column " + columnIndex + " (" + errorType + ")";
+        };
+    }
+
     public static String blobTooLarge(Locale locale) {
         return safe(locale).text(
             "BLOB 过大，无法完整读取",
@@ -399,6 +415,14 @@ public final class I18n {
 
     public static String unknownError(Locale locale) {
         return safe(locale).text("未知错误", "未知錯誤", "Unknown error");
+    }
+
+    public static String agentBusy(Locale locale) {
+        return safe(locale).text(
+            "驱动代理并发请求已满，请稍后重试",
+            "驅動程式代理程式並行請求已滿，請稍後重試",
+            "Driver agent worker queue is full; please retry later"
+        );
     }
 
     private static Locale safe(Locale locale) {
