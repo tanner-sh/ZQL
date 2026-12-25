@@ -1,13 +1,14 @@
 use crate::{
     primitives::{
-        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, connection_avatar, kbd_chip,
-        matched_text, object_type_badge, tinted_badge, window_overlay,
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
+        animate_modal_card, connection_avatar, kbd_chip, matched_text, object_type_badge,
+        tinted_badge, window_overlay,
     },
     shortcuts::{ALL_SHORTCUT_DESCRIPTORS, CloseModal},
     state::{AppState, CatalogObjectItem, DocumentTab, DocumentTabId, WorkbenchEvent},
     theme::{
-        CONTROL_SM, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, SPACE_2XS,
-        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
+        FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, ICON_MD, ICON_SM, ROW_LIST, SPACE_2XS, SPACE_LG,
+        SPACE_MD, SPACE_SM, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens,
     },
 };
 use gpui_kit::{
@@ -1361,50 +1362,22 @@ impl Render for ObjectSearchModal {
                 .into_any_element()
         };
 
-        let filter_pill = |id: &'static str,
-                           label: &'static str,
-                           kind: ObjectSearchKindFilter,
-                           active: bool,
-                           tokens: &ThemeTokens,
-                           cx: &mut Context<Self>| {
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            let (_, active_bg, active_border) = tokens.badge_tint(tokens.primary);
-            div()
-                .id(SharedString::from(id))
-                .h(px(CONTROL_SM))
-                .px(px(SPACE_MD))
-                .rounded(ThemeTokens::radius_md())
-                .bg(if active {
-                    active_bg
-                } else {
-                    ThemeTokens::transparent()
+        let make_filter_opt = |id: &'static str,
+                               label: &'static str,
+                               kind: ObjectSearchKindFilter,
+                               active: bool,
+                               cx: &mut Context<Self>| {
+            let view_weak = cx.entity().downgrade();
+            SegmentedOption::new(id, label)
+                .selected(active)
+                .tone(SegmentedTone::Accent)
+                .on_select(move |_, cx| {
+                    let _ = view_weak.update(cx, |this, cx| {
+                        this.kind_filter = kind;
+                        this.selected_idx = 0;
+                        cx.notify();
+                    });
                 })
-                .when(active, |d| d.border_1().border_color(active_border))
-                .flex()
-                .items_center()
-                .text_size(px(FONT_SM))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.primary
-                } else {
-                    tokens.text_secondary
-                }))
-                .cursor_pointer()
-                .hover(move |s| if active { s } else { s.bg(hover_bg) })
-                .active({
-                    let press_bg = ThemeTokens::color(tokens.surface_active);
-                    move |s| if active { s } else { s.bg(press_bg) }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.kind_filter = kind;
-                    this.selected_idx = 0;
-                    cx.notify();
-                }))
-                .child(label)
         };
 
         let filter_strip = div()
@@ -1418,40 +1391,34 @@ impl Render for ObjectSearchModal {
             .justify_between()
             .gap(px(SPACE_MD))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
-                    .child(filter_pill(
+                SegmentedControl::new("obj-search-filter")
+                    .sm()
+                    .item(make_filter_opt(
                         "obj-filter-all",
                         "全部",
                         ObjectSearchKindFilter::All,
                         self.kind_filter == ObjectSearchKindFilter::All,
-                        &tokens,
                         cx,
                     ))
-                    .child(filter_pill(
+                    .item(make_filter_opt(
                         "obj-filter-tables",
                         "表",
                         ObjectSearchKindFilter::Tables,
                         self.kind_filter == ObjectSearchKindFilter::Tables,
-                        &tokens,
                         cx,
                     ))
-                    .child(filter_pill(
+                    .item(make_filter_opt(
                         "obj-filter-views",
                         "视图",
                         ObjectSearchKindFilter::Views,
                         self.kind_filter == ObjectSearchKindFilter::Views,
-                        &tokens,
                         cx,
                     ))
-                    .child(filter_pill(
+                    .item(make_filter_opt(
                         "obj-filter-routines",
                         "过程/函数",
                         ObjectSearchKindFilter::Routines,
                         self.kind_filter == ObjectSearchKindFilter::Routines,
-                        &tokens,
                         cx,
                     )),
             )

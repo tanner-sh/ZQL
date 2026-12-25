@@ -1,13 +1,16 @@
 //! GPUI workbench shell: exact Light/Dark theme tokens, shared `AppState` & `WorkbenchEvent` bus,
-//! reusable primitives, `TypedConfirmationModal`, `ErrorCenterModal`, `HeaderDockView`,
-//! `DocumentTabStripView`, `ResourceExplorerView`, `WorkspaceStatusBarView`,
-//! `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
+//! unified canonical UI primitives (`zql_icon_button`, `SegmentedControl`, `ModalShell`,
+//! `DrawerShell`, shared layout/form/card/badge/modal builders), `TypedConfirmationModal`,
+//! `CellViewerModal`, `HeaderDockView`, `DocumentTabStripView`, `ResourceExplorerView`,
+//! `WorkspaceStatusBarView`, `CommandPaletteModal`, `ObjectSearchModal`, and global keybindings.
 
 pub mod brand;
 pub mod db_icons;
 pub mod explorer;
 pub mod header;
+pub mod layout;
 pub mod modals;
+pub mod overlays;
 pub mod palettes;
 pub mod primitives;
 pub mod shortcuts;
@@ -24,13 +27,23 @@ pub use db_icons::{db_type_icon, db_type_svg_bytes};
 pub use explorer::{ExplorerFilterTab, ExplorerObjectKind, ResourceExplorerView};
 pub use gpui_kit;
 pub use header::{
-    ConnectionSelectCallback, HeaderDockView, connection_menu_item, connection_switcher,
+    ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, HeaderDockView,
+    connection_menu_item, connection_select_trigger, connection_switcher,
     favorite_connections_button, populate_connection_menu,
 };
-pub use zql_core;
-pub use zql_store;
-pub use modals::{
-    CellViewerModal, ErrorCenterModal, TypedConfirmationModal, compute_cell_viewer_dimensions,
+pub use layout::{
+    DiffLineKind, MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content,
+    control_well_bg, diff_line_row, field_label, flat_row, form_cell, form_row, form_section,
+    format_byte_size, full_width_content, group_header, inline_field, labeled_field,
+    labeled_field_with_action, list_row, metadata_row, modal_header, panel_toolbar, progress_bar,
+    readonly_field_box, section_card, segmented_meter, settings_card, sub_toolbar, subtle_card,
+    table_head_strip, workspace_toolbar,
+};
+pub use modals::{CellViewerModal, TypedConfirmationModal, compute_cell_viewer_dimensions};
+pub use overlays::{
+    ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
+    ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
+    OverlayCloseCallback, classify_conflict_column, render_conflict_modal, render_export_modal,
 };
 pub use palettes::{
     CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
@@ -38,13 +51,16 @@ pub use palettes::{
 };
 pub use primitives::{
     ErrorBanner, OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, OVERLAY_WORKSPACE_PRIORITY,
-    PaneResizer, PanelEmpty, PanelLoading, SectionHeader, animate_drawer_panel, animate_modal_card,
+    PaneResizer, PanelEmpty, PanelLoading, SectionHeader, SegmentedClickCallback, SegmentedControl,
+    SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel, animate_modal_card,
     animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
-    db_type_badge, db_type_monogram, env_badge, hairline_v, icon_button, inline_feedback_banner,
-    inline_kbd_chip, is_staging_tags, kbd_chip, key_badge, matched_text, null_pill,
-    object_type_badge, pill_badge, readonly_badge, readonly_short_badge, segmented_icon_item,
-    segmented_text_item, segmented_trough, staging_badge, status_beacon, status_dot, tinted_badge,
-    type_chip, window_drag_area, window_overlay, workspace_footer_bar,
+    db_type_badge, db_type_monogram, env_badge, hairline_h, hairline_h_subtle, hairline_v,
+    icon_button, inline_feedback_banner, inline_kbd_chip, is_staging_tags, kbd_chip, key_badge,
+    matched_text, mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge,
+    readonly_badge, readonly_short_badge, segmented_icon_item, segmented_item, segmented_text_item,
+    segmented_trough, staging_badge, status_beacon, status_dot, task_kind_badge, tinted_badge,
+    type_chip, window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button,
+    zql_tool_button,
 };
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
@@ -67,16 +83,20 @@ pub use state::{
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
 pub use theme::{
-    BREADCRUMB_HEIGHT, BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
-    DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
-    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
-    PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, ROW_TREE,
-    SHELL_INSET, SHELL_VERTICAL_CHROME, SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT,
-    TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y,
-    ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT, active_mono_font, apply_highlight_theme_tokens,
-    sync_gpui_theme, sync_gpui_theme_with_typography,
+    BADGE_HEIGHT, BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH,
+    DRAWER_FORM_WIDTH, DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM,
+    FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT,
+    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST,
+    ROW_LIST_TWO_LINE, ROW_MENU, ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME,
+    SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, active_mono_font, apply_gpui_theme_state,
+    apply_highlight_theme_tokens, apply_theme_colors, sync_gpui_theme,
+    sync_gpui_theme_with_typography,
 };
+pub use zql_core;
+pub use zql_store;
 
 #[cfg(test)]
 mod tests {
@@ -281,6 +301,42 @@ mod tests {
             assert!(
                 wcag_contrast(t.danger_button_active(), t.danger_foreground()) >= 4.5,
                 "mode={mode:?} danger active contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.success_button_bg(), t.success_foreground()) >= 4.5,
+                "mode={mode:?} success button contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.success_button_hover(), t.success_foreground()) >= 4.5,
+                "mode={mode:?} success hover contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.success_button_active(), t.success_foreground()) >= 4.5,
+                "mode={mode:?} success active contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.warning_button_bg(), t.warning_foreground()) >= 4.5,
+                "mode={mode:?} warning button contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.warning_button_hover(), t.warning_foreground()) >= 4.5,
+                "mode={mode:?} warning hover contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.warning_button_active(), t.warning_foreground()) >= 4.5,
+                "mode={mode:?} warning active contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.info_button_bg(), t.info_foreground()) >= 4.5,
+                "mode={mode:?} info button contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.info_button_hover(), t.info_foreground()) >= 4.5,
+                "mode={mode:?} info hover contrast too low"
+            );
+            assert!(
+                wcag_contrast(t.info_button_active(), t.info_foreground()) >= 4.5,
+                "mode={mode:?} info active contrast too low"
             );
             for &db in DbType::ALL {
                 let accent = t.dialect_accent(db);
@@ -1105,6 +1161,213 @@ mod tests {
         assert!(
             header_src.contains("connection_menu_item"),
             "header.rs connection menus must use icon-based connection_menu_item"
+        );
+    }
+
+    /// 主题全量色槽同步守卫：序列化检测 `gpui-kit` `ThemeColor` 全部字段（140 个），
+    /// 防止升级或改动时遗漏字段导致 shadcn 中性灰漏出。
+    #[test]
+    fn gpui_theme_colors_sync_covers_all_theme_color_fields_in_both_modes() {
+        use gpui_kit::{Hsla, component::ThemeColor};
+
+        let sentinel = Hsla {
+            h: 0.31415,
+            s: 0.27182,
+            l: 0.61803,
+            a: 0.777,
+        };
+        let sentinel_json = serde_json::to_value(sentinel).expect("serialize sentinel");
+        let mut base_map = serde_json::to_value(ThemeColor::default())
+            .expect("serialize default ThemeColor")
+            .as_object()
+            .expect("ThemeColor must serialize as object")
+            .clone();
+        assert!(
+            base_map.len() >= 140,
+            "expected at least 140 ThemeColor fields, got {}",
+            base_map.len()
+        );
+        for v in base_map.values_mut() {
+            *v = sentinel_json.clone();
+        }
+        let sentinel_colors: ThemeColor =
+            serde_json::from_value(serde_json::Value::Object(base_map))
+                .expect("deserialize sentinel ThemeColor");
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = ThemeTokens::for_mode(mode);
+            let mut colors = sentinel_colors;
+            apply_theme_colors(&mut colors, &tokens);
+            let after = serde_json::to_value(colors).expect("serialize synced ThemeColor");
+            let missed: Vec<String> = after
+                .as_object()
+                .expect("object")
+                .iter()
+                .filter(|(_, val)| *val == &sentinel_json)
+                .map(|(k, _)| k.clone())
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "mode={mode:?} missed ThemeColor slots (would leak shadcn neutral defaults): {}",
+                missed.join(", ")
+            );
+        }
+    }
+
+    /// 主题焦环与暗色 `input_background()` 校准守卫：
+    /// 1. `theme.focus_ring` 必须为 `false`，避免 `.overflow_hidden()` 裁切 3px 外扩焦环；
+    /// 2. 暗色 `input_background()` 必须保持克制的冷石板透明度（`a <= 0.22`），消除半透明灰雾；
+    /// 3. `theme.rs` 不再保留冗余 `theme.tokens.*` 双写。
+    #[test]
+    fn gpui_theme_disables_outer_focus_ring_and_calibrates_dark_input_background() {
+        use gpui_kit::component::{Theme, ThemeMode as GpuiThemeMode};
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = ThemeTokens::for_mode(mode);
+            let mut theme = Theme::default();
+            theme.mode = match mode {
+                ThemeMode::Light => GpuiThemeMode::Light,
+                ThemeMode::Dark => GpuiThemeMode::Dark,
+            };
+            apply_gpui_theme_state(&mut theme, &tokens, None, FONT_MONO);
+            assert!(
+                !theme.focus_ring,
+                "mode={mode:?} theme.focus_ring must be false so overflow_hidden containers never clip focus rings"
+            );
+            assert_eq!(theme.font_size, gpui_kit::px(REM_BASE));
+            if mode.is_dark() {
+                let dark_bg = theme.input_background();
+                assert!(
+                    dark_bg.a > 0.0 && dark_bg.a <= 0.22,
+                    "dark input_background() alpha should stay subtle (<= 0.22), got {}",
+                    dark_bg.a
+                );
+            } else {
+                assert_eq!(
+                    theme.input_background(),
+                    ThemeTokens::color(tokens.surface_raised)
+                );
+            }
+        }
+
+        let theme_src = include_str!("theme.rs");
+        let has_tokens_write = theme_src.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("//") && trimmed.contains("theme.tokens.")
+        });
+        assert!(
+            !has_tokens_write,
+            "theme.rs should not duplicate theme.tokens.* writes; Theme::update reconciles them from theme.colors"
+        );
+    }
+
+    /// 禁止链式双 `.border_color()` 覆盖守卫：GPUI 单元素仅保存一个 `border_color`，
+    /// 连续调用 `.border_color(a)...border_color(b)` 会把四边全染成后者的颜色。
+    /// 注：当前覆盖 `zql-ui-shell` / `zql-ui-sql` / `zql-ui-mgmt` / `zql-app`；
+    /// 待 Wave 2 修复 `zql-ui-table` 遗留 3 处后，将其并入本守卫清单。
+    #[test]
+    fn ui_crates_do_not_chain_duplicate_border_color_calls() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        // Wave 2 清理完 `zql-ui-table` 中 3 处（query_builder.rs / routine_invoke.rs ×2）后追加 `"zql-ui-table"`
+        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-mgmt", "zql-app"] {
+            let mut stack = vec![root.join(krate).join("src")];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).expect("read source");
+                        let lines: Vec<&str> = text.lines().collect();
+                        for (i, line) in lines.iter().enumerate() {
+                            if !line.contains(".border_color(") {
+                                continue;
+                            }
+                            // Inspect up to 4 following lines in the same builder chain.
+                            for next in lines.iter().skip(i + 1).take(4) {
+                                let trimmed = next.trim();
+                                if trimmed.contains(".child(")
+                                    || trimmed.contains(".children(")
+                                    || trimmed.contains(".hover(")
+                                    || trimmed.contains(".active(")
+                                    || trimmed.contains(".group_hover(")
+                                    || trimmed.contains(".when(")
+                                    || trimmed.contains("div()")
+                                    || trimmed.starts_with('}')
+                                    || trimmed.starts_with("//")
+                                {
+                                    break;
+                                }
+                                if trimmed.contains(".border_color(") {
+                                    offenders.push(format!("{}:{}", path.display(), i + 1));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "chained duplicate .border_color() found (use an absolute inner rail instead):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
+    fn blend_over_and_shared_layout_and_conflict_helpers_behave_cleanly() {
+        let dark = ThemeTokens::dark();
+        let blended = ThemeTokens::blend_over(dark.primary, 0.16, dark.panel);
+        assert_eq!(blended.a, 1.0);
+        assert_ne!(blended, ThemeTokens::color(dark.surface_active));
+
+        let light = ThemeTokens::light();
+        assert_ne!(
+            control_well_bg(&light),
+            ThemeTokens::color(light.surface_subtle)
+        );
+        assert_ne!(
+            control_well_bg(&dark),
+            ThemeTokens::color(dark.surface_subtle)
+        );
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(2048), "2.0 KB");
+        assert_eq!(format_byte_size(5 * 1024 * 1024), "5.0 MB");
+
+        use zql_core::CellValue;
+        let orig = CellValue::String("a".into());
+        let same = CellValue::String("a".into());
+        let mine = CellValue::String("b".into());
+        let other = CellValue::String("c".into());
+        assert_eq!(
+            classify_conflict_column(&orig, &same, Some(&same)),
+            ConflictColumnKind::Unchanged
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &mine, Some(&same)),
+            ConflictColumnKind::MineOnly
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &same, Some(&other)),
+            ConflictColumnKind::RemoteOnly
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &mine, Some(&other)),
+            ConflictColumnKind::TrueConflict
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &mine, Some(&mine)),
+            ConflictColumnKind::Unchanged
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &mine, None),
+            ConflictColumnKind::TrueConflict
+        );
+        assert_eq!(
+            classify_conflict_column(&orig, &same, None),
+            ConflictColumnKind::RemoteOnly
         );
     }
 }

@@ -1,21 +1,24 @@
 use crate::db_icons::db_type_icon;
 use crate::theme::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
-    ICON_LG, ICON_MD, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens, active_mono_font,
+    ICON_LG, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeMode, ThemeTokens, active_mono_font,
 };
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, CursorStyle, Deferred, Div,
-    ElementId, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window,
-    WindowControlArea, anchored,
+    ElementId, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, WindowControlArea, anchored,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Icon, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
+        separator::Separator,
         spinner::Spinner,
     },
-    deferred, div, ease_out_quint, point, px,
+    deferred, div, ease_out_quint, point,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 use zql_core::{DbType, Environment, SchemaObjectKind};
@@ -133,7 +136,7 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
 }
 
 /// Semantic precision badge using `ThemeTokens::badge_tint` (high-contrast accent text +
-/// calibrated translucent fill + 1px subtle border).
+/// calibrated translucent fill + 1px subtle border). Strictly `BADGE_HEIGHT` (18px).
 pub fn tinted_badge(
     label: impl Into<SharedString>,
     accent_hex: u32,
@@ -147,6 +150,58 @@ pub fn tinted_badge(
         .text_color(fg)
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .child(label.into())
+}
+
+/// Neutral inset `BADGE_HEIGHT` (18px) badge for non-semantic metadata tags.
+pub fn neutral_badge(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    badge_frame()
+        .bg(ThemeTokens::color(tokens.surface_inset))
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border_subtle))
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// Recessed monospace `BADGE_HEIGHT` (18px) code badge for Cron expressions, SHA-256 digests,
+/// and token prefixes.
+pub fn mono_code_badge(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
+    let well_bg = ThemeTokens::color(if tokens.mode.is_dark() {
+        tokens.surface_inset
+    } else {
+        tokens.surface_raised
+    });
+    badge_frame()
+        .bg(well_bg)
+        .border_1()
+        .border_color(ThemeTokens::color(tokens.border))
+        .font_family(active_mono_font())
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// Semantic `BADGE_HEIGHT` (18px) category badge for `BackgroundCoordinator` operation kinds.
+pub fn task_kind_badge(kind: &str, tokens: &ThemeTokens) -> Div {
+    let up = kind.trim().to_ascii_uppercase();
+    let (lbl, hex) = if up.contains("BACKUP") || up.contains("SNAPSHOT") {
+        ("备份快照", tokens.success)
+    } else if up.contains("RESTORE") {
+        ("数据恢复", tokens.warning)
+    } else if up.contains("MIGRAT") {
+        ("异构迁移", tokens.warning)
+    } else if up.contains("DRIVER") {
+        ("驱动组件", tokens.object_routine)
+    } else if up.contains("SCHEDULED") || up.contains("EXPORT") {
+        ("定时导出", tokens.env_test)
+    } else if up.contains("TRANSFER") || up.contains("SQL") {
+        ("数据传输", tokens.primary)
+    } else if up.contains("COMMAND") {
+        ("命令台", tokens.object_sequence)
+    } else {
+        ("后台任务", tokens.env_test)
+    };
+    tinted_badge(lbl, hex, tokens)
 }
 
 /// Returns `true` when connection tags indicate a `STAGING` / pre-production environment
@@ -585,12 +640,33 @@ pub fn status_beacon(hex: u32, outer_size_px: f32, tokens: &ThemeTokens) -> Div 
         )
 }
 
-/// 1px hairline vertical divider for compact toolbars and status bars.
-pub fn hairline_v(height_px: f32, tokens: &ThemeTokens) -> Div {
-    div()
+/// 1px hairline vertical divider built on `gpui-kit` [`Separator`] for toolbars and status bars.
+pub fn hairline_v(height_px: f32, tokens: &ThemeTokens) -> Separator {
+    Separator::vertical()
+        .relative()
         .w(px(1.0))
         .h(px(height_px))
-        .bg(ThemeTokens::color(tokens.border))
+        .color(ThemeTokens::color(tokens.border))
+        .flex_shrink_0()
+}
+
+/// 1px hairline horizontal divider built on `gpui-kit` [`Separator`] (`tokens.border`).
+pub fn hairline_h(tokens: &ThemeTokens) -> Separator {
+    Separator::horizontal()
+        .relative()
+        .w_full()
+        .h(px(1.0))
+        .color(ThemeTokens::color(tokens.border))
+        .flex_shrink_0()
+}
+
+/// Subtle 1px hairline horizontal divider built on `gpui-kit` [`Separator`] (`tokens.border_subtle`).
+pub fn hairline_h_subtle(tokens: &ThemeTokens) -> Separator {
+    Separator::horizontal()
+        .relative()
+        .w_full()
+        .h(px(1.0))
+        .color(ThemeTokens::color(tokens.border_subtle))
         .flex_shrink_0()
 }
 
@@ -711,10 +787,12 @@ impl ErrorBanner {
             title.into()
         };
         let mut bar = div()
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(SPACE_LG))
+            .pl(px(SPACE_LG + 2.0))
+            .pr(px(SPACE_LG))
             .py(px(SPACE_SM))
             .rounded(ThemeTokens::radius_md())
             .bg(ThemeTokens::color_alpha(
@@ -723,12 +801,19 @@ impl ErrorBanner {
             ))
             .border_1()
             .border_color(ThemeTokens::color_alpha(tokens.danger, 0.24))
-            .border_l_2()
-            .border_color(ThemeTokens::color(tokens.danger))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(ThemeTokens::color(tokens.danger)),
+            )
             .child(
                 div()
                     .flex()
@@ -951,6 +1036,34 @@ pub fn window_drag_area(id: impl Into<ElementId>, armed: Rc<Cell<bool>>) -> Stat
         })
 }
 
+/// Height tier for [`SegmentedControl`] and [`segmented_item`], aligned with ZQL's two control
+/// heights (`CONTROL_SM = 24px` for toolbars/inline bars and `CONTROL_MD = 32px` for forms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SegmentedSize {
+    /// Toolbar / inline height: `20px` thumb inside `2px` trough padding = `CONTROL_SM` (24px), `FONT_SM` (13px).
+    Sm,
+    /// Form height: `28px` thumb inside `2px` trough padding = `CONTROL_MD` (32px), `FONT_MD` (14px).
+    #[default]
+    Md,
+}
+
+/// Visual tone for a selected segment thumb inside [`SegmentedControl`] / [`segmented_item`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SegmentedTone {
+    /// Neutral elevated thumb (`surface_raised`, `text`, subtle `border`).
+    #[default]
+    Normal,
+    /// Brand accent thumb (`primary` foreground + subtle primary border).
+    Accent,
+    /// Production / destructive choice (`danger` foreground + subtle danger border).
+    Danger,
+    /// Custom semantic tone with a leading status dot + tinted foreground & border
+    /// (e.g. `DEV` / `TEST` / `PROD` environments or risk levels).
+    SemanticDot(u32),
+    /// Custom semantic tint without status dot (e.g. SQL `AND`/`OR`, `ASC`/`DESC`, `IN`/`OUT`).
+    Tinted(u32),
+}
+
 /// Winc segmented-control trough (`surface_inset`, 6px corners, 2px inner padding).
 pub fn segmented_trough(tokens: &ThemeTokens) -> Div {
     div()
@@ -961,6 +1074,407 @@ pub fn segmented_trough(tokens: &ThemeTokens) -> Div {
         .rounded(ThemeTokens::radius_md())
         .bg(ThemeTokens::color(tokens.surface_inset))
         .flex_shrink_0()
+}
+
+/// Canonical segmented item inside [`segmented_trough`] unifying all height tiers (`Sm` / `Md`)
+/// and semantic tones (`Normal` / `Accent` / `Danger` / `SemanticDot` / `Tinted`).
+/// Callers should attach `.on_click(...)` (not `.on_mouse_down`) for consistent click-on-release feel,
+/// or use [`SegmentedControl`] for built-in keyboard `track_focus` + Enter/Space activation.
+pub fn segmented_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    size: SegmentedSize,
+    tone: SegmentedTone,
+    tokens: &ThemeTokens,
+) -> Stateful<Div> {
+    let (item_h, pad_x, font_sz) = match size {
+        SegmentedSize::Sm => (CONTROL_SM - SPACE_2XS * 2.0, SPACE_MD, FONT_SM),
+        SegmentedSize::Md => (CONTROL_MD - SPACE_2XS * 2.0, SPACE_LG, FONT_MD),
+    };
+    let hover_fg = ThemeTokens::color(tokens.text);
+    let active_bg = ThemeTokens::color(tokens.surface_active);
+
+    let mut item = div()
+        .id(id)
+        .h(px(item_h))
+        .px(px(pad_x))
+        .rounded(ThemeTokens::radius_sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_XS))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_size(px(font_sz))
+        .text_color(ThemeTokens::color(if selected {
+            tokens.text
+        } else {
+            tokens.text_secondary
+        }));
+
+    if selected {
+        match tone {
+            SegmentedTone::Normal => {
+                item = item
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .bg(ThemeTokens::color(tokens.surface_raised))
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .shadow(tokens.thumb_shadow());
+            }
+            SegmentedTone::Accent => {
+                let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                item = item
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(if tokens.mode.is_dark() {
+                        bg
+                    } else {
+                        ThemeTokens::color(tokens.surface_raised)
+                    })
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow(tokens.thumb_shadow());
+            }
+            SegmentedTone::Danger => {
+                let (fg, bg, border) = tokens.badge_tint(tokens.danger);
+                item = item
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(if tokens.mode.is_dark() {
+                        bg
+                    } else {
+                        ThemeTokens::color(tokens.surface_raised)
+                    })
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow(tokens.thumb_shadow());
+            }
+            SegmentedTone::SemanticDot(hex) => {
+                let (fg, bg, border) = tokens.badge_tint(hex);
+                item = item
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(if tokens.mode.is_dark() {
+                        bg
+                    } else {
+                        ThemeTokens::color(tokens.surface_raised)
+                    })
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow(tokens.thumb_shadow())
+                    .child(
+                        div()
+                            .size(px(5.5))
+                            .rounded(px(99.0))
+                            .bg(fg)
+                            .flex_shrink_0(),
+                    );
+            }
+            SegmentedTone::Tinted(hex) => {
+                let (fg, bg, border) = tokens.badge_tint(hex);
+                item = item
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(if tokens.mode.is_dark() {
+                        bg
+                    } else {
+                        ThemeTokens::color(tokens.surface_raised)
+                    })
+                    .border_1()
+                    .border_color(border)
+                    .text_color(fg)
+                    .shadow(tokens.thumb_shadow());
+            }
+        }
+    } else {
+        item = item
+            .hover(move |s| s.text_color(hover_fg))
+            .active(move |s| s.bg(active_bg).text_color(hover_fg));
+    }
+
+    item.child(label.into())
+}
+
+/// Callback invoked when a [`SegmentedOption`] is activated by click or keyboard Enter/Space.
+pub type SegmentedClickCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One option inside [`SegmentedControl`].
+pub struct SegmentedOption {
+    pub id: ElementId,
+    pub label: SharedString,
+    pub icon: Option<IconName>,
+    pub selected: bool,
+    pub tone: SegmentedTone,
+    pub disabled: bool,
+    pub on_select: Option<SegmentedClickCallback>,
+}
+
+impl SegmentedOption {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            selected: false,
+            tone: SegmentedTone::Normal,
+            disabled: false,
+            on_select: None,
+        }
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn tone(mut self, tone: SegmentedTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_select(
+        mut self,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+/// Unified Winc segmented control with two heights (`CONTROL_SM` 24px / `CONTROL_MD` 32px),
+/// semantic tones (`Normal` / `Accent` / `Danger` / `SemanticDot` / `Tinted`), consistent
+/// click-on-release interaction, and automatic keyed keyboard focus (`track_focus` + Enter/Space).
+#[derive(IntoElement)]
+pub struct SegmentedControl {
+    id: ElementId,
+    size: SegmentedSize,
+    full_width: bool,
+    items: Vec<SegmentedOption>,
+}
+
+impl SegmentedControl {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            size: SegmentedSize::Md,
+            full_width: false,
+            items: Vec::new(),
+        }
+    }
+
+    /// Toolbar / inline height (`CONTROL_SM = 24px`).
+    pub fn sm(mut self) -> Self {
+        self.size = SegmentedSize::Sm;
+        self
+    }
+
+    /// Form height (`CONTROL_MD = 32px`).
+    pub fn md(mut self) -> Self {
+        self.size = SegmentedSize::Md;
+        self
+    }
+
+    pub fn size(mut self, size: SegmentedSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Stretch trough across full parent width and divide segments equally (`flex_1`).
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    pub fn item(mut self, option: SegmentedOption) -> Self {
+        self.items.push(option);
+        self
+    }
+
+    pub fn items(mut self, options: impl IntoIterator<Item = SegmentedOption>) -> Self {
+        self.items.extend(options);
+        self
+    }
+}
+
+impl RenderOnce for SegmentedControl {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mode = if Theme::global(cx).mode.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let tokens = ThemeTokens::for_mode(mode);
+        let size = self.size;
+        let full_width = self.full_width;
+        let base_id = self.id;
+
+        let mut trough = segmented_trough(&tokens).when(full_width, |d| d.w_full());
+        for (ix, opt) in self.items.into_iter().enumerate() {
+            let focus_key: ElementId = (
+                base_id.clone(),
+                SharedString::from(format!("seg-focus-{ix}")),
+            )
+                .into();
+            let fh = window
+                .use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone();
+            let is_focused = fh.is_focused(window);
+            let disabled = opt.disabled;
+            let on_click_cb = opt.on_select.clone();
+            let on_key_cb = opt.on_select;
+
+            let (item_h, pad_x, font_sz) = match size {
+                SegmentedSize::Sm => (CONTROL_SM - SPACE_2XS * 2.0, SPACE_MD, FONT_SM),
+                SegmentedSize::Md => (CONTROL_MD - SPACE_2XS * 2.0, SPACE_LG, FONT_MD),
+            };
+            let hover_fg = ThemeTokens::color(tokens.text);
+            let active_bg = ThemeTokens::color(tokens.surface_active);
+
+            let mut seg = div()
+                .id(opt.id)
+                .h(px(item_h))
+                .px(px(pad_x))
+                .rounded(ThemeTokens::radius_sm())
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(SPACE_XS))
+                .when(full_width, |d| d.flex_1().min_w_0())
+                .when(!full_width, |d| d.flex_shrink_0())
+                .whitespace_nowrap()
+                .text_size(px(font_sz))
+                .text_color(ThemeTokens::color(if opt.selected {
+                    tokens.text
+                } else {
+                    tokens.text_secondary
+                }));
+
+            if opt.selected {
+                match opt.tone {
+                    SegmentedTone::Normal => {
+                        seg = seg
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .bg(ThemeTokens::color(tokens.surface_raised))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border))
+                            .shadow(tokens.thumb_shadow());
+                    }
+                    SegmentedTone::Accent => {
+                        let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                        seg = seg
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .bg(if tokens.mode.is_dark() {
+                                bg
+                            } else {
+                                ThemeTokens::color(tokens.surface_raised)
+                            })
+                            .border_1()
+                            .border_color(border)
+                            .text_color(fg)
+                            .shadow(tokens.thumb_shadow());
+                    }
+                    SegmentedTone::Danger => {
+                        let (fg, bg, border) = tokens.badge_tint(tokens.danger);
+                        seg = seg
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .bg(if tokens.mode.is_dark() {
+                                bg
+                            } else {
+                                ThemeTokens::color(tokens.surface_raised)
+                            })
+                            .border_1()
+                            .border_color(border)
+                            .text_color(fg)
+                            .shadow(tokens.thumb_shadow());
+                    }
+                    SegmentedTone::SemanticDot(hex) => {
+                        let (fg, bg, border) = tokens.badge_tint(hex);
+                        seg = seg
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .bg(if tokens.mode.is_dark() {
+                                bg
+                            } else {
+                                ThemeTokens::color(tokens.surface_raised)
+                            })
+                            .border_1()
+                            .border_color(border)
+                            .text_color(fg)
+                            .shadow(tokens.thumb_shadow())
+                            .child(
+                                div()
+                                    .size(px(5.5))
+                                    .rounded(px(99.0))
+                                    .bg(fg)
+                                    .flex_shrink_0(),
+                            );
+                    }
+                    SegmentedTone::Tinted(hex) => {
+                        let (fg, bg, border) = tokens.badge_tint(hex);
+                        seg = seg
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .bg(if tokens.mode.is_dark() {
+                                bg
+                            } else {
+                                ThemeTokens::color(tokens.surface_raised)
+                            })
+                            .border_1()
+                            .border_color(border)
+                            .text_color(fg)
+                            .shadow(tokens.thumb_shadow());
+                    }
+                }
+            } else if !disabled {
+                seg = seg
+                    .hover(move |s| s.text_color(hover_fg))
+                    .active(move |s| s.bg(active_bg).text_color(hover_fg));
+            }
+
+            if is_focused && !disabled {
+                seg = seg
+                    .border_1()
+                    .border_color(ThemeTokens::color(tokens.primary));
+            }
+
+            if let Some(ic) = opt.icon {
+                seg = seg.child(Icon::new(ic).size(px(ICON_SM)).flex_shrink_0());
+            }
+            seg = seg.child(opt.label);
+
+            if disabled {
+                seg = seg.opacity(0.5).cursor_default();
+            } else {
+                seg = seg.cursor_pointer().track_focus(&fh);
+                if let Some(cb) = on_click_cb {
+                    seg = seg.on_click(move |_, window, cx| cb(window, cx));
+                }
+                if let Some(cb) = on_key_cb {
+                    seg = seg.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        }
+                    });
+                }
+            }
+
+            trough = trough.child(seg);
+        }
+
+        trough
+    }
 }
 
 /// One icon segment inside [`segmented_trough`]; the selected segment gets a raised thumb and
@@ -1005,9 +1519,8 @@ pub fn segmented_icon_item(
     item
 }
 
-/// One text segment inside [`segmented_trough`] (2–4 mutually exclusive choices, e.g. environment,
-/// driver mode). `danger` tints the selected thumb for production-like choices. Caller attaches
-/// `on_click`. Height = `CONTROL_MD - 4` so a trough lines up with 32px form controls.
+/// One text segment inside [`segmented_trough`] (`CONTROL_MD`, 32px form height).
+/// Delegates to [`segmented_item`] for visual parity with [`SegmentedControl`].
 pub fn segmented_text_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -1015,66 +1528,60 @@ pub fn segmented_text_item(
     danger: bool,
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
-    let hover_fg = ThemeTokens::color(tokens.text);
-    let active_bg = ThemeTokens::color(tokens.surface_active);
-    let mut item = div()
-        .id(id)
-        .h(px(CONTROL_MD - SPACE_XS))
-        .px(px(SPACE_LG))
-        .rounded(ThemeTokens::radius_sm())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(px(FONT_MD))
-        .text_color(ThemeTokens::color(if selected {
-            tokens.text
-        } else {
-            tokens.text_secondary
-        }))
-        .hover(move |s| s.text_color(hover_fg))
-        .child(label.into());
-    if selected {
-        let border_c = if danger {
-            ThemeTokens::color_alpha(tokens.danger, 0.35)
-        } else {
-            ThemeTokens::color(tokens.border)
-        };
-        item = item
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .bg(ThemeTokens::color(tokens.surface_raised))
-            .border_1()
-            .border_color(border_c)
-            .shadow(tokens.thumb_shadow());
+    segmented_item(
+        id,
+        label,
+        selected,
+        SegmentedSize::Md,
         if danger {
-            item = item.text_color(ThemeTokens::color(tokens.danger));
-        }
-    } else {
-        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
-    }
-    item
+            SegmentedTone::Danger
+        } else {
+            SegmentedTone::Normal
+        },
+        tokens,
+    )
 }
 
-/// Square ghost icon button (`CONTROL_SM`, `ICON_MD`) used across the floating shell chrome.
-pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tokens: &ThemeTokens) -> Stateful<Div> {
-    let hover_bg = ThemeTokens::color(tokens.surface_hover);
-    let active_bg = ThemeTokens::color(tokens.surface_active);
-    let hover_fg = ThemeTokens::color(tokens.text);
-    div()
-        .id(id)
-        .size(px(CONTROL_SM))
-        .flex_shrink_0()
-        .rounded(ThemeTokens::radius_md())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(ThemeTokens::color(tokens.text_secondary))
-        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .active(move |s| s.bg(active_bg).text_color(hover_fg))
-        .child(Icon::new(icon).size(px(ICON_MD)))
+/// Canonical compact square ghost icon button (`CONTROL_SM = 24px`, unified `ICON_SM = 14px`
+/// glyph via `gpui-kit` `Button::ghost().small().compact()`).
+///
+/// Resting foreground uses `theme.colors.secondary_foreground` (`tokens.text_secondary`), hovering
+/// transitions to `theme.colors.accent_foreground` (`tokens.text`), and keyboard focus/disabled/
+/// Tooltip/dropdown states are handled uniformly by `gpui-kit`.
+pub fn zql_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .compact()
+        .w(px(CONTROL_SM))
+        .h(px(CONTROL_SM))
+        .icon(icon.into())
+}
+
+/// Canonical toolbar ghost button (`CONTROL_SM = 24px`, unified `ICON_SM = 14px` glyph).
+/// When `label` is `None`, delegates to [`zql_icon_button`].
+pub fn zql_tool_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    label: Option<SharedString>,
+) -> Button {
+    match label {
+        Some(lbl) => Button::new(id).ghost().small().icon(icon.into()).label(lbl),
+        None => zql_icon_button(id, icon),
+    }
+}
+
+/// Transition alias delegating to [`zql_icon_button`] (`Button::ghost().small().compact()`).
+/// Prefer calling [`zql_icon_button`] directly in new code.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    _tokens: &ThemeTokens,
+) -> Button {
+    zql_icon_button(id, icon)
 }
 
 /// Short database-type code used for keyword search matching (`PG`, `MY`, `SL`, `OB·M`, `OB·O` …).

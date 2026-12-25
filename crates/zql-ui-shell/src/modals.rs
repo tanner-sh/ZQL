@@ -1,7 +1,8 @@
 use crate::{
+    overlays::ModalShell,
     primitives::{
-        OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card,
-        tinted_badge, window_overlay,
+        OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, animate_modal_card, tinted_badge,
+        window_overlay, zql_icon_button,
     },
     shortcuts::CloseModal,
     state::{
@@ -9,7 +10,7 @@ use crate::{
         WorkbenchEvent,
     },
     theme::{
-        BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
+        BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH,
         MODAL_WIDE_WIDTH, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
         active_mono_font,
     },
@@ -29,6 +30,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+use std::rc::Rc;
 
 /// Render one high-risk SQL preview line with dangerous DML/DDL keywords highlighted in `danger`
 /// while table/column clauses stay legible in crisp monospace `tokens.text`.
@@ -370,41 +372,59 @@ impl Render for TypedConfirmationModal {
                     )
                     .child(
                         div()
-                            .id("unscoped-sql-preview")
-                            .max_h(px(220.0))
-                            .min_h_0()
-                            .p(px(SPACE_LG))
+                            .relative()
                             .rounded(ThemeTokens::radius_md())
                             .bg(ThemeTokens::color(tokens.surface_inset))
                             .border_1()
                             .border_color(ThemeTokens::color(tokens.border))
-                            .border_l_2()
-                            .border_color(ThemeTokens::color(tokens.danger))
-                            .overflow_y_scrollbar()
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_SM))
-                                    .children(statements.into_iter().enumerate().map(|(i, s)| {
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(2.0))
+                                    .bg(ThemeTokens::color(tokens.danger)),
+                            )
+                            .child(
+                                div()
+                                    .id("unscoped-sql-preview")
+                                    .max_h(px(220.0))
+                                    .min_h_0()
+                                    .pl(px(SPACE_LG + 2.0))
+                                    .pr(px(SPACE_LG))
+                                    .py(px(SPACE_LG))
+                                    .overflow_y_scrollbar()
+                                    .child(
                                         div()
                                             .flex()
-                                            .items_start()
-                                            .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .w(px(24.0))
-                                                    .flex_shrink_0()
-                                                    .text_right()
-                                                    .font_family(active_mono_font())
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(
-                                                        tokens.text_disabled,
-                                                    ))
-                                                    .child(format!("{}", i + 1)),
-                                            )
-                                            .child(render_high_risk_sql_line(&s, &tokens))
-                                    })),
+                                            .flex_col()
+                                            .gap(px(SPACE_SM))
+                                            .children(statements.into_iter().enumerate().map(
+                                                |(i, s)| {
+                                                    div()
+                                                        .flex()
+                                                        .items_start()
+                                                        .gap(px(SPACE_MD))
+                                                        .child(
+                                                            div()
+                                                                .w(px(24.0))
+                                                                .flex_shrink_0()
+                                                                .text_right()
+                                                                .font_family(active_mono_font())
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text_disabled,
+                                                                ))
+                                                                .child(format!("{}", i + 1)),
+                                                        )
+                                                        .child(render_high_risk_sql_line(
+                                                            &s, &tokens,
+                                                        ))
+                                                },
+                                            )),
+                                    ),
                             ),
                     ),
             );
@@ -489,13 +509,10 @@ impl Render for TypedConfirmationModal {
                             .child(status_pill),
                     )
                     .child(
-                        div()
-                            .p(px(1.5))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(input_ring_bg)
-                            .border_1()
+                        Input::new(&self.confirm_input)
+                            .focus_bordered(false)
                             .border_color(input_ring_border)
-                            .child(Input::new(&self.confirm_input)),
+                            .when(can_submit, |el| el.bg(input_ring_bg)),
                     ),
             );
         }
@@ -607,10 +624,8 @@ impl Render for TypedConfirmationModal {
                                     .child(risk_badge_el),
                             )
                             .child(
-                                Button::new("confirm-close-x")
-                                    .ghost()
-                                    .small()
-                                    .icon(ComponentIconName::Close)
+                                zql_icon_button("confirm-close-x", ComponentIconName::Close)
+                                    .tooltip("取消 (Esc)")
                                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                             ),
                     )
@@ -638,293 +653,6 @@ impl Render for TypedConfirmationModal {
             ));
 
         window_overlay(window, OVERLAY_CONFIRM_PRIORITY, backdrop).into_any_element()
-    }
-}
-
-/// Modal showing aggregated recent errors with copy-all and clear actions.
-pub struct ErrorCenterModal {
-    app_state: Entity<AppState>,
-    focus_handle: FocusHandle,
-    was_open: bool,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl ErrorCenterModal {
-    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
-        Self {
-            app_state,
-            focus_handle: cx.focus_handle(),
-            was_open: false,
-            _subscriptions: vec![obs],
-        }
-    }
-
-    fn close(&self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |s, cx| {
-            s.error_center_open = false;
-            cx.emit(WorkbenchEvent::RestoreFocus);
-            cx.notify();
-        });
-    }
-}
-
-impl Render for ErrorCenterModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, logs) = {
-            let state = self.app_state.read(cx);
-            (
-                state.error_center_open,
-                state.tokens(),
-                state.error_logs.clone(),
-            )
-        };
-        if !open {
-            self.was_open = false;
-            return div().into_any_element();
-        }
-        if !self.was_open {
-            self.was_open = true;
-            window.focus(&self.focus_handle, cx);
-        }
-
-        let copy_text: String = logs
-            .iter()
-            .map(|e| {
-                let code = e
-                    .code
-                    .as_deref()
-                    .map(|c| format!("[{c}] "))
-                    .unwrap_or_default();
-                format!("{} [{}] {}{}", e.timestamp, e.source, code, e.message)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let total_logs = logs.len();
-        let list_body = if logs.is_empty() {
-            PanelEmpty::render(IconName::CircleCheck, "暂无错误记录", None, &tokens)
-                .into_any_element()
-        } else {
-            div()
-                .id("error-center-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .child(
-                    div().flex().flex_col().children(logs.into_iter().enumerate().map(
-                        |(ix, entry)| {
-                            let is_last = ix + 1 == total_logs;
-                            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-                            let code_prefix = entry
-                                .code
-                                .as_deref()
-                                .map(|c| format!("[{c}] "))
-                                .unwrap_or_default();
-                            let entry_copy = format!(
-                                "{} [{}] {}{}",
-                                entry.timestamp, entry.source, code_prefix, entry.message
-                            );
-                            div()
-                                .px(px(SPACE_XL))
-                                .py(px(SPACE_MD))
-                                .when(!is_last, |d| {
-                                    d.border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                })
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_start()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    div().pt(px(SPACE_2XS)).flex_shrink_0().child(
-                                        Icon::new(IconName::CircleAlert)
-                                            .size(px(ICON_SM))
-                                            .text_color(ThemeTokens::color(tokens.danger)),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_XS))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(SPACE_SM))
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(px(FONT_SM))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
-                                                        ))
-                                                        .child(entry.source),
-                                                )
-                                                .children(entry.code.map(|code| {
-                                                    tinted_badge(code, tokens.danger, &tokens)
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .font_family(active_mono_font())
-                                                        .text_size(px(FONT_SM))
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_muted,
-                                                        ))
-                                                        .child(entry.timestamp),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_size(px(FONT_MD))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(entry.message),
-                                        ),
-                                )
-                                .child(
-                                    div().flex_shrink_0().child(
-                                        Button::new(("err-copy-single", ix))
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(IconName::Copy)
-                                            .tooltip("复制此条错误")
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    entry_copy.clone(),
-                                                ));
-                                            }),
-                                    ),
-                                )
-                        },
-                    )),
-                )
-                .into_any_element()
-        };
-
-        let backdrop = div()
-            .id("error-center-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(cx);
-                }
-            }))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_modal_card(
-                "error-center-anim",
-                div()
-                    .id("error-center-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .h(px(460.0))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_LG))
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::CircleAlert)
-                                            .size(px(ICON_MD))
-                                            .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(tokens.danger)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("错误中心"),
-                                    )
-                                    .when(total_logs > 0, |d| {
-                                        d.child(tinted_badge(
-                                            format!("{total_logs} 条"),
-                                            tokens.danger,
-                                            &tokens,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        Button::new("err-copy-all")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Copy)
-                                            .label("复制全部")
-                                            .disabled(total_logs == 0)
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("err-clear-all")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Trash)
-                                            .label("清空")
-                                            .disabled(total_logs == 0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app_state
-                                                    .update(cx, |s, cx| s.clear_errors(cx));
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("err-close-x")
-                                            .ghost()
-                                            .small()
-                                            .icon(ComponentIconName::Close)
-                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                                    ),
-                            ),
-                    )
-                    .child(list_body),
-            ));
-
-        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
     }
 }
 
@@ -1066,236 +794,150 @@ impl Render for CellViewerModal {
         let json_err = self.json_error.clone();
         let soft_wrap = self.soft_wrap;
 
-        let backdrop = div()
-            .id("res-cell-viewer-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(cx);
+        let view_weak = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak.update(cx, |this, cx| this.close(cx));
+        });
+
+        let wrap_btn = Button::new("res-cv-toggle-wrap")
+            .ghost()
+            .small()
+            .icon(IconName::FileText)
+            .label("自动换行")
+            .tooltip(if soft_wrap {
+                "点击关闭自动换行"
+            } else {
+                "点击开启自动换行"
+            })
+            .bg(if soft_wrap {
+                ThemeTokens::color(tokens.surface_active)
+            } else {
+                ThemeTokens::transparent()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.soft_wrap = !this.soft_wrap;
+                let wrap = this.soft_wrap;
+                if let Some(ref ed) = this.editor {
+                    let cur = ed.read(cx).value().to_string();
+                    let lang = if cur.trim().starts_with('{') || cur.trim().starts_with('[') {
+                        "json"
+                    } else {
+                        "text"
+                    };
+                    this.editor = Some(cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .language(lang)
+                            .line_number(true)
+                            .soft_wrap(wrap)
+                            .default_value(cur)
+                    }));
                 }
-            }))
-            .bg(tokens.overlay_scrim())
+                cx.notify();
+            }));
+
+        let fmt_btn = Button::new("res-cv-fmt-json")
+            .ghost()
+            .small()
+            .icon(IconName::Sparkles)
+            .label("格式化 JSON")
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(ref ed) = this.editor {
+                    let raw = ed.read(cx).value().to_string();
+                    match serde_json::from_str::<serde_json::Value>(&raw)
+                        .and_then(|val| serde_json::to_string_pretty(&val))
+                    {
+                        Ok(pretty) => {
+                            this.json_error = None;
+                            ed.update(cx, |st, cx| {
+                                st.set_value(pretty, window, cx);
+                            });
+                        }
+                        Err(e) => {
+                            this.json_error = Some(format!("非合法 JSON：{e}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            }));
+
+        let editor_body = div()
+            .flex_1()
+            .min_h_0()
+            .p(px(SPACE_LG))
+            .overflow_hidden()
+            .child(
+                Editor::new(&editor)
+                    .h_full()
+                    .bordered(true)
+                    .readonly(true)
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                            .with_active_line_number_color(ThemeTokens::color(
+                                tokens.text_secondary,
+                            )),
+                    ),
+            );
+
+        let footer_right = div()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_modal_card(
-                "res-cell-viewer-anim",
-                div()
-                    .id("res-cell-viewer-card")
-                    .w(px(card_w))
-                    .h(px(card_h))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_MD))
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::Braces)
-                                            .size(px(ICON_MD))
-                                            .flex_shrink_0()
-                                            .text_color(ThemeTokens::color(tokens.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format!(
-                                                "{} · 第 {} 行",
-                                                req.col_label, req.row_num
-                                            )),
-                                    )
-                                    .child(tinted_badge(
-                                        format!("{line_count} 行 · {char_count} 字符"),
-                                        tokens.text_secondary,
-                                        &tokens,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_XS))
-                                    .flex_shrink_0()
-                                    .child(
-                                        Button::new("res-cv-toggle-wrap")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::FileText)
-                                            .label("自动换行")
-                                            .tooltip(if soft_wrap {
-                                                "点击关闭自动换行"
-                                            } else {
-                                                "点击开启自动换行"
-                                            })
-                                            .bg(if soft_wrap {
-                                                ThemeTokens::color(tokens.surface_active)
-                                            } else {
-                                                ThemeTokens::transparent()
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.soft_wrap = !this.soft_wrap;
-                                                let wrap = this.soft_wrap;
-                                                if let Some(ref ed) = this.editor {
-                                                    let cur = ed.read(cx).value().to_string();
-                                                    let lang = if cur.trim().starts_with('{')
-                                                        || cur.trim().starts_with('[')
-                                                    {
-                                                        "json"
-                                                    } else {
-                                                        "text"
-                                                    };
-                                                    this.editor = Some(cx.new(|cx| {
-                                                        EditorState::new(window, cx)
-                                                            .language(lang)
-                                                            .line_number(true)
-                                                            .soft_wrap(wrap)
-                                                            .default_value(cur)
-                                                    }));
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("res-cv-fmt-json")
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Sparkles)
-                                            .label("格式化 JSON")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if let Some(ref ed) = this.editor {
-                                                    let raw = ed.read(cx).value().to_string();
-                                                    match serde_json::from_str::<serde_json::Value>(
-                                                        &raw,
-                                                    )
-                                                    .and_then(|val| {
-                                                        serde_json::to_string_pretty(&val)
-                                                    }) {
-                                                        Ok(pretty) => {
-                                                            this.json_error = None;
-                                                            ed.update(cx, |st, cx| {
-                                                                st.set_value(pretty, window, cx);
-                                                            });
-                                                        }
-                                                        Err(e) => {
-                                                            this.json_error = Some(format!(
-                                                                "非合法 JSON：{e}"
-                                                            ));
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("res-cv-close")
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(ComponentIconName::Close)
-                                            .tooltip("关闭 (Esc)")
-                                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                                    ),
-                            ),
-                    )
-                    .children(json_err.map(|e| {
-                        div()
-                            .flex_shrink_0()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_SM))
-                            .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(e)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .p(px(SPACE_LG))
-                            .overflow_hidden()
-                            .child(
-                                Editor::new(&editor)
-                                    .h_full()
-                                    .bordered(true)
-                                    .readonly(true)
-                                    .gutter_style(
-                                        GutterStyle::default()
-                                            .with_line_number_color(ThemeTokens::color(
-                                                tokens.text_disabled,
-                                            ))
-                                            .with_active_line_number_color(ThemeTokens::color(
-                                                tokens.text_secondary,
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(SPACE_XL))
-                            .py(px(SPACE_MD))
-                            .flex_shrink_0()
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                Button::new("res-cv-copy-raw")
-                                    .ghost()
-                                    .icon(IconName::Copy)
-                                    .label("复制原值")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            raw_copy.clone(),
-                                        ));
-                                    }),
-                            )
-                            .child(
-                                Button::new("res-cv-copy-formatted")
-                                    .primary()
-                                    .icon(IconName::Copy)
-                                    .label("复制当前文本")
-                                    .on_click(move |_, _, cx| {
-                                        let txt = editor_copy.read(cx).value().to_string();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                                    }),
-                            ),
-                    ),
-            ));
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("res-cv-copy-raw")
+                    .ghost()
+                    .icon(IconName::Copy)
+                    .label("复制原值")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
+                    }),
+            )
+            .child(
+                Button::new("res-cv-copy-formatted")
+                    .primary()
+                    .icon(IconName::Copy)
+                    .label("复制当前文本")
+                    .on_click(move |_, _, cx| {
+                        let txt = editor_copy.read(cx).value().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    }),
+            )
+            .into_any_element();
 
-        window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
+        let mut shell = ModalShell::new(
+            "res-cell-viewer",
+            IconName::Braces,
+            format!("{} · 第 {} 行", req.col_label, req.row_num),
+        )
+        .priority(OVERLAY_ROOT_PRIORITY)
+        .width(card_w)
+        .height(card_h)
+        .header_badge(tinted_badge(
+            format!("{line_count} 行 · {char_count} 字符"),
+            tokens.text_secondary,
+            &tokens,
+        ))
+        .header_trailing(wrap_btn)
+        .header_trailing(fmt_btn)
+        .focus_handle(self.focus_handle.clone())
+        .body(editor_body)
+        .footer(None, Some(footer_right))
+        .on_close(on_close);
+
+        if let Some(err) = json_err {
+            shell = shell.banner(
+                div()
+                    .flex_shrink_0()
+                    .px(px(SPACE_XL))
+                    .py(px(SPACE_SM))
+                    .bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.danger))
+                    .child(err),
+            );
+        }
+
+        shell.render(window, &tokens).into_any_element()
     }
 }
 

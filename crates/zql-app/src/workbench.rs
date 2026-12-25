@@ -1046,22 +1046,10 @@ impl WorkbenchRootView {
             window.focus(&self.focus_handle, cx);
             return;
         }
-        let (err_open, obj_open, cmd_open) = {
+        let (obj_open, cmd_open) = {
             let s = self.app_state.read(cx);
-            (
-                s.error_center_open,
-                s.object_search_open,
-                s.command_palette_open,
-            )
+            (s.object_search_open, s.command_palette_open)
         };
-        if err_open {
-            self.app_state.update(cx, |s, cx| {
-                s.error_center_open = false;
-                cx.notify();
-            });
-            window.focus(&self.focus_handle, cx);
-            return;
-        }
         if obj_open {
             self.app_state.update(cx, |s, cx| {
                 s.object_search_open = false;
@@ -2022,7 +2010,7 @@ impl Render for WorkbenchRootView {
             let s = self.app_state.read(cx);
             let cmd_open = s.command_palette_open;
             let obj_open = s.object_search_open;
-            let bg_open = s.error_center_open || s.bg_tasks_open;
+            let bg_open = s.bg_tasks_open;
             let cell_open = s.cell_viewer.is_some();
             let conf_open = s.pending_confirmation.is_some();
             let overlay = cmd_open
@@ -2246,13 +2234,7 @@ impl Render for WorkbenchRootView {
                     .child(self.tab_strip.clone()),
             )
             .when(show_dock_divider, |d| {
-                d.child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .bg(ThemeTokens::color(tokens.border))
-                        .flex_shrink_0(),
-                )
+                d.child(zql_ui_shell::hairline_v(16.0, &tokens))
             })
             .children(has_tabs.then(|| self.header_dock.clone()));
 

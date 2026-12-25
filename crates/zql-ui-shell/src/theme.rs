@@ -1,6 +1,6 @@
 use gpui_kit::{
     App, BoxShadow, Hsla, Pixels, WindowAppearance,
-    component::{Theme, ThemeMode as GpuiThemeMode},
+    component::{Theme, ThemeColor, ThemeMode as GpuiThemeMode},
     point, px, rgb,
 };
 use serde::{Deserialize, Serialize};
@@ -389,6 +389,93 @@ impl ThemeTokens {
         }
     }
 
+    /// Success button fill / hover / active / foreground colors (WCAG AA >= 4.5:1).
+    pub const fn success_button_bg(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x0d743e,
+            ThemeMode::Dark => 0x3dd68c,
+        }
+    }
+
+    pub const fn success_button_hover(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x0a5e32,
+            ThemeMode::Dark => 0x52dfa0,
+        }
+    }
+
+    pub const fn success_button_active(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x084d29,
+            ThemeMode::Dark => 0x2cc27a,
+        }
+    }
+
+    pub const fn success_foreground(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xffffff,
+            ThemeMode::Dark => 0x051a10,
+        }
+    }
+
+    /// Warning button fill / hover / active / foreground colors (WCAG AA >= 4.5:1).
+    pub const fn warning_button_bg(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xa34806,
+            ThemeMode::Dark => 0xf5a623,
+        }
+    }
+
+    pub const fn warning_button_hover(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x8c3d05,
+            ThemeMode::Dark => 0xf7b648,
+        }
+    }
+
+    pub const fn warning_button_active(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x753204,
+            ThemeMode::Dark => 0xdc9118,
+        }
+    }
+
+    pub const fn warning_foreground(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xffffff,
+            ThemeMode::Dark => 0x1c1002,
+        }
+    }
+
+    /// Info (`TEST` / cyan-blue) button fill / hover / active / foreground colors (WCAG AA >= 4.5:1).
+    pub const fn info_button_bg(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x03669c,
+            ThemeMode::Dark => 0x38bdf8,
+        }
+    }
+
+    pub const fn info_button_hover(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x025582,
+            ThemeMode::Dark => 0x5ccaf9,
+        }
+    }
+
+    pub const fn info_button_active(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0x02466b,
+            ThemeMode::Dark => 0x22a7e3,
+        }
+    }
+
+    pub const fn info_foreground(&self) -> u32 {
+        match self.mode {
+            ThemeMode::Light => 0xffffff,
+            ThemeMode::Dark => 0x041520,
+        }
+    }
+
     /// Distinct 11-dialect brand accent (WCAG AA >= 4.5:1 against `surface` in both themes).
     pub const fn dialect_accent(&self, db_type: DbType) -> u32 {
         match (self.mode, db_type) {
@@ -523,6 +610,21 @@ impl ThemeTokens {
         let mut c: Hsla = rgb(hex).into();
         c.a = alpha.clamp(0.0, 1.0);
         c
+    }
+
+    /// Composite a translucent foreground hex color over an opaque background hex color, returning
+    /// an opaque `Hsla` matching `color_alpha(fg_hex, alpha)` layered over `bg_hex` (useful for
+    /// hover action trays that must occlude truncated text underneath without visible seams).
+    pub fn blend_over(fg_hex: u32, alpha: f32, bg_hex: u32) -> Hsla {
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let ch = |shift: u32| -> u32 {
+            let fg = ((fg_hex >> shift) & 0xff) as f32;
+            let bg = ((bg_hex >> shift) & 0xff) as f32;
+            (fg * a + bg * inv).round().clamp(0.0, 255.0) as u32
+        };
+        let hex = (ch(16) << 16) | (ch(8) << 8) | ch(0);
+        Self::color(hex)
     }
 
     /// Corner scale: badges 3 / keycaps & small buttons 4 / inputs, buttons & menu items 6 /
@@ -754,6 +856,281 @@ pub fn active_mono_font() -> gpui_kit::SharedString {
         .unwrap_or_else(|_| gpui_kit::SharedString::from(platform_default_mono_font()))
 }
 
+/// Populate **100% of `gpui-kit` `ThemeColor` slots (140/140)** from ZQL's Chromatic-Slate &
+/// 5-tier safety palette so no shadcn neutral gray leaks through any built-in component.
+pub fn apply_theme_colors(colors: &mut ThemeColor, tokens: &ThemeTokens) {
+    let dark = tokens.mode.is_dark();
+
+    let app_bg = ThemeTokens::color(tokens.app_bg);
+    let surface = ThemeTokens::color(tokens.surface);
+    let panel = ThemeTokens::color(tokens.panel);
+    let surface_subtle = ThemeTokens::color(tokens.surface_subtle);
+    let surface_inset = ThemeTokens::color(tokens.surface_inset);
+    let surface_raised = ThemeTokens::color(tokens.surface_raised);
+    let surface_hover = ThemeTokens::color(tokens.surface_hover);
+    let surface_active = ThemeTokens::color(tokens.surface_active);
+    let border = ThemeTokens::color(tokens.border);
+    let border_subtle = ThemeTokens::color(tokens.border_subtle);
+    let border_strong = ThemeTokens::color(tokens.border_strong);
+    let text = ThemeTokens::color(tokens.text);
+    let text_secondary = ThemeTokens::color(tokens.text_secondary);
+
+    let primary_bg = ThemeTokens::color(tokens.primary_button_bg());
+    let primary_hover = ThemeTokens::color(tokens.primary_button_hover());
+    let primary_active = ThemeTokens::color(tokens.primary_button_active());
+    let primary_fg = ThemeTokens::color(tokens.primary_foreground());
+
+    let danger_bg = ThemeTokens::color(tokens.danger_button_bg());
+    let danger_hover = ThemeTokens::color(tokens.danger_button_hover());
+    let danger_active = ThemeTokens::color(tokens.danger_button_active());
+    let danger_fg = ThemeTokens::color(tokens.danger_foreground());
+
+    let success_bg = ThemeTokens::color(tokens.success_button_bg());
+    let success_hover = ThemeTokens::color(tokens.success_button_hover());
+    let success_active = ThemeTokens::color(tokens.success_button_active());
+    let success_fg = ThemeTokens::color(tokens.success_foreground());
+
+    let warning_bg = ThemeTokens::color(tokens.warning_button_bg());
+    let warning_hover = ThemeTokens::color(tokens.warning_button_hover());
+    let warning_active = ThemeTokens::color(tokens.warning_button_active());
+    let warning_fg = ThemeTokens::color(tokens.warning_foreground());
+
+    let info_bg = ThemeTokens::color(tokens.info_button_bg());
+    let info_hover = ThemeTokens::color(tokens.info_button_hover());
+    let info_active = ThemeTokens::color(tokens.info_button_active());
+    let info_fg = ThemeTokens::color(tokens.info_foreground());
+
+    let active_selection_tint = tokens.table_active_tint();
+    let soft_alpha = if dark { 0.22 } else { 0.14 };
+
+    // Core surfaces & borders.
+    // Dark-mode `gpui-component` `input_background()` evaluates `self.input.mix_oklab(transparent, 0.3)`
+    // (= `input` RGB at `0.3 * input.a` alpha). Using `border_strong` at 0.62 alpha keeps crisp
+    // cool-slate control borders across `surface` / `surface_subtle` / `surface_raised` while
+    // yielding a tight ~0.186-alpha dark-slate fill instead of washed-out translucent gray fog.
+    colors.background = if dark { surface } else { surface_raised };
+    colors.foreground = text;
+    colors.border = border;
+    colors.input = if dark {
+        ThemeTokens::color_alpha(tokens.border_strong, 0.62)
+    } else {
+        border_strong
+    };
+    colors.muted = surface_subtle;
+    colors.muted_foreground = text_secondary;
+    colors.secondary = surface_subtle;
+    colors.secondary_hover = surface_hover;
+    colors.secondary_active = surface_active;
+    // `Button::ghost()` rests at `secondary_foreground` and hovers to `accent_foreground`,
+    // while filled `Button::secondary()` uses `button_secondary_foreground`.
+    colors.secondary_foreground = text_secondary;
+    colors.accent = surface_hover;
+    colors.accent_foreground = text;
+    colors.accordion = surface_subtle;
+    colors.selection = ThemeTokens::color_alpha(tokens.primary, 0.22);
+    colors.caret = ThemeTokens::color(tokens.primary);
+    colors.ring = ThemeTokens::color(tokens.primary);
+    colors.overlay = tokens.overlay_scrim();
+    colors.window_border = border;
+    colors.drag_border = ThemeTokens::color(tokens.primary);
+    colors.drop_target = ThemeTokens::color_alpha(tokens.primary, if dark { 0.20 } else { 0.14 });
+
+    // Chrome bars, sidebar & tabs
+    colors.title_bar = app_bg;
+    colors.title_bar_border = border;
+    colors.status_bar = app_bg;
+    colors.status_bar_border = border;
+    colors.sidebar = panel;
+    colors.sidebar_border = border;
+    colors.sidebar_foreground = text;
+    colors.sidebar_accent = surface_active;
+    colors.sidebar_accent_foreground = text;
+    colors.sidebar_primary = primary_bg;
+    colors.sidebar_primary_foreground = primary_fg;
+    colors.tab_bar = surface_subtle;
+    colors.tab_bar_segmented = surface_inset;
+    colors.tab = surface;
+    colors.tab_foreground = text_secondary;
+    colors.tab_active = surface_raised;
+    colors.tab_active_foreground = text;
+
+    // Semantic scales & complete button family (Default / Primary / Secondary / Danger / Warning / Success / Info)
+    colors.primary = primary_bg;
+    colors.primary_hover = primary_hover;
+    colors.primary_active = primary_active;
+    colors.primary_foreground = primary_fg;
+
+    colors.button = if dark { surface_subtle } else { surface_raised };
+    colors.button_hover = surface_hover;
+    colors.button_active = surface_active;
+    colors.button_foreground = text;
+
+    colors.button_primary = primary_bg;
+    colors.button_primary_hover = primary_hover;
+    colors.button_primary_active = primary_active;
+    colors.button_primary_foreground = primary_fg;
+
+    colors.button_secondary = surface_subtle;
+    colors.button_secondary_hover = surface_hover;
+    colors.button_secondary_active = surface_active;
+    colors.button_secondary_foreground = text;
+
+    colors.danger = danger_bg;
+    colors.danger_hover = danger_hover;
+    colors.danger_active = danger_active;
+    colors.danger_foreground = danger_fg;
+    colors.button_danger = danger_bg;
+    colors.button_danger_hover = danger_hover;
+    colors.button_danger_active = danger_active;
+    colors.button_danger_foreground = danger_fg;
+
+    colors.warning = warning_bg;
+    colors.warning_hover = warning_hover;
+    colors.warning_active = warning_active;
+    colors.warning_foreground = warning_fg;
+    colors.button_warning = warning_bg;
+    colors.button_warning_hover = warning_hover;
+    colors.button_warning_active = warning_active;
+    colors.button_warning_foreground = warning_fg;
+
+    colors.success = success_bg;
+    colors.success_hover = success_hover;
+    colors.success_active = success_active;
+    colors.success_foreground = success_fg;
+    colors.button_success = success_bg;
+    colors.button_success_hover = success_hover;
+    colors.button_success_active = success_active;
+    colors.button_success_foreground = success_fg;
+
+    colors.info = info_bg;
+    colors.info_hover = info_hover;
+    colors.info_active = info_active;
+    colors.info_foreground = info_fg;
+    colors.button_info = info_bg;
+    colors.button_info_hover = info_hover;
+    colors.button_info_active = info_active;
+    colors.button_info_foreground = info_fg;
+
+    // Popovers, switches, progress, sliders, description lists & group boxes
+    colors.popover = surface_raised;
+    colors.popover_foreground = text;
+    colors.group_box = surface_subtle;
+    colors.group_box_foreground = text;
+    colors.description_list_label = surface_subtle;
+    colors.description_list_label_foreground = text_secondary;
+    colors.switch = border_strong;
+    colors.switch_thumb = if dark { text } else { surface_raised };
+    colors.progress_bar = ThemeTokens::color(tokens.primary);
+    colors.slider_bar = ThemeTokens::color(tokens.primary);
+    colors.slider_thumb = if dark { text } else { surface_raised };
+    colors.skeleton = surface_hover;
+    colors.link = ThemeTokens::color(tokens.primary);
+    colors.link_hover = primary_hover;
+    colors.link_active = primary_active;
+
+    // Lists & DataTables (precision rows, hairline borders).
+    // `DataTable` paints `table_active` as an overlay above `render_td` on selected cells,
+    // so `table_active` and `list_active` stay translucent (`alpha <= 0.20`).
+    colors.list = surface_raised;
+    colors.list_hover = surface_hover;
+    colors.list_active = active_selection_tint;
+    colors.list_active_border = ThemeTokens::color(tokens.primary);
+    colors.list_even = surface;
+    colors.list_head = surface_subtle;
+    colors.list_highlight_foreground = ThemeTokens::color(tokens.primary);
+
+    colors.table = surface;
+    colors.table_even = ThemeTokens::color(tokens.table_stripe);
+    colors.table_head = surface_subtle;
+    colors.table_head_foreground = text_secondary;
+    colors.table_foot = surface_subtle;
+    colors.table_foot_foreground = text_secondary;
+    colors.table_hover = surface_hover;
+    colors.table_active = active_selection_tint;
+    colors.table_active_border = ThemeTokens::color(tokens.primary);
+    colors.table_row_border = border_subtle;
+
+    // Scrollbars (subtle, non-intrusive)
+    colors.scrollbar = ThemeTokens::color_alpha(tokens.surface, 0.0);
+    colors.scrollbar_thumb = ThemeTokens::color_alpha(tokens.text_muted, 0.36);
+    colors.scrollbar_thumb_hover = ThemeTokens::color_alpha(tokens.text_secondary, 0.60);
+
+    // Chart palette aligned to ZQL semantic accents
+    colors.chart_1 = ThemeTokens::color(tokens.primary);
+    colors.chart_2 = ThemeTokens::color(tokens.object_matview);
+    colors.chart_3 = ThemeTokens::color(tokens.object_routine);
+    colors.chart_4 = ThemeTokens::color(tokens.warning);
+    colors.chart_5 = ThemeTokens::color(tokens.success);
+    colors.chart_bullish = ThemeTokens::color(tokens.success);
+    colors.chart_bearish = ThemeTokens::color(tokens.danger);
+    colors.chart_grid = border_subtle;
+
+    // Base named color spectrum (12 slots)
+    colors.red = ThemeTokens::color(tokens.danger);
+    colors.red_light = ThemeTokens::color(tokens.diff_del_bg);
+    colors.green = ThemeTokens::color(tokens.success);
+    colors.green_light = ThemeTokens::color(tokens.diff_add_bg);
+    colors.blue = ThemeTokens::color(tokens.primary);
+    colors.blue_light = ThemeTokens::color(tokens.primary_soft);
+    colors.yellow = ThemeTokens::color(tokens.warning);
+    colors.yellow_light = ThemeTokens::color(tokens.row_update_bg);
+    colors.magenta = ThemeTokens::color(tokens.readonly_accent);
+    colors.magenta_light = ThemeTokens::color_alpha(tokens.readonly_accent, soft_alpha);
+    colors.cyan = ThemeTokens::color(tokens.env_test);
+    colors.cyan_light = ThemeTokens::color_alpha(tokens.env_test, soft_alpha);
+}
+
+/// Apply ZQL typography, focus-ring policy, complete 140-slot color sync, and syntax highlight
+/// theme onto a `gpui-kit` [`Theme`] (pure state mutator, directly unit-testable).
+pub fn apply_gpui_theme_state(
+    theme: &mut Theme,
+    tokens: &ThemeTokens,
+    mono_font_family: Option<&str>,
+    mono_font_size: f32,
+) {
+    let clamped_mono_size = if mono_font_size.is_finite() {
+        mono_font_size.clamp(12.0, 20.0)
+    } else {
+        FONT_MONO
+    };
+    let custom_mono_family = mono_font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| gpui_kit::SharedString::from(s.to_string()));
+    let default_mono = DEFAULT_MONO_FONT_FAMILY
+        .get_or_init(|| theme.mono_font_family.to_string())
+        .clone();
+
+    // `font_size` doubles as the window rem base (see `REM_BASE`); body text size is set
+    // explicitly on the workbench root via `FONT_MD`.
+    theme.font_size = px(REM_BASE);
+    theme.mono_font_size = px(clamped_mono_size);
+    let resolved_mono = custom_mono_family
+        .unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
+    theme.mono_font_family = resolved_mono.clone();
+    if let Ok(mut guard) = ACTIVE_MONO_FONT_FAMILY
+        .get_or_init(|| RwLock::new(gpui_kit::SharedString::from(platform_default_mono_font())))
+        .write()
+    {
+        *guard = resolved_mono;
+    }
+
+    theme.radius = ThemeTokens::radius_md();
+    theme.radius_lg = ThemeTokens::radius_lg();
+    // High-clipping Taffy containers (`.overflow_hidden()`) slice off 3px outer focus rings;
+    // disabling `focus_ring` switches gpui-kit controls to clean 1px border/edge focus accents.
+    theme.focus_ring = false;
+
+    // `Theme::update` automatically runs `theme.tokens.reconcile(...)` for every field modified
+    // on `theme.colors`, so no redundant `theme.tokens.*` dual writes are needed.
+    apply_theme_colors(&mut theme.colors, tokens);
+
+    // Bind SQL/JSON syntax palette, active line tint, and diagnostic wave colors.
+    let mut ht = (*theme.highlight_theme).clone();
+    apply_highlight_theme_tokens(&mut ht.style, tokens);
+    theme.highlight_theme = std::sync::Arc::new(ht);
+}
+
 /// Synchronize `gpui-kit`'s global `Theme` with ZQL's Chromatic-Slate Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     sync_gpui_theme_with_typography(mode, None, FONT_MONO, cx);
@@ -774,175 +1151,7 @@ pub fn sync_gpui_theme_with_typography(
     Theme::change(gpui_mode, None, cx);
 
     let tokens = ThemeTokens::for_mode(mode);
-    let clamped_mono_size = if mono_font_size.is_finite() {
-        mono_font_size.clamp(12.0, 20.0)
-    } else {
-        FONT_MONO
-    };
-    let custom_mono_family = mono_font_family
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| gpui_kit::SharedString::from(s.to_string()));
-    let primary_bg = ThemeTokens::color(tokens.primary_button_bg());
-    let primary_hover = ThemeTokens::color(tokens.primary_button_hover());
-    let primary_active = ThemeTokens::color(tokens.primary_button_active());
-    let primary_fg = ThemeTokens::color(tokens.primary_foreground());
-    let danger_bg = ThemeTokens::color(tokens.danger_button_bg());
-    let danger_hover = ThemeTokens::color(tokens.danger_button_hover());
-    let danger_active = ThemeTokens::color(tokens.danger_button_active());
-    let danger_fg = ThemeTokens::color(tokens.danger_foreground());
-
-    let app_bg = ThemeTokens::color(tokens.app_bg);
-    let surface = ThemeTokens::color(tokens.surface);
-    let surface_subtle = ThemeTokens::color(tokens.surface_subtle);
-    let surface_raised = ThemeTokens::color(tokens.surface_raised);
-    let surface_hover = ThemeTokens::color(tokens.surface_hover);
-    let surface_active = ThemeTokens::color(tokens.surface_active);
-    let border = ThemeTokens::color(tokens.border);
-    let border_subtle = ThemeTokens::color(tokens.border_subtle);
-    let text = ThemeTokens::color(tokens.text);
-    let text_secondary = ThemeTokens::color(tokens.text_secondary);
-
     Theme::update(cx, |theme| {
-        let default_mono = DEFAULT_MONO_FONT_FAMILY
-            .get_or_init(|| theme.mono_font_family.to_string())
-            .clone();
-        // `font_size` doubles as the window rem base (see `REM_BASE`); body text size is set
-        // explicitly on the workbench root via `FONT_MD`.
-        theme.font_size = px(REM_BASE);
-        theme.mono_font_size = px(clamped_mono_size);
-        let resolved_mono = custom_mono_family
-            .clone()
-            .unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
-        theme.mono_font_family = resolved_mono.clone();
-        if let Ok(mut guard) = ACTIVE_MONO_FONT_FAMILY
-            .get_or_init(|| RwLock::new(gpui_kit::SharedString::from(platform_default_mono_font())))
-            .write()
-        {
-            *guard = resolved_mono;
-        }
-        theme.radius = ThemeTokens::radius_md();
-        theme.radius_lg = ThemeTokens::radius_lg();
-
-        // Core surfaces & borders (`Input`/`Select` use `background`, so pure `surface_raised`
-        // in Light mode and recessed `surface_inset` / `surface` in Dark mode give crisp contrast).
-        theme.colors.background = if mode.is_dark() {
-            surface
-        } else {
-            surface_raised
-        };
-        theme.colors.foreground = text;
-        theme.colors.border = border;
-        theme.colors.input = ThemeTokens::color(tokens.border_strong);
-        theme.colors.muted = surface_subtle;
-        theme.colors.muted_foreground = text_secondary;
-        theme.colors.secondary = surface_subtle;
-        theme.colors.secondary_hover = surface_hover;
-        theme.colors.secondary_active = surface_active;
-        theme.colors.secondary_foreground = text;
-        theme.colors.accent = surface_hover;
-        theme.colors.accent_foreground = text;
-        theme.colors.selection = ThemeTokens::color_alpha(tokens.primary, 0.22);
-        theme.colors.caret = ThemeTokens::color(tokens.primary);
-        theme.colors.ring = ThemeTokens::color(tokens.primary);
-        theme.colors.overlay = tokens.overlay_scrim();
-
-        // Chrome bars & sidebar
-        theme.colors.title_bar = app_bg;
-        theme.colors.title_bar_border = border;
-        theme.colors.status_bar = app_bg;
-        theme.colors.status_bar_border = border;
-        theme.colors.sidebar = ThemeTokens::color(tokens.panel);
-        theme.colors.sidebar_border = border;
-        theme.colors.sidebar_foreground = text;
-        theme.colors.sidebar_accent = surface_active;
-        theme.colors.sidebar_accent_foreground = text;
-        theme.colors.tab_bar = surface;
-        theme.colors.tab = surface;
-        theme.colors.tab_foreground = text_secondary;
-        theme.colors.tab_active = surface;
-        theme.colors.tab_active_foreground = text;
-
-        // Primary & danger buttons
-        theme.colors.primary = primary_bg;
-        theme.colors.primary_hover = primary_hover;
-        theme.colors.primary_active = primary_active;
-        theme.colors.primary_foreground = primary_fg;
-        theme.colors.button = ThemeTokens::color(tokens.surface_inset);
-        theme.colors.button_hover = surface_hover;
-        theme.colors.button_active = surface_active;
-        theme.colors.button_foreground = text;
-        theme.colors.button_primary = primary_bg;
-        theme.colors.button_primary_hover = primary_hover;
-        theme.colors.button_primary_active = primary_active;
-        theme.colors.button_primary_foreground = primary_fg;
-        theme.tokens.primary = primary_bg.into();
-        theme.tokens.primary_hover = primary_hover.into();
-        theme.tokens.primary_active = primary_active.into();
-        theme.tokens.primary_foreground = primary_fg.into();
-        theme.tokens.button_primary = primary_bg.into();
-        theme.tokens.button_primary_hover = primary_hover.into();
-        theme.tokens.button_primary_active = primary_active.into();
-        theme.tokens.button_primary_foreground = primary_fg.into();
-
-        theme.colors.danger = danger_bg;
-        theme.colors.danger_hover = danger_hover;
-        theme.colors.danger_active = danger_active;
-        theme.colors.danger_foreground = danger_fg;
-        theme.colors.button_danger = danger_bg;
-        theme.colors.button_danger_hover = danger_hover;
-        theme.colors.button_danger_active = danger_active;
-        theme.colors.button_danger_foreground = danger_fg;
-        theme.tokens.danger = danger_bg.into();
-        theme.tokens.danger_hover = danger_hover.into();
-        theme.tokens.danger_active = danger_active.into();
-        theme.tokens.danger_foreground = danger_fg.into();
-        theme.tokens.button_danger = danger_bg.into();
-        theme.tokens.button_danger_hover = danger_hover.into();
-        theme.tokens.button_danger_active = danger_active.into();
-        theme.tokens.button_danger_foreground = danger_fg.into();
-
-        theme.colors.warning = ThemeTokens::color(tokens.warning);
-        theme.colors.success = ThemeTokens::color(tokens.success);
-        theme.colors.popover = surface_raised;
-        theme.colors.popover_foreground = text;
-
-        // Lists & DataTables (precision rows, hairline borders).
-        // `DataTable` paints `table_active` as an overlay above `render_td` on selected cells,
-        // so `table_active` and `list_active` stay translucent (alpha <= 0.20).
-        let active_selection_tint = tokens.table_active_tint();
-        theme.colors.list = surface_raised;
-        theme.colors.list_hover = surface_hover;
-        theme.colors.list_active = active_selection_tint;
-        theme.colors.list_active_border = ThemeTokens::color(tokens.primary);
-        theme.colors.list_even = surface;
-        theme.colors.list_head = surface_subtle;
-
-        theme.colors.table = surface;
-        theme.colors.table_even = ThemeTokens::color(tokens.table_stripe);
-        theme.colors.table_head = surface_subtle;
-        theme.colors.table_head_foreground = text_secondary;
-        theme.colors.table_foot = surface_subtle;
-        theme.colors.table_foot_foreground = text_secondary;
-        theme.colors.table_hover = surface_hover;
-        theme.colors.table_active = active_selection_tint;
-        theme.colors.table_active_border = ThemeTokens::color(tokens.primary);
-        theme.colors.table_row_border = border_subtle;
-
-        // Scrollbars (subtle, non-intrusive)
-        theme.colors.scrollbar = ThemeTokens::color_alpha(tokens.surface, 0.0);
-        theme.colors.scrollbar_thumb = ThemeTokens::color_alpha(tokens.text_muted, 0.36);
-        theme.colors.scrollbar_thumb_hover = ThemeTokens::color_alpha(tokens.text_secondary, 0.60);
-        theme.colors.group_box = surface_subtle;
-        theme.colors.group_box_foreground = text;
-        theme.colors.skeleton = surface_hover;
-        theme.colors.link = ThemeTokens::color(tokens.primary);
-        theme.colors.link_hover = primary_hover;
-        theme.colors.link_active = primary_active;
-
-        // Bind SQL/JSON syntax palette, active line tint, and diagnostic wave colors.
-        let mut ht = (*theme.highlight_theme).clone();
-        apply_highlight_theme_tokens(&mut ht.style, &tokens);
-        theme.highlight_theme = std::sync::Arc::new(ht);
+        apply_gpui_theme_state(theme, &tokens, mono_font_family, mono_font_size);
     });
 }

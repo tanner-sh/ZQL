@@ -1,9 +1,10 @@
 use crate::{
     header::management_section_for_task_kind,
+    layout::progress_bar,
     primitives::{
-        OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_popover_card, icon_button, is_staging_tags,
-        readonly_short_badge, segmented_text_item, segmented_trough, staging_badge, status_beacon,
-        status_dot, tinted_badge, window_overlay,
+        OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
+        animate_popover_card, is_staging_tags, readonly_short_badge, staging_badge, status_beacon,
+        status_dot, tinted_badge, window_overlay, zql_icon_button,
     },
     shortcuts::CloseModal,
     state::{
@@ -295,53 +296,46 @@ impl Render for WorkspaceStatusBarView {
             };
             let (tx_fg, tx_bg, tx_border) = tokens.badge_tint(tokens.warning);
             left = left.child(
-                div()
+                Button::new("status-active-tx-menu")
+                    .ghost()
+                    .small()
+                    .h(px(CONTROL_SM))
                     .rounded(ThemeTokens::radius_sm())
                     .bg(tx_bg)
                     .border_1()
                     .border_color(tx_border)
                     .flex_shrink_0()
-                    .child(
-                        Button::new("status-active-tx-menu")
-                            .ghost()
-                            .small()
-                            .h(px(CONTROL_SM - 2.0))
-                            .icon(IconName::Lock)
-                            .label(tx_label)
-                            .text_color(tx_fg)
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                let s1 = st_tx.clone();
-                                let s2 = st_tx.clone();
-                                menu.min_w(px(176.0))
-                                    .item(
-                                        PopupMenuItem::new("提交事务 (COMMIT)")
-                                            .icon(IconName::Save)
-                                            .on_click(move |_, _, cx| {
-                                                s1.update(cx, |_, cx| {
-                                                    cx.emit(
-                                                        WorkbenchEvent::HeaderDockActionClicked(
-                                                            "sql.tx.commit".into(),
-                                                        ),
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("回滚事务 (ROLLBACK)")
-                                            .icon(IconName::Undo2)
-                                            .on_click(move |_, _, cx| {
-                                                s2.update(cx, |_, cx| {
-                                                    cx.emit(
-                                                        WorkbenchEvent::HeaderDockActionClicked(
-                                                            "sql.tx.rollback".into(),
-                                                        ),
-                                                    );
-                                                });
-                                            }),
-                                    )
-                            }),
-                    ),
+                    .icon(IconName::Lock)
+                    .label(tx_label)
+                    .text_color(tx_fg)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                        let s1 = st_tx.clone();
+                        let s2 = st_tx.clone();
+                        menu.min_w(px(176.0))
+                            .item(
+                                PopupMenuItem::new("提交事务 (COMMIT)")
+                                    .icon(IconName::Save)
+                                    .on_click(move |_, _, cx| {
+                                        s1.update(cx, |_, cx| {
+                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                "sql.tx.commit".into(),
+                                            ));
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("回滚事务 (ROLLBACK)")
+                                    .icon(IconName::Undo2)
+                                    .on_click(move |_, _, cx| {
+                                        s2.update(cx, |_, cx| {
+                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                                "sql.tx.rollback".into(),
+                                            ));
+                                        });
+                                    }),
+                            )
+                    }),
             );
         }
 
@@ -428,7 +422,7 @@ impl Render for WorkspaceStatusBarView {
             right = right.child(
                 div()
                     .id("status-bg-task-pill")
-                    .h(px(CONTROL_SM - 2.0))
+                    .h(px(CONTROL_SM))
                     .px(px(SPACE_SM))
                     .rounded(ThemeTokens::radius_sm())
                     .bg(if bg_open {
@@ -510,22 +504,25 @@ impl Render for WorkspaceStatusBarView {
         } else {
             None
         };
-        let bell_btn = icon_button("status-notifications", IconName::Bell, &tokens)
+        let bell_tip = if error_count > 0 {
+            format!("通知中心（{error_count} 条错误）")
+        } else if unread_count > 0 {
+            format!("通知中心（{unread_count} 条未读）")
+        } else {
+            "通知中心（任务、错误与系统服务）".to_string()
+        };
+        let bell_btn = div()
             .relative()
-            .tooltip(move |window, cx| {
-                let tip = if error_count > 0 {
-                    format!("通知中心（{error_count} 条错误）")
-                } else if unread_count > 0 {
-                    format!("通知中心（{unread_count} 条未读）")
-                } else {
-                    "通知中心（任务、错误与系统服务）".to_string()
-                };
-                Tooltip::new(tip).build(window, cx)
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state
-                    .update(cx, |s, cx| s.toggle_notification_center(cx));
-            }))
+            .size(px(CONTROL_SM))
+            .flex_shrink_0()
+            .child(
+                zql_icon_button("status-notifications", IconName::Bell)
+                    .tooltip(bell_tip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state
+                            .update(cx, |s, cx| s.toggle_notification_center(cx));
+                    })),
+            )
             .children(notify_dot_color.map(|dot_c| {
                 let sz = if has_notifications { 6.0 } else { 5.0 };
                 div()
@@ -537,18 +534,14 @@ impl Render for WorkspaceStatusBarView {
                     .bg(ThemeTokens::color(dot_c))
             }));
 
-        let theme_btn = icon_button(
+        let theme_btn = zql_icon_button(
             "status-theme-toggle",
             if is_dark { IconName::Sun } else { IconName::Moon },
-            &tokens,
         )
-        .tooltip(move |window, cx| {
-            Tooltip::new(if is_dark {
-                "切换为浅色模式"
-            } else {
-                "切换为深色模式"
-            })
-            .build(window, cx)
+        .tooltip(if is_dark {
+            "切换为浅色模式"
+        } else {
+            "切换为深色模式"
         })
         .on_click(cx.listener(|this, _, _, cx| {
             this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
@@ -562,8 +555,8 @@ impl Render for WorkspaceStatusBarView {
                 format!("系统设置 ({sc})")
             }
         };
-        let settings_btn = icon_button("status-settings", IconName::Settings, &tokens)
-            .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
+        let settings_btn = zql_icon_button("status-settings", IconName::Settings)
+            .tooltip(settings_tip)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_state
                     .update(cx, |s, cx| s.open_settings(None, cx));
@@ -668,6 +661,10 @@ impl Render for BackgroundTasksPopoverView {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let st_tab_all = self.app_state.clone();
+        let st_tab_tasks = self.app_state.clone();
+        let st_tab_errors = self.app_state.clone();
+        let st_tab_system = self.app_state.clone();
         let tab_bar = div()
             .px(px(SPACE_LG))
             .py(px(SPACE_SM))
@@ -675,79 +672,70 @@ impl Render for BackgroundTasksPopoverView {
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .child(
-                segmented_trough(&tokens)
-                    .w_full()
-                    .child(
-                        segmented_text_item(
-                            "notif-tab-all",
-                            "全部",
-                            active_tab == NotificationTab::All,
-                            false,
-                            &tokens,
-                        )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| {
-                                s.set_notification_tab(NotificationTab::All, cx);
-                            });
-                        })),
+                SegmentedControl::new("notif-tabs")
+                    .md()
+                    .full_width()
+                    .item(
+                        SegmentedOption::new("notif-tab-all", "全部")
+                            .selected(active_tab == NotificationTab::All)
+                            .on_select(move |_, cx| {
+                                st_tab_all.update(cx, |s, cx| {
+                                    s.set_notification_tab(NotificationTab::All, cx);
+                                });
+                            }),
                     )
-                    .child(
-                        segmented_text_item(
+                    .item(
+                        SegmentedOption::new(
                             "notif-tab-tasks",
                             if task_count > 0 {
                                 format!("任务 ({task_count})")
                             } else {
                                 "任务".to_string()
                             },
-                            active_tab == NotificationTab::Tasks,
-                            false,
-                            &tokens,
                         )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| {
+                        .selected(active_tab == NotificationTab::Tasks)
+                        .on_select(move |_, cx| {
+                            st_tab_tasks.update(cx, |s, cx| {
                                 s.set_notification_tab(NotificationTab::Tasks, cx);
                             });
-                        })),
+                        }),
                     )
-                    .child(
-                        segmented_text_item(
+                    .item(
+                        SegmentedOption::new(
                             "notif-tab-errors",
                             if error_count > 0 {
                                 format!("错误 ({error_count})")
                             } else {
                                 "错误".to_string()
                             },
-                            active_tab == NotificationTab::Errors,
-                            error_count > 0,
-                            &tokens,
                         )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| {
+                        .selected(active_tab == NotificationTab::Errors)
+                        .tone(if error_count > 0 {
+                            SegmentedTone::Danger
+                        } else {
+                            SegmentedTone::Normal
+                        })
+                        .on_select(move |_, cx| {
+                            st_tab_errors.update(cx, |s, cx| {
                                 s.set_notification_tab(NotificationTab::Errors, cx);
                             });
-                        })),
+                        }),
                     )
-                    .child(
-                        segmented_text_item(
+                    .item(
+                        SegmentedOption::new(
                             "notif-tab-system",
                             if system_count > 0 {
                                 format!("系统 ({system_count})")
                             } else {
                                 "系统".to_string()
                             },
-                            active_tab == NotificationTab::System,
-                            false,
-                            &tokens,
                         )
-                        .flex_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| {
+                        .selected(active_tab == NotificationTab::System)
+                        .on_select(move |_, cx| {
+                            st_tab_system.update(cx, |s, cx| {
                                 s.set_notification_tab(NotificationTab::System, cx);
                             });
-                        })),
+                        }),
                     ),
             );
 
@@ -759,7 +747,7 @@ impl Render for BackgroundTasksPopoverView {
                 .enumerate()
                 .map(|(ix, t)| {
                     let pct = t.progress_pct;
-                    let pct_f = pct.map(|p| (p as f32).clamp(0.0, 100.0)).unwrap_or(20.0);
+                    let pct_opt = pct.map(|p| (p as f32).clamp(0.0, 100.0));
                     let pct_str = pct
                         .map(|p| format!("{p}%"))
                         .unwrap_or_else(|| "进行中".to_string());
@@ -826,20 +814,12 @@ impl Render for BackgroundTasksPopoverView {
                                         .child(pct_str),
                                 ),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.0))
-                                .rounded(px(2.0))
-                                .bg(ThemeTokens::color(tokens.surface_inset))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui_kit::relative(pct_f / 100.0))
-                                        .bg(ThemeTokens::color(bar_hex)),
-                                ),
-                        );
+                        .child(progress_bar(
+                            SharedString::from(format!("bg-task-progress-{ix}")),
+                            pct_opt,
+                            bar_hex,
+                            4.0,
+                        ));
 
                     let mut actions = div()
                         .flex()
@@ -1018,11 +998,7 @@ impl Render for BackgroundTasksPopoverView {
                 )
                 .child(
                     div().flex_shrink_0().child(
-                        Button::new(("notif-copy-item", ix))
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(IconName::Copy)
+                        zql_icon_button(("notif-copy-item", ix), IconName::Copy)
                             .tooltip("复制内容")
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1204,10 +1180,7 @@ impl Render for BackgroundTasksPopoverView {
                         .gap(px(SPACE_2XS))
                         .flex_shrink_0()
                         .child(
-                            Button::new("bg-popover-copy-mcp")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
+                            zql_icon_button("bg-popover-copy-mcp", IconName::Copy)
                                 .tooltip("复制服务地址")
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1297,11 +1270,7 @@ impl Render for BackgroundTasksPopoverView {
                                     .gap(px(SPACE_2XS))
                                     .when(error_count > 0, |d| {
                                         d.child(
-                                            Button::new("notif-copy-all-errors")
-                                                .ghost()
-                                                .small()
-                                                .compact()
-                                                .icon(IconName::Copy)
+                                            zql_icon_button("notif-copy-all-errors", IconName::Copy)
                                                 .tooltip("复制全部错误")
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
@@ -1313,11 +1282,7 @@ impl Render for BackgroundTasksPopoverView {
                                         )
                                     })
                                     .child(
-                                        Button::new("notif-clear-all")
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(IconName::Trash)
+                                        zql_icon_button("notif-clear-all", IconName::Trash)
                                             .tooltip("清空当前列表")
                                             .disabled(!has_clearable)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1327,11 +1292,7 @@ impl Render for BackgroundTasksPopoverView {
                                             })),
                                     )
                                     .child(
-                                        Button::new("bg-tasks-close")
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(ComponentIconName::Close)
+                                        zql_icon_button("bg-tasks-close", ComponentIconName::Close)
                                             .tooltip("关闭")
                                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                                     ),

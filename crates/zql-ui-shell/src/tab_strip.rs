@@ -1,5 +1,5 @@
 use crate::{
-    primitives::{icon_button, status_dot, window_drag_area},
+    primitives::{status_dot, window_drag_area, zql_icon_button},
     state::{AppState, DocumentTabId, WorkbenchEvent, WorkspaceToolKind},
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
@@ -12,8 +12,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        Icon, IconName as ComponentIconName,
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
@@ -357,13 +356,14 @@ impl Render for DocumentTabStripView {
                     .child(display_title),
             );
 
-            // Single trailing slot: dirty amber dot swaps to `×` on hover;
+            // Single trailing slot (`CONTROL_SM` x `CONTROL_SM` = 24x24px, cleanly fits inside
+            // `TAB_PILL_HEIGHT = 28px` with zero button overflow): dirty amber dot swaps to `×` on hover;
             // clean inactive tabs reveal `×` smoothly on hover.
             if can_close || tab.dirty {
                 let mut trailing = div()
                     .relative()
-                    .w(px(CONTROL_SM - SPACE_XS))
-                    .h(px(CONTROL_SM - SPACE_XS))
+                    .w(px(CONTROL_SM))
+                    .h(px(CONTROL_SM))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -396,11 +396,7 @@ impl Render for DocumentTabStripView {
                             .opacity(default_op)
                             .group_hover(group_name.clone(), |s| s.opacity(1.0))
                             .child(
-                                Button::new(("doc-tab-close", ix))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(ComponentIconName::Close)
+                                zql_icon_button(("doc-tab-close", ix), ComponentIconName::Close)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.app_state.update(cx, |s, cx| {
@@ -506,11 +502,8 @@ impl Render for DocumentTabStripView {
                     .flex()
                     .items_center()
                     .child(
-                        icon_button("tab-strip-show-sidebar", IconName::PanelLeft, &tokens)
-                            .tooltip(|window, cx| Tooltip::new("展开侧栏 (⌘B)").build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.prevent_default()
-                            })
+                        zql_icon_button("tab-strip-show-sidebar", IconName::PanelLeft)
+                            .tooltip("展开侧栏 (⌘B)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
                             })),
@@ -520,10 +513,7 @@ impl Render for DocumentTabStripView {
 
         if show_overflow_arrows {
             bar = bar.child(
-                Button::new("tab-scroll-left")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronLeft)
+                zql_icon_button("tab-scroll-left", IconName::ChevronLeft)
                     .tooltip("向左滚动标签")
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(160.0))),
             );
@@ -556,10 +546,7 @@ impl Render for DocumentTabStripView {
 
         if show_overflow_arrows {
             bar = bar.child(
-                Button::new("tab-scroll-right")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronRight)
+                zql_icon_button("tab-scroll-right", IconName::ChevronRight)
                     .tooltip("向右滚动标签")
                     .on_click(cx.listener(|this, _, _, _| this.scroll_by(-160.0))),
             );
@@ -574,8 +561,8 @@ impl Render for DocumentTabStripView {
             }
         };
         bar.child(
-            icon_button("tab-new-sql", IconName::Plus, &tokens)
-                .tooltip(move |window, cx| Tooltip::new(new_tab_tip.clone()).build(window, cx))
+            zql_icon_button("tab-new-sql", IconName::Plus)
+                .tooltip(new_tab_tip)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(cid) = active_conn_id {
                         this.app_state.update(cx, |s, cx| {
@@ -589,13 +576,7 @@ impl Render for DocumentTabStripView {
                 })),
         )
         .children(has_menu_entries.then(|| {
-            Button::new("tab-list-menu")
-                .ghost()
-                .small()
-                .compact()
-                .h(px(CONTROL_SM))
-                .w(px(CONTROL_SM))
-                .icon(IconName::ChevronDown)
+            zql_icon_button("tab-list-menu", IconName::ChevronDown)
                 .tooltip("全部标签页 / 恢复已关闭标签")
                 .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                     menu = menu.min_w(px(248.0)).max_h(px(360.0)).scrollable(true);

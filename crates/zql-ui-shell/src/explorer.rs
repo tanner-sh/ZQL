@@ -1,8 +1,8 @@
 use crate::{
     header::{connection_switcher, favorite_connections_button},
     primitives::{
-        ErrorBanner, PanelEmpty, PanelLoading, icon_button, key_badge, matched_text,
-        window_drag_area,
+        ErrorBanner, PanelEmpty, PanelLoading, key_badge, matched_text, window_drag_area,
+        zql_icon_button,
     },
     state::{
         AppState, CatalogObjectItem, DocumentTab, DocumentTabId, ExplorerColumnItem,
@@ -20,7 +20,7 @@ use gpui_kit::{
     Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
-        Icon, IconName as ComponentIconName, Sizable as _,
+        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -509,7 +509,7 @@ impl Render for ResourceExplorerView {
             return div().w(px(0.0)).overflow_hidden().into_any_element();
         }
 
-        let head = self.render_sidebar_head(&tokens, cx);
+        let head = self.render_sidebar_head(cx);
         let conn_row = self.render_connection_row(&tokens, cx);
         let body = self.render_explorer_body(&tokens, cx);
 
@@ -528,11 +528,7 @@ impl Render for ResourceExplorerView {
 
 impl ResourceExplorerView {
     /// Row 1 (`SIDEBAR_HEAD_HEIGHT`): traffic-light safe area + sidebar toggle + drag region + explorer actions.
-    fn render_sidebar_head(
-        &self,
-        tokens: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
+    fn render_sidebar_head(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let (active_conn_id, explorer_schema, obj_search_sc) = {
             let s = self.app_state.read(cx);
             (
@@ -559,10 +555,9 @@ impl ResourceExplorerView {
             .gap(px(SPACE_2XS))
             .flex_shrink_0()
             .child(
-                icon_button("sidebar-refresh", IconName::RefreshCw, tokens)
-                    .tooltip(|window, cx| Tooltip::new("刷新元数据").build(window, cx))
-                    .when(!has_conn, |b| b.opacity(0.4))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                zql_icon_button("sidebar-refresh", IconName::RefreshCw)
+                    .tooltip("刷新元数据")
+                    .disabled(!has_conn)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(cid) = active_conn_id {
                             let sc = sc_refresh.clone();
@@ -576,87 +571,77 @@ impl ResourceExplorerView {
                     })),
             )
             .child(
-                div()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .child(
-                        Button::new("sidebar-more-menu")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .h(px(CONTROL_SM))
-                            .w(px(CONTROL_SM))
-                            .icon(IconName::Ellipsis)
-                            .tooltip("对象树选项")
-                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                let vw_exp = view_weak.clone();
-                                let vw_col = view_weak.clone();
-                                let vw_fav = view_weak.clone();
-                                let vw_cmt = view_weak.clone();
-                                let st_jump = state_for_more.clone();
-                                menu.min_w(px(196.0))
-                                    .item(
-                                        PopupMenuItem::new("展开全部分组")
-                                            .icon(IconName::ChevronsUpDown)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = vw_exp.update(cx, |this, cx| {
-                                                    this.expand_all_groups(cx);
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("折叠全部节点")
-                                            .icon(IconName::ChevronsDownUp)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = vw_col.update(cx, |this, cx| {
-                                                    this.collapse_all_groups(cx);
-                                                });
-                                            }),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new("仅显示收藏对象")
-                                            .icon(IconName::Star)
-                                            .checked(favorites_only)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = vw_fav.update(cx, |this, cx| {
-                                                    this.favorites_only = !this.favorites_only;
-                                                    if this.favorites_only {
-                                                        this.favorites_expanded = true;
-                                                    }
-                                                    this.local_tree_version =
-                                                        this.local_tree_version.wrapping_add(1);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("显示对象注释")
-                                            .icon(IconName::FileText)
-                                            .checked(show_comments)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = vw_cmt.update(cx, |this, cx| {
-                                                    this.show_comments = !this.show_comments;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new(obj_search_label.clone())
-                                            .icon(IconName::Search)
-                                            .disabled(!has_conn)
-                                            .on_click(move |_, _, cx| {
-                                                st_jump.update(cx, |s, cx| {
-                                                    s.open_object_search(cx);
-                                                });
-                                            }),
-                                    )
-                            }),
-                    ),
+                zql_icon_button("sidebar-more-menu", IconName::Ellipsis)
+                    .tooltip("对象树选项")
+                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                        let vw_exp = view_weak.clone();
+                        let vw_col = view_weak.clone();
+                        let vw_fav = view_weak.clone();
+                        let vw_cmt = view_weak.clone();
+                        let st_jump = state_for_more.clone();
+                        menu.min_w(px(196.0))
+                            .item(
+                                PopupMenuItem::new("展开全部分组")
+                                    .icon(IconName::ChevronsUpDown)
+                                    .disabled(!has_conn)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = vw_exp.update(cx, |this, cx| {
+                                            this.expand_all_groups(cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("折叠全部节点")
+                                    .icon(IconName::ChevronsDownUp)
+                                    .disabled(!has_conn)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = vw_col.update(cx, |this, cx| {
+                                            this.collapse_all_groups(cx);
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("仅显示收藏对象")
+                                    .icon(IconName::Star)
+                                    .checked(favorites_only)
+                                    .disabled(!has_conn)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = vw_fav.update(cx, |this, cx| {
+                                            this.favorites_only = !this.favorites_only;
+                                            if this.favorites_only {
+                                                this.favorites_expanded = true;
+                                            }
+                                            this.local_tree_version =
+                                                this.local_tree_version.wrapping_add(1);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("显示对象注释")
+                                    .icon(IconName::FileText)
+                                    .checked(show_comments)
+                                    .disabled(!has_conn)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = vw_cmt.update(cx, |this, cx| {
+                                            this.show_comments = !this.show_comments;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(obj_search_label.clone())
+                                    .icon(IconName::Search)
+                                    .disabled(!has_conn)
+                                    .on_click(move |_, _, cx| {
+                                        st_jump.update(cx, |s, cx| {
+                                            s.open_object_search(cx);
+                                        });
+                                    }),
+                            )
+                    }),
             );
 
         window_drag_area("sidebar-head-drag", self.drag_armed.clone())
@@ -670,9 +655,8 @@ impl ResourceExplorerView {
             .justify_between()
             .gap(px(SPACE_SM))
             .child(
-                icon_button("sidebar-toggle", IconName::PanelLeft, tokens)
-                    .tooltip(|window, cx| Tooltip::new("收起侧栏 (⌘B)").build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                zql_icon_button("sidebar-toggle", IconName::PanelLeft)
+                    .tooltip("收起侧栏 (⌘B)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
                     })),
@@ -1631,10 +1615,8 @@ impl ResourceExplorerView {
         let item_sql_quick = item.clone();
         let item_fav_quick = item.clone();
         let app_state_menu = self.app_state.clone();
-        let active_bg = ThemeTokens::color_alpha(
-            tokens.primary,
-            if tokens.mode.is_dark() { 0.16 } else { 0.10 },
-        );
+        let active_alpha = if tokens.mode.is_dark() { 0.16 } else { 0.10 };
+        let active_bg = ThemeTokens::color_alpha(tokens.primary, active_alpha);
         let active_border = ThemeTokens::color_alpha(
             tokens.primary,
             if tokens.mode.is_dark() { 0.30 } else { 0.20 },
@@ -1644,8 +1626,10 @@ impl ResourceExplorerView {
         } else {
             ThemeTokens::color(tokens.surface_hover)
         };
+        // Opaque blended color matching `active_bg` layered over `tokens.panel` so the hover
+        // quick-action tray masks truncated text seamlessly without a hard-edged gray block.
         let quick_overlay_bg = if is_active {
-            ThemeTokens::color(tokens.surface_active)
+            ThemeTokens::blend_over(tokens.primary, active_alpha, tokens.panel)
         } else {
             ThemeTokens::color(tokens.surface_hover)
         };
@@ -1797,9 +1781,9 @@ impl ResourceExplorerView {
 
         let mut quick = div()
             .absolute()
-            .right(px(SPACE_2XS))
-            .top_0()
-            .bottom_0()
+            .right(px(if is_active { 1.0 } else { SPACE_2XS }))
+            .top(px(if is_active { 1.0 } else { 0.0 }))
+            .bottom(px(if is_active { 1.0 } else { 0.0 }))
             .pl(px(SPACE_SM))
             .rounded_r(ThemeTokens::radius_md())
             .flex()
@@ -1811,11 +1795,7 @@ impl ResourceExplorerView {
         if is_table {
             quick = quick
                 .child(
-                    Button::new(("explorer-row-struct", ix))
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::Layers)
+                    zql_icon_button(("explorer-row-struct", ix), IconName::Layers)
                         .tooltip("打开表结构")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1837,11 +1817,7 @@ impl ResourceExplorerView {
                         })),
                 )
                 .child(
-                    Button::new(("explorer-row-sql", ix))
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::FileCode)
+                    zql_icon_button(("explorer-row-sql", ix), IconName::FileCode)
                         .tooltip("新建查询 SELECT")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1866,11 +1842,7 @@ impl ResourceExplorerView {
         }
 
         quick = quick.child(
-            Button::new(("explorer-row-fav", ix))
-                .ghost()
-                .small()
-                .compact()
-                .icon(IconName::Star)
+            zql_icon_button(("explorer-row-fav", ix), IconName::Star)
                 .text_color(ThemeTokens::color(if is_fav {
                     tokens.warning
                 } else {

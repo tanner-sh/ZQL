@@ -838,7 +838,6 @@ pub struct AppState {
     management_sidebar_restore: Option<bool>,
     pub command_palette_open: bool,
     pub object_search_open: bool,
-    pub error_center_open: bool,
     pub bg_tasks_open: bool,
     pub cell_viewer: Option<CellViewerRequest>,
     pub pending_confirmation: Option<PendingConfirmation>,
@@ -969,7 +968,6 @@ impl AppState {
             management_sidebar_restore: None,
             command_palette_open: false,
             object_search_open: false,
-            error_center_open: false,
             bg_tasks_open: false,
             cell_viewer: None,
             pending_confirmation: None,
@@ -2014,7 +2012,6 @@ impl AppState {
     pub fn open_notification_center(&mut self, tab: NotificationTab, cx: &mut Context<Self>) {
         self.notification_tab = tab;
         self.bg_tasks_open = true;
-        self.error_center_open = false;
         self.unread_notifications = 0;
         cx.notify();
     }
@@ -2022,7 +2019,6 @@ impl AppState {
     pub fn toggle_notification_center(&mut self, cx: &mut Context<Self>) {
         self.bg_tasks_open = !self.bg_tasks_open;
         if self.bg_tasks_open {
-            self.error_center_open = false;
             self.unread_notifications = 0;
         }
         cx.notify();
@@ -2312,7 +2308,6 @@ impl AppState {
     pub fn close_all_modals(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
         self.object_search_open = false;
-        self.error_center_open = false;
         self.bg_tasks_open = false;
         self.cell_viewer = None;
         if let Some(pending) = self.pending_confirmation.take() {

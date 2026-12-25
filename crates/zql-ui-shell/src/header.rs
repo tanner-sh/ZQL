@@ -1,7 +1,7 @@
 use crate::{
     primitives::{
         connection_avatar, connection_env_badge, inline_kbd_chip, is_staging_tags,
-        readonly_short_badge, tinted_badge,
+        readonly_short_badge, tinted_badge, zql_icon_button,
     },
     state::{AppState, HeaderDockAction, WorkbenchEvent, default_sql_delimiter_label},
     theme::{
@@ -17,6 +17,7 @@ use gpui_kit::{
         Disableable as _, Icon, Side, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        separator::Separator,
     },
     div,
     prelude::FluentBuilder as _,
@@ -270,36 +271,44 @@ impl Render for HeaderDockView {
                 let show_label = action.primary || action.danger || icon.is_none();
                 let show_keycap = action.primary && resolved_shortcut.is_some();
 
-                let mut btn = Button::new(SharedString::from(format!("dock-act-{action_id}")))
-                    .small()
-                    .disabled(action.disabled)
-                    .on_click(cx.listener({
-                        let id = action_id.clone();
-                        move |this, _, _, cx| {
-                            let id_clone = id.clone();
-                            this.app_state.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(id_clone));
-                            });
-                        }
-                    }));
-
-                if action.primary {
-                    btn = btn.primary();
-                } else if action.danger {
-                    btn = btn.danger();
-                } else {
-                    btn = btn.ghost();
-                    if !show_label {
-                        btn = btn.compact().w(px(CONTROL_SM)).h(px(CONTROL_SM));
+                let btn_id = SharedString::from(format!("dock-act-{action_id}"));
+                let mut btn = if !action.primary && !action.danger && !show_label {
+                    if let Some(ic) = icon {
+                        zql_icon_button(btn_id, ic)
+                    } else {
+                        Button::new(btn_id).ghost().small()
                     }
+                } else {
+                    let mut b = Button::new(btn_id).small();
+                    if action.primary {
+                        b = b.primary();
+                    } else if action.danger {
+                        b = b.danger();
+                    } else {
+                        b = b.ghost();
+                    }
+                    if let Some(ic) = icon {
+                        b = b.icon(ic);
+                    }
+                    b
+                };
+
+                btn = btn.disabled(action.disabled).on_click(cx.listener({
+                    let id = action_id.clone();
+                    move |this, _, _, cx| {
+                        let id_clone = id.clone();
+                        this.app_state.update(cx, |_, cx| {
+                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(id_clone));
+                        });
+                    }
+                }));
+
+                if !action.primary && !action.danger {
                     if action_id == "sql.tx.commit" {
                         btn = btn.text_color(ThemeTokens::color(tokens.success));
                     } else if action_id == "sql.tx.rollback" {
                         btn = btn.text_color(ThemeTokens::color(tokens.danger));
                     }
-                }
-                if let Some(ic) = icon {
-                    btn = btn.icon(ic);
                 }
 
                 if show_label && show_keycap {
@@ -440,6 +449,19 @@ impl Render for HeaderDockView {
                                         }),
                                 )
                         });
+                    // Evaluated `gpui-kit` `DropdownButton` (1.1.0): it omits a 1px center divider
+                    // between solid primary halves and exposes no independent tooltip for the caret
+                    // half (`"更多执行方式与语句分隔符"`). Keep refined paired `Button` + `Separator`,
+                    // and avoid painting an opaque primary backdrop when disabled.
+                    let split_bg = if action.disabled {
+                        ThemeTokens::transparent()
+                    } else {
+                        ThemeTokens::color(tokens.primary_button_bg())
+                    };
+                    let split_div_color = ThemeTokens::color_alpha(
+                        tokens.primary_foreground(),
+                        if action.disabled { 0.14 } else { 0.26 },
+                    );
                     current_group_els.push(
                         div()
                             .h(px(CONTROL_SM))
@@ -447,17 +469,15 @@ impl Render for HeaderDockView {
                             .items_center()
                             .rounded(ThemeTokens::radius_md())
                             .overflow_hidden()
-                            .bg(ThemeTokens::color(tokens.primary_button_bg()))
+                            .bg(split_bg)
                             .flex_shrink_0()
                             .child(btn.rounded_r_none())
                             .child(
-                                div()
+                                Separator::vertical()
+                                    .relative()
                                     .w(px(1.0))
                                     .h(px(14.0))
-                                    .bg(ThemeTokens::color_alpha(
-                                        tokens.primary_foreground(),
-                                        0.26,
-                                    ))
+                                    .color(split_div_color)
                                     .flex_shrink_0(),
                             )
                             .child(split_menu)
@@ -870,14 +890,7 @@ pub fn favorite_connections_button(
         tokens.text_muted
     };
 
-    Button::new(id)
-        .ghost()
-        .small()
-        .compact()
-        .w(px(CONTROL_SM))
-        .h(px(CONTROL_SM))
-        .flex_shrink_0()
-        .icon(IconName::Star)
+    zql_icon_button(id, IconName::Star)
         .text_color(ThemeTokens::color(icon_color))
         .tooltip(tip)
         .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
@@ -935,6 +948,185 @@ pub fn favorite_connections_button(
                     },
                 ),
             )
+        })
+}
+
+/// Callback invoked when the optional "clear / all connections" entry is picked.
+pub type ConnectionClearCallback = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Options configuring [`connection_select_trigger`], the canonical rich connection selector
+/// for forms, filter bars, and data/migration panels.
+pub struct ConnectionSelectOptions<'a> {
+    pub selected_id: Option<i64>,
+    pub connections: &'a [zql_core::ConnectionProfile],
+    pub favorites: Option<&'a std::collections::HashSet<i64>>,
+    pub placeholder: SharedString,
+    /// `false` => `CONTROL_MD` (32px) form field; `true` => `CONTROL_SM` (24px) toolbar filter.
+    pub compact: bool,
+    pub disabled: bool,
+    pub menu_min_width: f32,
+    pub manage_state: Option<Entity<AppState>>,
+    /// Optional leading "clear / all connections" entry (e.g. `"全部连接"` in filter bars).
+    pub allow_clear_label: Option<SharedString>,
+    pub on_clear: Option<ConnectionClearCallback>,
+}
+
+impl<'a> ConnectionSelectOptions<'a> {
+    pub fn new(
+        selected_id: Option<i64>,
+        connections: &'a [zql_core::ConnectionProfile],
+    ) -> Self {
+        Self {
+            selected_id,
+            connections,
+            favorites: None,
+            placeholder: SharedString::from("请选择数据库连接"),
+            compact: false,
+            disabled: false,
+            menu_min_width: 304.0,
+            manage_state: None,
+            allow_clear_label: None,
+            on_clear: None,
+        }
+    }
+
+    pub fn favorites(mut self, favs: &'a std::collections::HashSet<i64>) -> Self {
+        self.favorites = Some(favs);
+        self
+    }
+
+    pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn menu_min_width(mut self, width: f32) -> Self {
+        self.menu_min_width = width;
+        self
+    }
+
+    pub fn manage_state(mut self, app_state: Entity<AppState>) -> Self {
+        self.manage_state = Some(app_state);
+        self
+    }
+
+    pub fn allow_clear(
+        mut self,
+        label: impl Into<SharedString>,
+        on_clear: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.allow_clear_label = Some(label.into());
+        self.on_clear = Some(std::rc::Rc::new(on_clear));
+        self
+    }
+}
+
+/// Canonical rich connection selector trigger (`Button::outline().w_full().dropdown_caret(true)`
+/// with `PopupMenu`), drawing live theme-aware dialect vector SVG avatars, connection name, and
+/// semantic `PROD`/`STAGING`/`TEST`/`RO` badges.
+pub fn connection_select_trigger(
+    id: impl Into<gpui_kit::ElementId>,
+    opts: ConnectionSelectOptions<'_>,
+    tokens: &ThemeTokens,
+    on_select: ConnectionSelectCallback,
+) -> impl IntoElement {
+    let selected = opts
+        .selected_id
+        .and_then(|cid| opts.connections.iter().find(|c| c.id == cid));
+    let show_env = selected
+        .is_some_and(|c| c.environment != Environment::Dev || is_staging_tags(&c.tags));
+    let avatar_size = if opts.compact { 16.0 } else { 18.0 };
+    let label_size = if opts.compact { FONT_SM } else { FONT_MD };
+
+    let mut trigger = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_SM))
+        .child(connection_avatar(
+            selected.map(|c| c.db_type),
+            selected.map(|c| c.environment),
+            avatar_size,
+            tokens,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(label_size))
+                .text_color(ThemeTokens::color(if selected.is_some() {
+                    tokens.text
+                } else {
+                    tokens.text_muted
+                }))
+                .child(
+                    selected
+                        .map(|c| SharedString::from(c.name.clone()))
+                        .unwrap_or_else(|| opts.placeholder.clone()),
+                ),
+        );
+
+    if let Some(c) = selected {
+        if show_env {
+            trigger = trigger.child(connection_env_badge(c.environment, &c.tags, tokens));
+        }
+        if c.readonly {
+            trigger = trigger.child(readonly_short_badge(tokens));
+        }
+    }
+
+    let list = opts.connections.to_vec();
+    let favs = opts.favorites.cloned().unwrap_or_default();
+    let selected_id = opts.selected_id;
+    let menu_min_w = opts.menu_min_width.max(240.0);
+    let manage_state = opts.manage_state;
+    let clear_label = opts.allow_clear_label;
+    let on_clear = opts.on_clear;
+
+    Button::new(id)
+        .outline()
+        .when(opts.compact, |b| b.small())
+        .w_full()
+        .disabled(opts.disabled)
+        .dropdown_caret(true)
+        .child(trigger)
+        .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+            if let Some(ref lbl) = clear_label {
+                let clear_cb = on_clear.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(lbl.clone())
+                            .checked(selected_id.is_none())
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = clear_cb {
+                                    cb(window, cx);
+                                }
+                            }),
+                    )
+                    .separator();
+            }
+            populate_connection_menu(
+                menu,
+                &list,
+                &favs,
+                selected_id,
+                on_select.clone(),
+                manage_state.clone(),
+            )
+            .min_w(px(menu_min_w))
         })
 }
 
