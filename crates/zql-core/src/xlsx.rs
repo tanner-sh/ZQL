@@ -130,8 +130,8 @@ fn write_cell(out: &mut String, cell_ref: &str, value: &CellValue) {
             ));
         }
         CellValue::Int(n) => {
-            if n.abs() > MAX_SAFE_EXCEL_INT {
-                // Preserve >15-digit integers (Snowflake IDs) as inline strings!
+            if n.unsigned_abs() > MAX_SAFE_EXCEL_INT as u64 {
+                // Preserve >15-digit integers (including i64::MIN / Snowflake IDs) as inline strings!
                 write_inline_string(out, cell_ref, &n.to_string());
             } else {
                 out.push_str(&format!("<c r=\"{cell_ref}\" t=\"n\"><v>{n}</v></c>"));
@@ -468,6 +468,7 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
     let mut strings = Vec::new();
     let mut in_si = false;
     let mut in_t = false;
+    let mut in_rph = false;
     let mut current = String::new();
     let mut buf = Vec::new();
     loop {
@@ -475,12 +476,14 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 b"si" => {
                     in_si = true;
+                    in_rph = false;
                     current.clear();
                 }
-                b"t" if in_si => in_t = true,
+                b"rPh" if in_si => in_rph = true,
+                b"t" if in_si && !in_rph => in_t = true,
                 _ => {}
             },
-            Ok(Event::Text(e)) if in_si && in_t => {
+            Ok(Event::Text(e)) if in_si && in_t && !in_rph => {
                 let text = e
                     .unescape()
                     .map_err(|err| ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_failed(err)))?;
@@ -488,8 +491,10 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 b"t" => in_t = false,
+                b"rPh" => in_rph = false,
                 b"si" => {
                     in_si = false;
+                    in_rph = false;
                     strings.push(std::mem::take(&mut current));
                 }
                 _ => {}
@@ -624,21 +629,26 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
     Ok(date_xf_indices)
 }
 
+/// Excel 1900 date system upper bound (9999-12-31 is serial 2_958_465; cap conservatively
+/// well within `chrono::Duration::try_days` and `NaiveDate` range to prevent overflow panics).
+const MAX_EXCEL_SERIAL_DAYS: f64 = 2_958_466.0;
+
 /// Convert Excel 1900-epoch serial date number (accounting for Excel's 1900 leap-year bug
 /// across days 1..=59 and midnight rollover when rounded seconds >= 86400) into ISO text.
 pub fn excel_serial_to_iso(serial: f64) -> Option<String> {
-    if !serial.is_finite() || serial < 0.0 {
+    if !serial.is_finite() || serial < 0.0 || serial > MAX_EXCEL_SERIAL_DAYS {
         return None;
     }
     let days = serial.floor() as i64;
-    let frac = serial - (days as f64);
+    let frac = (serial - (days as f64)).clamp(0.0, 1.0);
+    let day_delta = Duration::try_days(days)?;
     // Excel 1900 日期系统：
     // - 1..=59 为 1900-01-01 .. 1900-02-28（基准 1899-12-31 + days）
     // - 60 为 Excel 虚构的 1900-02-29，映射到 1900-02-28；>=61 基准 1899-12-30 + days（61 = 1900-03-01）
     let base_date = if (1..60).contains(&days) {
-        NaiveDate::from_ymd_opt(1899, 12, 31)?.checked_add_signed(Duration::days(days))?
+        NaiveDate::from_ymd_opt(1899, 12, 31)?.checked_add_signed(day_delta)?
     } else {
-        NaiveDate::from_ymd_opt(1899, 12, 30)?.checked_add_signed(Duration::days(days))?
+        NaiveDate::from_ymd_opt(1899, 12, 30)?.checked_add_signed(day_delta)?
     };
 
     if frac.abs() < 1e-9 {
@@ -648,7 +658,8 @@ pub fn excel_serial_to_iso(serial: f64) -> Option<String> {
     let total_secs = (frac * 86_400.0).round() as i64;
     let extra_days = total_secs / 86_400;
     let rem_secs = total_secs % 86_400;
-    let final_date = base_date.checked_add_signed(Duration::days(extra_days))?;
+    let extra_delta = Duration::try_days(extra_days)?;
+    let final_date = base_date.checked_add_signed(extra_delta)?;
     if extra_days == 0 && rem_secs == 0 {
         return Some(final_date.format("%Y-%m-%d").to_string());
     }
@@ -978,5 +989,41 @@ mod tests {
         assert!(!is_custom_date_format_code("0.00 \"USD\""));
         assert!(!is_custom_date_format_code("[Red]#,##0.00"));
         assert!(!is_custom_date_format_code("0.00\\m"));
+    }
+
+    #[test]
+    fn p1_3_huge_excel_serial_and_i64_min_never_panic_or_lose_precision() {
+        // Huge or non-finite serials must return None without panicking Duration::days
+        assert_eq!(excel_serial_to_iso(1e20), None);
+        assert_eq!(excel_serial_to_iso(f64::MAX), None);
+        assert_eq!(excel_serial_to_iso(f64::INFINITY), None);
+        assert_eq!(excel_serial_to_iso(f64::NAN), None);
+        assert_eq!(excel_serial_to_iso(-5.0), None);
+        assert_eq!(excel_serial_to_iso(2_958_465.0).as_deref(), Some("9999-12-31"));
+
+        // Malicious worksheet with date-styled `<v>1e20</v>` gracefully falls back to raw text
+        let mut date_styles = HashSet::new();
+        date_styles.insert(1);
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>1e20</v></c></row></sheetData></worksheet>"#;
+        let rows = parse_sheet_rows(xml, &[], &date_styles).unwrap();
+        assert_eq!(rows[0][0].as_deref(), Some("1e20"));
+
+        // i64::MIN must not panic on abs() and must be serialized as inlineStr to preserve exact value
+        let cols = vec![col("min_val"), col("max_val")];
+        let data = vec![vec![CellValue::Int(i64::MIN), CellValue::Int(i64::MAX)]];
+        let bytes = write_xlsx("IntBounds", &cols, &data).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let sheet_xml = read_zip_text(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet_xml.contains(&format!(
+            "<c r=\"A2\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+            i64::MIN
+        )));
+        let parsed = read_xlsx(&bytes).unwrap();
+        assert_eq!(parsed.rows[0][0].as_deref(), Some("-9223372036854775808"));
+        assert_eq!(parsed.rows[0][1].as_deref(), Some("9223372036854775807"));
+
+        // Phonetic <rPh><t> runs inside <si> must not pollute shared string values
+        let sst = r#"<sst><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si></sst>"#;
+        assert_eq!(parse_shared_strings(sst).unwrap(), vec!["東京"]);
     }
 }

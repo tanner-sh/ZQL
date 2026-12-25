@@ -19,6 +19,101 @@ pub struct ExportOptions {
     pub sheet_name: Option<String>,
 }
 
+fn missing_target_table_error() -> ZqlError {
+    ZqlError::new(
+        400,
+        ErrorCode::SqlExportTargetRequired,
+        CoreMsg::SqlExportTargetRequired.text(),
+    )
+}
+
+/// Encode bytes as uppercase hexadecimal string (e.g. for MySQL `_utf8mb4 X'...'` or binary literals).
+pub fn encode_hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Format an ISO-8601 date/timestamp text into an explicit NLS-independent Oracle/Dameng SQL literal:
+/// - Date only (`YYYY-MM-DD`) -> `TO_DATE('...', 'YYYY-MM-DD')`
+/// - Timestamp without TZ -> `TO_TIMESTAMP('...', 'YYYY-MM-DD HH24:MI:SS[.FF]')`
+/// - Timestamp with numeric offset or `Z` -> `TO_TIMESTAMP_TZ('...', 'YYYY-MM-DD HH24:MI:SS[.FF] TZH:TZM')`
+/// - Timestamp with named timezone -> `TO_TIMESTAMP_TZ('...', 'YYYY-MM-DD HH24:MI:SS[.FF] TZR')`
+/// - Pure time without date -> plain single-quoted string literal
+pub fn format_oracle_temporal_literal(iso_text: &str) -> String {
+    let trimmed = iso_text.trim();
+    let colon_pos = trimmed.find(':');
+    let dash_before_time = match colon_pos {
+        Some(c) => trimmed[..c].contains('-'),
+        None => trimmed.find('-').is_some_and(|p| p > 0),
+    };
+    if !dash_before_time {
+        return format!("'{}'", trimmed.replace('\'', "''"));
+    }
+
+    // Normalize ISO-8601 'T'/'t' date-time separator (after YYYY-MM-DD) to space
+    let mut normalized = trimmed.to_string();
+    let bytes = normalized.as_bytes();
+    if bytes.len() > 11
+        && matches!(bytes[10], b'T' | b't')
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[11].is_ascii_digit()
+    {
+        normalized.replace_range(10..11, " ");
+    }
+
+    let Some(time_colon) = normalized.find(':') else {
+        return format!("TO_DATE('{}', 'YYYY-MM-DD')", normalized.replace('\'', "''"));
+    };
+
+    let after_colon = &normalized[time_colon..];
+    let ends_with_z = after_colon.ends_with('Z') || after_colon.ends_with('z');
+    let has_sign_tz = after_colon.contains('+') || after_colon.contains('-');
+    let mut has_numeric_tz = ends_with_z || has_sign_tz;
+    let mut has_named_tz = false;
+
+    if ends_with_z {
+        normalized.pop();
+        normalized.push_str("+00:00");
+        has_numeric_tz = true;
+    } else if !has_numeric_tz {
+        // Check for trailing named timezone like `2026-09-09 12:34:56 UTC` or `Asia/Shanghai`
+        if let Some(sp_rel) = after_colon.find(' ') {
+            let tz_part = after_colon[sp_rel + 1..].trim();
+            if !tz_part.is_empty() && tz_part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+')) && tz_part.bytes().any(|b| b.is_ascii_alphabetic()) {
+                has_named_tz = true;
+            }
+        }
+    }
+
+    // Determine whether fractional seconds exist in the time portion (before any timezone suffix)
+    let time_tail = &normalized[time_colon..];
+    let tz_start = time_tail
+        .find(['+', '-'])
+        .or_else(|| if has_named_tz { time_tail.find(' ') } else { None })
+        .unwrap_or(time_tail.len());
+    let has_fraction = time_tail[..tz_start].contains('.');
+
+    let base_fmt = if has_fraction {
+        "YYYY-MM-DD HH24:MI:SS.FF"
+    } else {
+        "YYYY-MM-DD HH24:MI:SS"
+    };
+    let escaped = normalized.replace('\'', "''");
+    if has_numeric_tz {
+        format!("TO_TIMESTAMP_TZ('{escaped}', '{base_fmt} TZH:TZM')")
+    } else if has_named_tz {
+        format!("TO_TIMESTAMP_TZ('{escaped}', '{base_fmt} TZR')")
+    } else {
+        format!("TO_TIMESTAMP('{escaped}', '{base_fmt}')")
+    }
+}
+
 /// Format query/table rows into any of the 6 supported ZQL export formats.
 pub fn export_result(
     format: ExportFormat,
@@ -29,8 +124,8 @@ pub fn export_result(
     export_result_with_dialect(format, columns, rows, options, None)
 }
 
-/// Dialect-aware variant of [`export_result`] that quotes SQL identifiers and escapes literals
-/// according to `db_type` when exporting [`ExportFormat::Sql`].
+/// Dialect-aware variant of [`export_result`] that quotes SQL identifiers (including `target_table`)
+/// and escapes literals according to `db_type` when exporting [`ExportFormat::Sql`].
 pub fn export_result_with_dialect(
     format: ExportFormat,
     columns: &[ResultColumn],
@@ -47,14 +142,8 @@ pub fn export_result_with_dialect(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
-                        .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
-                })?;
-            let sql = match db_type {
-                Some(db) => format_sql_inserts_for_db(db, table, columns, rows),
-                None => format_sql_inserts(table, columns, rows),
-            };
+                .ok_or_else(missing_target_table_error)?;
+            let sql = format_sql_inserts_quoted(db_type, table, columns, rows);
             Ok(sql.into_bytes())
         }
         ExportFormat::Xml => Ok(format_xml(columns, rows).into_bytes()),
@@ -96,8 +185,7 @@ pub fn export_result_to_file_with_dialect(
             .filter(|s| !s.is_empty())
             .is_none()
     {
-        return Err(ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
-            .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired })));
+        return Err(missing_target_table_error());
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
@@ -190,33 +278,28 @@ fn write_export_to_writer<W: Write + Seek>(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
-                        .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
-                })?;
+                .ok_or_else(missing_target_table_error)?;
+            let quoted_table = quote_sql_target_table(db_type, table);
             let col_list = columns
                 .iter()
-                .map(|c| match db_type {
-                    Some(db) => dialect_quote_ident(db, &c.label),
-                    None => default_quote_ident(&c.label),
-                })
+                .map(|c| quote_sql_identifier_for_db(db_type, &c.label))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut line = String::with_capacity(256);
             for row in rows {
                 line.clear();
                 line.push_str("INSERT INTO ");
-                line.push_str(table);
+                line.push_str(&quoted_table);
                 line.push_str(" (");
                 line.push_str(&col_list);
                 line.push_str(") VALUES (");
-                for i in 0..columns.len() {
+                for (i, col) in columns.iter().enumerate() {
                     if i > 0 {
                         line.push_str(", ");
                     }
                     let cell = row.get(i).unwrap_or(&CellValue::Null);
                     let lit = match db_type {
-                        Some(db) => dialect_sql_literal(db, cell),
+                        Some(db) => dialect_sql_literal_for_column(db, col.type_name.as_deref(), cell),
                         None => default_sql_literal(cell),
                     };
                     line.push_str(&lit);
@@ -489,10 +572,137 @@ fn dialect_quote_ident(db_type: DbType, ident: &str) -> String {
     }
 }
 
+/// Quote a single SQL identifier according to optional `db_type` (defaults to ANSI double quotes).
+pub fn quote_sql_identifier_for_db(db_type: Option<DbType>, ident: &str) -> String {
+    match db_type {
+        Some(db) => dialect_quote_ident(db, ident),
+        None => default_quote_ident(ident),
+    }
+}
+
+fn fold_unquoted_ident(db_type: Option<DbType>, ident: &str) -> String {
+    match db_type {
+        Some(DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng | DbType::H2) => {
+            ident.to_ascii_uppercase()
+        }
+        Some(DbType::PostgreSql) => ident.to_ascii_lowercase(),
+        _ => ident.to_string(),
+    }
+}
+
+/// Parse an optional qualified table name (`table`, `schema.table`, `catalog.schema.table`) into
+/// `(segment, was_quoted)` pairs. Returns `None` on malformed quotes, empty segments, or injection
+/// characters so callers safely fall back to quoting the entire raw string as a single identifier.
+fn parse_qualified_table_segments(raw: &str) -> Option<Vec<(String, bool)>> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut segments = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'`' | b'[') {
+            let close = if b == b'[' { b']' } else { b };
+            i += 1;
+            let mut seg = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == close {
+                    if i + 1 < len && bytes[i + 1] == close {
+                        seg.push(close as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = raw[i..].chars().next()?;
+                seg.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed || seg.is_empty() {
+                return None;
+            }
+            segments.push((seg, true));
+            if i < len {
+                if bytes[i] != b'.' || i + 1 >= len {
+                    return None;
+                }
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < len && bytes[i] != b'.' {
+                let ch = raw[i..].chars().next()?;
+                // Reject quote/comment/statement-break characters inside an unquoted segment
+                if matches!(ch, '"' | '`' | '[' | ']' | '\'' | ';' | '\r' | '\n' | '\0') {
+                    return None;
+                }
+                if (ch == '-' && i + 1 < len && bytes[i + 1] == b'-')
+                    || (ch == '/' && i + 1 < len && bytes[i + 1] == b'*')
+                {
+                    return None;
+                }
+                i += ch.len_utf8();
+            }
+            let seg = raw[start..i].trim();
+            if seg.is_empty() {
+                return None;
+            }
+            segments.push((seg.to_string(), false));
+            if i < len {
+                // Must have another segment after '.'
+                if i + 1 >= len {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+        if segments.len() > 3 {
+            return None;
+        }
+    }
+    if segments.is_empty() { None } else { Some(segments) }
+}
+
+/// Safely quote a target table reference (bare or `schema.table`, already-quoted or raw user input)
+/// according to `db_type`, applying dialect unquoted-identifier case folding (Oracle/DM/H2 uppercase,
+/// PostgreSQL lowercase) while preserving already-quoted segments and neutralizing SQL injection.
+pub fn quote_sql_target_table(db_type: Option<DbType>, table: &str) -> String {
+    let raw = table.trim();
+    if let Some(segments) = parse_qualified_table_segments(raw) {
+        segments
+            .into_iter()
+            .map(|(seg, was_quoted)| {
+                let effective = if was_quoted {
+                    seg
+                } else {
+                    fold_unquoted_ident(db_type, &seg)
+                };
+                quote_sql_identifier_for_db(db_type, &effective)
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        quote_sql_identifier_for_db(db_type, raw)
+    }
+}
+
 fn dialect_sql_literal(db_type: DbType, val: &CellValue) -> String {
     match val {
         CellValue::String(s) => {
-            if db_type.is_mysql_compatible() || db_type == DbType::ClickHouse {
+            if db_type.is_mysql_compatible() {
+                // Avoid backslash escaping ambiguity under NO_BACKSLASH_ESCAPES:
+                // emit _utf8mb4 X'...' hex literal whenever the string contains '\' or NUL.
+                if s.contains('\\') || s.contains('\0') {
+                    format!("_utf8mb4 X'{}'", encode_hex_upper(s.as_bytes()))
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+            } else if db_type == DbType::ClickHouse {
                 format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
             } else if db_type == DbType::SqlServer && !s.is_ascii() {
                 format!("N'{}'", s.replace('\'', "''"))
@@ -507,25 +717,106 @@ fn dialect_sql_literal(db_type: DbType, val: &CellValue) -> String {
     }
 }
 
+/// Format a SQL literal using optional `db_type` rules (MySQL `NO_BACKSLASH_ESCAPES`-safe hex for
+/// strings containing `\`, SQL Server `N'...'` for non-ASCII, PostgreSQL `TRUE`/`FALSE`).
+pub fn format_sql_literal_for_db(db_type: Option<DbType>, val: &CellValue) -> String {
+    match db_type {
+        Some(db) => dialect_sql_literal(db, val),
+        None => default_sql_literal(val),
+    }
+}
+
+fn is_oracle_temporal_type_name(type_name: Option<&str>) -> bool {
+    let Some(t) = type_name else {
+        return false;
+    };
+    let upper = t.trim().to_ascii_uppercase();
+    upper.contains("TIMESTAMP") || upper == "DATE" || upper.starts_with("DATE(") || upper.starts_with("DATE ")
+}
+
+fn looks_like_iso_date_prefix(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.len() >= 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+}
+
+fn dialect_sql_literal_for_column(
+    db_type: DbType,
+    type_name: Option<&str>,
+    val: &CellValue,
+) -> String {
+    if db_type.is_oracle_family()
+        && let CellValue::String(s) = val
+        && is_oracle_temporal_type_name(type_name)
+        && looks_like_iso_date_prefix(s)
+    {
+        return format_oracle_temporal_literal(s);
+    }
+    dialect_sql_literal(db_type, val)
+}
+
 pub fn format_sql_inserts(table: &str, columns: &[ResultColumn], rows: &[Vec<CellValue>]) -> String {
     format_sql_inserts_with(table, columns, rows, default_quote_ident, default_sql_literal)
 }
 
 /// 按指定数据库方言的标识符引用与字面量转义规则生成 `INSERT INTO` 语句。
-/// 调用方可传入已限定并引用好的 `table`（如 `dialect.qualified_name(...)`）。
+/// 调用方可传入已限定并引用好的 `table`（如 `dialect.qualified_name(...)`）；
+/// 若需要同时自动按方言转义与大小写折叠原始表名，请使用 [`format_sql_inserts_quoted`]。
 pub fn format_sql_inserts_for_db(
     db_type: DbType,
     table: &str,
     columns: &[ResultColumn],
     rows: &[Vec<CellValue>],
 ) -> String {
-    format_sql_inserts_with(
-        table,
-        columns,
-        rows,
-        |ident| dialect_quote_ident(db_type, ident),
-        |val| dialect_sql_literal(db_type, val),
-    )
+    let col_list = columns
+        .iter()
+        .map(|c| dialect_quote_ident(db_type, &c.label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::new();
+    for row in rows {
+        out.push_str("INSERT INTO ");
+        out.push_str(table);
+        out.push_str(" (");
+        out.push_str(&col_list);
+        out.push_str(") VALUES (");
+        for (i, col) in columns.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let cell = row.get(i).unwrap_or(&CellValue::Null);
+            out.push_str(&dialect_sql_literal_for_column(
+                db_type,
+                col.type_name.as_deref(),
+                cell,
+            ));
+        }
+        out.push_str(");\n");
+    }
+    out
+}
+
+/// 按方言安全引用目标表（含 `schema.table` 与未引号标识符大小写折叠）及列名/字面量生成 `INSERT INTO` 语句。
+pub fn format_sql_inserts_quoted(
+    db_type: Option<DbType>,
+    table: &str,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+) -> String {
+    let quoted_table = quote_sql_target_table(db_type, table);
+    match db_type {
+        Some(db) => format_sql_inserts_for_db(db, &quoted_table, columns, rows),
+        None => format_sql_inserts(&quoted_table, columns, rows),
+    }
 }
 
 /// 支持自定义标识符引用函数与字面量转义函数的 `INSERT INTO` 生成器。
@@ -780,9 +1071,15 @@ mod tests {
         assert!(md.contains("| ---: | ---: | --- |"), "md:\n{md}");
         assert!(md.contains(r"C:\\tmp\\\|a'b 中文"), "md:\n{md}");
 
-        // MySQL 方言感知导出：反引号 + 反斜杠转义
+        // MySQL 方言感知导出：反引号 + NO_BACKSLASH_ESCAPES 安全的 _utf8mb4 X'...' 十六进制字面量
         let mysql_sql = format_sql_inserts_for_db(DbType::MySql, "`orders`", &cols, &rows);
-        assert!(mysql_sql.contains("INSERT INTO `orders` (`id`, `id`, `id_2`) VALUES (10, 20, 'C:\\\\tmp\\\\|a''b 中文');"));
+        let expected_hex = encode_hex_upper(r"C:\tmp\|a'b 中文".as_bytes());
+        assert!(
+            mysql_sql.contains(&format!(
+                "INSERT INTO `orders` (`id`, `id`, `id_2`) VALUES (10, 20, _utf8mb4 X'{expected_hex}');"
+            )),
+            "mysql_sql: {mysql_sql}"
+        );
 
         // SQL Server 方言感知导出：方括号 + Unicode N'...'
         let mssql_sql = format_sql_inserts_for_db(DbType::SqlServer, "[dbo].[orders]", &cols, &rows);
@@ -797,5 +1094,113 @@ mod tests {
             |v| format!("VAL({v})"),
         );
         assert_eq!(custom, "INSERT INTO t (<id>) VALUES (VAL(10));\n");
+    }
+
+    #[test]
+    fn p1_13_ui11_r14_missing_target_error_code_table_quoting_and_oracle_temporal_literals() {
+        let cols = sample_cols();
+        let rows = vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]];
+
+        // Missing target_table returns top-level ErrorCode::SqlExportTargetRequired
+        let err = export_result_with_dialect(
+            ExportFormat::Sql,
+            &cols,
+            &rows,
+            &ExportOptions::default(),
+            Some(DbType::PostgreSql),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, ErrorCode::SqlExportTargetRequired);
+
+        let tmp = std::env::temp_dir().join("zql_test_missing_target.sql");
+        let file_err = export_result_to_file_with_dialect(
+            &tmp,
+            ExportFormat::Sql,
+            &cols,
+            &rows,
+            &ExportOptions {
+                target_table: Some("   ".into()),
+                ..Default::default()
+            },
+            Some(DbType::MySql),
+        )
+        .unwrap_err();
+        assert_eq!(file_err.status, 400);
+        assert_eq!(file_err.code, ErrorCode::SqlExportTargetRequired);
+
+        // Dialect target_table quoting, unquoted case folding, already-quoted preservation & injection defense
+        assert_eq!(quote_sql_target_table(Some(DbType::MySql), "orders"), "`orders`");
+        assert_eq!(quote_sql_target_table(Some(DbType::MySql), "`orders`"), "`orders`");
+        assert_eq!(quote_sql_target_table(Some(DbType::SqlServer), "dbo.order items"), "[dbo].[order items]");
+        assert_eq!(quote_sql_target_table(Some(DbType::SqlServer), "[dbo].[orders]"), "[dbo].[orders]");
+        assert_eq!(quote_sql_target_table(Some(DbType::Oracle), "sim_assetsprop"), "\"SIM_ASSETSPROP\"");
+        assert_eq!(quote_sql_target_table(Some(DbType::Oracle), "\"sim_assetsprop\""), "\"sim_assetsprop\"");
+        assert_eq!(quote_sql_target_table(Some(DbType::PostgreSql), "Public.Users"), "\"public\".\"users\"");
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::PostgreSql), "users; DROP TABLE secrets; --"),
+            "\"users; DROP TABLE secrets; --\""
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::MySql), "users`; DROP TABLE x"),
+            "`users``; DROP TABLE x`"
+        );
+
+        // export_result_with_dialect quotes raw user target_table safely
+        let bytes = export_result_with_dialect(
+            ExportFormat::Sql,
+            &cols,
+            &rows,
+            &ExportOptions {
+                target_table: Some("hr.my_users".into()),
+                ..Default::default()
+            },
+            Some(DbType::Oracle),
+        )
+        .unwrap();
+        let sql_str = String::from_utf8(bytes).unwrap();
+        assert!(sql_str.starts_with("INSERT INTO \"HR\".\"MY_USERS\" (\"id\", \"name\") VALUES (1, 'Alice');"));
+
+        // Oracle temporal column literals in SQL export & helper
+        assert_eq!(
+            format_oracle_temporal_literal("2026-09-09"),
+            "TO_DATE('2026-09-09', 'YYYY-MM-DD')"
+        );
+        assert_eq!(
+            format_oracle_temporal_literal("2026-09-09 12:34:56"),
+            "TO_TIMESTAMP('2026-09-09 12:34:56', 'YYYY-MM-DD HH24:MI:SS')"
+        );
+        assert_eq!(
+            format_oracle_temporal_literal("2026-09-09 12:34:56.123456"),
+            "TO_TIMESTAMP('2026-09-09 12:34:56.123456', 'YYYY-MM-DD HH24:MI:SS.FF')"
+        );
+        assert_eq!(
+            format_oracle_temporal_literal("2026-09-09T12:34:56+08:00"),
+            "TO_TIMESTAMP_TZ('2026-09-09 12:34:56+08:00', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')"
+        );
+        assert_eq!(
+            format_oracle_temporal_literal("2026-09-09T12:34:56.5Z"),
+            "TO_TIMESTAMP_TZ('2026-09-09 12:34:56.5+00:00', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')"
+        );
+
+        let ora_cols = vec![
+            ResultColumn { key: "d".into(), label: "d".into(), type_name: Some("DATE".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn { key: "ts".into(), label: "ts".into(), type_name: Some("TIMESTAMP(6) WITH TIME ZONE".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+        ];
+        let ora_rows = vec![vec![
+            CellValue::String("2026-09-09".into()),
+            CellValue::String("2026-09-09 12:34:56.123+08:00".into()),
+        ]];
+        let ora_sql = format_sql_inserts_quoted(Some(DbType::Oracle), "events", &ora_cols, &ora_rows);
+        assert!(ora_sql.contains("INSERT INTO \"EVENTS\" (\"d\", \"ts\") VALUES (TO_DATE('2026-09-09', 'YYYY-MM-DD'), TO_TIMESTAMP_TZ('2026-09-09 12:34:56.123+08:00', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'));"), "got: {ora_sql}");
+
+        // MySQL strings without backslash remain readable plain quoted strings
+        let plain_mysql = format_sql_inserts_quoted(
+            Some(DbType::MySql),
+            "users",
+            &cols,
+            &[vec![CellValue::Int(1), CellValue::String("O'Brien".into())]],
+        );
+        assert_eq!(plain_mysql, "INSERT INTO `users` (`id`, `name`) VALUES (1, 'O''Brien');\n");
     }
 }

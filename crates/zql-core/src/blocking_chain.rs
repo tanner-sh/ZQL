@@ -147,23 +147,40 @@ pub fn analyze_blocking(sessions: &[DatabaseSession], blocks: &[SessionBlock]) -
     }
 
     let cycle_session_ids = find_cycle_members(&children);
-    let mut roots: Vec<String> = blocker_ids
+    let roots: Vec<String> = blocker_ids
         .into_iter()
         .filter(|id| !blocked_ids.contains(id))
         .collect();
-    if roots.is_empty() && !cycle_session_ids.is_empty() {
-        roots.push(cycle_session_ids[0].clone());
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut trees: Vec<BlockingNode> = Vec::new();
+    for root in &roots {
+        let tree = build_node(root, None, &children, &sessions_by_id, &HashSet::new());
+        collect_tree_session_ids(&tree, &mut visited);
+        trees.push(tree);
     }
 
-    let trees = roots
-        .iter()
-        .map(|root| build_node(root, None, &children, &sessions_by_id, &HashSet::new()))
-        .collect();
+    // Emit a representative wait-tree for every disconnected deadlock cycle not already reached
+    // from natural roots (handles both "normal tree + cycle" and "multiple independent cycles").
+    for cid in &cycle_session_ids {
+        if !visited.contains(cid) {
+            let tree = build_node(cid, None, &children, &sessions_by_id, &HashSet::new());
+            collect_tree_session_ids(&tree, &mut visited);
+            trees.push(tree);
+        }
+    }
 
     BlockingAnalysis {
         trees,
         cycle_session_ids,
         blocked_sessions: blocked_ids.len(),
+    }
+}
+
+fn collect_tree_session_ids(node: &BlockingNode, visited: &mut HashSet<String>) {
+    visited.insert(node.session_id.clone());
+    for child in &node.children {
+        collect_tree_session_ids(child, visited);
     }
 }
 
@@ -349,5 +366,84 @@ mod tests {
         let busy = mk_session("2", Some("SELECT 1"), Some("active"), 70);
         assert!(!is_idle(&busy));
         assert!(is_long_running(&busy));
+    }
+
+    #[test]
+    fn p2_9_emits_trees_for_cycles_alongside_normal_chains_and_multiple_deadlocks() {
+        // Normal wait chain 1 -> 2 PLUS two independent deadlock cycles (10 <-> 20 and 30 <-> 40)
+        let blocks = vec![
+            SessionBlock {
+                blocked_session_id: "2".into(),
+                blocking_session_id: "1".into(),
+                wait_object: Some("t1".into()),
+                wait_seconds: Some(10),
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "10".into(),
+                blocking_session_id: "20".into(),
+                wait_object: Some("t2".into()),
+                wait_seconds: Some(20),
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "20".into(),
+                blocking_session_id: "10".into(),
+                wait_object: Some("t2".into()),
+                wait_seconds: Some(20),
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "30".into(),
+                blocking_session_id: "40".into(),
+                wait_object: Some("t3".into()),
+                wait_seconds: Some(30),
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "40".into(),
+                blocking_session_id: "30".into(),
+                wait_object: Some("t3".into()),
+                wait_seconds: Some(30),
+                blocked_sql: None,
+            },
+        ];
+        let analysis = analyze_blocking(&[], &blocks);
+        assert_eq!(analysis.cycle_session_ids.len(), 4);
+        assert_eq!(analysis.blocked_sessions, 5);
+        assert_eq!(analysis.trees.len(), 3, "trees: {:#?}", analysis.trees);
+        let root_ids: Vec<&str> = analysis.trees.iter().map(|t| t.session_id.as_str()).collect();
+        assert_eq!(root_ids[0], "1");
+        assert!(root_ids.contains(&"10") || root_ids.contains(&"20"));
+        assert!(root_ids.contains(&"30") || root_ids.contains(&"40"));
+
+        // When a natural root leads into a cycle (99 -> 10 <-> 20), do NOT duplicate the cycle tree
+        let connected = vec![
+            SessionBlock {
+                blocked_session_id: "10".into(),
+                blocking_session_id: "99".into(),
+                wait_object: None,
+                wait_seconds: None,
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "20".into(),
+                blocking_session_id: "10".into(),
+                wait_object: None,
+                wait_seconds: None,
+                blocked_sql: None,
+            },
+            SessionBlock {
+                blocked_session_id: "10".into(),
+                blocking_session_id: "20".into(),
+                wait_object: None,
+                wait_seconds: None,
+                blocked_sql: None,
+            },
+        ];
+        let conn_analysis = analyze_blocking(&[], &connected);
+        assert_eq!(conn_analysis.trees.len(), 1);
+        assert_eq!(conn_analysis.trees[0].session_id, "99");
+        assert_eq!(conn_analysis.cycle_session_ids.len(), 2);
     }
 }

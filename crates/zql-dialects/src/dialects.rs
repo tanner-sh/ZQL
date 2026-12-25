@@ -1,3 +1,4 @@
+use crate::lex;
 use crate::object_sql::*;
 use crate::traits::*;
 use zql_core::{
@@ -63,6 +64,12 @@ fn build_column_comment_sql(
         } else {
             None
         }
+    } else if dialect.db_type() == DbType::ClickHouse {
+        Some(format!(
+            "ALTER TABLE {qualified} COMMENT COLUMN {} {}",
+            dialect.quote_identifier(column),
+            quote_sql_str_for(DbType::ClickHouse, next)
+        ))
     } else {
         Some(format!(
             "COMMENT ON COLUMN {}.{} IS {}",
@@ -144,12 +151,24 @@ fn build_column_def(
     preserved_comment: Option<&str>,
 ) -> String {
     let mut def = format!("{} {}", dialect.quote_identifier(&col.name), col.type_name.trim());
-    if !col.nullable {
-        def.push_str(" NOT NULL");
-    }
-    if let Some(default) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        def.push_str(" DEFAULT ");
-        def.push_str(default);
+    let default_val = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // Oracle / OceanBase-Oracle / Dameng require `DEFAULT expr` BEFORE `NOT NULL` (ORA-00907 otherwise).
+    if dialect.db_type().is_oracle_family() {
+        if let Some(default) = default_val {
+            def.push_str(" DEFAULT ");
+            def.push_str(default);
+        }
+        if !col.nullable {
+            def.push_str(" NOT NULL");
+        }
+    } else {
+        if !col.nullable {
+            def.push_str(" NOT NULL");
+        }
+        if let Some(default) = default_val {
+            def.push_str(" DEFAULT ");
+            def.push_str(default);
+        }
     }
     if col.auto_increment {
         match dialect.db_type() {
@@ -219,9 +238,13 @@ fn common_create_table_sql(
             .map(|c| dialect.quote_identifier(c))
             .collect::<Vec<_>>()
             .join(", ");
-        stmts.push(format!(
-            "CREATE {unique}INDEX {} ON {qualified} ({cols})",
+        let idx_ident = if dialect.db_type().is_oracle_family() {
+            dialect.qualified_name(ns, &idx.name)
+        } else {
             dialect.quote_identifier(&idx.name)
+        };
+        stmts.push(format!(
+            "CREATE {unique}INDEX {idx_ident} ON {qualified} ({cols})"
         ));
     }
 
@@ -307,14 +330,17 @@ fn common_alter_table_sql(
                 // Rename if needed
                 if orig.name != col.name {
                     if dialect.db_type() == DbType::SqlServer {
-                        let target_obj = match ns.filter(|s| !s.is_empty()) {
-                            Some(s) => format!("{}.{}.{}", s, table, orig.name),
-                            None => format!("{}.{}", table, orig.name),
-                        };
+                        // Bracket-quote each segment of @objname; @newname must remain unbracketed.
+                        // Use quote_mssql_nstr directly so non-ASCII never produces invalid `NN'...'` (P1-9).
+                        let target_obj = format!(
+                            "{}.{}",
+                            dialect.qualified_name(ns, table),
+                            dialect.quote_identifier(&orig.name)
+                        );
                         stmts.push(format!(
-                            "EXEC sp_rename N{}, N{}, 'COLUMN'",
-                            quote_sql_str_for(dialect.db_type(), &target_obj),
-                            quote_sql_str_for(dialect.db_type(), &col.name)
+                            "EXEC sp_rename {}, {}, 'COLUMN'",
+                            quote_mssql_nstr(&target_obj),
+                            quote_mssql_nstr(&col.name)
                         ));
                     } else {
                         stmts.push(format!(
@@ -326,8 +352,8 @@ fn common_alter_table_sql(
                 }
                 let type_changed = !orig.type_name.eq_ignore_ascii_case(col.type_name.trim());
                 let null_changed = orig.nullable != col.nullable;
-                let default_changed = orig.default_value.as_deref().unwrap_or("")
-                    != col.default_value.as_deref().unwrap_or("");
+                let default_changed = orig.default_value.as_deref().map(str::trim).unwrap_or("")
+                    != col.default_value.as_deref().map(str::trim).unwrap_or("");
                 let comment_changed = col.remarks.is_some()
                     && col.remarks.as_deref() != orig.remarks.as_deref();
 
@@ -373,6 +399,30 @@ fn common_alter_table_sql(
                                 }
                             }
                             DbType::SqlServer => {
+                                // Order: DROP old DEFAULT constraint -> ALTER COLUMN -> ADD new DEFAULT.
+                                // Dropping the dependent DEFAULT constraint first avoids SQL Server
+                                // Error 5074 when modifying type/nullability alongside default changes.
+                                let had_old_default = orig
+                                    .default_value
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|s| !s.is_empty());
+                                if default_changed && had_old_default {
+                                    let schema = ns.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("dbo");
+                                    let escaped_qualified = qualified.replace('\'', "''");
+                                    stmts.push(format!(
+                                        "DECLARE @df_name SYSNAME; \
+                                         SELECT @df_name = dc.name FROM sys.default_constraints dc \
+                                         JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id \
+                                         JOIN sys.tables t ON t.object_id = dc.parent_object_id \
+                                         JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                                         WHERE t.name = {} AND s.name = {} AND c.name = {}; \
+                                         IF @df_name IS NOT NULL EXEC(N'ALTER TABLE {escaped_qualified} DROP CONSTRAINT ' + QUOTENAME(@df_name))",
+                                        quote_mssql_nstr(table),
+                                        quote_mssql_nstr(schema),
+                                        quote_mssql_nstr(&col.name),
+                                    ));
+                                }
                                 if type_changed || null_changed {
                                     let null_sql = if col.nullable { "NULL" } else { "NOT NULL" };
                                     stmts.push(format!(
@@ -382,15 +432,44 @@ fn common_alter_table_sql(
                                     ));
                                 }
                                 if default_changed
-                                    && let Some(d) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                        stmts.push(format!(
-                                            "ALTER TABLE {qualified} ADD DEFAULT {d} FOR {}",
-                                            dialect.quote_identifier(&col.name)
-                                        ));
-                                    }
+                                    && let Some(d) = col
+                                        .default_value
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                {
+                                    stmts.push(format!(
+                                        "ALTER TABLE {qualified} ADD DEFAULT {d} FOR {}",
+                                        dialect.quote_identifier(&col.name)
+                                    ));
+                                }
                             }
                             DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
-                                let def = build_column_def(dialect, col, false, None);
+                                // Oracle raises ORA-01442 if MODIFY re-asserts NOT NULL on an already
+                                // NOT NULL column, and requires explicit `NULL` to make a column nullable.
+                                let mut def = format!(
+                                    "{} {}",
+                                    dialect.quote_identifier(&col.name),
+                                    col.type_name.trim()
+                                );
+                                if default_changed {
+                                    match col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                        Some(d) => {
+                                            def.push_str(" DEFAULT ");
+                                            def.push_str(d);
+                                        }
+                                        None => {
+                                            def.push_str(" DEFAULT NULL");
+                                        }
+                                    }
+                                }
+                                if null_changed {
+                                    if col.nullable {
+                                        def.push_str(" NULL");
+                                    } else {
+                                        def.push_str(" NOT NULL");
+                                    }
+                                }
                                 stmts.push(format!("ALTER TABLE {qualified} {modify_keyword} ({def})"));
                             }
                             _ => {
@@ -505,7 +584,7 @@ fn common_alter_table_sql(
 
     for orig_idx in original.indexes.iter().filter(|i| !i.primary_key_backing) {
         if !new_index_names.contains(&orig_idx.name.to_lowercase()) {
-            stmts.push(drop_index_sql(dialect, &qualified, &orig_idx.name));
+            stmts.push(drop_index_sql(dialect, ns, &qualified, &orig_idx.name));
         }
     }
     for idx in &design.indexes {
@@ -520,7 +599,7 @@ fn common_alter_table_sql(
                     || prev.unique != idx.unique
                     || prev.columns != idx.columns;
                 if changed {
-                    stmts.push(drop_index_sql(dialect, &qualified, &prev.name));
+                    stmts.push(drop_index_sql(dialect, ns, &qualified, &prev.name));
                 }
                 changed
             }
@@ -533,9 +612,13 @@ fn common_alter_table_sql(
                 .map(|c| dialect.quote_identifier(c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            stmts.push(format!(
-                "CREATE {unique}INDEX {} ON {qualified} ({cols})",
+            let idx_ident = if dialect.db_type().is_oracle_family() {
+                dialect.qualified_name(ns, &idx.name)
+            } else {
                 dialect.quote_identifier(&idx.name)
+            };
+            stmts.push(format!(
+                "CREATE {unique}INDEX {idx_ident} ON {qualified} ({cols})"
             ));
         }
     }
@@ -543,13 +626,18 @@ fn common_alter_table_sql(
     Ok(stmts)
 }
 
-fn drop_index_sql(dialect: &dyn DatabaseDialect, qualified_table: &str, index_name: &str) -> String {
+fn drop_index_sql(
+    dialect: &dyn DatabaseDialect,
+    ns: Option<&str>,
+    qualified_table: &str,
+    index_name: &str,
+) -> String {
     match dialect.db_type() {
         DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql | DbType::SqlServer => format!(
             "DROP INDEX {} ON {qualified_table}",
             dialect.quote_identifier(index_name)
         ),
-        _ => format!("DROP INDEX {}", dialect.quote_identifier(index_name)),
+        _ => format!("DROP INDEX {}", dialect.qualified_name(ns, index_name)),
     }
 }
 
@@ -584,7 +672,7 @@ fn mysql_conflict_style(
     }
 }
 
-fn mysql_script_literal(val: &CellValue) -> String {
+fn mysql_literal(val: &CellValue) -> String {
     match val {
         CellValue::String(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
         CellValue::Null => "NULL".into(),
@@ -592,6 +680,19 @@ fn mysql_script_literal(val: &CellValue) -> String {
         CellValue::Int(n) => n.to_string(),
         CellValue::Float(f) if f.is_finite() => f.to_string(),
         CellValue::Float(f) => format!("'{}'", f),
+    }
+}
+
+/// Script-safe MySQL / MariaDB / OceanBase-MySQL literal:
+/// when a string contains `\` or NUL, emit `_utf8mb4 X'...'` so it restores identically
+/// regardless of whether the target session enables `NO_BACKSLASH_ESCAPES` (R-14).
+fn mysql_script_literal(val: &CellValue) -> String {
+    match val {
+        CellValue::String(s) if s.contains('\\') || s.contains('\0') => {
+            format!("_utf8mb4 X'{}'", zql_core::sql_export::encode_hex_upper(s.as_bytes()))
+        }
+        CellValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+        _ => mysql_literal(val),
     }
 }
 
@@ -635,21 +736,10 @@ fn scan_top_level_words_with_offsets(sql: &str) -> Vec<(String, usize, usize)> {
             }
             continue;
         }
-        // Block comment `/* ... */`
+        // Block comment `/* ... */` (nested-aware for SQL Server / PostgreSQL)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                i = len;
-            }
+            let (end, _) = lex::scan_block_comment(sql, i, true);
+            i = end;
             continue;
         }
         // Single-quoted string literal
@@ -730,16 +820,6 @@ fn scan_top_level_words_with_offsets(sql: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
-pub(crate) fn find_top_level_order_by(sql: &str) -> Option<usize> {
-    let words = scan_top_level_words_with_offsets(sql);
-    for pair in words.windows(2) {
-        if pair[0].0 == "ORDER" && pair[1].0 == "BY" {
-            return Some(pair[0].1);
-        }
-    }
-    None
-}
-
 /// Returns the byte offset of a top-level `ORDER BY` clause that would trigger SQL Server
 /// Error 1033 inside a derived table (i.e. lacking `TOP`, `OFFSET`, or `FOR XML`).
 pub(crate) fn sqlserver_bare_order_by_offset(sql: &str) -> Option<usize> {
@@ -780,8 +860,39 @@ pub(crate) fn sqlserver_bare_order_by_offset(sql: &str) -> Option<usize> {
     Some(words[order_idx].1)
 }
 
+#[cfg(test)]
 fn has_top_level_order_by(sql: &str) -> bool {
-    find_top_level_order_by(sql).is_some()
+    mssql_page_flags(sql).1
+}
+
+/// Inspect top-level SQL Server query structure to avoid pagination errors:
+/// Error 10741 (TOP + OFFSET), duplicate OFFSET, Error 145 (DISTINCT + ORDER BY (SELECT NULL)),
+/// and Error 104 (UNION/INTERSECT/EXCEPT + ORDER BY (SELECT NULL)).
+fn mssql_page_flags(sql: &str) -> (bool /* is_cte */, bool /* has_order_by */, bool /* needs_subquery_wrap */) {
+    let words = scan_top_level_words_with_offsets(sql);
+    let is_cte = words.first().is_some_and(|w| w.0 == "WITH");
+    let has_order_by = words
+        .windows(2)
+        .any(|w| w[0].0 == "ORDER" && w[1].0 == "BY");
+    let has_offset = words.iter().any(|w| w.0 == "OFFSET");
+    let has_set_op = words
+        .iter()
+        .any(|w| matches!(w.0.as_str(), "UNION" | "INTERSECT" | "EXCEPT"));
+    let has_leading_top = match words.first().map(|w| w.0.as_str()) {
+        Some("SELECT") => {
+            words.get(1).is_some_and(|w| w.0 == "TOP")
+                || (words
+                    .get(1)
+                    .is_some_and(|w| matches!(w.0.as_str(), "DISTINCT" | "ALL"))
+                    && words.get(2).is_some_and(|w| w.0 == "TOP"))
+        }
+        _ => false,
+    };
+    let has_distinct = words.first().is_some_and(|w| w.0 == "SELECT")
+        && words.get(1).is_some_and(|w| w.0 == "DISTINCT");
+    let needs_subquery_wrap = !is_cte
+        && (has_leading_top || has_offset || (!has_order_by && (has_distinct || has_set_op)));
+    (is_cte, has_order_by, needs_subquery_wrap)
 }
 
 // ============================================================================
@@ -798,7 +909,7 @@ impl DatabaseDialect for MySqlDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
-    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn literal(&self, val: &CellValue) -> String { mysql_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -851,7 +962,7 @@ impl DatabaseDialect for MariaDbDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
-    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn literal(&self, val: &CellValue) -> String { mysql_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -908,7 +1019,7 @@ impl DatabaseDialect for OceanBaseMySqlDialect {
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS CHAR)") }
     fn ddl_commits_implicitly(&self) -> bool { true }
-    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn literal(&self, val: &CellValue) -> String { mysql_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -956,9 +1067,10 @@ impl DatabaseDialect for OracleDialect {
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn pagination_helper_column(&self) -> Option<&'static str> { Some(Self::PAGE_ROW_COL) }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
-        let upper = offset + limit;
+        let clean = lex::prepare_appendable_sql(base_sql, self.db_type());
+        let upper = offset.saturating_add(limit);
         format!(
-            "SELECT * FROM (SELECT dbadmin_page_source.*, ROWNUM {} FROM ({base_sql}) dbadmin_page_source WHERE ROWNUM <= {upper}) WHERE {} > {offset}",
+            "SELECT * FROM (SELECT dbadmin_page_source.*, ROWNUM {} FROM ({clean}) dbadmin_page_source WHERE ROWNUM <= {upper}) WHERE {} > {offset}",
             Self::PAGE_ROW_COL,
             Self::PAGE_ROW_COL
         )
@@ -984,11 +1096,10 @@ impl DatabaseDialect for OracleDialect {
         Some(format!("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = '{sid}'"))
     }
     fn script_temporal_literal(&self, iso_text: &str) -> String {
-        if iso_text.len() <= 10 {
-            format!("DATE '{}'", iso_text.replace('\'', "''"))
-        } else {
-            format!("TIMESTAMP '{}'", iso_text.replace('\'', "''"))
-        }
+        zql_core::sql_export::format_oracle_temporal_literal(iso_text)
+    }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String {
+        format!("HEXTORAW('{}')", zql_core::sql_export::encode_hex_upper(bytes))
     }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
@@ -1067,18 +1178,20 @@ impl DatabaseDialect for OceanBaseOracleDialect {
         OracleDialect.page_query(base_sql, limit, offset)
     }
     fn explain_sql(&self, sql: &str) -> Option<String> {
-        OracleDialect.explain_sql(sql)
+        // R-03: OceanBase Oracle mode uses native `EXPLAIN <sql>` rather than Oracle PLAN_TABLE / DBMS_XPLAN.
+        Some(format!("EXPLAIN {}", sql.trim().trim_end_matches(';')))
     }
-    fn explain_plan_prepare_sql(&self, statement_id: &str, sql: &str) -> Option<String> {
-        OracleDialect.explain_plan_prepare_sql(statement_id, sql)
+    fn explain_plan_prepare_sql(&self, _statement_id: &str, _sql: &str) -> Option<String> {
+        None
     }
-    fn explain_plan_fetch_sql(&self, statement_id: &str) -> Option<String> {
-        OracleDialect.explain_plan_fetch_sql(statement_id)
+    fn explain_plan_fetch_sql(&self, _statement_id: &str) -> Option<String> {
+        None
     }
-    fn explain_plan_cleanup_sql(&self, statement_id: &str) -> Option<String> {
-        OracleDialect.explain_plan_cleanup_sql(statement_id)
+    fn explain_plan_cleanup_sql(&self, _statement_id: &str) -> Option<String> {
+        None
     }
     fn script_temporal_literal(&self, iso_text: &str) -> String { OracleDialect.script_temporal_literal(iso_text) }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String { OracleDialect.script_binary_literal(bytes) }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -1121,6 +1234,7 @@ impl DatabaseDialect for DamengDialect {
     fn supports_multi_row_values(&self) -> bool { false }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn script_temporal_literal(&self, iso_text: &str) -> String { OracleDialect.script_temporal_literal(iso_text) }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String { OracleDialect.script_binary_literal(bytes) }
     fn explain_sql(&self, sql: &str) -> Option<String> {
         Some(format!("EXPLAIN FOR {}", sql.trim().trim_end_matches(';')))
     }
@@ -1159,6 +1273,9 @@ impl DatabaseDialect for PostgreSqlDialect {
     }
     fn fold_unquoted_identifier(&self, ident: &str) -> String { ident.to_ascii_lowercase() }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS TEXT)") }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String {
+        format!("E'\\\\x{}'::bytea", zql_core::sql_export::encode_hex_upper(bytes))
+    }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -1251,24 +1368,54 @@ impl DatabaseDialect for SqlServerDialect {
     fn supports_column_comments(&self) -> bool { true }
     fn supports_cte_result_pushdown(&self) -> bool { false }
     fn result_pushdown_source(&self, sql: &str) -> String {
-        let trimmed = sql.trim();
-        if sqlserver_bare_order_by_offset(trimmed).is_some() {
-            format!("{trimmed}\nOFFSET 0 ROWS")
+        let clean = lex::prepare_appendable_sql(sql, self.db_type());
+        if sqlserver_bare_order_by_offset(&clean).is_some() {
+            let sep = if clean.ends_with('\n') { "" } else { "\n" };
+            format!("{clean}{sep}OFFSET 0 ROWS")
         } else {
-            trimmed.to_string()
+            clean
         }
     }
     fn cast_to_text(&self, expr: &str) -> String { format!("CAST({expr} AS NVARCHAR(MAX))") }
     fn literal(&self, val: &CellValue) -> String { sqlserver_literal(val) }
     fn script_literal(&self, val: &CellValue) -> String { sqlserver_literal(val) }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String {
+        format!("0x{}", zql_core::sql_export::encode_hex_upper(bytes))
+    }
     fn script_statement_separator(&self) -> &'static str { "\nGO" }
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
-        let ordered = if has_top_level_order_by(base_sql) {
-            base_sql.to_string()
+        let clean = lex::prepare_appendable_sql(base_sql, self.db_type());
+        let (is_cte, has_order_by, needs_wrap) = mssql_page_flags(&clean);
+        if limit == 0 {
+            // SQL Server rejects `FETCH NEXT 0 ROWS ONLY` (Error 10744).
+            return if is_cte {
+                let sep = if clean.ends_with('\n') { "" } else { " " };
+                let ordered = if has_order_by {
+                    clean
+                } else {
+                    format!("{clean}{sep}ORDER BY (SELECT NULL)")
+                };
+                format!("{ordered} OFFSET 9223372036854775807 ROWS")
+            } else {
+                let derived = self.result_pushdown_source(&clean);
+                format!("SELECT * FROM ({derived}) zql_page WHERE 1 = 0")
+            };
+        }
+        if needs_wrap {
+            let derived = self.result_pushdown_source(&clean);
+            format!(
+                "SELECT * FROM ({derived}) zql_page ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            )
         } else {
-            format!("{base_sql} ORDER BY (SELECT NULL)")
-        };
-        format!("{ordered} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+            let sep = if clean.ends_with('\n') { "" } else { " " };
+            let ordered = if has_order_by {
+                clean
+            } else {
+                format!("{clean}{sep}ORDER BY (SELECT NULL)")
+            };
+            let sep2 = if ordered.ends_with('\n') { "" } else { " " };
+            format!("{ordered}{sep2}OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+        }
     }
     fn explain_sql(&self, sql: &str) -> Option<String> {
         let clean = sql.trim().trim_end_matches(';');
@@ -1298,14 +1445,11 @@ impl DatabaseDialect for SqlServerDialect {
         common_alter_table_sql(self, ns, table, original, design, false, "ALTER COLUMN")
     }
     fn rename_table_sql(&self, ns: Option<&str>, old: &str, new: &str) -> String {
-        let full = match ns.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => format!("{s}.{old}"),
-            None => old.to_string(),
-        };
+        let full = self.qualified_name(ns, old);
         format!(
             "EXEC sp_rename {}, {}",
-            quote_sql_str_for(DbType::SqlServer, &full),
-            quote_sql_str_for(DbType::SqlServer, new)
+            quote_mssql_nstr(&full),
+            quote_mssql_nstr(new)
         )
     }
     fn schema_objects(&self) -> &dyn SchemaObjectSql { &SQLSERVER_OBJECT_SQL }
@@ -1364,9 +1508,13 @@ impl DatabaseDialect for ClickHouseDialect {
         db_type == DbType::ClickHouse || jdbc_url.to_ascii_lowercase().starts_with("jdbc:clickhouse:")
     }
     fn quote_identifier(&self, ident: &str) -> String { format!("`{}`", ident.replace('`', "``")) }
+    fn supports_column_comments(&self) -> bool { true }
     fn cast_to_text(&self, expr: &str) -> String { format!("toString({expr})") }
-    fn literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
-    fn script_literal(&self, val: &CellValue) -> String { mysql_script_literal(val) }
+    fn literal(&self, val: &CellValue) -> String { mysql_literal(val) }
+    fn script_literal(&self, val: &CellValue) -> String { mysql_literal(val) }
+    fn script_binary_literal(&self, bytes: &[u8]) -> String {
+        format!("unhex('{}')", zql_core::sql_export::encode_hex_upper(bytes))
+    }
     fn ddl_commits_implicitly(&self) -> bool { true }
     fn supports_transactions(&self) -> bool { false }
     fn capabilities(&self) -> DialectCapabilities {
@@ -1381,11 +1529,44 @@ impl DatabaseDialect for ClickHouseDialect {
         }
     }
     fn create_table_sql(&self, ns: Option<&str>, table: &str, design: &TableDesignRequest) -> ZqlResult<Vec<String>> {
-        let mut stmts = common_create_table_sql(self, ns, table, design, false)?;
-        if let Some(first) = stmts.first_mut() {
-            first.push_str(" ENGINE = MergeTree() ORDER BY tuple()");
+        if design.columns.is_empty() {
+            return Err(ZqlError::bad_request(
+                crate::i18n::DialectMsg::AtLeastOneColumnRequired.text(),
+            ));
         }
-        Ok(stmts)
+        let qualified = self.qualified_name(ns, table);
+        let parts: Vec<String> = design
+            .columns
+            .iter()
+            .map(|c| {
+                let mut def = format!("{} {}", self.quote_identifier(&c.name), c.type_name.trim());
+                if let Some(d) = c.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    def.push_str(" DEFAULT ");
+                    def.push_str(d);
+                }
+                if let Some(comment) = c.remarks.as_deref().filter(|r| !r.is_empty()) {
+                    def.push_str(" COMMENT ");
+                    def.push_str(&quote_sql_str_for(DbType::ClickHouse, comment));
+                }
+                def
+            })
+            .collect();
+        let pks: Vec<String> = design
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| self.quote_identifier(&c.name))
+            .collect();
+        let engine_clause = if pks.is_empty() {
+            "ENGINE = MergeTree() ORDER BY tuple()".to_string()
+        } else {
+            let pk_list = pks.join(", ");
+            format!("ENGINE = MergeTree() PRIMARY KEY ({pk_list}) ORDER BY ({pk_list})")
+        };
+        Ok(vec![format!(
+            "CREATE TABLE {qualified} (\n  {}\n) {engine_clause}",
+            parts.join(",\n  ")
+        )])
     }
     fn alter_table_sql(&self, ns: Option<&str>, table: &str, original: &ObjectDetail, design: &TableDesignRequest) -> ZqlResult<Vec<String>> {
         common_alter_table_sql(self, ns, table, original, design, false, "MODIFY COLUMN")
@@ -1505,6 +1686,15 @@ impl DialectRegistry {
     }
 
     pub fn dialect_for(&self, db_type: DbType, jdbc_url: &str) -> Arc<dyn DatabaseDialect> {
+        // P2-3: Prefer exact explicit DbType match before URL prefix probing so e.g.
+        // `(DbType::H2, "jdbc:postgresql://...")` routes to H2Dialect rather than PostgreSqlDialect.
+        let real_count = self.dialects.len().saturating_sub(1);
+        if let Some(exact) = self.dialects[..real_count]
+            .iter()
+            .find(|d| d.db_type() == db_type)
+        {
+            return Arc::clone(exact);
+        }
         self.dialects
             .iter()
             .find(|d| d.supports(db_type, jdbc_url))
@@ -1748,10 +1938,10 @@ mod tests {
             production_confirmation: None,
         };
 
-        // SQL Server: sp_rename, ALTER COLUMN without DEFAULT, ADD without COLUMN keyword
+        // SQL Server: sp_rename (bracket-quoted @objname, unbracketed @newname), ALTER COLUMN without DEFAULT, ADD without COLUMN keyword
         let mssql = reg.dialect_for(DbType::SqlServer, "");
         let ms_stmts = mssql.alter_table_sql(Some("dbo"), "users", &orig, &design).unwrap();
-        assert!(ms_stmts.iter().any(|s| s.contains("EXEC sp_rename N'dbo.users.old_name', N'full_name', 'COLUMN'")));
+        assert!(ms_stmts.iter().any(|s| s.contains("EXEC sp_rename N'[dbo].[users].[old_name]', N'full_name', 'COLUMN'")), "got: {ms_stmts:#?}");
         assert!(ms_stmts.iter().any(|s| s.contains("ALTER TABLE [dbo].[users] ALTER COLUMN [full_name] VARCHAR(120) NOT NULL")));
         assert!(ms_stmts.iter().any(|s| s.contains("ALTER TABLE [dbo].[users] ADD [age] INT") && !s.contains("ADD COLUMN")));
 
@@ -2159,19 +2349,29 @@ mod tests {
 
     #[test]
     fn oracle_ob_oracle_explain_plan_helpers_and_dameng_explain_for() {
-        for dialect in [&OracleDialect as &dyn DatabaseDialect, &OceanBaseOracleDialect] {
-            let prep = dialect
-                .explain_plan_prepare_sql("ZQL_1", "SELECT * FROM emp;")
-                .unwrap();
-            assert_eq!(prep, "EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_1' FOR SELECT * FROM emp");
-            let fetch = dialect.explain_plan_fetch_sql("ZQL_1").unwrap();
-            assert_eq!(
-                fetch,
-                "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', 'ZQL_1', 'ALL'))"
-            );
-            let cleanup = dialect.explain_plan_cleanup_sql("ZQL_1").unwrap();
-            assert_eq!(cleanup, "DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = 'ZQL_1'");
-        }
+        // Oracle uses two-step PLAN_TABLE + DBMS_XPLAN.DISPLAY
+        let ora: &dyn DatabaseDialect = &OracleDialect;
+        let prep = ora
+            .explain_plan_prepare_sql("ZQL_1", "SELECT * FROM emp;")
+            .unwrap();
+        assert_eq!(prep, "EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_1' FOR SELECT * FROM emp");
+        let fetch = ora.explain_plan_fetch_sql("ZQL_1").unwrap();
+        assert_eq!(
+            fetch,
+            "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', 'ZQL_1', 'ALL'))"
+        );
+        let cleanup = ora.explain_plan_cleanup_sql("ZQL_1").unwrap();
+        assert_eq!(cleanup, "DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = 'ZQL_1'");
+
+        // R-03: OceanBase-Oracle uses native single-step `EXPLAIN <sql>` without PLAN_TABLE
+        let ob_ora: &dyn DatabaseDialect = &OceanBaseOracleDialect;
+        assert_eq!(
+            ob_ora.explain_sql("SELECT * FROM emp;").as_deref(),
+            Some("EXPLAIN SELECT * FROM emp")
+        );
+        assert_eq!(ob_ora.explain_plan_prepare_sql("ZQL_1", "SELECT * FROM emp;"), None);
+        assert_eq!(ob_ora.explain_plan_fetch_sql("ZQL_1"), None);
+        assert_eq!(ob_ora.explain_plan_cleanup_sql("ZQL_1"), None);
 
         let dm = DamengDialect;
         assert_eq!(
@@ -2201,5 +2401,389 @@ mod tests {
             );
             assert!(blocking.contains("ALL_OBJECTS"), "got: {blocking}");
         }
+    }
+
+    #[test]
+    fn p1_9_p1_10_fixes_drop_index_schema_clickhouse_ddl_oracle_modify_and_mssql_defaults_rename() {
+        let reg = DialectRegistry::new();
+
+        // P1-9: SQL Server non-ASCII rename must NOT emit NN'...' and must bracket-quote @objname
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        assert_eq!(
+            mssql.rename_table_sql(Some("dbo"), "用户.表", "新表"),
+            "EXEC sp_rename N'[dbo].[用户.表]', N'新表'"
+        );
+        let orig_ms = ObjectDetail {
+            schema_name: Some("dbo".into()),
+            name: "用户表".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![ColumnInfo {
+                name: "旧列".into(),
+                type_name: "NVARCHAR(50)".into(),
+                column_size: Some(50),
+                decimal_digits: None,
+                nullable: false,
+                default_value: Some("((0))".into()),
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            }],
+            primary_keys: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: "v1".into(),
+        };
+        let design_ms = TableDesignRequest {
+            schema_name: Some("dbo".into()),
+            table_name: "用户表".into(),
+            columns: vec![ColumnDesign {
+                original_name: Some("旧列".into()),
+                name: "新列".into(),
+                type_name: "NVARCHAR(50)".into(),
+                nullable: false,
+                default_value: Some("1".into()),
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+            }],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let ms_stmts = mssql
+            .alter_table_sql(Some("dbo"), "用户表", &orig_ms, &design_ms)
+            .unwrap();
+        assert!(
+            ms_stmts
+                .iter()
+                .any(|s| s == "EXEC sp_rename N'[dbo].[用户表].[旧列]', N'新列', 'COLUMN'"),
+            "got: {ms_stmts:#?}"
+        );
+        assert!(
+            !ms_stmts.iter().any(|s| s.contains("NN'")),
+            "must never emit NN': {ms_stmts:#?}"
+        );
+        assert!(
+            ms_stmts
+                .iter()
+                .any(|s| s.contains("sys.default_constraints") && s.contains("DROP CONSTRAINT")),
+            "changing default must drop old default constraint first: {ms_stmts:#?}"
+        );
+        assert!(
+            ms_stmts
+                .iter()
+                .any(|s| s == "ALTER TABLE [dbo].[用户表] ADD DEFAULT 1 FOR [新列]"),
+            "got: {ms_stmts:#?}"
+        );
+
+        // Clearing SQL Server default must drop old default constraint without ADD DEFAULT
+        let mut design_ms_clear = design_ms.clone();
+        design_ms_clear.columns[0].name = "旧列".into();
+        design_ms_clear.columns[0].default_value = None;
+        let ms_clear = mssql
+            .alter_table_sql(Some("dbo"), "用户表", &orig_ms, &design_ms_clear)
+            .unwrap();
+        assert_eq!(ms_clear.len(), 1);
+        assert!(ms_clear[0].contains("sys.default_constraints") && ms_clear[0].contains("DROP CONSTRAINT"));
+
+        // P1-10(1): drop_index_sql qualifies schema on PG/Oracle/DM/H2
+        for db in [DbType::PostgreSql, DbType::Oracle, DbType::OceanBaseOracle, DbType::Dameng, DbType::H2] {
+            let d = reg.dialect_for(db, "");
+            let orig_idx = ObjectDetail {
+                schema_name: Some("sales".into()),
+                name: "orders".into(),
+                object_type: "TABLE".into(),
+                remarks: None,
+                columns: vec![ColumnInfo {
+                    name: "id".into(),
+                    type_name: "INT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                }],
+                primary_keys: vec!["id".into()],
+                indexes: vec![zql_core::IndexInfo {
+                    name: "idx_orders_code".into(),
+                    unique: false,
+                    columns: vec!["id".into()],
+                    index_type: None,
+                    primary_key_backing: false,
+                }],
+                foreign_keys: vec![],
+                incoming_foreign_keys: vec![],
+                structure_version: "v1".into(),
+            };
+            let design_drop_idx = TableDesignRequest {
+                schema_name: Some("sales".into()),
+                table_name: "orders".into(),
+                columns: vec![ColumnDesign {
+                    original_name: Some("id".into()),
+                    name: "id".into(),
+                    type_name: "INT".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: None,
+                }],
+                indexes: vec![],
+                expected_structure_version: None,
+                production_confirmation: None,
+            };
+            let stmts = d
+                .alter_table_sql(Some("sales"), "orders", &orig_idx, &design_drop_idx)
+                .unwrap();
+            assert_eq!(
+                stmts,
+                vec!["DROP INDEX \"sales\".\"idx_orders_code\""],
+                "{db:?} must schema-qualify DROP INDEX"
+            );
+        }
+
+        // P1-10(2): ClickHouse create_table_sql uses ENGINE = MergeTree() PRIMARY KEY (...) ORDER BY (...)
+        // with inline COMMENT and never emits invalid inline PRIMARY KEY or COMMENT ON COLUMN
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+        let ch_design = TableDesignRequest {
+            schema_name: Some("analytics".into()),
+            table_name: "events".into(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: None,
+                    name: "id".into(),
+                    type_name: "Int64".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: Some("事件 ID".into()),
+                },
+                ColumnDesign {
+                    original_name: None,
+                    name: "msg".into(),
+                    type_name: "String".into(),
+                    nullable: true,
+                    default_value: Some("''".into()),
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                },
+            ],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let ch_stmts = ch.create_table_sql(Some("analytics"), "events", &ch_design).unwrap();
+        assert_eq!(ch_stmts.len(), 1);
+        assert!(ch_stmts[0].contains("`id` Int64 COMMENT '事件 ID'"), "got: {}", ch_stmts[0]);
+        assert!(
+            ch_stmts[0].ends_with(") ENGINE = MergeTree() PRIMARY KEY (`id`) ORDER BY (`id`)"),
+            "got: {}",
+            ch_stmts[0]
+        );
+        assert!(!ch_stmts[0].contains("COMMENT ON COLUMN"));
+
+        // P1-10(3): Oracle MODIFY omits NOT NULL when nullability unchanged (prevents ORA-01442)
+        // and emits explicit NULL when toggling NOT NULL -> nullable, plus DEFAULT NULL on clear.
+        let ora = reg.dialect_for(DbType::Oracle, "");
+        let orig_ora = ObjectDetail {
+            schema_name: Some("APP".into()),
+            name: "USERS".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![
+                ColumnInfo {
+                    name: "CODE".into(),
+                    type_name: "VARCHAR2(20)".into(),
+                    column_size: Some(20),
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: Some("'A'".into()),
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "NICK".into(),
+                    type_name: "VARCHAR2(50)".into(),
+                    column_size: Some(50),
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            primary_keys: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: "v1".into(),
+        };
+        let design_ora = TableDesignRequest {
+            schema_name: Some("APP".into()),
+            table_name: "USERS".into(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: Some("CODE".into()),
+                    name: "CODE".into(),
+                    type_name: "VARCHAR2(60)".into(),
+                    nullable: false, // unchanged -> must NOT emit NOT NULL
+                    default_value: None, // cleared -> emits DEFAULT NULL
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                },
+                ColumnDesign {
+                    original_name: Some("NICK".into()),
+                    name: "NICK".into(),
+                    type_name: "VARCHAR2(50)".into(),
+                    nullable: true, // NOT NULL -> nullable -> must emit NULL
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                },
+            ],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let ora_stmts = ora
+            .alter_table_sql(Some("APP"), "USERS", &orig_ora, &design_ora)
+            .unwrap();
+        assert!(
+            ora_stmts.contains(&"ALTER TABLE \"APP\".\"USERS\" MODIFY (\"CODE\" VARCHAR2(60) DEFAULT NULL)".to_string()),
+            "got: {ora_stmts:#?}"
+        );
+        assert!(
+            ora_stmts.contains(&"ALTER TABLE \"APP\".\"USERS\" MODIFY (\"NICK\" VARCHAR2(50) NULL)".to_string()),
+            "got: {ora_stmts:#?}"
+        );
+
+        // SQL Server Error 5074 avoidance: when changing both column type and existing default,
+        // DROP CONSTRAINT must precede ALTER COLUMN, which must precede ADD DEFAULT.
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        let orig_ms = ObjectDetail {
+            schema_name: Some("dbo".into()),
+            name: "items".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: vec![ColumnInfo {
+                name: "qty".into(),
+                type_name: "INT".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: false,
+                default_value: Some("((0))".into()),
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            }],
+            primary_keys: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: "v1".into(),
+        };
+        let design_ms = TableDesignRequest {
+            schema_name: Some("dbo".into()),
+            table_name: "items".into(),
+            columns: vec![ColumnDesign {
+                original_name: Some("qty".into()),
+                name: "qty".into(),
+                type_name: "BIGINT".into(),
+                nullable: false,
+                default_value: Some("1".into()),
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+            }],
+            indexes: vec![],
+            expected_structure_version: None,
+            production_confirmation: None,
+        };
+        let ms_stmts = mssql
+            .alter_table_sql(Some("dbo"), "items", &orig_ms, &design_ms)
+            .unwrap();
+        assert_eq!(ms_stmts.len(), 3, "got: {ms_stmts:#?}");
+        assert!(ms_stmts[0].contains("DROP CONSTRAINT"), "got: {ms_stmts:#?}");
+        assert!(ms_stmts[1].contains("ALTER COLUMN [qty] BIGINT NOT NULL"), "got: {ms_stmts:#?}");
+        assert!(ms_stmts[2].contains("ADD DEFAULT 1 FOR [qty]"), "got: {ms_stmts:#?}");
+    }
+
+    #[test]
+    fn p2_2_p2_3_r02_r14_pagination_registry_priority_and_script_literals() {
+        let reg = DialectRegistry::new();
+
+        // P2-3: Explicit DbType::H2 takes priority over PostgreSQL wire-protocol JDBC URL
+        let h2_pg = reg.dialect_for(DbType::H2, "jdbc:postgresql://localhost:5435/mem");
+        assert_eq!(h2_pg.db_type(), DbType::H2);
+        let h2_pg2 = reg.dialect_for(DbType::H2, "postgresql://localhost:5435/mem");
+        assert_eq!(h2_pg2.db_type(), DbType::H2);
+
+        // P2-2 + R-02: Oracle offset + limit saturates without overflow, guards trailing `--`
+        let ora = reg.dialect_for(DbType::Oracle, "");
+        let ora_huge = ora.page_query("SELECT * FROM emp -- note", 100, usize::MAX - 10);
+        assert!(ora_huge.contains(&format!("ROWNUM <= {}", usize::MAX)));
+        assert!(ora_huge.contains("SELECT * FROM emp -- note\n) dbadmin_page_source"));
+
+        // P2-2 + R-02: SQL Server handles trailing `;`, `--`, TOP, OFFSET, DISTINCT, UNION, limit==0
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        assert!(
+            !mssql.page_query("SELECT * FROM emp;", 10, 0).contains(';'),
+            "trailing semicolon must be stripped"
+        );
+        assert!(
+            mssql
+                .page_query("SELECT * FROM emp -- note", 10, 0)
+                .contains("SELECT * FROM emp -- note\nORDER BY (SELECT NULL)"),
+        );
+        let top_paged = mssql.page_query("SELECT TOP 5 * FROM emp ORDER BY id", 10, 0);
+        assert!(top_paged.starts_with("SELECT * FROM (SELECT TOP 5 * FROM emp ORDER BY id) zql_page ORDER BY (SELECT NULL)"));
+        let distinct_paged = mssql.page_query("SELECT DISTINCT dept FROM emp", 10, 0);
+        assert!(distinct_paged.starts_with("SELECT * FROM (SELECT DISTINCT dept FROM emp) zql_page"));
+        let union_paged = mssql.page_query("SELECT id FROM a UNION SELECT id FROM b", 10, 0);
+        assert!(union_paged.starts_with("SELECT * FROM (SELECT id FROM a UNION SELECT id FROM b) zql_page"));
+        let zero_paged = mssql.page_query("SELECT * FROM emp", 0, 0);
+        assert!(!zero_paged.contains("FETCH NEXT 0"), "must avoid Error 10744: {zero_paged}");
+        assert!(zero_paged.contains("WHERE 1 = 0"));
+
+        // R-14: MySQL script_literal uses _utf8mb4 X'...' for backslash strings; Oracle temporal & binary literals
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        let hex_expected = zql_core::sql_export::encode_hex_upper(r"C:\data\test".as_bytes());
+        assert_eq!(
+            mysql.script_literal(&CellValue::String(r"C:\data\test".into())),
+            format!("_utf8mb4 X'{hex_expected}'")
+        );
+        assert_eq!(
+            mysql.script_literal(&CellValue::String("O'Reilly".into())),
+            "'O''Reilly'"
+        );
+        assert_eq!(
+            ora.script_temporal_literal("2026-09-09T12:34:56.789+08:00"),
+            "TO_TIMESTAMP_TZ('2026-09-09 12:34:56.789+08:00', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')"
+        );
+        assert_eq!(ora.script_binary_literal(&[0xDE, 0xAD]), "HEXTORAW('DEAD')");
+        assert_eq!(
+            reg.dialect_for(DbType::PostgreSql, "").script_binary_literal(&[0xDE, 0xAD]),
+            "E'\\\\xDEAD'::bytea"
+        );
+        assert_eq!(mssql.script_binary_literal(&[0xDE, 0xAD]), "0xDEAD");
+        assert_eq!(
+            reg.dialect_for(DbType::ClickHouse, "").script_binary_literal(&[0xDE, 0xAD]),
+            "unhex('DEAD')"
+        );
     }
 }

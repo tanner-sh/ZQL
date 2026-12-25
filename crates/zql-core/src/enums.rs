@@ -1108,6 +1108,7 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "SESSION_KILL",
     "CONNECTION_ARCHIVE_EXPORT",
     "CONNECTION_ARCHIVE_IMPORT",
+    "CONFIG_ARCHIVE_IMPORT",
     "BACKUP_TASK_CREATE",
     "BACKUP_TASK_UPDATE",
     "BACKUP_TASK_DELETE",
@@ -1245,6 +1246,7 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "SESSION_KILL" => m(CoreMsg::AuditSessionKill, Connection, true),
         "CONNECTION_ARCHIVE_EXPORT" => m(CoreMsg::AuditConnectionArchiveExport, Security, true),
         "CONNECTION_ARCHIVE_IMPORT" => m(CoreMsg::AuditConnectionArchiveImport, Security, true),
+        "CONFIG_ARCHIVE_IMPORT" => m(CoreMsg::AuditConfigArchiveImport, Security, true),
         "BACKUP_TASK_CREATE" => m(CoreMsg::AuditBackupTaskCreate, Backup, false),
         "BACKUP_TASK_UPDATE" => m(CoreMsg::AuditBackupTaskUpdate, Backup, false),
         "BACKUP_TASK_DELETE" => m(CoreMsg::AuditBackupTaskDelete, Backup, true),
@@ -1449,7 +1451,7 @@ mod tests {
             );
         }
 
-        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 124);
+        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 125);
         for &action in KNOWN_AUDIT_ACTIONS {
             let zh_cn = audit_action_meta_for(action, Locale::ZhCn).expect("zh-CN meta");
             let zh_tw = audit_action_meta_for(action, Locale::ZhTw).expect("zh-TW meta");

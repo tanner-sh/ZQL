@@ -217,17 +217,86 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
         }
     }
 
-    fn dependencies_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
-        Some(
-            "SELECT DISTINCT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind AS ref_kind \
-             FROM pg_depend d \
-             JOIN pg_rewrite r ON r.oid = d.objid \
-             JOIN pg_class c ON c.oid = r.ev_class \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             JOIN pg_class refc ON refc.oid = d.refobjid \
-             JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
-             WHERE n.nspname = COALESCE($1, current_schema()) AND c.relname = $2 AND refc.oid <> c.oid",
-        )
+    fn dependencies_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::View | SchemaObjectKind::MaterializedView => Some(
+                "SELECT DISTINCT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind::text AS ref_kind \
+                 FROM pg_depend d \
+                 JOIN pg_rewrite r ON r.oid = d.objid \
+                 JOIN pg_class c ON c.oid = r.ev_class \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_class refc ON refc.oid = d.refobjid \
+                 JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
+                 WHERE n.nspname = COALESCE($1, current_schema()) AND c.relname = $2 AND refc.oid <> c.oid",
+            ),
+            SchemaObjectKind::Sequence => Some(
+                "SELECT DISTINCT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind::text AS ref_kind \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+                 JOIN pg_class refc ON d.refclassid = 'pg_class'::regclass AND refc.oid = d.refobjid \
+                 JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
+                 WHERE c.relkind = 'S' AND n.nspname = COALESCE($1, current_schema()) AND c.relname = $2 AND refc.oid <> c.oid",
+            ),
+            SchemaObjectKind::Trigger => Some(
+                "SELECT DISTINCT ref_schema, ref_name, ref_kind FROM ( \
+                   SELECT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind::text AS ref_kind \
+                   FROM pg_trigger t \
+                   JOIN pg_class c ON c.oid = t.tgrelid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid \
+                   JOIN pg_class refc ON d.refclassid = 'pg_class'::regclass AND refc.oid = d.refobjid \
+                   JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
+                   WHERE NOT t.tgisinternal AND n.nspname = COALESCE($1, current_schema()) AND t.tgname = $2 \
+                   UNION \
+                   SELECT fn.nspname AS ref_schema, p.proname AS ref_name, 'f' AS ref_kind \
+                   FROM pg_trigger t \
+                   JOIN pg_class c ON c.oid = t.tgrelid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN pg_proc p ON p.oid = t.tgfoid \
+                   JOIN pg_namespace fn ON fn.oid = p.pronamespace \
+                   WHERE NOT t.tgisinternal AND n.nspname = COALESCE($1, current_schema()) AND t.tgname = $2 \
+                 ) deps",
+            ),
+            SchemaObjectKind::Procedure => Some(
+                "SELECT DISTINCT ref_schema, ref_name, ref_kind FROM ( \
+                   SELECT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind::text AS ref_kind \
+                   FROM pg_proc p \
+                   JOIN pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid \
+                   JOIN pg_class refc ON d.refclassid = 'pg_class'::regclass AND refc.oid = d.refobjid \
+                   JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
+                   WHERE p.prokind = 'p' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 \
+                   UNION \
+                   SELECT refn.nspname AS ref_schema, refp.proname AS ref_name, refp.prokind::text AS ref_kind \
+                   FROM pg_proc p \
+                   JOIN pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid \
+                   JOIN pg_proc refp ON d.refclassid = 'pg_proc'::regclass AND refp.oid = d.refobjid \
+                   JOIN pg_namespace refn ON refn.oid = refp.pronamespace \
+                   WHERE p.prokind = 'p' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 AND refp.oid <> p.oid \
+                 ) deps",
+            ),
+            SchemaObjectKind::Function => Some(
+                "SELECT DISTINCT ref_schema, ref_name, ref_kind FROM ( \
+                   SELECT refn.nspname AS ref_schema, refc.relname AS ref_name, refc.relkind::text AS ref_kind \
+                   FROM pg_proc p \
+                   JOIN pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid \
+                   JOIN pg_class refc ON d.refclassid = 'pg_class'::regclass AND refc.oid = d.refobjid \
+                   JOIN pg_namespace refn ON refn.oid = refc.relnamespace \
+                   WHERE p.prokind = 'f' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 \
+                   UNION \
+                   SELECT refn.nspname AS ref_schema, refp.proname AS ref_name, refp.prokind::text AS ref_kind \
+                   FROM pg_proc p \
+                   JOIN pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid \
+                   JOIN pg_proc refp ON d.refclassid = 'pg_proc'::regclass AND refp.oid = d.refobjid \
+                   JOIN pg_namespace refn ON refn.oid = refp.pronamespace \
+                   WHERE p.prokind = 'f' AND n.nspname = COALESCE($1, current_schema()) AND p.proname = $2 AND refp.oid <> p.oid \
+                 ) deps",
+            ),
+        }
     }
 
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
@@ -499,10 +568,7 @@ impl SchemaObjectSql for OracleObjectSql {
     }
 
     fn refresh_sql(&self, ns: Option<&str>, name: &str) -> Option<String> {
-        let target = match ns.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => format!("{s}.{name}"),
-            None => name.to_string(),
-        };
+        let target = qual(ns, name, quote_double);
         Some(format!(
             "BEGIN DBMS_MVIEW.REFRESH('{}', 'C'); END;",
             target.replace('\'', "''")
@@ -601,12 +667,38 @@ impl SchemaObjectSql for SqlServerObjectSql {
         }
     }
 
-    fn detail_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
-        Some(
-            "SELECT m.definition AS source FROM sys.sql_modules m \
-             JOIN sys.objects o ON o.object_id = m.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id \
-             WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) AND o.name = @P2",
-        )
+    fn detail_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
+        match kind {
+            SchemaObjectKind::Sequence => Some(
+                "SELECT CONCAT('CREATE SEQUENCE ', QUOTENAME(s.name), '.', QUOTENAME(seq.name), \
+                 ' START WITH ', CAST(seq.start_value AS NVARCHAR(64)), \
+                 ' INCREMENT BY ', CAST(seq.increment AS NVARCHAR(64)), \
+                 ' MINVALUE ', CAST(seq.minimum_value AS NVARCHAR(64)), \
+                 ' MAXVALUE ', CAST(seq.maximum_value AS NVARCHAR(64)), \
+                 CASE WHEN seq.is_cycling = 1 THEN ' CYCLE' ELSE ' NO CYCLE' END, \
+                 CASE WHEN seq.cache_size IS NOT NULL THEN CONCAT(' CACHE ', seq.cache_size) ELSE '' END, \
+                 ';') AS source, \
+                 CAST(seq.start_value AS NVARCHAR(64)) AS start_value, \
+                 CAST(seq.minimum_value AS NVARCHAR(64)) AS min_value, \
+                 CAST(seq.maximum_value AS NVARCHAR(64)) AS max_value, \
+                 CAST(seq.increment AS NVARCHAR(64)) AS increment_by, \
+                 seq.is_cycling AS cycle, \
+                 seq.cache_size AS cache_size, \
+                 CAST(seq.current_value AS NVARCHAR(64)) AS last_value \
+                 FROM sys.sequences seq \
+                 JOIN sys.schemas s ON s.schema_id = seq.schema_id \
+                 WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) AND seq.name = @P2",
+            ),
+            SchemaObjectKind::View
+            | SchemaObjectKind::Trigger
+            | SchemaObjectKind::Procedure
+            | SchemaObjectKind::Function => Some(
+                "SELECT m.definition AS source FROM sys.sql_modules m \
+                 JOIN sys.objects o ON o.object_id = m.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE s.name = COALESCE(@P1, SCHEMA_NAME()) AND o.name = @P2",
+            ),
+            _ => None,
+        }
     }
 
     fn dependencies_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
@@ -1013,5 +1105,49 @@ mod tests {
         let parts = ORACLE_OBJECT_SQL.oracle_table_partitions_sql().unwrap();
         assert!(parts.contains("ALL_TAB_PARTITIONS"));
         assert_eq!(parts.matches('?').count(), 2);
+    }
+
+    #[test]
+    fn p2_4_fixes_mssql_sequence_detail_pg_non_view_dependencies_and_oracle_mv_refresh_quoting() {
+        // SQL Server Sequence detail must query sys.sequences (not sys.sql_modules)
+        let seq_sql = SQLSERVER_OBJECT_SQL
+            .detail_sql(SchemaObjectKind::Sequence)
+            .unwrap();
+        assert!(seq_sql.contains("sys.sequences"));
+        assert!(!seq_sql.contains("sys.sql_modules"));
+        assert!(seq_sql.contains("@P1") && seq_sql.contains("@P2"));
+        assert_eq!(SQLSERVER_OBJECT_SQL.detail_sql(SchemaObjectKind::MaterializedView), None);
+
+        // PostgreSQL dependencies_sql must support non-view objects without requiring pg_rewrite
+        let pg_seq_dep = POSTGRESQL_OBJECT_SQL
+            .dependencies_sql(SchemaObjectKind::Sequence)
+            .unwrap();
+        assert!(!pg_seq_dep.contains("pg_rewrite") && pg_seq_dep.contains("c.relkind = 'S'"));
+        let pg_trig_dep = POSTGRESQL_OBJECT_SQL
+            .dependencies_sql(SchemaObjectKind::Trigger)
+            .unwrap();
+        assert!(!pg_trig_dep.contains("pg_rewrite") && pg_trig_dep.contains("pg_trigger"));
+        let pg_fn_dep = POSTGRESQL_OBJECT_SQL
+            .dependencies_sql(SchemaObjectKind::Function)
+            .unwrap();
+        assert!(!pg_fn_dep.contains("pg_rewrite") && pg_fn_dep.contains("p.prokind = 'f'"));
+        let pg_proc_dep = POSTGRESQL_OBJECT_SQL
+            .dependencies_sql(SchemaObjectKind::Procedure)
+            .unwrap();
+        assert!(!pg_proc_dep.contains("pg_rewrite") && pg_proc_dep.contains("p.prokind = 'p'"));
+
+        // Oracle MV refresh_sql must double-quote schema and object name (prevents case/comma issues)
+        assert_eq!(
+            ORACLE_OBJECT_SQL.refresh_sql(Some("App"), "mv_sales").as_deref(),
+            Some("BEGIN DBMS_MVIEW.REFRESH('\"App\".\"mv_sales\"', 'C'); END;")
+        );
+        assert_eq!(
+            ORACLE_OBJECT_SQL.refresh_sql(Some("HR"), "mv_a,mv_b").as_deref(),
+            Some("BEGIN DBMS_MVIEW.REFRESH('\"HR\".\"mv_a,mv_b\"', 'C'); END;")
+        );
+        assert_eq!(
+            ORACLE_OBJECT_SQL.refresh_sql(None, "mv'1").as_deref(),
+            Some("BEGIN DBMS_MVIEW.REFRESH('\"mv''1\"', 'C'); END;")
+        );
     }
 }

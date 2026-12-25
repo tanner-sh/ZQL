@@ -3,6 +3,7 @@ pub mod dialects;
 pub mod formatter;
 pub mod i18n;
 pub mod join_miner;
+pub(crate) mod lex;
 pub mod object_sql;
 pub mod parameters;
 pub mod pushdown;

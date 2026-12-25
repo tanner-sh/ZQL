@@ -1,3 +1,4 @@
+use crate::lex;
 use std::ops::Range;
 use zql_core::DbType;
 use serde::{Deserialize, Serialize};
@@ -146,14 +147,22 @@ impl SqlSplitter {
         let is_oracle_family = db_type.is_oracle_family() && custom_delimiter.is_none();
         let is_sqlite = db_type == DbType::Sqlite && custom_delimiter.is_none();
         let is_mysql_family = db_type.is_mysql_compatible();
+        let is_pg = db_type == DbType::PostgreSql;
+        let nested_comments = lex::supports_nested_block_comments(db_type);
         let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
         let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
 
         let mut stmt_start: Option<usize> = None;
         let mut last_non_ws_end: usize = 0;
         let mut i: usize = 0;
+        let mut cond_comment_depth: usize = 0;
         let mut in_plsql_block = false;
         let mut plsql_checked = false;
+        let mut plsql_depth: usize = 0;
+        let mut plsql_after_stmt_semi = false;
+        let mut is_mysql_routine = false;
+        let mut mysql_routine_checked = false;
+        let mut mysql_block_depth: usize = 0;
         let mut is_sqlite_trigger = false;
         let mut sqlite_trigger_checked = false;
         let mut sqlite_block_depth: usize = 0;
@@ -169,7 +178,7 @@ impl SqlSplitter {
             let at_line_start = i == 0 || bytes[i - 1] == b'\n';
 
             // 1. Standalone line directives when not inside strings/comments
-            if at_line_start {
+            if at_line_start && cond_comment_depth == 0 {
                 let line_end = find_line_end(bytes, i);
                 let line_trimmed = sql[i..line_end].trim();
 
@@ -183,6 +192,11 @@ impl SqlSplitter {
                         delimiter = rest.to_string();
                         in_plsql_block = false;
                         plsql_checked = false;
+                        plsql_depth = 0;
+                        plsql_after_stmt_semi = false;
+                        is_mysql_routine = false;
+                        mysql_routine_checked = false;
+                        mysql_block_depth = 0;
                         i = advance_past_newline(bytes, line_end);
                         continue;
                     }
@@ -195,6 +209,8 @@ impl SqlSplitter {
                     }
                     in_plsql_block = false;
                     plsql_checked = false;
+                    plsql_depth = 0;
+                    plsql_after_stmt_semi = false;
                     i = advance_past_newline(bytes, line_end);
                     continue;
                 }
@@ -206,6 +222,8 @@ impl SqlSplitter {
                     }
                     in_plsql_block = false;
                     plsql_checked = false;
+                    plsql_depth = 0;
+                    plsql_after_stmt_semi = false;
                     i = advance_past_newline(bytes, line_end);
                     continue;
                 }
@@ -219,8 +237,8 @@ impl SqlSplitter {
                 continue;
             }
 
-            // Line comment `--`
-            if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            // Line comment `--` (enforces MySQL trailing whitespace/control/EOF rule)
+            if lex::is_dash_line_comment(bytes, i, db_type) {
                 let end = find_line_end(bytes, i + 2);
                 hidden(i..end, false);
                 i = end;
@@ -233,23 +251,40 @@ impl SqlSplitter {
                 i = end;
                 continue;
             }
-            // Block comment `/* ... */`
+            // MySQL / MariaDB executable conditional comment `/*!...*/` / `/*M!...*/`:
+            // NOT skipped as inert comment; starts/continues the active statement.
+            if let Some(open_end) = lex::match_mysql_conditional_comment_open(bytes, i, db_type) {
+                if stmt_start.is_none() {
+                    stmt_start = Some(i);
+                    plsql_checked = false;
+                    in_plsql_block = false;
+                    plsql_depth = 0;
+                    plsql_after_stmt_semi = false;
+                    mysql_routine_checked = false;
+                    is_mysql_routine = false;
+                    mysql_block_depth = 0;
+                    sqlite_trigger_checked = false;
+                    is_sqlite_trigger = false;
+                    sqlite_block_depth = 0;
+                }
+                cond_comment_depth += 1;
+                i = open_end;
+                last_non_ws_end = i;
+                continue;
+            }
+            // Closing `*/` of an active MySQL conditional comment
+            if cond_comment_depth > 0 && b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                cond_comment_depth -= 1;
+                i += 2;
+                last_non_ws_end = i;
+                continue;
+            }
+            // Regular block comment `/* ... */` (nested for PostgreSQL & SQL Server)
             if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 let start = i;
-                i += 2;
-                let mut closed = false;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    i = len;
-                }
-                hidden(start..i, closed);
+                let (end, closed) = lex::scan_block_comment(sql, i, nested_comments);
+                hidden(start..end, closed);
+                i = end;
                 continue;
             }
 
@@ -258,6 +293,11 @@ impl SqlSplitter {
                 stmt_start = Some(i);
                 plsql_checked = false;
                 in_plsql_block = false;
+                plsql_depth = 0;
+                plsql_after_stmt_semi = false;
+                mysql_routine_checked = false;
+                is_mysql_routine = false;
+                mysql_block_depth = 0;
                 sqlite_trigger_checked = false;
                 is_sqlite_trigger = false;
                 sqlite_block_depth = 0;
@@ -270,6 +310,13 @@ impl SqlSplitter {
                 in_plsql_block = looks_like_plsql_block(head);
             }
 
+            // Detect MySQL/MariaDB/OB-MySQL routine/trigger/event or MariaDB BEGIN NOT ATOMIC once per statement
+            if is_mysql_family && !mysql_routine_checked && delimiter == ";" {
+                mysql_routine_checked = true;
+                let head = &sql[stmt_start.unwrap()..];
+                is_mysql_routine = looks_like_mysql_routine(head, db_type);
+            }
+
             // Detect SQLite CREATE [TEMP|TEMPORARY] TRIGGER statement once per statement
             if is_sqlite && !sqlite_trigger_checked {
                 sqlite_trigger_checked = true;
@@ -277,69 +324,56 @@ impl SqlSplitter {
                 is_sqlite_trigger = looks_like_sqlite_trigger(head);
             }
 
-            // Single-quoted string literal
-            if b == b'\'' {
-                let start = i;
-                let mut closed = false;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && backslash_escapes_quote && i + 1 < len {
-                        let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
-                        i += 1 + next_len;
-                        continue;
-                    }
-                    if bytes[i] == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                    i += ch_len;
-                }
-                hidden(start..i, closed);
+            // PostgreSQL C-style escape string `E'...'` / `e'...'`
+            if is_pg
+                && let Some((end, closed)) = lex::scan_pg_escape_string(sql, i)
+            {
+                hidden(i..end, closed);
+                i = end;
                 last_non_ws_end = i;
                 continue;
             }
 
-            // Double-quoted or backtick identifier
-            if b == b'"' || b == b'`' {
-                let quote = b;
-                i += 1;
-                while i < len {
-                    if bytes[i] == quote {
-                        if i + 1 < len && bytes[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                    i += ch_len;
-                }
+            // Oracle / OB-Oracle / Dameng alternative quoting `q'[...]'` / `Q'{...}'` / `nq'...'`
+            if db_type.is_oracle_family()
+                && let Some((end, closed)) = lex::scan_oracle_q_string(sql, i)
+            {
+                hidden(i..end, closed);
+                i = end;
+                last_non_ws_end = i;
+                continue;
+            }
+
+            // Single-quoted string literal
+            if b == b'\'' {
+                let start = i;
+                let (end, closed) = lex::scan_single_quoted_string(sql, i, backslash_escapes_quote);
+                hidden(start..end, closed);
+                i = end;
+                last_non_ws_end = i;
+                continue;
+            }
+
+            // Double-quoted string/identifier (supports `\"` escape in MySQL family)
+            if b == b'"' {
+                let (end, _) = lex::scan_quoted_ident_or_str(sql, i, b'"', is_mysql_family);
+                i = end;
+                last_non_ws_end = i;
+                continue;
+            }
+
+            // Backtick identifier
+            if b == b'`' {
+                let (end, _) = lex::scan_quoted_ident_or_str(sql, i, b'`', false);
+                i = end;
                 last_non_ws_end = i;
                 continue;
             }
 
             // SQL Server bracket identifier `[...]`
             if is_sqlserver && b == b'[' {
-                i += 1;
-                while i < len {
-                    if bytes[i] == b']' {
-                        if i + 1 < len && bytes[i + 1] == b']' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                    i += ch_len;
-                }
+                let (end, _) = lex::scan_bracket_ident(sql, i);
+                i = end;
                 last_non_ws_end = i;
                 continue;
             }
@@ -347,21 +381,127 @@ impl SqlSplitter {
             // PostgreSQL / H2 dollar-quoted string `$tag$...$tag$`
             if supports_dollar_quote
                 && b == b'$'
-                && let Some(tag_end) = match_dollar_tag(bytes, i)
+                && let Some((end, closed)) = lex::scan_dollar_quoted_string(sql, i)
             {
-                let start = i;
-                let tag = &bytes[i..=tag_end];
-                i = tag_end + 1;
-                let mut found_end = None;
-                while i + tag.len() <= len {
-                    if &bytes[i..i + tag.len()] == tag {
-                        found_end = Some(i + tag.len());
-                        break;
+                hidden(i..end, closed);
+                i = end;
+                last_non_ws_end = i;
+                continue;
+            }
+
+            // Track Oracle PL/SQL BEGIN/CASE ... END depth and split cleanly if a standalone `/`
+            // was omitted before a subsequent top-level `CREATE` object (R-07).
+            if is_oracle_family && in_plsql_block && delimiter == ";" {
+                if b == b';' {
+                    if plsql_depth == 0 {
+                        plsql_after_stmt_semi = true;
                     }
                     i += 1;
+                    last_non_ws_end = i;
+                    continue;
                 }
-                i = found_end.unwrap_or(len);
-                hidden(start..i, found_end.is_some());
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let word_start = i;
+                    let preceded_by_dot = word_start > 0 && bytes[word_start - 1] == b'.';
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let word = &sql[word_start..i];
+                    if !preceded_by_dot
+                        && plsql_after_stmt_semi
+                        && plsql_depth == 0
+                        && word.eq_ignore_ascii_case("CREATE")
+                    {
+                        // Previous PL/SQL unit omitted its standalone `/` before a new CREATE statement:
+                        // emit the finished PL/SQL unit (keeping its trailing `;`) and start a new statement.
+                        if let Some(st) = stmt_start.take() {
+                            push_stmt(st, last_non_ws_end, word_start);
+                        }
+                        stmt_start = Some(word_start);
+                        plsql_checked = true;
+                        in_plsql_block = looks_like_plsql_block(&sql[word_start..]);
+                        plsql_depth = 0;
+                        plsql_after_stmt_semi = false;
+                        last_non_ws_end = i;
+                        continue;
+                    }
+                    plsql_after_stmt_semi = false;
+                    if preceded_by_dot {
+                        last_non_ws_end = i;
+                        continue;
+                    }
+                    if word.eq_ignore_ascii_case("BEGIN")
+                        || (plsql_depth > 0 && word.eq_ignore_ascii_case("CASE"))
+                    {
+                        plsql_depth += 1;
+                    } else if plsql_depth > 0 && word.eq_ignore_ascii_case("END") {
+                        if let Some((next_w, next_end)) = peek_next_ascii_word(sql, i, db_type) {
+                            if next_w.eq_ignore_ascii_case("IF")
+                                || next_w.eq_ignore_ascii_case("LOOP")
+                            {
+                                // `END IF` / `END LOOP` do NOT close BEGIN/CASE
+                                i = next_end;
+                            } else if next_w.eq_ignore_ascii_case("CASE") {
+                                plsql_depth -= 1;
+                                i = next_end;
+                            } else {
+                                plsql_depth -= 1;
+                            }
+                        } else {
+                            plsql_depth -= 1;
+                        }
+                    }
+                    last_non_ws_end = i;
+                    continue;
+                }
+            }
+
+            // Track BEGIN / CASE ... END nesting inside MySQL routines without explicit DELIMITER (R-06)
+            if is_mysql_family
+                && is_mysql_routine
+                && delimiter == ";"
+                && cond_comment_depth == 0
+                && (b.is_ascii_alphabetic() || b == b'_')
+            {
+                let word_start = i;
+                let preceded_by_dot = word_start > 0 && bytes[word_start - 1] == b'.';
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if preceded_by_dot {
+                    last_non_ws_end = i;
+                    continue;
+                }
+                let word = &sql[word_start..i];
+                if word.eq_ignore_ascii_case("BEGIN") {
+                    let is_tx_start = peek_next_ascii_word(sql, i, db_type)
+                        .is_some_and(|(nw, _)| {
+                            nw.eq_ignore_ascii_case("WORK") || nw.eq_ignore_ascii_case("TRANSACTION")
+                        });
+                    if !is_tx_start {
+                        mysql_block_depth += 1;
+                    }
+                } else if mysql_block_depth > 0 && word.eq_ignore_ascii_case("CASE") {
+                    mysql_block_depth += 1;
+                } else if mysql_block_depth > 0 && word.eq_ignore_ascii_case("END") {
+                    if let Some((next_w, next_end)) = peek_next_ascii_word(sql, i, db_type) {
+                        if next_w.eq_ignore_ascii_case("IF")
+                            || next_w.eq_ignore_ascii_case("LOOP")
+                            || next_w.eq_ignore_ascii_case("WHILE")
+                            || next_w.eq_ignore_ascii_case("REPEAT")
+                        {
+                            // Compound control-flow closers do NOT decrement BEGIN/CASE depth
+                            i = next_end;
+                        } else if next_w.eq_ignore_ascii_case("CASE") {
+                            mysql_block_depth -= 1;
+                            i = next_end;
+                        } else {
+                            mysql_block_depth -= 1;
+                        }
+                    } else {
+                        mysql_block_depth -= 1;
+                    }
+                }
                 last_non_ws_end = i;
                 continue;
             }
@@ -369,8 +509,13 @@ impl SqlSplitter {
             // Track BEGIN / CASE ... END nesting inside SQLite CREATE TRIGGER statements
             if is_sqlite && is_sqlite_trigger && delimiter == ";" && (b.is_ascii_alphabetic() || b == b'_') {
                 let word_start = i;
+                let preceded_by_dot = word_start > 0 && bytes[word_start - 1] == b'.';
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
+                }
+                if preceded_by_dot {
+                    last_non_ws_end = i;
+                    continue;
                 }
                 let word = &sql[word_start..i];
                 if word.eq_ignore_ascii_case("BEGIN")
@@ -385,9 +530,11 @@ impl SqlSplitter {
             }
 
             // Check statement delimiter (not active inside SQL Server default GO mode, Oracle PL/SQL blocks,
-            // or SQLite trigger BEGIN..END bodies)
-            let split_on_delim = (!is_sqlserver || split_sqlserver_semicolons)
+            // MySQL routine BEGIN..END bodies, SQLite trigger BEGIN..END bodies, or inside `/*!...*/`)
+            let split_on_delim = cond_comment_depth == 0
+                && (!is_sqlserver || split_sqlserver_semicolons)
                 && !(is_oracle_family && in_plsql_block && delimiter == ";")
+                && !(is_mysql_family && is_mysql_routine && mysql_block_depth > 0 && delimiter == ";")
                 && !(is_sqlite && is_sqlite_trigger && sqlite_block_depth > 0 && delimiter == ";");
             if split_on_delim && sql[i..].starts_with(&delimiter) {
                 if let Some(st) = stmt_start.take() {
@@ -396,6 +543,11 @@ impl SqlSplitter {
                 i += delimiter.len();
                 in_plsql_block = false;
                 plsql_checked = false;
+                plsql_depth = 0;
+                plsql_after_stmt_semi = false;
+                is_mysql_routine = false;
+                mysql_routine_checked = false;
+                mysql_block_depth = 0;
                 is_sqlite_trigger = false;
                 sqlite_trigger_checked = false;
                 sqlite_block_depth = 0;
@@ -411,6 +563,180 @@ impl SqlSplitter {
         if let Some(st) = stmt_start.take() {
             push_stmt(st, last_non_ws_end, i);
         }
+    }
+}
+
+/// Peek the next ASCII word after `start`, skipping whitespace and SQL comments.
+/// Returns `Some((word_slice, word_end_offset))` if the next non-comment token is an ASCII word.
+fn peek_next_ascii_word(sql: &str, start: usize, db_type: DbType) -> Option<(&str, usize)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let is_mysql = db_type.is_mysql_compatible();
+    let nested = lex::supports_nested_block_comments(db_type);
+    let mut i = start;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if lex::is_dash_line_comment(bytes, i, db_type) {
+            i = find_line_end(bytes, i + 2);
+            continue;
+        }
+        if is_mysql && b == b'#' {
+            i = find_line_end(bytes, i + 1);
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let (end, _) = lex::scan_block_comment(sql, i, nested);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ws = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            return Some((&sql[ws..i], i));
+        }
+        return None;
+    }
+    None
+}
+
+/// Detect MySQL / MariaDB / OceanBase-MySQL compound routine/trigger/event definitions
+/// (`CREATE [OR REPLACE] [DEFINER = user@host] PROCEDURE|FUNCTION|TRIGGER|EVENT`)
+/// and MariaDB compound `BEGIN NOT ATOMIC` blocks so `;` inside `BEGIN..END` is not split.
+fn looks_like_mysql_routine(head: &str, db_type: DbType) -> bool {
+    let bytes = head.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+
+    while i < len && words.len() < 12 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if lex::is_dash_line_comment(bytes, i, db_type) {
+            i = find_line_end(bytes, i + 2);
+            continue;
+        }
+        if b == b'#' {
+            i = find_line_end(bytes, i + 1);
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let (end, _) = lex::scan_block_comment(head, i, false);
+            i = end;
+            continue;
+        }
+        if b == b'\'' {
+            let (end, _) = lex::scan_single_quoted_string(head, i, true);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            let (end, _) = lex::scan_quoted_ident_or_str(head, i, b'"', true);
+            i = end;
+            continue;
+        }
+        if b == b'`' {
+            let (end, _) = lex::scan_quoted_ident_or_str(head, i, b'`', false);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ws = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let w = head[ws..i].to_ascii_uppercase();
+            // Skip `DEFINER = user@host` clause tokens without exhausting the lookahead budget
+            if w == "DEFINER" {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'=' {
+                    j += 1;
+                    // Skip user [@ host] (identifiers, strings, or CURRENT_USER[()])
+                    for _ in 0..4 {
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j >= len {
+                            break;
+                        }
+                        match bytes[j] {
+                            b'\'' => j = lex::scan_single_quoted_string(head, j, true).0,
+                            b'"' => j = lex::scan_quoted_ident_or_str(head, j, b'"', true).0,
+                            b'`' => j = lex::scan_quoted_ident_or_str(head, j, b'`', false).0,
+                            b'@' => j += 1,
+                            b'(' => {
+                                while j < len && bytes[j] != b')' {
+                                    j += 1;
+                                }
+                                if j < len {
+                                    j += 1;
+                                }
+                            }
+                            c if c.is_ascii_alphanumeric() || c == b'_' => {
+                                let t_start = j;
+                                while j < len
+                                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                                {
+                                    j += 1;
+                                }
+                                let tok = &head[t_start..j];
+                                if matches!(
+                                    tok.to_ascii_uppercase().as_str(),
+                                    "PROCEDURE"
+                                        | "FUNCTION"
+                                        | "TRIGGER"
+                                        | "EVENT"
+                                        | "VIEW"
+                                        | "TABLE"
+                                ) {
+                                    j = t_start;
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            words.push(w);
+            continue;
+        }
+        if b == b';' {
+            break;
+        }
+        i += lex::utf8_char_len(head, i);
+    }
+
+    match words.first().map(String::as_str) {
+        Some("CREATE") => {
+            for w in words.iter().skip(1) {
+                match w.as_str() {
+                    "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT" => return true,
+                    "TABLE" | "VIEW" | "INDEX" | "DATABASE" | "SCHEMA" | "USER" | "ROLE"
+                    | "TABLESPACE" | "SERVER" => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        Some("BEGIN") if db_type == DbType::MariaDb => {
+            words.get(1).map(String::as_str) == Some("NOT")
+                && words.get(2).map(String::as_str) == Some("ATOMIC")
+        }
+        _ => false,
     }
 }
 
@@ -698,5 +1024,145 @@ mod tests {
         assert_eq!(temp_stmts.len(), 2);
         assert!(temp_stmts[0].sql.ends_with("END"));
         assert_eq!(temp_stmts[1].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn p0_3_p1_2_handles_pg_escape_oracle_q_mysql_quotes_nested_comments_and_conditional_comments() {
+        // PostgreSQL E'\'' escape string
+        let pg = SqlSplitter::split(r"SELECT E'\'' ; DELETE FROM orders;", DbType::PostgreSql, None);
+        assert_eq!(pg.len(), 2);
+        assert_eq!(pg[0].sql, r"SELECT E'\''");
+        assert_eq!(pg[1].sql, "DELETE FROM orders");
+
+        // Oracle q'[...]' with paired & same-char delimiters and nq'[...]'
+        let ora = SqlSplitter::split(
+            "SELECT q'[a; 'b' ; c]', Q'{x;y}', q'(m;n)', q'<p;q>', q'!r;s!', nq'[z;]' FROM DUAL; SELECT 2 FROM DUAL;",
+            DbType::Oracle,
+            None,
+        );
+        assert_eq!(ora.len(), 2, "got: {ora:#?}");
+        assert_eq!(ora[1].sql, "SELECT 2 FROM DUAL");
+
+        // MySQL double-quoted `\"` escape
+        let my_dq = SqlSplitter::split(r#"SELECT "\"" ; SELECT 2;"#, DbType::MySql, None);
+        assert_eq!(my_dq.len(), 2);
+        assert_eq!(my_dq[0].sql, r#"SELECT "\"" "#.trim());
+        assert_eq!(my_dq[1].sql, "SELECT 2");
+
+        // Nested block comments in PG & SQL Server
+        let pg_nested = SqlSplitter::split(
+            "SELECT 1 /* outer /* inner ; */ still comment ; */ ; SELECT 2;",
+            DbType::PostgreSql,
+            None,
+        );
+        assert_eq!(pg_nested.len(), 2);
+        assert_eq!(pg_nested[1].sql, "SELECT 2");
+
+        // MySQL conditional comment statement (mysqldump style) must NOT be silently dropped
+        let my_cond = SqlSplitter::split(
+            "/*!40101 SET NAMES utf8mb4 */; SELECT 1;",
+            DbType::MySql,
+            None,
+        );
+        assert_eq!(my_cond.len(), 2, "got: {my_cond:#?}");
+        assert_eq!(my_cond[0].sql, "/*!40101 SET NAMES utf8mb4 */");
+        assert_eq!(my_cond[1].sql, "SELECT 1");
+
+        // MySQL/MariaDB `--1` is arithmetic `-(-1)`, NOT a comment that swallows `; DELETE ...`
+        for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
+            let arith = SqlSplitter::split(
+                "SELECT 1 /*!50000 --1*/ ; DELETE FROM users;",
+                db,
+                None,
+            );
+            assert_eq!(arith.len(), 2, "{db:?} got: {arith:#?}");
+            assert_eq!(arith[1].sql, "DELETE FROM users");
+        }
+    }
+
+    #[test]
+    fn r06_mysql_routines_without_delimiter_and_end_if_loop_while_repeat_case() {
+        let sql = "\
+            CREATE DEFINER=`root`@`localhost` PROCEDURE p_demo(IN x INT)\n\
+            BEGIN\n\
+              IF x > 0 THEN\n\
+                SELECT 1;\n\
+              END IF;\n\
+              CASE x\n\
+                WHEN 1 THEN SELECT 'a';\n\
+                ELSE SELECT 'b';\n\
+              END CASE;\n\
+              lbl: LOOP\n\
+                LEAVE lbl;\n\
+              END LOOP lbl;\n\
+              WHILE x > 0 DO\n\
+                SET x = x - 1;\n\
+              END WHILE;\n\
+              REPEAT\n\
+                SET x = x + 1;\n\
+              UNTIL x > 5\n\
+              END REPEAT;\n\
+            END;\n\
+            SELECT 42;";
+        for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
+            let stmts = SqlSplitter::split(sql, db, None);
+            assert_eq!(stmts.len(), 2, "{db:?} got: {stmts:#?}");
+            assert!(stmts[0].sql.starts_with("CREATE DEFINER="));
+            assert!(stmts[0].sql.ends_with("END"));
+            assert_eq!(stmts[1].sql, "SELECT 42");
+        }
+
+        // Plain BEGIN; transaction in MySQL must STILL split normally
+        let tx = SqlSplitter::split("BEGIN; INSERT INTO t VALUES (1); COMMIT;", DbType::MySql, None);
+        assert_eq!(tx.len(), 3);
+
+        // MariaDB BEGIN NOT ATOMIC compound block without DELIMITER stays intact
+        let maria = SqlSplitter::split(
+            "BEGIN NOT ATOMIC\n  IF 1 = 1 THEN SELECT 1; END IF;\nEND;\nSELECT 2;",
+            DbType::MariaDb,
+            None,
+        );
+        assert_eq!(maria.len(), 2, "got: {maria:#?}");
+        assert_eq!(maria[1].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn r07_oracle_plsql_missing_slash_splits_before_subsequent_create_without_breaking_package_body() {
+        // Two PL/SQL procedures where standalone `/` was omitted between them
+        let missing_slash = "\
+            CREATE OR REPLACE PROCEDURE p1 AS\n\
+            BEGIN\n\
+              IF 1 = 1 THEN NULL; END IF;\n\
+            END;\n\
+            CREATE OR REPLACE PROCEDURE p2 AS\n\
+            BEGIN\n\
+              NULL;\n\
+            END;\n\
+            /";
+        let stmts = SqlSplitter::split(missing_slash, DbType::Oracle, None);
+        assert_eq!(stmts.len(), 2, "got: {stmts:#?}");
+        assert!(stmts[0].sql.contains("PROCEDURE p1") && stmts[0].sql.ends_with("END;"));
+        assert!(stmts[1].sql.contains("PROCEDURE p2") && stmts[1].sql.ends_with("END;"));
+
+        // Package spec followed by package body without `/`
+        let pkg_pair = "\
+            CREATE OR REPLACE PACKAGE pkg AS\n\
+              PROCEDURE p1;\n\
+            END pkg;\n\
+            CREATE OR REPLACE PACKAGE BODY pkg AS\n\
+              PROCEDURE p1 IS\n\
+              BEGIN\n\
+                NULL;\n\
+              END p1;\n\
+              PROCEDURE p2 IS\n\
+              BEGIN\n\
+                NULL;\n\
+              END p2;\n\
+            END pkg;\n\
+            /";
+        let pkg_stmts = SqlSplitter::split(pkg_pair, DbType::Oracle, None);
+        assert_eq!(pkg_stmts.len(), 2, "got: {pkg_stmts:#?}");
+        assert!(pkg_stmts[0].sql.contains("PACKAGE pkg AS"));
+        assert!(pkg_stmts[1].sql.contains("PROCEDURE p1 IS") && pkg_stmts[1].sql.contains("PROCEDURE p2 IS"));
     }
 }

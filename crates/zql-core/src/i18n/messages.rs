@@ -198,6 +198,7 @@ crate::define_messages! {
         AuditSessionKill => ("终止数据库会话", "終止資料庫工作階段", "Kill Database Session"),
         AuditConnectionArchiveExport => ("导出连接配置", "匯出連線設定", "Export Connection Archive"),
         AuditConnectionArchiveImport => ("导入连接配置", "匯入連線設定", "Import Connection Archive"),
+        AuditConfigArchiveImport => ("导入配置归档", "匯入設定封存", "Import Configuration Archive"),
         AuditBackupTaskCreate => ("新建备份任务", "新增備份任務", "Create Backup Task"),
         AuditBackupTaskUpdate => ("修改备份任务", "修改備份任務", "Update Backup Task"),
         AuditBackupTaskDelete => ("删除备份任务", "刪除備份任務", "Delete Backup Task"),

@@ -5,7 +5,11 @@ use std::fmt;
 
 pub const PASSWORD_MASK: &str = "******";
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+fn redact_opt(value: &Option<String>) -> Option<&'static str> {
+    value.as_ref().map(|_| "<redacted>")
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SshTunnelConfig {
     pub enabled: bool,
@@ -18,6 +22,23 @@ pub struct SshTunnelConfig {
     pub passphrase: Option<String>,
     pub server_fingerprint: Option<String>,
     pub skip_host_key_check: bool,
+}
+
+impl fmt::Debug for SshTunnelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshTunnelConfig")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth_mode", &self.auth_mode)
+            .field("password", &redact_opt(&self.password))
+            .field("private_key", &redact_opt(&self.private_key))
+            .field("passphrase", &redact_opt(&self.passphrase))
+            .field("server_fingerprint", &self.server_fingerprint)
+            .field("skip_host_key_check", &self.skip_host_key_check)
+            .finish()
+    }
 }
 
 impl Default for SshTunnelConfig {
@@ -74,7 +95,7 @@ pub struct ConnectionProfile {
     pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRequest {
     pub name: String,
@@ -93,6 +114,78 @@ pub struct ConnectionRequest {
     pub init_sql: Option<String>,
     pub description: Option<String>,
     pub ssh: Option<SshTunnelConfig>,
+}
+
+impl fmt::Debug for ConnectionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionRequest")
+            .field("name", &self.name)
+            .field("db_type", &self.db_type)
+            .field("jdbc_url", &redact_url_credentials(&self.jdbc_url))
+            .field("username", &self.username)
+            .field("password", &redact_opt(&self.password))
+            .field("environment", &self.environment)
+            .field("readonly", &self.readonly)
+            .field("driver_mode", &self.driver_mode)
+            .field("group_name", &self.group_name)
+            .field("tags", &self.tags)
+            .field("default_schema", &self.default_schema)
+            .field("init_sql", &self.init_sql)
+            .field("description", &self.description)
+            .field("ssh", &self.ssh)
+            .finish()
+    }
+}
+
+/// Redact inline password components in connection URLs (e.g. `scheme://user:pass@host` or
+/// `password=secret` query/semicolon parameters) before emitting in debug output.
+fn redact_url_credentials(url: &str) -> String {
+    let mut out = url.to_string();
+    // 1. Redact `://user:pass@host` userinfo password
+    if let Some(scheme_pos) = out.find("://") {
+        let after = scheme_pos + 3;
+        let authority_end = out[after..]
+            .find(['/', '?', ';'])
+            .map(|p| after + p)
+            .unwrap_or(out.len());
+        if let Some(at_rel) = out[after..authority_end].rfind('@') {
+            let at_pos = after + at_rel;
+            if let Some(colon_rel) = out[after..at_pos].find(':') {
+                let pass_start = after + colon_rel + 1;
+                out.replace_range(pass_start..at_pos, "<redacted>");
+            }
+        }
+    }
+    // 2. Redact `password=...` / `pwd=...` parameters delimited by `;`, `&`, or `?`
+    let lower = out.to_ascii_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for key in ["password=", "pwd="] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let pos = search_from + rel;
+            let at_boundary = pos == 0
+                || matches!(
+                    lower.as_bytes()[pos - 1],
+                    b'?' | b'&' | b';' | b' '
+                );
+            let val_start = pos + key.len();
+            if at_boundary && val_start <= out.len() {
+                let val_end = out[val_start..]
+                    .find([';', '&', ' '])
+                    .map(|p| val_start + p)
+                    .unwrap_or(out.len());
+                if val_end > val_start {
+                    ranges.push((val_start, val_end));
+                }
+            }
+            search_from = val_start;
+        }
+    }
+    ranges.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (s, e) in ranges {
+        out.replace_range(s..e, "<redacted>");
+    }
+    out
 }
 
 /// Runtime readiness and tier metadata for a single `DbType`.
@@ -765,5 +858,51 @@ mod tests {
         assert!(multi_json.contains("\"extraResultSets\""));
         let downgraded: SqlResult = serde_json::from_str(&multi_json).unwrap();
         assert_eq!(downgraded, base);
+    }
+
+    #[test]
+    fn p1_7_credential_structs_redact_secrets_in_debug() {
+        let ssh = SshTunnelConfig {
+            enabled: true,
+            host: "bastion.internal".into(),
+            port: 22,
+            username: "ops".into(),
+            auth_mode: SshAuthMode::PrivateKey,
+            password: Some("ssh-secret-pw".into()),
+            private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----\nTOPSECRET".into()),
+            passphrase: Some("key-passphrase-123".into()),
+            server_fingerprint: Some("SHA256:abc".into()),
+            skip_host_key_check: false,
+        };
+        let ssh_dbg = format!("{ssh:?}");
+        assert!(!ssh_dbg.contains("ssh-secret-pw"));
+        assert!(!ssh_dbg.contains("TOPSECRET"));
+        assert!(!ssh_dbg.contains("key-passphrase-123"));
+        assert!(ssh_dbg.contains("<redacted>"));
+        assert!(ssh_dbg.contains("bastion.internal"));
+
+        let req = ConnectionRequest {
+            name: "prod-pg".into(),
+            db_type: DbType::PostgreSql,
+            jdbc_url: "postgresql://admin:inline-url-pw@db.example:5432/app?password=qsecret".into(),
+            username: "admin".into(),
+            password: Some("db-super-secret".into()),
+            environment: Environment::Prod,
+            readonly: false,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: Some(ssh),
+        };
+        let req_dbg = format!("{req:?}");
+        assert!(!req_dbg.contains("db-super-secret"));
+        assert!(!req_dbg.contains("inline-url-pw"));
+        assert!(!req_dbg.contains("qsecret"));
+        assert!(!req_dbg.contains("TOPSECRET"));
+        assert!(req_dbg.contains("prod-pg"));
+        assert!(req_dbg.contains("<redacted>"));
     }
 }

@@ -209,13 +209,96 @@ fn tokenize_sql(sql: &str) -> Vec<Token> {
             }
             continue;
         }
-        // Block comment /* ... */
+        // Block comment /* ... */ (supports nested comments /* /* */ */)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+            continue;
+        }
+        // PostgreSQL C-style escape string literal `E'...'` / `e'...'`
+        if matches!(b, b'E' | b'e')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            let text = sql[start..i].to_string();
+            tokens.push(Token {
+                kind: TokenKind::StringLiteral,
+                value: text.clone(),
+                text,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        // Oracle alternative quoting literal `q'<delim>...<delim>'` / `nq'...'`
+        if let Some(q_end) = scan_oracle_q_literal(sql, i) {
+            let text = sql[i..q_end].to_string();
+            tokens.push(Token {
+                kind: TokenKind::StringLiteral,
+                value: text.clone(),
+                text,
+                start: i,
+                end: q_end,
+            });
+            i = q_end;
+            continue;
+        }
+        // PostgreSQL dollar-quoted string literal `$tag$...$tag$`
+        if b == b'$'
+            && let Some(tag_end) = match_dollar_tag(bytes, i)
+        {
+            let start = i;
+            let tag = &bytes[i..=tag_end];
+            i = tag_end + 1;
+            let mut found_end = None;
+            while i + tag.len() <= len {
+                if &bytes[i..i + tag.len()] == tag {
+                    found_end = Some(i + tag.len());
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(len);
+            i = found_end.unwrap_or(len);
+            let text = sql[start..i].to_string();
+            tokens.push(Token {
+                kind: TokenKind::StringLiteral,
+                value: text.clone(),
+                text,
+                start,
+                end: i,
+            });
             continue;
         }
         // Single-quoted string literal
@@ -231,7 +314,8 @@ fn tokenize_sql(sql: &str) -> Vec<Token> {
                     i += 1;
                     break;
                 }
-                i += 1;
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
             }
             let text = sql[start..i].to_string();
             tokens.push(Token {
@@ -243,7 +327,7 @@ fn tokenize_sql(sql: &str) -> Vec<Token> {
             });
             continue;
         }
-        // Quoted identifiers: "...", `...`, [...]
+        // Quoted identifiers: "...", `...`, [...] (supports doubled `""`, `` `` ``, `]]`)
         if b == b'"' || b == b'`' || b == b'[' {
             let close = if b == b'[' { b']' } else { b };
             let start = i;
@@ -251,7 +335,7 @@ fn tokenize_sql(sql: &str) -> Vec<Token> {
             let mut val = String::new();
             while i < len {
                 if bytes[i] == close {
-                    if close != b']' && i + 1 < len && bytes[i + 1] == close {
+                    if i + 1 < len && bytes[i + 1] == close {
                         val.push(close as char);
                         i += 2;
                         continue;
@@ -574,6 +658,73 @@ fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some(j);
+        }
+        if j == start + 1 && b.is_ascii_digit() {
+            return None;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        if j - start > 32 {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn scan_oracle_q_literal(sql: &str, start: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    let delim_pos = if matches!(bytes[start], b'q' | b'Q')
+        && start + 2 < len
+        && bytes[start + 1] == b'\''
+    {
+        start + 2
+    } else if matches!(bytes[start], b'n' | b'N')
+        && start + 3 < len
+        && matches!(bytes[start + 1], b'q' | b'Q')
+        && bytes[start + 2] == b'\''
+    {
+        start + 3
+    } else {
+        return None;
+    };
+    let open_ch = sql[delim_pos..].chars().next()?;
+    if open_ch.is_ascii_whitespace() {
+        return None;
+    }
+    let close_ch = match open_ch {
+        '[' => ']',
+        '(' => ')',
+        '{' => '}',
+        '<' => '>',
+        other => other,
+    };
+    let mut i = delim_pos + open_ch.len_utf8();
+    while i < len {
+        let ch = sql[i..].chars().next()?;
+        let next = i + ch.len_utf8();
+        if ch == close_ch && next < len && bytes[next] == b'\'' {
+            return Some(next + 1);
+        }
+        i = next;
+    }
+    Some(len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,5 +860,27 @@ mod tests {
                 .name,
             "recent"
         );
+    }
+
+    #[test]
+    fn p3_2_handles_mssql_escaped_brackets_dollar_quotes_pg_escape_and_oracle_q_strings() {
+        let k = known(&["orders", "odd]table"]);
+        // T-SQL `]]` inside bracketed identifier unescapes to `odd]table`
+        let mssql = "SELECT * FROM [odd]]table] JOIN orders ON 1 = 1";
+        assert!(find_unknown_objects(mssql, &k).is_empty());
+        let resolved = find_sql_object_ref_at_offset(mssql, mssql.find("odd").unwrap()).unwrap();
+        assert_eq!(resolved.name, "odd]table");
+
+        // PG dollar-quoted string and E'...' escape string must not trigger false unknown tables
+        let pg = r"SELECT $$FROM fake_dollar_tbl$$, E'it\'s FROM fake_escape_tbl' FROM orders";
+        assert!(find_unknown_objects(pg, &k).is_empty());
+
+        // Oracle q'[...]' alternative quoting must not leak table names
+        let ora = "SELECT q'[FROM fake_q_tbl']' FROM orders";
+        assert!(find_unknown_objects(ora, &k).is_empty());
+
+        // Nested block comment must not leak table names
+        let nested = "SELECT /* outer /* inner */ FROM fake_comment_tbl */ 1 FROM orders";
+        assert!(find_unknown_objects(nested, &k).is_empty());
     }
 }
