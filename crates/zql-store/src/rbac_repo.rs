@@ -2,6 +2,7 @@ pub mod admin;
 use crate::{
     crypto::{CryptoService, hex_encode},
     db::{Store, int_to_bool, sqlite_err},
+    i18n::{self, StoreMsg},
 };
 use argon2::{
     Argon2,
@@ -109,11 +110,11 @@ impl Store {
     ) -> ZqlResult<AppUserRecord> {
         let username = username.trim();
         if username.is_empty() {
-            return Err(ZqlError::bad_request("Username cannot be empty"));
+            return Err(ZqlError::bad_request(StoreMsg::RbacUsernameEmpty.text()));
         }
         if password.len() < 8 {
             return Err(ZqlError::bad_request(
-                "Password must be at least 8 characters",
+                StoreMsg::RbacPasswordTooShort.text(),
             ));
         }
         let hash = hash_password_argon2(password)?;
@@ -145,7 +146,9 @@ impl Store {
         )
         .optional()
         .map_err(sqlite_err)?
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("User {id} not found")))
+        .ok_or_else(|| {
+            ZqlError::not_found(ErrorCode::NotFound, i18n::format_rbac_user_not_found(id))
+        })
     }
 
     pub fn get_user_by_username(&self, username: &str) -> ZqlResult<Option<AppUserRecord>> {
@@ -204,12 +207,16 @@ impl Store {
         };
 
         let (user_id, pw_hash, enabled, failed_attempts, locked_until) = row.ok_or_else(|| {
-            ZqlError::new(401, ErrorCode::AuthRequired, "Invalid username or password")
+            ZqlError::new(
+                401,
+                ErrorCode::AuthRequired,
+                StoreMsg::RbacInvalidCredentials.text(),
+            )
         })?;
         if !enabled {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
-                "User account is disabled",
+                StoreMsg::RbacAccountDisabled.text(),
             ));
         }
         if let Some(lock_str) = locked_until.as_deref()
@@ -219,7 +226,7 @@ impl Store {
             return Err(ZqlError::new(
                 423,
                 ErrorCode::AccessDenied,
-                "Account is temporarily locked due to repeated failed login attempts",
+                StoreMsg::RbacAccountLocked.text(),
             ));
         }
 
@@ -243,7 +250,7 @@ impl Store {
             return Err(ZqlError::new(
                 401,
                 ErrorCode::AuthRequired,
-                "Invalid username or password",
+                StoreMsg::RbacInvalidCredentials.text(),
             ));
         }
 
@@ -369,7 +376,7 @@ impl Store {
         let mode = access_mode.trim().to_ascii_uppercase();
         if mode != "OPEN" && mode != "RESTRICTED" {
             return Err(ZqlError::bad_request(
-                "access_mode must be OPEN or RESTRICTED",
+                StoreMsg::RbacAccessModeOpenOrRestricted.text(),
             ));
         }
         let now = Utc::now().to_rfc3339();
@@ -402,7 +409,9 @@ impl Store {
     ) -> ZqlResult<()> {
         let gtype = grantee_type.trim().to_ascii_uppercase();
         if gtype != "USER" && gtype != "GROUP" {
-            return Err(ZqlError::bad_request("grantee_type must be USER or GROUP"));
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacGranteeMustBeUserOrGroup.text(),
+            ));
         }
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
@@ -528,14 +537,14 @@ impl Store {
         let scope = connection_scope.trim().to_ascii_uppercase();
         if scope != "ALL" && scope != "SELECTED" {
             return Err(ZqlError::bad_request(
-                "connection_scope must be ALL or SELECTED",
+                StoreMsg::RbacTokenScopeAllOrSelected.text(),
             ));
         }
         if scope == "SELECTED" && connection_ids.is_empty() {
             return Err(ZqlError::new(
                 400,
                 ErrorCode::ConnectionScopeRequired,
-                "SELECTED scope requires at least one connection_id",
+                StoreMsg::RbacSelectedScopeRequiresConnection.text(),
             ));
         }
 

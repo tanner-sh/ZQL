@@ -100,7 +100,47 @@ zql_core::define_messages! {
             "This SQL file cannot be executed again."
         ),
 
-        // RBAC admin errors
+        // RBAC auth, user & admin errors
+        RbacUsernameEmpty => (
+            "用户名不能为空。",
+            "使用者名稱不能為空。",
+            "Username cannot be empty."
+        ),
+        RbacPasswordTooShort => (
+            "密码长度至少为 8 个字符。",
+            "密碼長度至少為 8 個字元。",
+            "Password must be at least 8 characters."
+        ),
+        RbacInvalidCredentials => (
+            "用户名或密码错误。",
+            "使用者名稱或密碼錯誤。",
+            "Invalid username or password."
+        ),
+        RbacAccountDisabled => (
+            "该用户账号已被禁用。",
+            "此使用者帳號已停用。",
+            "User account is disabled."
+        ),
+        RbacAccountLocked => (
+            "由于多次登录失败，该账号已暂时锁定，请稍后重试。",
+            "由於多次登入失敗，此帳號已暫時鎖定，請稍後再試。",
+            "Account is temporarily locked due to repeated failed login attempts."
+        ),
+        RbacAccessModeOpenOrRestricted => (
+            "访问模式必须为 OPEN 或 RESTRICTED。",
+            "存取模式必須為 OPEN 或 RESTRICTED。",
+            "Access mode must be OPEN or RESTRICTED."
+        ),
+        RbacTokenScopeAllOrSelected => (
+            "令牌授权范围必须为 ALL 或 SELECTED。",
+            "權杖授權範圍必須為 ALL 或 SELECTED。",
+            "Token connection scope must be ALL or SELECTED."
+        ),
+        RbacSelectedScopeRequiresConnection => (
+            "授权范围为 SELECTED 时至少需要指定一个连接。",
+            "授權範圍為 SELECTED 時至少需要指定一個連線。",
+            "SELECTED connection scope requires at least one connection."
+        ),
         RbacCannotModifySelfRole => (
             "不能删除、停用或降低当前登录账号的角色。",
             "無法刪除、停用或降低目前登入帳號的角色。",
@@ -374,10 +414,24 @@ pub(crate) fn format_key_file_missing_parent(path: impl Display) -> String {
     }
 }
 
+// RBAC formatters
+pub(crate) fn format_rbac_user_not_found(id: i64) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("用户 #{id} 不存在。"),
+        Locale::ZhTw => format!("使用者 #{id} 不存在。"),
+        Locale::En => format!("User #{id} not found."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zql_core::i18n::{assert_messages_valid, contains_cjk, with_locale};
+    use crate::Store;
+    use crate::rbac_repo::{DEFAULT_LOCKOUT_THRESHOLD, admin::UserInput};
+    use zql_core::{
+        ConnectionPermission, ErrorCode,
+        i18n::{assert_messages_valid, contains_cjk, with_locale},
+    };
 
     #[test]
     fn store_dictionary_is_complete_and_clean() {
@@ -408,10 +462,174 @@ mod tests {
                 format_keychain_sync_failed("denied"),
                 format_keychain_unavailable("missing"),
                 format_key_file_missing_parent("key"),
+                format_rbac_user_not_found(42),
             ] {
                 assert!(!s.trim().is_empty());
                 assert!(!contains_cjk(&s), "English formatter leaked CJK: {s}");
             }
         });
+    }
+
+    #[test]
+    fn rbac_repo_errors_follow_scoped_locale_across_all_three_languages() {
+        let store = Store::open_in_memory("rbac-i18n-test-key").unwrap();
+        let admin = store
+            .create_local_user("admin_i18n", "Admin", "AdminPass#2026!", "ADMIN")
+            .unwrap();
+        let active = store
+            .create_local_user("alice_i18n", "Alice", "AlicePass#2026!", "OPERATOR")
+            .unwrap();
+        let disabled = store
+            .create_local_user("disabled_i18n", "Disabled", "DisabledPass#2026!", "VIEWER")
+            .unwrap();
+        store
+            .save_local_user(
+                Some(disabled.id),
+                Some(admin.id),
+                &UserInput {
+                    username: disabled.username.clone(),
+                    display_name: disabled.display_name.clone(),
+                    role: disabled.role.clone(),
+                    enabled: false,
+                    password: None,
+                },
+            )
+            .unwrap();
+        let locked = store
+            .create_local_user("locked_i18n", "Locked", "LockedPass#2026!", "VIEWER")
+            .unwrap();
+        for _ in 0..DEFAULT_LOCKOUT_THRESHOLD {
+            let err = store
+                .authenticate_local_user(&locked.username, "WrongPass#2026!")
+                .unwrap_err();
+            assert_eq!(err.status, 401);
+            assert_eq!(err.code, ErrorCode::AuthRequired);
+        }
+
+        for &loc in Locale::ALL {
+            with_locale(loc, || {
+                // create_local_user validation errors
+                let empty_user = store
+                    .create_local_user("   ", "Empty", "ValidPass#2026!", "VIEWER")
+                    .unwrap_err();
+                assert_eq!(empty_user.status, 400);
+                assert_eq!(empty_user.message, StoreMsg::RbacUsernameEmpty.get(loc));
+
+                let short_pw = store
+                    .create_local_user("short_pw", "Short", "1234567", "VIEWER")
+                    .unwrap_err();
+                assert_eq!(short_pw.status, 400);
+                assert_eq!(short_pw.message, StoreMsg::RbacPasswordTooShort.get(loc));
+
+                // get_user 404 error
+                let missing_user = store.get_user(999_999).unwrap_err();
+                assert_eq!(missing_user.status, 404);
+                assert_eq!(missing_user.code, ErrorCode::NotFound);
+                assert_eq!(missing_user.message, format_rbac_user_not_found(999_999));
+
+                // authenticate_local_user: unknown user, wrong password, disabled, locked
+                let unknown_err = store
+                    .authenticate_local_user("no_such_user", "AnyPass#2026!")
+                    .unwrap_err();
+                assert_eq!(unknown_err.status, 401);
+                assert_eq!(unknown_err.code, ErrorCode::AuthRequired);
+                assert_eq!(unknown_err.message, StoreMsg::RbacInvalidCredentials.get(loc));
+
+                let wrong_pw_err = store
+                    .authenticate_local_user(&active.username, "WrongPass#2026!")
+                    .unwrap_err();
+                assert_eq!(wrong_pw_err.status, 401);
+                assert_eq!(wrong_pw_err.code, ErrorCode::AuthRequired);
+                assert_eq!(wrong_pw_err.message, StoreMsg::RbacInvalidCredentials.get(loc));
+
+                let disabled_err = store
+                    .authenticate_local_user(&disabled.username, "DisabledPass#2026!")
+                    .unwrap_err();
+                assert_eq!(disabled_err.status, 403);
+                assert_eq!(disabled_err.code, ErrorCode::AccessDenied);
+                assert_eq!(disabled_err.message, StoreMsg::RbacAccountDisabled.get(loc));
+
+                let locked_err = store
+                    .authenticate_local_user(&locked.username, "LockedPass#2026!")
+                    .unwrap_err();
+                assert_eq!(locked_err.status, 423);
+                assert_eq!(locked_err.code, ErrorCode::AccessDenied);
+                assert_eq!(locked_err.message, StoreMsg::RbacAccountLocked.get(loc));
+
+                // Policy / grant / PAT validation errors
+                let bad_mode = store
+                    .set_connection_access_policy(1, "INVALID_MODE", None)
+                    .unwrap_err();
+                assert_eq!(bad_mode.status, 400);
+                assert_eq!(
+                    bad_mode.message,
+                    StoreMsg::RbacAccessModeOpenOrRestricted.get(loc)
+                );
+
+                let bad_grantee = store
+                    .grant_connection_permission(1, "ROLE", active.id, ConnectionPermission::Query)
+                    .unwrap_err();
+                assert_eq!(bad_grantee.status, 400);
+                assert_eq!(
+                    bad_grantee.message,
+                    StoreMsg::RbacGranteeMustBeUserOrGroup.get(loc)
+                );
+
+                let bad_scope = store
+                    .create_access_token(active.id, "pat-bad-scope", "CUSTOM", &[], None)
+                    .unwrap_err();
+                assert_eq!(bad_scope.status, 400);
+                assert_eq!(
+                    bad_scope.message,
+                    StoreMsg::RbacTokenScopeAllOrSelected.get(loc)
+                );
+
+                let empty_selected = store
+                    .create_access_token(active.id, "pat-empty", "SELECTED", &[], None)
+                    .unwrap_err();
+                assert_eq!(empty_selected.status, 400);
+                assert_eq!(empty_selected.code, ErrorCode::ConnectionScopeRequired);
+                assert_eq!(
+                    empty_selected.message,
+                    StoreMsg::RbacSelectedScopeRequiresConnection.get(loc)
+                );
+
+                if loc == Locale::En {
+                    for msg in [
+                        &empty_user.message,
+                        &short_pw.message,
+                        &missing_user.message,
+                        &unknown_err.message,
+                        &wrong_pw_err.message,
+                        &disabled_err.message,
+                        &locked_err.message,
+                        &bad_mode.message,
+                        &bad_grantee.message,
+                        &bad_scope.message,
+                        &empty_selected.message,
+                    ] {
+                        assert!(!contains_cjk(msg), "English RBAC error leaked CJK: {msg}");
+                    }
+                }
+            });
+        }
+
+        // Verify distinct regional Chinese wording (Simplified vs Taiwan Traditional)
+        assert_ne!(
+            StoreMsg::RbacInvalidCredentials.get(Locale::ZhCn),
+            StoreMsg::RbacInvalidCredentials.get(Locale::ZhTw)
+        );
+        assert_ne!(
+            StoreMsg::RbacAccountDisabled.get(Locale::ZhCn),
+            StoreMsg::RbacAccountDisabled.get(Locale::ZhTw)
+        );
+        assert_ne!(
+            StoreMsg::RbacAccountLocked.get(Locale::ZhCn),
+            StoreMsg::RbacAccountLocked.get(Locale::ZhTw)
+        );
+        assert_ne!(
+            with_locale(Locale::ZhCn, || format_rbac_user_not_found(7)),
+            with_locale(Locale::ZhTw, || format_rbac_user_not_found(7))
+        );
     }
 }
