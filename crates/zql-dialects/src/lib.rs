@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod dialects;
 pub mod formatter;
+pub mod i18n;
 pub mod join_miner;
 pub mod object_sql;
 pub mod parameters;

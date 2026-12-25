@@ -1,3 +1,4 @@
+use crate::i18n::{CoreMsg, Locale, current_locale, messages};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
@@ -58,20 +59,24 @@ impl DbType {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
             Self::H2 => "H2",
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::PostgreSql => "PostgreSQL",
             Self::Oracle => "Oracle",
-            Self::Dameng => "达梦",
-            Self::OceanBaseMySql => "OceanBase（MySQL 模式）",
-            Self::OceanBaseOracle => "OceanBase（Oracle 模式）",
+            Self::Dameng => CoreMsg::DbDameng.get(locale),
+            Self::OceanBaseMySql => CoreMsg::DbOceanBaseMySql.get(locale),
+            Self::OceanBaseOracle => CoreMsg::DbOceanBaseOracle.get(locale),
             Self::SqlServer => "SQL Server",
             Self::Sqlite => "SQLite",
             Self::ClickHouse => "ClickHouse",
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 
     pub fn default_url(&self) -> &'static str {
@@ -149,20 +154,28 @@ impl DriverTier {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Native => "Tier 1 · 纯 Rust 内置",
-            Self::SidecarNative => "Tier 2 · 原生 Sidecar / JDBC 代理",
-            Self::JdbcAgent => "Tier 3 · 通用 JDBC 代理",
+            Self::Native => CoreMsg::DriverTierNative.get(locale),
+            Self::SidecarNative => CoreMsg::DriverTierSidecarNative.get(locale),
+            Self::JdbcAgent => CoreMsg::DriverTierJdbcAgent.get(locale),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
+    }
+
+    pub const fn short_badge_for(&self, locale: Locale) -> &'static str {
+        match self {
+            Self::Native => CoreMsg::DriverTierBadgeNative.get(locale),
+            Self::SidecarNative => CoreMsg::DriverTierBadgeSidecarNative.get(locale),
+            Self::JdbcAgent => CoreMsg::DriverTierBadgeJdbcAgent.get(locale),
         }
     }
 
     pub fn short_badge(&self) -> &'static str {
-        match self {
-            Self::Native => "T1 原生",
-            Self::SidecarNative => "T2 代理",
-            Self::JdbcAgent => "T3 JDBC",
-        }
+        self.short_badge_for(current_locale())
     }
 }
 
@@ -198,13 +211,17 @@ impl DriverMode {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Auto => "自动（推荐）",
-            Self::Native => "纯 Rust 原生",
-            Self::ExternalAgent => "独立原生 Agent",
-            Self::JdbcAgent => "通用 JDBC Agent",
+            Self::Auto => CoreMsg::DriverModeAuto.get(locale),
+            Self::Native => CoreMsg::DriverModeNative.get(locale),
+            Self::ExternalAgent => CoreMsg::DriverModeExternalAgent.get(locale),
+            Self::JdbcAgent => CoreMsg::DriverModeJdbcAgent.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -217,7 +234,7 @@ impl FromStr for DriverMode {
             "native" | "rust" => Ok(Self::Native),
             "external-agent" | "external_agent" | "sidecar" | "agent" => Ok(Self::ExternalAgent),
             "jdbc-agent" | "jdbc_agent" | "jdbc" => Ok(Self::JdbcAgent),
-            other => Err(format!("不支持的驱动模式：{other}")),
+            other => Err(messages::format_unsupported_driver_mode(other)),
         }
     }
 }
@@ -263,13 +280,17 @@ pub enum DriverComponentStatus {
 }
 
 impl DriverRuntimeStatus {
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Ready => "已就绪",
-            Self::MissingRuntime => "缺少 Java 运行时",
-            Self::MissingAgent => "缺少代理包",
-            Self::MissingDriverJar => "缺少厂商驱动 JAR",
+            Self::Ready => CoreMsg::DriverStatusReady.get(locale),
+            Self::MissingRuntime => CoreMsg::DriverStatusMissingRuntime.get(locale),
+            Self::MissingAgent => CoreMsg::DriverStatusMissingAgent.get(locale),
+            Self::MissingDriverJar => CoreMsg::DriverStatusMissingDriverJar.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -289,7 +310,7 @@ impl FromStr for DbType {
             "sqlserver" | "sql-server" | "mssql" => Ok(Self::SqlServer),
             "sqlite" => Ok(Self::Sqlite),
             "clickhouse" => Ok(Self::ClickHouse),
-            other => Err(format!("不支持的数据库类型：{other}")),
+            other => Err(messages::format_unsupported_db_type(other)),
         }
     }
 }
@@ -304,12 +325,16 @@ pub enum Environment {
 }
 
 impl Environment {
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Dev => "开发",
-            Self::Test => "测试",
-            Self::Prod => "生产",
+            Self::Dev => CoreMsg::EnvDev.get(locale),
+            Self::Test => CoreMsg::EnvTest.get(locale),
+            Self::Prod => CoreMsg::EnvProd.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -333,15 +358,19 @@ pub enum SchemaObjectKind {
 }
 
 impl SchemaObjectKind {
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::View => "视图",
-            Self::MaterializedView => "物化视图",
-            Self::Sequence => "序列",
-            Self::Trigger => "触发器",
-            Self::Procedure => "存储过程",
-            Self::Function => "函数",
+            Self::View => CoreMsg::ObjView.get(locale),
+            Self::MaterializedView => CoreMsg::ObjMaterializedView.get(locale),
+            Self::Sequence => CoreMsg::ObjSequence.get(locale),
+            Self::Trigger => CoreMsg::ObjTrigger.get(locale),
+            Self::Procedure => CoreMsg::ObjProcedure.get(locale),
+            Self::Function => CoreMsg::ObjFunction.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -441,7 +470,7 @@ impl FromStr for ExportFormat {
             "xml" => Ok(Self::Xml),
             "markdown" | "md" => Ok(Self::Markdown),
             "xlsx" => Ok(Self::Xlsx),
-            other => Err(format!("不支持的导出格式：{other}")),
+            other => Err(messages::format_unsupported_export_format(other)),
         }
     }
 }
@@ -496,7 +525,7 @@ impl FromStr for RoutineParameterMode {
             "OUT" => Ok(Self::Out),
             "INOUT" | "IN_OUT" | "IN/OUT" => Ok(Self::InOut),
             "RETURN" | "RESULT" => Ok(Self::Return),
-            other => Err(format!("不支持的例程参数模式：{other}")),
+            other => Err(messages::format_unsupported_routine_param_mode(other)),
         }
     }
 }
@@ -523,12 +552,16 @@ impl ArchiveConflictMode {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Skip => "跳过同名项",
-            Self::Rename => "重命名保留两者",
-            Self::Overwrite => "覆盖已有项",
+            Self::Skip => CoreMsg::ArchiveConflictSkip.get(locale),
+            Self::Rename => CoreMsg::ArchiveConflictRename.get(locale),
+            Self::Overwrite => CoreMsg::ArchiveConflictOverwrite.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -540,7 +573,7 @@ impl FromStr for ArchiveConflictMode {
             "" | "skip" => Ok(Self::Skip),
             "rename" => Ok(Self::Rename),
             "overwrite" | "replace" => Ok(Self::Overwrite),
-            other => Err(format!("不支持的归档冲突策略：{other}")),
+            other => Err(messages::format_unsupported_archive_conflict_mode(other)),
         }
     }
 }
@@ -570,12 +603,16 @@ impl RestoreConflictMode {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Safe => "安全模式",
-            Self::Append => "追加模式",
-            Self::Overwrite => "覆盖模式",
+            Self::Safe => CoreMsg::RestoreConflictSafe.get(locale),
+            Self::Append => CoreMsg::RestoreConflictAppend.get(locale),
+            Self::Overwrite => CoreMsg::RestoreConflictOverwrite.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -587,7 +624,7 @@ impl FromStr for RestoreConflictMode {
             "" | "SAFE" => Ok(Self::Safe),
             "APPEND" => Ok(Self::Append),
             "OVERWRITE" | "REPLACE" => Ok(Self::Overwrite),
-            other => Err(format!("不支持的恢复冲突策略：{other}")),
+            other => Err(messages::format_unsupported_restore_conflict_mode(other)),
         }
     }
 }
@@ -617,13 +654,17 @@ impl MigrationConflictMode {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Fail => "遇冲突失败",
-            Self::Skip => "跳过已存在表",
-            Self::Truncate => "清空后导入",
-            Self::Recreate => "重建目标表",
+            Self::Fail => CoreMsg::MigrationConflictFail.get(locale),
+            Self::Skip => CoreMsg::MigrationConflictSkip.get(locale),
+            Self::Truncate => CoreMsg::MigrationConflictTruncate.get(locale),
+            Self::Recreate => CoreMsg::MigrationConflictRecreate.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -636,7 +677,7 @@ impl FromStr for MigrationConflictMode {
             "SKIP" => Ok(Self::Skip),
             "TRUNCATE" => Ok(Self::Truncate),
             "RECREATE" => Ok(Self::Recreate),
-            other => Err(format!("不支持的迁移冲突策略：{other}")),
+            other => Err(messages::format_unsupported_migration_conflict_mode(other)),
         }
     }
 }
@@ -753,13 +794,17 @@ pub enum ManagementGroup {
 }
 
 impl ManagementGroup {
-    pub fn label(&self) -> &'static str {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Operations => "连接与运维",
-            Self::Data => "数据与结构",
-            Self::Integrations => "外部集成",
-            Self::Governance => "安全与治理",
+            Self::Operations => CoreMsg::MgmtGroupOperations.get(locale),
+            Self::Data => CoreMsg::MgmtGroupData.get(locale),
+            Self::Integrations => CoreMsg::MgmtGroupIntegrations.get(locale),
+            Self::Governance => CoreMsg::MgmtGroupGovernance.get(locale),
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
     }
 }
 
@@ -767,6 +812,8 @@ impl ManagementGroup {
 pub struct ManagementSectionMeta {
     pub key: ManagementSection,
     pub label: &'static str,
+    pub label_zh_tw: &'static str,
+    pub label_en: &'static str,
     pub group: ManagementGroup,
     pub requires_connection: bool,
     pub requires_admin: bool,
@@ -774,160 +821,192 @@ pub struct ManagementSectionMeta {
     pub requires_permission: Option<ConnectionPermission>,
 }
 
+impl ManagementSectionMeta {
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
+        locale.text(self.label, self.label_zh_tw, self.label_en)
+    }
+
+    pub fn localized_label(&self) -> &'static str {
+        self.label_for(current_locale())
+    }
+}
+
+const fn mgmt_meta(
+    key: ManagementSection,
+    msg: CoreMsg,
+    group: ManagementGroup,
+    requires_connection: bool,
+    requires_admin: bool,
+    requires_authentication: bool,
+    requires_permission: Option<ConnectionPermission>,
+) -> ManagementSectionMeta {
+    ManagementSectionMeta {
+        key,
+        label: msg.get(Locale::ZhCn),
+        label_zh_tw: msg.get(Locale::ZhTw),
+        label_en: msg.get(Locale::En),
+        group,
+        requires_connection,
+        requires_admin,
+        requires_authentication,
+        requires_permission,
+    }
+}
+
 pub const MANAGEMENT_SECTIONS: &[ManagementSectionMeta] = &[
-    ManagementSectionMeta {
-        key: ManagementSection::Connections,
-        label: "连接管理",
-        group: ManagementGroup::Operations,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Backups,
-        label: "备份与恢复",
-        group: ManagementGroup::Operations,
-        requires_connection: true,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::BackupRestore),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Sessions,
-        label: "活动会话",
-        group: ManagementGroup::Operations,
-        requires_connection: true,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::ViewMetadata),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::ServerInfo,
-        label: "服务端信息",
-        group: ManagementGroup::Operations,
-        requires_connection: true,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Query),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Pool,
-        label: "连接池",
-        group: ManagementGroup::Operations,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::SchemaDiff,
-        label: "结构对比",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::SchemaSnapshots,
-        label: "结构快照",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::ViewMetadata),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::DataDiff,
-        label: "数据对比",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Query),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::SchemaExport,
-        label: "对象导出",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::ViewMetadata),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::ScheduledExports,
-        label: "定时导出",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Export),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::DataTransfer,
-        label: "数据传输",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Export),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::DatabaseMigration,
-        label: "数据库转换",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Export),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::DataSearch,
-        label: "数据检索",
-        group: ManagementGroup::Data,
-        requires_connection: false,
-        requires_admin: false,
-        requires_authentication: false,
-        requires_permission: Some(ConnectionPermission::Query),
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Mcp,
-        label: "MCP Server",
-        group: ManagementGroup::Integrations,
-        requires_connection: false,
-        requires_admin: true,
-        requires_authentication: false,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Audit,
-        label: "审计日志",
-        group: ManagementGroup::Governance,
-        requires_connection: false,
-        requires_admin: true,
-        requires_authentication: false,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Users,
-        label: "用户管理",
-        group: ManagementGroup::Governance,
-        requires_connection: false,
-        requires_admin: true,
-        requires_authentication: true,
-        requires_permission: None,
-    },
-    ManagementSectionMeta {
-        key: ManagementSection::Access,
-        label: "访问控制",
-        group: ManagementGroup::Governance,
-        requires_connection: false,
-        requires_admin: true,
-        requires_authentication: true,
-        requires_permission: None,
-    },
+    mgmt_meta(
+        ManagementSection::Connections,
+        CoreMsg::MgmtSectionConnections,
+        ManagementGroup::Operations,
+        false,
+        false,
+        false,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::Backups,
+        CoreMsg::MgmtSectionBackups,
+        ManagementGroup::Operations,
+        true,
+        false,
+        false,
+        Some(ConnectionPermission::BackupRestore),
+    ),
+    mgmt_meta(
+        ManagementSection::Sessions,
+        CoreMsg::MgmtSectionSessions,
+        ManagementGroup::Operations,
+        true,
+        false,
+        false,
+        Some(ConnectionPermission::ViewMetadata),
+    ),
+    mgmt_meta(
+        ManagementSection::ServerInfo,
+        CoreMsg::MgmtSectionServerInfo,
+        ManagementGroup::Operations,
+        true,
+        false,
+        false,
+        Some(ConnectionPermission::Query),
+    ),
+    mgmt_meta(
+        ManagementSection::Pool,
+        CoreMsg::MgmtSectionPool,
+        ManagementGroup::Operations,
+        false,
+        false,
+        false,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::SchemaDiff,
+        CoreMsg::MgmtSectionSchemaDiff,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::SchemaSnapshots,
+        CoreMsg::MgmtSectionSchemaSnapshots,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::ViewMetadata),
+    ),
+    mgmt_meta(
+        ManagementSection::DataDiff,
+        CoreMsg::MgmtSectionDataDiff,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::Query),
+    ),
+    mgmt_meta(
+        ManagementSection::SchemaExport,
+        CoreMsg::MgmtSectionSchemaExport,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::ViewMetadata),
+    ),
+    mgmt_meta(
+        ManagementSection::ScheduledExports,
+        CoreMsg::MgmtSectionScheduledExports,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::Export),
+    ),
+    mgmt_meta(
+        ManagementSection::DataTransfer,
+        CoreMsg::MgmtSectionDataTransfer,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::Export),
+    ),
+    mgmt_meta(
+        ManagementSection::DatabaseMigration,
+        CoreMsg::MgmtSectionDatabaseMigration,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::Export),
+    ),
+    mgmt_meta(
+        ManagementSection::DataSearch,
+        CoreMsg::MgmtSectionDataSearch,
+        ManagementGroup::Data,
+        false,
+        false,
+        false,
+        Some(ConnectionPermission::Query),
+    ),
+    mgmt_meta(
+        ManagementSection::Mcp,
+        CoreMsg::MgmtSectionMcp,
+        ManagementGroup::Integrations,
+        false,
+        true,
+        false,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::Audit,
+        CoreMsg::MgmtSectionAudit,
+        ManagementGroup::Governance,
+        false,
+        true,
+        false,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::Users,
+        CoreMsg::MgmtSectionUsers,
+        ManagementGroup::Governance,
+        false,
+        true,
+        true,
+        None,
+    ),
+    mgmt_meta(
+        ManagementSection::Access,
+        CoreMsg::MgmtSectionAccess,
+        ManagementGroup::Governance,
+        false,
+        true,
+        true,
+        None,
+    ),
 ];
 
 impl ManagementSection {
@@ -938,8 +1017,12 @@ impl ManagementSection {
             .expect("every ManagementSection variant is in MANAGEMENT_SECTIONS")
     }
 
+    pub fn label_for(&self, locale: Locale) -> &'static str {
+        self.meta().label_for(locale)
+    }
+
     pub fn label(&self) -> &'static str {
-        self.meta().label
+        self.label_for(current_locale())
     }
 }
 
@@ -966,143 +1049,276 @@ pub struct AuditActionMeta {
     pub dangerous: bool,
 }
 
-/// Maps ZQL audit action codes to Chinese labels, categories, and risk flags.
-pub fn audit_action_meta(action: &str) -> Option<AuditActionMeta> {
+/// Complete list of known audit action codes mapped by [`audit_action_meta_for`].
+pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
+    "SQL_EXECUTE",
+    "SQL_QUERY",
+    "SQL_EXECUTE_SCRIPT",
+    "SQL_QUERY_PAGE",
+    "SQL_EXPLAIN",
+    "SQL_EXPORT",
+    "SQL_EXPORT_DOWNLOAD",
+    "SQL_UNSCOPED_MUTATION_CONFIRMED",
+    "SQL_TRANSACTION_BEGIN",
+    "SQL_TRANSACTION_COMMIT",
+    "SQL_TRANSACTION_ROLLBACK",
+    "SQL_TRANSACTION_TIMEOUT",
+    "SQL_SNIPPET_CREATE",
+    "SQL_SNIPPET_UPDATE",
+    "SQL_SNIPPET_DELETE",
+    "SCHEDULED_QUERY_CREATE",
+    "SCHEDULED_QUERY_UPDATE",
+    "SCHEDULED_QUERY_DELETE",
+    "SCHEDULED_QUERY_RUN",
+    "SQL_FILE_UPLOAD",
+    "SQL_FILE_START",
+    "SQL_FILE_CANCEL",
+    "SQL_FILE_CANCELLED",
+    "SQL_FILE_SUCCESS",
+    "SQL_FILE_FAILED",
+    "TABLE_VIEW",
+    "DATA_COMMIT",
+    "DATA_CONFLICT_READ",
+    "DATA_IMPORT_UPLOAD",
+    "DATA_SEARCH",
+    "DATA_TRANSFER_READ",
+    "DATA_TRANSFER_PREPARE",
+    "TABLE_RELATION_DECIDE",
+    "TABLE_RELATION_REMOVE",
+    "SCHEMA_SNAPSHOT_CAPTURE",
+    "SCHEMA_SNAPSHOT_UNCHANGED",
+    "SCHEMA_SNAPSHOT_TARGET_SAVE",
+    "SCHEMA_SNAPSHOT_TARGET_DELETE",
+    "SCHEMA_DRIFT",
+    "OBJECT_DDL_EXPORT",
+    "TABLE_PROPERTIES_UPDATE",
+    "TABLE_DESIGN_EXECUTE",
+    "TABLE_CREATE",
+    "TABLE_RENAME",
+    "TABLE_DROP",
+    "SCHEMA_DIFF",
+    "DATA_DIFF",
+    "OBJECT_INVOKE",
+    "OBJECT_INVOKE_FAILED",
+    "CONNECTION_CREATE",
+    "CONNECTION_UPDATE",
+    "CONNECTION_DELETE",
+    "CONNECTION_POOL_CLOSE",
+    "CONNECTION_POOL_SETTINGS_UPDATE",
+    "SESSION_KILL",
+    "CONNECTION_ARCHIVE_EXPORT",
+    "CONNECTION_ARCHIVE_IMPORT",
+    "BACKUP_TASK_CREATE",
+    "BACKUP_TASK_UPDATE",
+    "BACKUP_TASK_DELETE",
+    "BACKUP_TASK_RUN",
+    "BACKUP_TASK_CANCEL",
+    "BACKUP_TASK_CANCELLED",
+    "BACKUP_HISTORY_DELETE",
+    "BACKUP_VERIFY",
+    "BACKUP_DOWNLOAD",
+    "BACKUP_HISTORY_DOWNLOAD",
+    "BACKUP_UPLOAD_FAILED",
+    "BACKUP_UPLOAD_RETRY",
+    "BACKUP_UPLOAD_RETRY_SUCCESS",
+    "BACKUP_UPLOAD_RETRY_FAILED",
+    "RESTORE_START",
+    "RESTORE_CANCEL",
+    "RESTORE_SUCCESS",
+    "RESTORE_COMMIT_UNKNOWN",
+    "STORAGE_PROFILE_CREATE",
+    "STORAGE_PROFILE_UPDATE",
+    "STORAGE_PROFILE_DELETE",
+    "STORAGE_PROFILE_TEST",
+    "MCP_TOOL_CALL",
+    "MCP_SQL_QUERY",
+    "MCP_SQL_EXPLAIN",
+    "MCP_DB_EXECUTE_SCRIPT",
+    "MCP_DB_EXECUTE_SCRIPT_FAILED",
+    "MCP_DB_LIST_SCRIPT_TASKS",
+    "MCP_DB_SCRIPT_STATUS",
+    "MCP_SCRIPT_UPLOAD",
+    "MCP_AGENT_CREATE",
+    "MCP_AGENT_UPDATE",
+    "MCP_AGENT_DELETE",
+    "MCP_AGENT_ROTATE_KEY",
+    "MCP_CONFIG_UPDATE",
+    "MIGRATION_ARTIFACT_UPLOAD",
+    "MIGRATION_ARTIFACT_DELETE",
+    "MIGRATION_ASSESS",
+    "MIGRATION_START",
+    "MIGRATION_RETRY",
+    "MIGRATION_CANCEL_REQUEST",
+    "MIGRATION_VERIFY",
+    "MIGRATION_EXPORT_SUCCESS",
+    "MIGRATION_CREATE_SCHEMA",
+    "MIGRATION_COMPLETE",
+    "MIGRATION_CANCELLED",
+    "MIGRATION_FAILED",
+    "USER_CREATE",
+    "USER_UPDATE",
+    "USER_DELETE",
+    "USER_ENABLE",
+    "USER_DISABLE",
+    "USER_PASSWORD_RESET",
+    "USER_ROLE_CHANGE",
+    "USER_GROUP_CREATE",
+    "USER_GROUP_UPDATE",
+    "USER_GROUP_DELETE",
+    "CONNECTION_ACCESS_UPDATE",
+    "CONNECTION_ACCESS_DENIED",
+    "AUTH_LOGIN",
+    "AUTH_LOGIN_FAILED",
+    "AUTH_LOGOUT",
+    "ACCESS_TOKEN_CREATE",
+    "ACCESS_TOKEN_UPDATE_SCOPE",
+    "ACCESS_TOKEN_REVOKE",
+    "AUTHORIZATION_DENIED",
+    "AUDIT_EXPORT",
+];
+
+/// Maps ZQL audit action codes to localized labels, categories, and risk flags for `locale`.
+pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditActionMeta> {
     use AuditCategory::*;
-    let m = |label, category, dangerous| {
+    let m = |msg: CoreMsg, category, dangerous| {
         Some(AuditActionMeta {
-            label,
+            label: msg.get(locale),
             category,
             dangerous,
         })
     };
     match action {
-        "SQL_EXECUTE" => m("执行 SQL", Sql, false),
-        "SQL_QUERY" => m("只读 SQL 查询", Sql, false),
-        "SQL_EXECUTE_SCRIPT" => m("执行 SQL 脚本", Sql, false),
-        "SQL_QUERY_PAGE" => m("查询结果翻页", Sql, false),
-        "SQL_EXPLAIN" => m("查看执行计划", Sql, false),
-        "SQL_EXPORT" => m("导出查询结果", Sql, false),
-        "SQL_EXPORT_DOWNLOAD" => m("下载定时导出文件", Sql, false),
-        "SQL_UNSCOPED_MUTATION_CONFIRMED" => m("确认执行无 WHERE 的写操作", Sql, true),
-        "SQL_TRANSACTION_BEGIN" => m("开启手动事务", Sql, false),
-        "SQL_TRANSACTION_COMMIT" => m("提交手动事务", Sql, true),
-        "SQL_TRANSACTION_ROLLBACK" => m("回滚手动事务", Sql, false),
-        "SQL_TRANSACTION_TIMEOUT" => m("手动事务空闲超时自动回滚", Sql, false),
-        "SQL_SNIPPET_CREATE" => m("新建 SQL 片段", Sql, false),
-        "SQL_SNIPPET_UPDATE" => m("修改 SQL 片段", Sql, false),
-        "SQL_SNIPPET_DELETE" => m("删除 SQL 片段", Sql, false),
-        "SCHEDULED_QUERY_CREATE" => m("新建定时导出", Sql, false),
-        "SCHEDULED_QUERY_UPDATE" => m("修改定时导出", Sql, false),
-        "SCHEDULED_QUERY_DELETE" => m("删除定时导出", Sql, false),
-        "SCHEDULED_QUERY_RUN" => m("执行定时导出", Sql, false),
-        "SQL_FILE_UPLOAD" => m("上传 SQL 文件", File, false),
-        "SQL_FILE_START" => m("开始执行 SQL 文件", File, true),
-        "SQL_FILE_CANCEL" => m("取消 SQL 文件执行", File, false),
-        "SQL_FILE_CANCELLED" => m("SQL 文件执行取消", File, false),
-        "SQL_FILE_SUCCESS" => m("SQL 文件执行成功", File, false),
-        "SQL_FILE_FAILED" => m("SQL 文件执行失败", File, true),
-        "TABLE_VIEW" => m("查看表数据", Data, false),
-        "DATA_COMMIT" => m("提交表数据变更", Data, true),
-        "DATA_CONFLICT_READ" => m("查看数据编辑冲突", Data, false),
-        "DATA_IMPORT_UPLOAD" => m("上传 CSV 导入任务", Data, false),
-        "DATA_SEARCH" => m("全库数据检索", Data, false),
-        "DATA_TRANSFER_READ" => m("跨连接传输读取源数据", Data, false),
-        "DATA_TRANSFER_PREPARE" => m("准备跨连接传输任务", Data, false),
-        "TABLE_RELATION_DECIDE" => m("确认 / 否决表关系", Data, false),
-        "TABLE_RELATION_REMOVE" => m("删除表关系判断", Data, false),
-        "SCHEMA_SNAPSHOT_CAPTURE" => m("采集结构快照", Data, false),
-        "SCHEMA_SNAPSHOT_UNCHANGED" => m("结构快照无变化", Data, false),
-        "SCHEMA_SNAPSHOT_TARGET_SAVE" => m("保存结构快照采集任务", Data, false),
-        "SCHEMA_SNAPSHOT_TARGET_DELETE" => m("删除结构快照采集任务", Data, false),
-        "SCHEMA_DRIFT" => m("结构漂移对比", Data, false),
-        "OBJECT_DDL_EXPORT" => m("批量导出对象定义", Data, false),
-        "TABLE_PROPERTIES_UPDATE" => m("修改表属性", Schema, true),
-        "TABLE_DESIGN_EXECUTE" => m("执行表结构变更", Schema, true),
-        "TABLE_CREATE" => m("新建表", Schema, false),
-        "TABLE_RENAME" => m("重命名表", Schema, true),
-        "TABLE_DROP" => m("删除表", Schema, true),
-        "SCHEMA_DIFF" => m("对比 Schema 结构", Schema, false),
-        "DATA_DIFF" => m("对比表数据", Schema, false),
-        "OBJECT_INVOKE" => m("调用数据库对象", Schema, false),
-        "OBJECT_INVOKE_FAILED" => m("调用数据库对象失败", Schema, false),
-        "CONNECTION_CREATE" => m("新建连接", Connection, false),
-        "CONNECTION_UPDATE" => m("修改连接", Connection, false),
-        "CONNECTION_DELETE" => m("删除连接", Connection, true),
-        "CONNECTION_POOL_CLOSE" => m("关闭连接池", Connection, false),
-        "CONNECTION_POOL_SETTINGS_UPDATE" => m("调整连接池上限", Connection, false),
-        "SESSION_KILL" => m("终止数据库会话", Connection, true),
-        "CONNECTION_ARCHIVE_EXPORT" => m("导出连接配置", Security, true),
-        "CONNECTION_ARCHIVE_IMPORT" => m("导入连接配置", Security, true),
-        "BACKUP_TASK_CREATE" => m("新建备份任务", Backup, false),
-        "BACKUP_TASK_UPDATE" => m("修改备份任务", Backup, false),
-        "BACKUP_TASK_DELETE" => m("删除备份任务", Backup, true),
-        "BACKUP_TASK_RUN" => m("执行备份", Backup, false),
-        "BACKUP_TASK_CANCEL" => m("取消备份", Backup, false),
-        "BACKUP_TASK_CANCELLED" => m("备份已取消", Backup, false),
-        "BACKUP_HISTORY_DELETE" => m("删除备份历史", Backup, true),
-        "BACKUP_VERIFY" => m("校验备份文件", Backup, false),
-        "BACKUP_DOWNLOAD" => m("下载备份", Backup, false),
-        "BACKUP_HISTORY_DOWNLOAD" => m("下载备份历史", Backup, false),
-        "BACKUP_UPLOAD_FAILED" => m("备份上传失败", Backup, false),
-        "BACKUP_UPLOAD_RETRY" => m("重试备份上传", Backup, false),
-        "BACKUP_UPLOAD_RETRY_SUCCESS" => m("备份上传重试成功", Backup, false),
-        "BACKUP_UPLOAD_RETRY_FAILED" => m("备份上传重试失败", Backup, false),
-        "RESTORE_START" => m("开始恢复", Restore, true),
-        "RESTORE_CANCEL" => m("取消恢复", Restore, false),
-        "RESTORE_SUCCESS" => m("恢复任务完成", Restore, false),
-        "RESTORE_COMMIT_UNKNOWN" => m("恢复提交结果未知", Restore, true),
-        "STORAGE_PROFILE_CREATE" => m("新建存储配置", Storage, false),
-        "STORAGE_PROFILE_UPDATE" => m("修改存储配置", Storage, false),
-        "STORAGE_PROFILE_DELETE" => m("删除存储配置", Storage, true),
-        "STORAGE_PROFILE_TEST" => m("测试存储配置", Storage, false),
-        "MCP_TOOL_CALL" => m("MCP 工具调用", Mcp, false),
-        "MCP_SQL_QUERY" => m("MCP 查询", Mcp, false),
-        "MCP_SQL_EXPLAIN" => m("MCP 执行计划", Mcp, false),
-        "MCP_DB_EXECUTE_SCRIPT" => m("MCP 执行脚本", Mcp, false),
-        "MCP_DB_EXECUTE_SCRIPT_FAILED" => m("MCP 脚本提交失败", Mcp, false),
-        "MCP_DB_LIST_SCRIPT_TASKS" => m("MCP 查看脚本任务列表", Mcp, false),
-        "MCP_DB_SCRIPT_STATUS" => m("MCP 查询脚本任务", Mcp, false),
-        "MCP_SCRIPT_UPLOAD" => m("MCP 上传脚本", Mcp, false),
-        "MCP_AGENT_CREATE" => m("新建 MCP Agent", Mcp, false),
-        "MCP_AGENT_UPDATE" => m("修改 MCP Agent", Mcp, false),
-        "MCP_AGENT_DELETE" => m("删除 MCP Agent", Mcp, true),
-        "MCP_AGENT_ROTATE_KEY" => m("轮换 MCP 密钥", Mcp, false),
-        "MCP_CONFIG_UPDATE" => m("修改 MCP 配置", Mcp, false),
-        "MIGRATION_ARTIFACT_UPLOAD" => m("上传标准迁移制品", Data, false),
-        "MIGRATION_ARTIFACT_DELETE" => m("删除标准迁移制品", Data, true),
-        "MIGRATION_ASSESS" => m("评估数据库类型转换", Schema, false),
-        "MIGRATION_START" => m("启动数据库迁移转换", Data, true),
-        "MIGRATION_RETRY" => m("断点重试数据库迁移", Data, true),
-        "MIGRATION_CANCEL_REQUEST" => m("请求取消数据库迁移", Data, false),
-        "MIGRATION_VERIFY" => m("校验数据库迁移一致性", Data, false),
-        "MIGRATION_EXPORT_SUCCESS" => m("导出标准迁移制品完成", Data, false),
-        "MIGRATION_CREATE_SCHEMA" => m("自动创建目标 Schema/库", Schema, true),
-        "MIGRATION_COMPLETE" => m("数据库迁移转换完成", Data, false),
-        "MIGRATION_CANCELLED" => m("数据库迁移转换已取消", Data, false),
-        "MIGRATION_FAILED" => m("数据库迁移转换失败", Data, true),
-        "USER_CREATE" => m("新建用户", Security, false),
-        "USER_UPDATE" => m("修改用户", Security, false),
-        "USER_DELETE" => m("删除用户", Security, true),
-        "USER_ENABLE" => m("启用用户", Security, false),
-        "USER_DISABLE" => m("停用用户", Security, true),
-        "USER_PASSWORD_RESET" => m("重置用户密码", Security, true),
-        "USER_ROLE_CHANGE" => m("修改用户角色", Security, true),
-        "USER_GROUP_CREATE" => m("新建用户组", Security, false),
-        "USER_GROUP_UPDATE" => m("修改用户组", Security, false),
-        "USER_GROUP_DELETE" => m("删除用户组", Security, true),
-        "CONNECTION_ACCESS_UPDATE" => m("修改连接权限", Security, true),
-        "CONNECTION_ACCESS_DENIED" => m("连接访问被拒绝", Security, true),
-        "AUTH_LOGIN" => m("用户登录", Security, false),
-        "AUTH_LOGIN_FAILED" => m("登录失败", Security, true),
-        "AUTH_LOGOUT" => m("用户退出", Security, false),
-        "ACCESS_TOKEN_CREATE" => m("创建访问令牌", Security, false),
-        "ACCESS_TOKEN_UPDATE_SCOPE" => m("修改访问令牌连接范围", Security, false),
-        "ACCESS_TOKEN_REVOKE" => m("吊销访问令牌", Security, true),
-        "AUTHORIZATION_DENIED" => m("系统权限被拒绝", Security, true),
-        "AUDIT_EXPORT" => m("导出审计日志", Security, false),
+        "SQL_EXECUTE" => m(CoreMsg::AuditSqlExecute, Sql, false),
+        "SQL_QUERY" => m(CoreMsg::AuditSqlQuery, Sql, false),
+        "SQL_EXECUTE_SCRIPT" => m(CoreMsg::AuditSqlExecuteScript, Sql, false),
+        "SQL_QUERY_PAGE" => m(CoreMsg::AuditSqlQueryPage, Sql, false),
+        "SQL_EXPLAIN" => m(CoreMsg::AuditSqlExplain, Sql, false),
+        "SQL_EXPORT" => m(CoreMsg::AuditSqlExport, Sql, false),
+        "SQL_EXPORT_DOWNLOAD" => m(CoreMsg::AuditSqlExportDownload, Sql, false),
+        "SQL_UNSCOPED_MUTATION_CONFIRMED" => m(CoreMsg::AuditSqlUnscopedMutationConfirmed, Sql, true),
+        "SQL_TRANSACTION_BEGIN" => m(CoreMsg::AuditSqlTransactionBegin, Sql, false),
+        "SQL_TRANSACTION_COMMIT" => m(CoreMsg::AuditSqlTransactionCommit, Sql, true),
+        "SQL_TRANSACTION_ROLLBACK" => m(CoreMsg::AuditSqlTransactionRollback, Sql, false),
+        "SQL_TRANSACTION_TIMEOUT" => m(CoreMsg::AuditSqlTransactionTimeout, Sql, false),
+        "SQL_SNIPPET_CREATE" => m(CoreMsg::AuditSqlSnippetCreate, Sql, false),
+        "SQL_SNIPPET_UPDATE" => m(CoreMsg::AuditSqlSnippetUpdate, Sql, false),
+        "SQL_SNIPPET_DELETE" => m(CoreMsg::AuditSqlSnippetDelete, Sql, false),
+        "SCHEDULED_QUERY_CREATE" => m(CoreMsg::AuditScheduledQueryCreate, Sql, false),
+        "SCHEDULED_QUERY_UPDATE" => m(CoreMsg::AuditScheduledQueryUpdate, Sql, false),
+        "SCHEDULED_QUERY_DELETE" => m(CoreMsg::AuditScheduledQueryDelete, Sql, false),
+        "SCHEDULED_QUERY_RUN" => m(CoreMsg::AuditScheduledQueryRun, Sql, false),
+        "SQL_FILE_UPLOAD" => m(CoreMsg::AuditSqlFileUpload, File, false),
+        "SQL_FILE_START" => m(CoreMsg::AuditSqlFileStart, File, true),
+        "SQL_FILE_CANCEL" => m(CoreMsg::AuditSqlFileCancel, File, false),
+        "SQL_FILE_CANCELLED" => m(CoreMsg::AuditSqlFileCancelled, File, false),
+        "SQL_FILE_SUCCESS" => m(CoreMsg::AuditSqlFileSuccess, File, false),
+        "SQL_FILE_FAILED" => m(CoreMsg::AuditSqlFileFailed, File, true),
+        "TABLE_VIEW" => m(CoreMsg::AuditTableView, Data, false),
+        "DATA_COMMIT" => m(CoreMsg::AuditDataCommit, Data, true),
+        "DATA_CONFLICT_READ" => m(CoreMsg::AuditDataConflictRead, Data, false),
+        "DATA_IMPORT_UPLOAD" => m(CoreMsg::AuditDataImportUpload, Data, false),
+        "DATA_SEARCH" => m(CoreMsg::AuditDataSearch, Data, false),
+        "DATA_TRANSFER_READ" => m(CoreMsg::AuditDataTransferRead, Data, false),
+        "DATA_TRANSFER_PREPARE" => m(CoreMsg::AuditDataTransferPrepare, Data, false),
+        "TABLE_RELATION_DECIDE" => m(CoreMsg::AuditTableRelationDecide, Data, false),
+        "TABLE_RELATION_REMOVE" => m(CoreMsg::AuditTableRelationRemove, Data, false),
+        "SCHEMA_SNAPSHOT_CAPTURE" => m(CoreMsg::AuditSchemaSnapshotCapture, Data, false),
+        "SCHEMA_SNAPSHOT_UNCHANGED" => m(CoreMsg::AuditSchemaSnapshotUnchanged, Data, false),
+        "SCHEMA_SNAPSHOT_TARGET_SAVE" => m(CoreMsg::AuditSchemaSnapshotTargetSave, Data, false),
+        "SCHEMA_SNAPSHOT_TARGET_DELETE" => m(CoreMsg::AuditSchemaSnapshotTargetDelete, Data, false),
+        "SCHEMA_DRIFT" => m(CoreMsg::AuditSchemaDrift, Data, false),
+        "OBJECT_DDL_EXPORT" => m(CoreMsg::AuditObjectDdlExport, Data, false),
+        "TABLE_PROPERTIES_UPDATE" => m(CoreMsg::AuditTablePropertiesUpdate, Schema, true),
+        "TABLE_DESIGN_EXECUTE" => m(CoreMsg::AuditTableDesignExecute, Schema, true),
+        "TABLE_CREATE" => m(CoreMsg::AuditTableCreate, Schema, false),
+        "TABLE_RENAME" => m(CoreMsg::AuditTableRename, Schema, true),
+        "TABLE_DROP" => m(CoreMsg::AuditTableDrop, Schema, true),
+        "SCHEMA_DIFF" => m(CoreMsg::AuditSchemaDiff, Schema, false),
+        "DATA_DIFF" => m(CoreMsg::AuditDataDiff, Schema, false),
+        "OBJECT_INVOKE" => m(CoreMsg::AuditObjectInvoke, Schema, false),
+        "OBJECT_INVOKE_FAILED" => m(CoreMsg::AuditObjectInvokeFailed, Schema, false),
+        "CONNECTION_CREATE" => m(CoreMsg::AuditConnectionCreate, Connection, false),
+        "CONNECTION_UPDATE" => m(CoreMsg::AuditConnectionUpdate, Connection, false),
+        "CONNECTION_DELETE" => m(CoreMsg::AuditConnectionDelete, Connection, true),
+        "CONNECTION_POOL_CLOSE" => m(CoreMsg::AuditConnectionPoolClose, Connection, false),
+        "CONNECTION_POOL_SETTINGS_UPDATE" => m(CoreMsg::AuditConnectionPoolSettingsUpdate, Connection, false),
+        "SESSION_KILL" => m(CoreMsg::AuditSessionKill, Connection, true),
+        "CONNECTION_ARCHIVE_EXPORT" => m(CoreMsg::AuditConnectionArchiveExport, Security, true),
+        "CONNECTION_ARCHIVE_IMPORT" => m(CoreMsg::AuditConnectionArchiveImport, Security, true),
+        "BACKUP_TASK_CREATE" => m(CoreMsg::AuditBackupTaskCreate, Backup, false),
+        "BACKUP_TASK_UPDATE" => m(CoreMsg::AuditBackupTaskUpdate, Backup, false),
+        "BACKUP_TASK_DELETE" => m(CoreMsg::AuditBackupTaskDelete, Backup, true),
+        "BACKUP_TASK_RUN" => m(CoreMsg::AuditBackupTaskRun, Backup, false),
+        "BACKUP_TASK_CANCEL" => m(CoreMsg::AuditBackupTaskCancel, Backup, false),
+        "BACKUP_TASK_CANCELLED" => m(CoreMsg::AuditBackupTaskCancelled, Backup, false),
+        "BACKUP_HISTORY_DELETE" => m(CoreMsg::AuditBackupHistoryDelete, Backup, true),
+        "BACKUP_VERIFY" => m(CoreMsg::AuditBackupVerify, Backup, false),
+        "BACKUP_DOWNLOAD" => m(CoreMsg::AuditBackupDownload, Backup, false),
+        "BACKUP_HISTORY_DOWNLOAD" => m(CoreMsg::AuditBackupHistoryDownload, Backup, false),
+        "BACKUP_UPLOAD_FAILED" => m(CoreMsg::AuditBackupUploadFailed, Backup, false),
+        "BACKUP_UPLOAD_RETRY" => m(CoreMsg::AuditBackupUploadRetry, Backup, false),
+        "BACKUP_UPLOAD_RETRY_SUCCESS" => m(CoreMsg::AuditBackupUploadRetrySuccess, Backup, false),
+        "BACKUP_UPLOAD_RETRY_FAILED" => m(CoreMsg::AuditBackupUploadRetryFailed, Backup, false),
+        "RESTORE_START" => m(CoreMsg::AuditRestoreStart, Restore, true),
+        "RESTORE_CANCEL" => m(CoreMsg::AuditRestoreCancel, Restore, false),
+        "RESTORE_SUCCESS" => m(CoreMsg::AuditRestoreSuccess, Restore, false),
+        "RESTORE_COMMIT_UNKNOWN" => m(CoreMsg::AuditRestoreCommitUnknown, Restore, true),
+        "STORAGE_PROFILE_CREATE" => m(CoreMsg::AuditStorageProfileCreate, Storage, false),
+        "STORAGE_PROFILE_UPDATE" => m(CoreMsg::AuditStorageProfileUpdate, Storage, false),
+        "STORAGE_PROFILE_DELETE" => m(CoreMsg::AuditStorageProfileDelete, Storage, true),
+        "STORAGE_PROFILE_TEST" => m(CoreMsg::AuditStorageProfileTest, Storage, false),
+        "MCP_TOOL_CALL" => m(CoreMsg::AuditMcpToolCall, Mcp, false),
+        "MCP_SQL_QUERY" => m(CoreMsg::AuditMcpSqlQuery, Mcp, false),
+        "MCP_SQL_EXPLAIN" => m(CoreMsg::AuditMcpSqlExplain, Mcp, false),
+        "MCP_DB_EXECUTE_SCRIPT" => m(CoreMsg::AuditMcpDbExecuteScript, Mcp, false),
+        "MCP_DB_EXECUTE_SCRIPT_FAILED" => m(CoreMsg::AuditMcpDbExecuteScriptFailed, Mcp, false),
+        "MCP_DB_LIST_SCRIPT_TASKS" => m(CoreMsg::AuditMcpDbListScriptTasks, Mcp, false),
+        "MCP_DB_SCRIPT_STATUS" => m(CoreMsg::AuditMcpDbScriptStatus, Mcp, false),
+        "MCP_SCRIPT_UPLOAD" => m(CoreMsg::AuditMcpScriptUpload, Mcp, false),
+        "MCP_AGENT_CREATE" => m(CoreMsg::AuditMcpAgentCreate, Mcp, false),
+        "MCP_AGENT_UPDATE" => m(CoreMsg::AuditMcpAgentUpdate, Mcp, false),
+        "MCP_AGENT_DELETE" => m(CoreMsg::AuditMcpAgentDelete, Mcp, true),
+        "MCP_AGENT_ROTATE_KEY" => m(CoreMsg::AuditMcpAgentRotateKey, Mcp, false),
+        "MCP_CONFIG_UPDATE" => m(CoreMsg::AuditMcpConfigUpdate, Mcp, false),
+        "MIGRATION_ARTIFACT_UPLOAD" => m(CoreMsg::AuditMigrationArtifactUpload, Data, false),
+        "MIGRATION_ARTIFACT_DELETE" => m(CoreMsg::AuditMigrationArtifactDelete, Data, true),
+        "MIGRATION_ASSESS" => m(CoreMsg::AuditMigrationAssess, Schema, false),
+        "MIGRATION_START" => m(CoreMsg::AuditMigrationStart, Data, true),
+        "MIGRATION_RETRY" => m(CoreMsg::AuditMigrationRetry, Data, true),
+        "MIGRATION_CANCEL_REQUEST" => m(CoreMsg::AuditMigrationCancelRequest, Data, false),
+        "MIGRATION_VERIFY" => m(CoreMsg::AuditMigrationVerify, Data, false),
+        "MIGRATION_EXPORT_SUCCESS" => m(CoreMsg::AuditMigrationExportSuccess, Data, false),
+        "MIGRATION_CREATE_SCHEMA" => m(CoreMsg::AuditMigrationCreateSchema, Schema, true),
+        "MIGRATION_COMPLETE" => m(CoreMsg::AuditMigrationComplete, Data, false),
+        "MIGRATION_CANCELLED" => m(CoreMsg::AuditMigrationCancelled, Data, false),
+        "MIGRATION_FAILED" => m(CoreMsg::AuditMigrationFailed, Data, true),
+        "USER_CREATE" => m(CoreMsg::AuditUserCreate, Security, false),
+        "USER_UPDATE" => m(CoreMsg::AuditUserUpdate, Security, false),
+        "USER_DELETE" => m(CoreMsg::AuditUserDelete, Security, true),
+        "USER_ENABLE" => m(CoreMsg::AuditUserEnable, Security, false),
+        "USER_DISABLE" => m(CoreMsg::AuditUserDisable, Security, true),
+        "USER_PASSWORD_RESET" => m(CoreMsg::AuditUserPasswordReset, Security, true),
+        "USER_ROLE_CHANGE" => m(CoreMsg::AuditUserRoleChange, Security, true),
+        "USER_GROUP_CREATE" => m(CoreMsg::AuditUserGroupCreate, Security, false),
+        "USER_GROUP_UPDATE" => m(CoreMsg::AuditUserGroupUpdate, Security, false),
+        "USER_GROUP_DELETE" => m(CoreMsg::AuditUserGroupDelete, Security, true),
+        "CONNECTION_ACCESS_UPDATE" => m(CoreMsg::AuditConnectionAccessUpdate, Security, true),
+        "CONNECTION_ACCESS_DENIED" => m(CoreMsg::AuditConnectionAccessDenied, Security, true),
+        "AUTH_LOGIN" => m(CoreMsg::AuditAuthLogin, Security, false),
+        "AUTH_LOGIN_FAILED" => m(CoreMsg::AuditAuthLoginFailed, Security, true),
+        "AUTH_LOGOUT" => m(CoreMsg::AuditAuthLogout, Security, false),
+        "ACCESS_TOKEN_CREATE" => m(CoreMsg::AuditAccessTokenCreate, Security, false),
+        "ACCESS_TOKEN_UPDATE_SCOPE" => m(CoreMsg::AuditAccessTokenUpdateScope, Security, false),
+        "ACCESS_TOKEN_REVOKE" => m(CoreMsg::AuditAccessTokenRevoke, Security, true),
+        "AUTHORIZATION_DENIED" => m(CoreMsg::AuditAuthorizationDenied, Security, true),
+        "AUDIT_EXPORT" => m(CoreMsg::AuditAuditExport, Security, false),
         _ => None,
     }
+}
+
+/// Maps ZQL audit action codes to localized labels, categories, and risk flags using the active locale.
+pub fn audit_action_meta(action: &str) -> Option<AuditActionMeta> {
+    audit_action_meta_for(action, current_locale())
 }
 
 #[cfg(test)]
@@ -1148,9 +1364,112 @@ mod tests {
 
     #[test]
     fn management_sections_complete() {
+        use crate::i18n::{Locale, assert_trilingual_entry, with_locale};
+
         assert_eq!(MANAGEMENT_SECTIONS.len(), 17);
-        assert_eq!(ManagementSection::Connections.label(), "连接管理");
-        assert_eq!(ManagementSection::DatabaseMigration.label(), "数据库转换");
+        with_locale(Locale::ZhCn, || {
+            assert_eq!(ManagementSection::Connections.label(), "连接管理");
+            assert_eq!(ManagementSection::DatabaseMigration.label(), "数据库转换");
+        });
+        with_locale(Locale::ZhTw, || {
+            assert_eq!(ManagementSection::Connections.label(), "連線管理");
+            assert_eq!(ManagementSection::DatabaseMigration.label(), "資料庫轉換");
+        });
+        with_locale(Locale::En, || {
+            assert_eq!(ManagementSection::Connections.label(), "Connections");
+            assert_eq!(ManagementSection::DatabaseMigration.label(), "Database Migration");
+        });
+
+        for meta in MANAGEMENT_SECTIONS {
+            assert_trilingual_entry(
+                &format!("ManagementSection::{:?}", meta.key),
+                meta.label_for(Locale::ZhCn),
+                meta.label_for(Locale::ZhTw),
+                meta.label_for(Locale::En),
+            );
+            assert_eq!(meta.key.label_for(Locale::En), meta.label_en);
+        }
+    }
+
+    #[test]
+    fn trilingual_enum_labels_and_audit_actions_are_complete() {
+        use crate::i18n::{Locale, assert_trilingual_entry, with_locale};
+
+        for db in DbType::ALL {
+            assert_trilingual_entry(
+                &format!("DbType::{db:?}"),
+                db.label_for(Locale::ZhCn),
+                db.label_for(Locale::ZhTw),
+                db.label_for(Locale::En),
+            );
+        }
+        for mode in DriverMode::ALL {
+            assert_trilingual_entry(
+                &format!("DriverMode::{mode:?}"),
+                mode.label_for(Locale::ZhCn),
+                mode.label_for(Locale::ZhTw),
+                mode.label_for(Locale::En),
+            );
+        }
+        for tier in [DriverTier::Native, DriverTier::SidecarNative, DriverTier::JdbcAgent] {
+            assert_trilingual_entry(
+                &format!("DriverTier::{tier:?}"),
+                tier.label_for(Locale::ZhCn),
+                tier.label_for(Locale::ZhTw),
+                tier.label_for(Locale::En),
+            );
+            assert_trilingual_entry(
+                &format!("DriverTier::short_badge::{tier:?}"),
+                tier.short_badge_for(Locale::ZhCn),
+                tier.short_badge_for(Locale::ZhTw),
+                tier.short_badge_for(Locale::En),
+            );
+        }
+        for env in [Environment::Dev, Environment::Test, Environment::Prod] {
+            assert_trilingual_entry(
+                &format!("Environment::{env:?}"),
+                env.label_for(Locale::ZhCn),
+                env.label_for(Locale::ZhTw),
+                env.label_for(Locale::En),
+            );
+        }
+        for kind in [
+            SchemaObjectKind::View,
+            SchemaObjectKind::MaterializedView,
+            SchemaObjectKind::Sequence,
+            SchemaObjectKind::Trigger,
+            SchemaObjectKind::Procedure,
+            SchemaObjectKind::Function,
+        ] {
+            assert_trilingual_entry(
+                &format!("SchemaObjectKind::{kind:?}"),
+                kind.label_for(Locale::ZhCn),
+                kind.label_for(Locale::ZhTw),
+                kind.label_for(Locale::En),
+            );
+        }
+
+        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 124);
+        for &action in KNOWN_AUDIT_ACTIONS {
+            let zh_cn = audit_action_meta_for(action, Locale::ZhCn).expect("zh-CN meta");
+            let zh_tw = audit_action_meta_for(action, Locale::ZhTw).expect("zh-TW meta");
+            let en = audit_action_meta_for(action, Locale::En).expect("en meta");
+            assert_eq!(zh_cn.category, zh_tw.category);
+            assert_eq!(zh_cn.category, en.category);
+            assert_eq!(zh_cn.dangerous, zh_tw.dangerous);
+            assert_eq!(zh_cn.dangerous, en.dangerous);
+            assert_trilingual_entry(action, zh_cn.label, zh_tw.label, en.label);
+        }
+
+        with_locale(Locale::En, || {
+            assert_eq!(audit_action_meta("SQL_EXECUTE").unwrap().label, "Execute SQL");
+            assert_eq!(DbType::Dameng.label(), "Dameng");
+            assert!("unknown-db".parse::<DbType>().unwrap_err().contains("Unsupported database type"));
+        });
+        with_locale(Locale::ZhTw, || {
+            assert_eq!(audit_action_meta("SQL_EXECUTE").unwrap().label, "執行 SQL");
+            assert_eq!(DbType::Dameng.label(), "達夢");
+        });
     }
 
     #[test]

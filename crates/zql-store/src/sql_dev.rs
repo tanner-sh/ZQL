@@ -669,7 +669,10 @@ impl Store {
             params![rec.started_at,rec.transaction_mode,rec.end_of_file_action,rec.statement_total,rec.id,rec.connection_id,rec.checksum_sha256,rec.actor]
         ).map_err(sqlite_err)?;
         if changed!=1 {
-            return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady,"当前文件无法再次执行。"));
+            return Err(ZqlError::conflict(
+                ErrorCode::SqlFileNotReady,
+                crate::i18n::StoreMsg::SqlFileCannotReexecute.text(),
+            ));
         }
         Ok(())
     }

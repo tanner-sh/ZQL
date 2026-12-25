@@ -129,10 +129,9 @@ fn validate_column_comments(dialect: &dyn DatabaseDialect, design: &TableDesignR
             .iter()
             .any(|c| c.remarks.as_deref().is_some_and(|r| !r.is_empty()));
         if has_comment {
-            return Err(ZqlError::bad_request(format!(
-                "{} 不支持修改列注释。",
-                dialect.db_type().label()
-            )));
+            return Err(ZqlError::bad_request(
+                crate::i18n::format_column_comments_unsupported(dialect.db_type()),
+            ));
         }
     }
     Ok(())
@@ -184,7 +183,9 @@ fn common_create_table_sql(
     inline_comments: bool,
 ) -> ZqlResult<Vec<String>> {
     if design.columns.is_empty() {
-        return Err(ZqlError::bad_request("至少需要定义一个字段。"));
+        return Err(ZqlError::bad_request(
+            crate::i18n::DialectMsg::AtLeastOneColumnRequired.text(),
+        ));
     }
     validate_column_comments(dialect, design)?;
     let qualified = dialect.qualified_name(ns, table);
@@ -339,10 +340,9 @@ fn common_alter_table_sql(
                     if type_changed || null_changed || default_changed {
                         match dialect.db_type() {
                             DbType::Sqlite => {
-                                return Err(ZqlError::bad_request(format!(
-                                    "SQLite 不支持直接 ALTER COLUMN 修改列「{}」，请通过重建表方式修改列类型、可空性或默认值。",
-                                    col.name
-                                )));
+                                return Err(ZqlError::bad_request(
+                                    crate::i18n::format_sqlite_alter_column_unsupported(&col.name),
+                                ));
                             }
                             DbType::PostgreSql => {
                                 if type_changed {
@@ -455,12 +455,12 @@ fn common_alter_table_sql(
         match dialect.db_type() {
             DbType::Sqlite => {
                 return Err(ZqlError::bad_request(
-                    "SQLite 不支持通过 ALTER TABLE 直接新增、删除或修改主键，请通过重建表（创建新表 -> 迁移数据 -> 重命名）方式调整主键。",
+                    crate::i18n::DialectMsg::SqliteAlterPrimaryKeyUnsupported.text(),
                 ));
             }
             DbType::ClickHouse => {
                 return Err(ZqlError::bad_request(
-                    "ClickHouse 不支持通过 ALTER TABLE 直接修改主键，请重新创建表或调整排序键。",
+                    crate::i18n::DialectMsg::ClickHouseAlterPrimaryKeyUnsupported.text(),
                 ));
             }
             _ => {}
@@ -2005,12 +2005,30 @@ mod tests {
             .unwrap();
         assert_eq!(ms_add, vec!["ALTER TABLE [dbo].[orders] ADD PRIMARY KEY ([id])"]);
 
-        // SQLite 明确返回错误说明
+        // SQLite 明确返回错误说明（校验错误码与三语提示）
         let sqlite = reg.dialect_for(DbType::Sqlite, "");
-        let err = sqlite
-            .alter_table_sql(None, "orders", &make_orig(vec!["id"], None), &make_design(true, true))
-            .unwrap_err();
-        assert!(err.message.contains("重建表"));
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::ZhCn, || {
+            let err = sqlite
+                .alter_table_sql(None, "orders", &make_orig(vec!["id"], None), &make_design(true, true))
+                .unwrap_err();
+            assert_eq!(err.code, zql_core::ErrorCode::BadRequest);
+            assert!(err.message.contains("重建表"));
+        });
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::ZhTw, || {
+            let err = sqlite
+                .alter_table_sql(None, "orders", &make_orig(vec!["id"], None), &make_design(true, true))
+                .unwrap_err();
+            assert_eq!(err.code, zql_core::ErrorCode::BadRequest);
+            assert!(err.message.contains("重建資料表"));
+        });
+        zql_core::i18n::with_locale(zql_core::i18n::Locale::En, || {
+            let err = sqlite
+                .alter_table_sql(None, "orders", &make_orig(vec!["id"], None), &make_design(true, true))
+                .unwrap_err();
+            assert_eq!(err.code, zql_core::ErrorCode::BadRequest);
+            assert!(err.message.contains("rebuild the table"));
+            assert!(!zql_core::i18n::contains_cjk(&err.message));
+        });
     }
 
     #[test]

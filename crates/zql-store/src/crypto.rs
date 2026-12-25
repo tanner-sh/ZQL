@@ -258,11 +258,11 @@ pub fn adopt_master_key_with_options(
 ) -> ZqlResult<MasterKeyAdoptReport> {
     let trimmed = key_material.trim();
     if trimmed.is_empty() {
-        return Err(ZqlError::bad_request("主密钥材料不能为空。"));
+        return Err(ZqlError::bad_request(crate::i18n::StoreMsg::MasterKeyEmpty.text()));
     }
     if trimmed.contains(['\0', '\r', '\n']) {
         return Err(ZqlError::bad_request(
-            "主密钥材料不能包含换行符或空字符。",
+            crate::i18n::StoreMsg::MasterKeyInvalidChars.text(),
         ));
     }
 
@@ -283,14 +283,11 @@ pub fn adopt_master_key_with_options(
             ZqlError::new(
                 500,
                 ErrorCode::InternalError,
-                format!("无法只读打开本地数据库 {} 进行主密钥校验：{e}", db_path.display()),
+                crate::i18n::format_master_key_db_open_failed(db_path.display(), e),
             )
         })?;
         verified_secrets_count = crate::db::verify_stored_secrets_count(&conn, &crypto).map_err(|e| {
-            ZqlError::bad_request(format!(
-                "提供的主密钥无法解密本地数据库中的已有密文，已中止接管以防凭据不可读：{}",
-                e.message
-            ))
+            ZqlError::bad_request(crate::i18n::format_master_key_decrypt_failed(e.message))
         })?;
         db_verified = true;
     }
@@ -307,12 +304,12 @@ pub fn adopt_master_key_with_options(
                 Ok(()) => (true, None),
                 Err(e) => (
                     false,
-                    Some(format!("OS Keychain 同步失败（密钥文件已写入）：{e}")),
+                    Some(crate::i18n::format_keychain_sync_failed(e)),
                 ),
             },
             Err(e) => (
                 false,
-                Some(format!("OS Keychain 不可用（密钥文件已写入）：{e}")),
+                Some(crate::i18n::format_keychain_unavailable(e)),
             ),
         }
     } else {
@@ -377,7 +374,8 @@ impl ConfigArchiveCrypto {
     }
 
     fn archive_aad(header: &ConfigArchiveHeader) -> ZqlResult<Vec<u8>> {
-        serde_json::to_vec(header).map_err(|_| ZqlError::internal("归档头编码失败。"))
+        serde_json::to_vec(header)
+            .map_err(|_| ZqlError::internal(crate::i18n::StoreMsg::ArchiveHeaderEncodeFailed.text()))
     }
 
     fn encrypt_format(
@@ -537,7 +535,7 @@ fn read_trimmed_file(path: &Path) -> ZqlResult<Option<String>> {
 
 fn write_secret_file(path: &Path, content: &str) -> ZqlResult<()> {
     let parent = path.parent().ok_or_else(|| {
-        ZqlError::bad_request(format!("密钥文件路径缺少父目录：{}", path.display()))
+        ZqlError::bad_request(crate::i18n::format_key_file_missing_parent(path.display()))
     })?;
     std::fs::create_dir_all(parent).map_err(|e| {
         ZqlError::new(

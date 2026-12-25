@@ -1,5 +1,6 @@
 use crate::enums::{DbType, ExportFormat};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
+use crate::i18n::{CoreMsg, messages};
 use crate::models::{CellValue, ResultColumn};
 use crate::xlsx::{write_xlsx, write_xlsx_to_writer};
 use std::collections::HashSet;
@@ -47,7 +48,7 @@ pub fn export_result_with_dialect(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
+                    ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
                         .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
                 })?;
             let sql = match db_type {
@@ -95,13 +96,13 @@ pub fn export_result_to_file_with_dialect(
             .filter(|s| !s.is_empty())
             .is_none()
     {
-        return Err(ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
+        return Err(ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
             .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired })));
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| ZqlError::internal(format!("创建导出目录失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_create_dir_failed(e)))?;
     }
     let stem = destination
         .file_name()
@@ -118,22 +119,22 @@ pub fn export_result_to_file_with_dialect(
     ));
     let write_outcome = (|| -> ZqlResult<u64> {
         let file = File::create(&part_path)
-            .map_err(|e| ZqlError::internal(format!("创建导出临时文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_create_tmp_failed(e)))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         write_export_to_writer(&mut writer, format, columns, rows, options, db_type)?;
         writer
             .flush()
-            .map_err(|e| ZqlError::internal(format!("刷新导出文件缓冲区失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_flush_failed(e)))?;
         let file = writer
             .into_inner()
-            .map_err(|e| ZqlError::internal(format!("落盘导出临时文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_finalize_tmp_failed(e)))?;
         let len = file
             .metadata()
             .map(|m| m.len())
             .unwrap_or(0);
         drop(file);
         std::fs::rename(&part_path, destination)
-            .map_err(|e| ZqlError::internal(format!("原子写入导出文件失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_rename_failed(e)))?;
         Ok(len)
     })();
     if write_outcome.is_err() {
@@ -150,7 +151,7 @@ fn write_export_to_writer<W: Write + Seek>(
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<()> {
-    let map_io = |e: std::io::Error| ZqlError::internal(format!("写入导出数据失败：{e}"));
+    let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_write_data_failed(e));
     match format {
         ExportFormat::Csv => {
             if options.csv_bom {
@@ -190,7 +191,7 @@ fn write_export_to_writer<W: Write + Seek>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ZqlError::bad_request("导出为 SQL 时必须指定目标表名。")
+                    ZqlError::bad_request(CoreMsg::SqlExportTargetRequired.text())
                         .with_details(serde_json::json!({ "code": ErrorCode::SqlExportTargetRequired }))
                 })?;
             let col_list = columns
@@ -308,7 +309,7 @@ fn write_json_stream<W: Write>(
     columns: &[ResultColumn],
     rows: &[Vec<CellValue>],
 ) -> ZqlResult<()> {
-    let map_io = |e: std::io::Error| ZqlError::internal(format!("JSON 导出写入失败：{e}"));
+    let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_json_write_failed(e));
     if rows.is_empty() {
         writer.write_all(b"[]").map_err(map_io)?;
         return Ok(());
@@ -318,7 +319,7 @@ fn write_json_stream<W: Write>(
     let mut key_literals = Vec::with_capacity(keys.len());
     for key in &keys {
         let encoded = serde_json::to_string(key)
-            .map_err(|e| ZqlError::internal(format!("JSON 键序列化失败：{e}")))?;
+            .map_err(|e| ZqlError::internal(messages::format_export_json_key_failed(e)))?;
         key_literals.push(encoded);
     }
     let mut row_buf = Vec::with_capacity(256);
@@ -344,22 +345,22 @@ fn write_json_stream<W: Write>(
                     CellValue::Bool(false) => row_buf.extend_from_slice(b"false"),
                     CellValue::Int(n) => {
                         serde_json::to_writer(&mut row_buf, n)
-                            .map_err(|e| ZqlError::internal(format!("JSON 数值序列化失败：{e}")))?;
+                            .map_err(|e| ZqlError::internal(messages::format_export_json_num_failed(e)))?;
                     }
                     CellValue::Float(f) => {
                         if let Some(num) = serde_json::Number::from_f64(*f) {
                             serde_json::to_writer(&mut row_buf, &num).map_err(|e| {
-                                ZqlError::internal(format!("JSON 浮点序列化失败：{e}"))
+                                ZqlError::internal(messages::format_export_json_float_failed(e))
                             })?;
                         } else {
                             serde_json::to_writer(&mut row_buf, &f.to_string()).map_err(|e| {
-                                ZqlError::internal(format!("JSON 浮点序列化失败：{e}"))
+                                ZqlError::internal(messages::format_export_json_float_failed(e))
                             })?;
                         }
                     }
                     CellValue::String(s) => {
                         serde_json::to_writer(&mut row_buf, s).map_err(|e| {
-                            ZqlError::internal(format!("JSON 字符串序列化失败：{e}"))
+                            ZqlError::internal(messages::format_export_json_str_failed(e))
                         })?;
                     }
                 }
