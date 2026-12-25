@@ -1,10 +1,6 @@
 use crate::drawer::MGMT_NAV_WIDTH;
 use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
-use crate::style::{
-    MGMT_CONTENT_MAX_W, action_bar, centered_content, control_well_bg, field_label, flat_row,
-    form_cell, form_row, form_section, labeled_field, labeled_field_with_action, mono_code_pill,
-    neutral_pill, panel_toolbar, segmented_tone_item, settings_card, soft_pill,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
@@ -13,14 +9,17 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        collapsible::Collapsible,
+        input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -36,12 +35,15 @@ use zql_engine::drivers::components::{
 use zql_engine::drivers::registry::{matches_companion_jdbc_jar, matches_jdbc_jar};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
-    PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, SettingsSection, ThemeMode, ThemeTokens, connection_avatar,
-    connection_avatar_with_dot, connection_env_badge, db_type_badge, db_type_icon,
-    db_type_monogram, inline_feedback_banner, is_staging_tags, matched_text, readonly_badge,
-    segmented_text_item, segmented_trough,
+    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG,
+    ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
+    SegmentedTone, SettingsSection, ThemeMode, ThemeTokens, action_bar, centered_content,
+    connection_avatar, connection_avatar_with_dot, connection_env_badge, control_well_bg,
+    db_type_badge, db_type_icon, db_type_monogram, field_label, flat_row, form_row, form_section,
+    inline_feedback_banner, is_staging_tags, labeled_field, labeled_field_with_action,
+    matched_text, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge, settings_card,
+    tinted_badge, zql_icon_button,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -532,6 +534,7 @@ pub struct ConnectionsPanelView {
     search_input: Entity<InputState>,
     group_filter_input: Entity<InputState>,
     env_filter: Option<Environment>,
+    env_filter_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<Environment>>>>>,
     favorites_only: bool,
 
     // Add / Edit connection form
@@ -569,7 +572,7 @@ pub struct ConnectionsPanelView {
     ssh_port_input: Entity<InputState>,
     ssh_user_input: Entity<InputState>,
     ssh_pass_input: Entity<InputState>,
-    ssh_key_editor: Entity<EditorState>,
+    ssh_key_input: Entity<TextareaState>,
     ssh_passphrase_input: Entity<InputState>,
     ssh_fingerprint_input: Entity<InputState>,
 
@@ -598,6 +601,31 @@ impl ConnectionsPanelView {
                 .placeholder("分组或标签筛选…")
                 .clean_on_escape()
         });
+
+        let env_filter_items = vec![
+            PlainSelectItem::new(None, "全部环境"),
+            PlainSelectItem::new(Some(Environment::Dev), "开发环境 (DEV)"),
+            PlainSelectItem::new(Some(Environment::Test), "测试环境 (TEST)"),
+            PlainSelectItem::new(Some(Environment::Prod), "生产环境 (PROD)"),
+        ];
+        let env_filter_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(env_filter_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let sub_env_filter = cx.subscribe_in(
+            &env_filter_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<Environment>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(env)) = ev {
+                    this.env_filter = *env;
+                    cx.notify();
+                }
+            },
+        );
 
         let initial_db_type = DbType::PostgreSql;
         let initial_db_ix = DbTypeSelectItem::index_of(initial_db_type);
@@ -767,6 +795,7 @@ impl ConnectionsPanelView {
             search_input,
             group_filter_input,
             env_filter: None,
+            env_filter_select,
             favorites_only: false,
             editing_id: None,
             db_type: initial_db_type,
@@ -809,7 +838,11 @@ impl ConnectionsPanelView {
             ssh_port_input: cx.new(|cx| InputState::new(window, cx).placeholder("22").default_value("22")),
             ssh_user_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 登录用户名")),
             ssh_pass_input: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 密码").masked(true)),
-            ssh_key_editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(true).default_value("")),
+            ssh_key_input: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("PEM / OpenSSH 私钥内容（编辑留空保留原值）")
+                    .rows(3)
+            }),
             ssh_passphrase_input: cx.new(|cx| InputState::new(window, cx).placeholder("私钥口令（可选）").masked(true)),
             ssh_fingerprint_input: cx.new(|cx| InputState::new(window, cx).placeholder("SHA256:...（可选）")),
             pooled_conn_ids: HashSet::new(),
@@ -819,6 +852,7 @@ impl ConnectionsPanelView {
             _subs: vec![
                 sub1,
                 sub2,
+                sub_env_filter,
                 sub_db_type,
                 sub_driver_mode,
                 sub_host,
@@ -1120,8 +1154,8 @@ impl ConnectionsPanelView {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.ssh_pass_input
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.ssh_key_editor
-            .update(cx, |e, cx| e.set_value("", window, cx));
+        self.ssh_key_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
         self.ssh_passphrase_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.ssh_fingerprint_input
@@ -1220,8 +1254,8 @@ impl ConnectionsPanelView {
                 cx,
             );
         });
-        self.ssh_key_editor.update(cx, |e, cx| {
-            e.set_value(
+        self.ssh_key_input.update(cx, |i, cx| {
+            i.set_value(
                 if !as_clone && conn.ssh.has_private_key {
                     PASSWORD_MASK
                 } else {
@@ -1308,7 +1342,7 @@ impl ConnectionsPanelView {
 
         let ssh = if self.ssh_enabled {
             let ssh_pass = self.ssh_pass_input.read(cx).value().to_string();
-            let ssh_key = self.ssh_key_editor.read(cx).value().to_string();
+            let ssh_key = self.ssh_key_input.read(cx).value().to_string();
             let ssh_pp = self.ssh_passphrase_input.read(cx).value().to_string();
             Some(SshTunnelConfig {
                 enabled: true,
@@ -1587,11 +1621,7 @@ impl ConnectionsPanelView {
         }
         let second_line = second_parts.join(" · ");
 
-        let more_menu = Button::new(("conn-row-more", cid as usize))
-            .ghost()
-            .small()
-            .compact()
-            .icon(IconName::Ellipsis)
+        let more_menu = zql_icon_button(("conn-row-more", cid as usize), IconName::Ellipsis)
             .tooltip("更多操作")
             .dropdown_menu(move |menu: PopupMenu, _, _| {
                 let e_use = entity.clone();
@@ -1749,7 +1779,7 @@ impl ConnectionsPanelView {
                             .gap(px(SPACE_XS))
                             .flex_shrink_0()
                             .when(is_active, |d| {
-                                d.child(soft_pill("当前", tokens.primary, tokens))
+                                d.child(tinted_badge("当前", tokens.primary, tokens))
                             })
                             .when(
                                 conn.environment != Environment::Dev
@@ -1765,7 +1795,7 @@ impl ConnectionsPanelView {
                             .when(conn.readonly, |d| d.child(readonly_badge(tokens)))
                             .when(!compact_pane, |d| {
                                 d.when_some(conn.group_name.clone(), |d2, g| {
-                                    d2.child(neutral_pill(g, tokens))
+                                    d2.child(neutral_badge(g, tokens))
                                 })
                             }),
                     ),
@@ -1796,11 +1826,7 @@ impl ConnectionsPanelView {
                             .gap(px(SPACE_2XS))
                             .flex_shrink_0()
                             .child(
-                                Button::new(("conn-row-fav", cid as usize))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(IconName::Star)
+                                zql_icon_button(("conn-row-fav", cid as usize), IconName::Star)
                                     .text_color(ThemeTokens::color(if is_fav {
                                         tokens.warning
                                     } else {
@@ -1897,13 +1923,6 @@ impl ConnectionsPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (filtered, total, active_id, favs, kw) = self.sorted_filtered_connections(cx);
-        let entity = cx.entity().clone();
-        let env_label = match self.env_filter {
-            None => "全部环境",
-            Some(Environment::Dev) => "开发环境",
-            Some(Environment::Test) => "测试环境",
-            Some(Environment::Prod) => "生产环境",
-        };
 
         let rows: Vec<_> = filtered
             .into_iter()
@@ -1948,32 +1967,11 @@ impl ConnectionsPanelView {
                             .child(Input::new(&self.search_input).small().cleanable(true)),
                     )
                     .child(
-                        div().w(px(112.0)).flex_shrink_0().child(
-                            Button::new("conn-env-filter")
-                                .outline()
+                        div().w(px(144.0)).flex_shrink_0().child(
+                            Select::new(&self.env_filter_select)
+                                .id("conn-env-filter")
                                 .small()
-                                .w_full()
-                                .label(env_label)
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    for (ef, lbl) in [
-                                        (None, "全部环境"),
-                                        (Some(Environment::Dev), "开发环境"),
-                                        (Some(Environment::Test), "测试环境"),
-                                        (Some(Environment::Prod), "生产环境"),
-                                    ] {
-                                        let e = entity.clone();
-                                        menu = menu.item(PopupMenuItem::new(lbl).on_click(
-                                            move |_, _, cx| {
-                                                e.update(cx, |this, cx| {
-                                                    this.env_filter = ef;
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
+                                .menu_width(px(156.0)),
                         ),
                     )
                     .child(
@@ -1995,10 +1993,7 @@ impl ConnectionsPanelView {
                             })),
                     )
                     .child(
-                        Button::new("conn-refresh-list")
-                            .outline()
-                            .small()
-                            .icon(IconName::RefreshCw)
+                        zql_icon_button("conn-refresh-list", IconName::RefreshCw)
                             .tooltip("刷新连接列表")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_connections_in_state(cx);
@@ -2104,7 +2099,7 @@ impl ConnectionsPanelView {
                 .child(div().flex_1().min_w_0().child(Input::new(&self.db_name_input)))
                 .child(
                     Button::new("cf-browse-sqlite")
-                        .secondary()
+                        .outline()
                         .icon(IconName::FolderOpen)
                         .label("浏览…")
                         .on_click(cx.listener(|_this, _, window, cx| {
@@ -2140,7 +2135,6 @@ impl ConnectionsPanelView {
         };
 
         let manual_url_switch = Switch::new("cf-manual-url-switch")
-            .small()
             .checked(self.manual_url)
             .label("手动编辑 URL")
             .on_change(cx.listener(|this, checked: &bool, window, cx| {
@@ -2233,29 +2227,31 @@ impl ConnectionsPanelView {
         );
 
         // 4. 安全 section (`M8`): 运行环境 semantic 3-tone segmented control + 只读连接 explicit Switch
-        let env_trough = segmented_trough(tokens).w_full().children(
-            [
-                (Environment::Dev, "开发 (DEV)", Some(tokens.success)),
-                (Environment::Test, "测试 (TEST)", Some(tokens.env_test)),
-                (Environment::Prod, "生产 (PROD)", Some(tokens.danger)),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (env, lbl, tone))| {
-                segmented_tone_item(
-                    ("cf-env-seg", i),
-                    lbl,
-                    self.environment == env,
-                    tone,
-                    tokens,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.environment = env;
-                    cx.notify();
-                }))
-            }),
-        );
+        let ent_env = cx.entity();
+        let env_trough = SegmentedControl::new("cf-env-seg-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (Environment::Dev, "开发 (DEV)", tokens.success),
+                    (Environment::Test, "测试 (TEST)", tokens.env_test),
+                    (Environment::Prod, "生产 (PROD)", tokens.danger),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (env, lbl, tone))| {
+                    let ent = ent_env.clone();
+                    SegmentedOption::new(("cf-env-seg", i), lbl)
+                        .selected(self.environment == env)
+                        .tone(SegmentedTone::SemanticDot(tone))
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.environment = env;
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
         let env_hint_color = match self.environment {
             Environment::Prod => tokens.danger,
@@ -2304,7 +2300,12 @@ impl ConnectionsPanelView {
         let security_section = form_section("安全", None, tokens).child(
             form_row()
                 .child(
-                    form_cell()
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_XS))
                         .child(field_label("运行环境", tokens))
                         .child(env_trough)
                         .child(
@@ -2355,29 +2356,31 @@ impl ConnectionsPanelView {
                 tokens,
             ));
 
-        // 6. SSH 隧道（可折叠） section
-        let ssh_auth_trough = segmented_trough(tokens).w_full().children(
-            [
-                (SshAuthMode::Password, "密码认证"),
-                (SshAuthMode::PrivateKey, "私钥认证"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (mode, lbl))| {
-                segmented_text_item(
-                    ("cf-ssh-auth-seg", i),
-                    lbl,
-                    self.ssh_auth_mode == mode,
-                    false,
-                    tokens,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ssh_auth_mode = mode;
-                    cx.notify();
-                }))
-            }),
-        );
+        // 6. SSH 隧道（可折叠） section — backed by `gpui-kit` `Collapsible`
+        let ent_ssh_auth = cx.entity();
+        let ssh_auth_trough = SegmentedControl::new("cf-ssh-auth-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (SshAuthMode::Password, "密码认证"),
+                    (SshAuthMode::PrivateKey, "私钥认证"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mode, lbl))| {
+                    let ent = ent_ssh_auth.clone();
+                    SegmentedOption::new(("cf-ssh-auth-seg", i), lbl)
+                        .selected(self.ssh_auth_mode == mode)
+                        .disabled(!self.ssh_enabled)
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.ssh_auth_mode = mode;
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
         let mut ssh_header = div()
             .w_full()
@@ -2393,189 +2396,197 @@ impl ConnectionsPanelView {
                 .border_color(ThemeTokens::color(tokens.border));
         }
 
-        let mut ssh_card = settings_card(tokens);
-        if self.ssh_enabled {
-            ssh_card = ssh_card
-                .border_l_2()
-                .border_color(ThemeTokens::color_alpha(tokens.primary, 0.55));
-        }
-        let ssh_section = ssh_card
+        let ssh_header_row = ssh_header
             .child(
-                ssh_header
+                div()
+                    .id("cf-ssh-fold-header")
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ssh_expanded = !this.ssh_expanded;
+                        cx.notify();
+                    }))
                     .child(
-                        div()
-                            .id("cf-ssh-fold-header")
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ssh_expanded = !this.ssh_expanded;
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if self.ssh_expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size(px(ICON_SM))
-                                .text_color(ThemeTokens::color(if self.ssh_enabled {
-                                    tokens.primary
-                                } else {
-                                    tokens.text_secondary
-                                })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_LG))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child("SSH 隧道"),
-                            )
-                            .when(self.ssh_enabled, |d| {
-                                d.child(soft_pill("安全通道已启用", tokens.primary, tokens))
-                            }),
+                        Icon::new(if self.ssh_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(ICON_SM))
+                        .text_color(ThemeTokens::color(if self.ssh_enabled {
+                            tokens.primary
+                        } else {
+                            tokens.text_secondary
+                        })),
                     )
                     .child(
-                        Switch::new("cf-ssh-enable-switch")
-                            .small()
-                            .checked(self.ssh_enabled)
-                            .label("启用 SSH 跳板隧道")
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.ssh_enabled = *checked;
-                                if *checked {
-                                    this.ssh_expanded = true;
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                        div()
+                            .text_size(px(FONT_LG))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child("SSH 隧道"),
+                    )
+                    .when(self.ssh_enabled, |d| {
+                        d.child(tinted_badge("安全通道已启用", tokens.primary, tokens))
+                    }),
             )
-            .when(self.ssh_expanded, |d| {
-                d.child(
+            .child(
+                Switch::new("cf-ssh-enable-switch")
+                    .checked(self.ssh_enabled)
+                    .label("启用 SSH 跳板隧道")
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.ssh_enabled = *checked;
+                        if *checked {
+                            this.ssh_expanded = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let ssh_body = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .when(!self.ssh_enabled, |d2| {
+                d2.child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_LG))
-                        .when(!self.ssh_enabled, |d2| {
-                            d2.child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_muted))
-                                    .child("开启右上角「启用 SSH 跳板隧道」后，连接将通过 SSH 端口转发建立。"),
-                            )
-                        })
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    "SSH 主机",
-                                    Input::new(&self.ssh_host_input)
-                                        .disabled(!self.ssh_enabled)
-                                        .into_any_element(),
-                                    None,
-                                    tokens,
-                                ))
-                                .child(labeled_field(
-                                    "SSH 端口",
-                                    Input::new(&self.ssh_port_input)
-                                        .disabled(!self.ssh_enabled)
-                                        .into_any_element(),
-                                    None,
-                                    tokens,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    "SSH 用户名",
-                                    Input::new(&self.ssh_user_input)
-                                        .disabled(!self.ssh_enabled)
-                                        .into_any_element(),
-                                    None,
-                                    tokens,
-                                ))
-                                .child(labeled_field(
-                                    "SSH 认证方式",
-                                    ssh_auth_trough.into_any_element(),
-                                    None,
-                                    tokens,
-                                )),
-                        )
-                        .when(self.ssh_auth_mode == SshAuthMode::Password, |d2| {
-                            d2.child(
-                                form_row()
-                                    .child(labeled_field(
-                                        "SSH 密码",
-                                        Input::new(&self.ssh_pass_input)
-                                            .disabled(!self.ssh_enabled)
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    ))
-                                    .child(labeled_field(
-                                        "预期服务器指纹 (SHA256)",
-                                        Input::new(&self.ssh_fingerprint_input)
-                                            .disabled(!self.ssh_enabled)
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    )),
-                            )
-                        })
-                        .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |d2| {
-                            d2.child(labeled_field(
-                                "PEM / OpenSSH 私钥内容",
-                                div()
-                                    .h(px(76.0))
-                                    .child(Editor::new(&self.ssh_key_editor).h_full().bordered(true))
-                                    .into_any_element(),
-                                None,
-                                tokens,
-                            ))
-                            .child(
-                                form_row()
-                                    .child(labeled_field(
-                                        "私钥口令 (Passphrase)",
-                                        Input::new(&self.ssh_passphrase_input)
-                                            .disabled(!self.ssh_enabled)
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    ))
-                                    .child(labeled_field(
-                                        "预期服务器指纹 (SHA256)",
-                                        Input::new(&self.ssh_fingerprint_input)
-                                            .disabled(!self.ssh_enabled)
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    )),
-                            )
-                        })
-                        .child(
-                            Switch::new("cf-ssh-skip-host-switch")
-                                .small()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child("开启右上角「启用 SSH 跳板隧道」后，连接将通过 SSH 端口转发建立。"),
+                )
+            })
+            .child(
+                form_row()
+                    .child(labeled_field(
+                        "SSH 主机",
+                        Input::new(&self.ssh_host_input)
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    ))
+                    .child(labeled_field(
+                        "SSH 端口",
+                        Input::new(&self.ssh_port_input)
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    )),
+            )
+            .child(
+                form_row()
+                    .child(labeled_field(
+                        "SSH 用户名",
+                        Input::new(&self.ssh_user_input)
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    ))
+                    .child(labeled_field(
+                        "SSH 认证方式",
+                        ssh_auth_trough.into_any_element(),
+                        None,
+                        tokens,
+                    )),
+            )
+            .when(self.ssh_auth_mode == SshAuthMode::Password, |d2| {
+                d2.child(
+                    form_row()
+                        .child(labeled_field(
+                            "SSH 密码",
+                            Input::new(&self.ssh_pass_input)
                                 .disabled(!self.ssh_enabled)
-                                .checked(self.ssh_skip_host_key)
-                                .color(ThemeTokens::color(tokens.warning))
-                                .label("跳过 SSH 主机指纹校验（仅限受信任内网环境）")
-                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.ssh_skip_host_key = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.ssh_enabled && self.ssh_skip_host_key, |d2| {
-                            d2.child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.warning))
-                                    .child("⚠ 已关闭 SSH 主机指纹核验：存在中间人攻击风险，生产跳板机建议填写 SHA256 指纹。"),
-                            )
-                        }),
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            "预期服务器指纹 (SHA256)",
+                            Input::new(&self.ssh_fingerprint_input)
+                                .disabled(!self.ssh_enabled)
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                )
+            })
+            .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |d2| {
+                d2.child(labeled_field(
+                    "PEM / OpenSSH 私钥内容",
+                    Textarea::new(&self.ssh_key_input)
+                        .h(px(76.0))
+                        .disabled(!self.ssh_enabled)
+                        .into_any_element(),
+                    None,
+                    tokens,
+                ))
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            "私钥口令 (Passphrase)",
+                            Input::new(&self.ssh_passphrase_input)
+                                .disabled(!self.ssh_enabled)
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            "预期服务器指纹 (SHA256)",
+                            Input::new(&self.ssh_fingerprint_input)
+                                .disabled(!self.ssh_enabled)
+                                .into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                )
+            })
+            .child(
+                Switch::new("cf-ssh-skip-host-switch")
+                    .disabled(!self.ssh_enabled)
+                    .checked(self.ssh_skip_host_key)
+                    .color(ThemeTokens::color(tokens.warning))
+                    .label("跳过 SSH 主机指纹校验（仅限受信任内网环境）")
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.ssh_skip_host_key = *checked;
+                        cx.notify();
+                    })),
+            )
+            .when(self.ssh_enabled && self.ssh_skip_host_key, |d2| {
+                d2.child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child("⚠ 已关闭 SSH 主机指纹核验：存在中间人攻击风险，生产跳板机建议填写 SHA256 指纹。"),
                 )
             });
+
+        let mut ssh_card = settings_card(tokens).relative().overflow_hidden();
+        if self.ssh_enabled {
+            ssh_card = ssh_card.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(ThemeTokens::color(tokens.primary)),
+            );
+        }
+        let ssh_section = ssh_card.child(
+            Collapsible::new()
+                .open(self.ssh_expanded)
+                .w_full()
+                .min_w_0()
+                .gap(px(SPACE_LG))
+                .child(ssh_header_row)
+                .content(ssh_body),
+        );
 
         let draft_url_str = self.jdbc_url_input.read(cx).value().to_string();
         let draft_has_tls = jdbc_url_has_tls(&draft_url_str);
@@ -2629,10 +2640,10 @@ impl ConnectionsPanelView {
                         .child(connection_env_badge(self.environment, &draft_tags, tokens))
                         .when(self.readonly, |d| d.child(readonly_badge(tokens)))
                         .when(self.ssh_enabled, |d| {
-                            d.child(soft_pill("SSH", tokens.primary, tokens))
+                            d.child(tinted_badge("SSH", tokens.primary, tokens))
                         })
                         .when(draft_has_tls, |d| {
-                            d.child(soft_pill("TLS", tokens.success, tokens))
+                            d.child(tinted_badge("TLS", tokens.success, tokens))
                         }),
                 )
                 .when_some(
@@ -2878,9 +2889,9 @@ impl ConnectionsPanelView {
                         })),
                 );
             } else if ready {
-                row = row.child(soft_pill("已就绪", tokens.success, tokens));
+                row = row.child(tinted_badge("已就绪", tokens.success, tokens));
             } else if agent_missing {
-                row = row.child(neutral_pill("代理不可用", tokens));
+                row = row.child(neutral_badge("代理不可用", tokens));
             } else {
                 let action = if error.is_some() {
                     "重试安装"
@@ -2913,7 +2924,7 @@ impl ConnectionsPanelView {
             .map(|entry| {
                 let (fg, bg, border) = tokens.badge_tint(tokens.dialect_accent(entry.db_type));
                 div()
-                    .h(px(22.0))
+                    .h(px(CONTROL_SM))
                     .px(px(SPACE_SM))
                     .rounded(ThemeTokens::radius_xs())
                     .bg(bg)
@@ -2956,7 +2967,7 @@ impl ConnectionsPanelView {
                                 .text_color(ThemeTokens::color(tokens.text))
                                 .child("隔离 JDBC 代理 (zql-jdbc-agent)"),
                         )
-                        .child(soft_pill("随应用内置", tokens.success, tokens)),
+                        .child(tinted_badge("随应用内置", tokens.success, tokens)),
                 )
             });
 
@@ -2995,7 +3006,7 @@ impl ConnectionsPanelView {
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child(title),
                                     )
-                                    .child(neutral_pill(format!("{count} 个组件"), tokens)),
+                                    .child(neutral_badge(format!("{count} 个组件"), tokens)),
                             )
                             .child(
                                 div()
@@ -3073,13 +3084,6 @@ impl ConnectionsPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (filtered, total, active_conn_id, fav_ids, kw) = self.sorted_filtered_connections(cx);
-        let entity = cx.entity().clone();
-        let env_label = match self.env_filter {
-            None => "全部环境",
-            Some(Environment::Dev) => "DEV",
-            Some(Environment::Test) => "TEST",
-            Some(Environment::Prod) => "PROD",
-        };
 
         let mut list_items = div()
             .flex()
@@ -3125,30 +3129,12 @@ impl ConnectionsPanelView {
                             .items_center()
                             .gap(px(SPACE_XS))
                             .child(
-                                Button::new("conn-md-env-filter")
-                                    .outline()
-                                    .small()
-                                    .label(env_label)
-                                    .dropdown_caret(true)
-                                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                        for (ef, lbl) in [
-                                            (None, "全部环境"),
-                                            (Some(Environment::Dev), "开发环境 (DEV)"),
-                                            (Some(Environment::Test), "测试环境 (TEST)"),
-                                            (Some(Environment::Prod), "生产环境 (PROD)"),
-                                        ] {
-                                            let e = entity.clone();
-                                            menu = menu.item(PopupMenuItem::new(lbl).on_click(
-                                                move |_, _, cx| {
-                                                    e.update(cx, |this, cx| {
-                                                        this.env_filter = ef;
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ));
-                                        }
-                                        menu
-                                    }),
+                                div().w(px(136.0)).flex_shrink_0().child(
+                                    Select::new(&self.env_filter_select)
+                                        .id("conn-md-env-filter")
+                                        .small()
+                                        .menu_width(px(156.0)),
+                                ),
                             )
                             .child(
                                 Button::new("conn-md-fav-only")
@@ -3164,10 +3150,7 @@ impl ConnectionsPanelView {
                             )
                             .child(div().flex_1())
                             .child(
-                                Button::new("conn-md-refresh")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
+                                zql_icon_button("conn-md-refresh", IconName::RefreshCw)
                                     .tooltip("刷新连接列表与连接池状态")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_connections_in_state(cx);
@@ -3273,7 +3256,9 @@ impl ConnectionsPanelView {
                             .flex_shrink_0()
                             .text_color(fg),
                     )
-                    .when(is_diag, |d| d.child(soft_pill("501 / 驱动诊断", tokens.warning, tokens)))
+                    .when(is_diag, |d| {
+                        d.child(tinted_badge("501 / 驱动诊断", tokens.warning, tokens))
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -3287,7 +3272,7 @@ impl ConnectionsPanelView {
 
         let mut right = div().flex().items_center().gap(px(SPACE_XS)).flex_shrink_0();
         if let Some(ms) = elapsed {
-            right = right.child(mono_code_pill(format!("{ms} ms"), tokens));
+            right = right.child(mono_code_badge(format!("{ms} ms"), tokens));
         }
         if is_diag {
             right = right.child(
@@ -3302,11 +3287,7 @@ impl ConnectionsPanelView {
             );
         } else if !ok {
             right = right.child(
-                Button::new("cf-feedback-copy")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(IconName::Copy)
+                zql_icon_button("cf-feedback-copy", IconName::Copy)
                     .tooltip("复制错误详情")
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(msg_copy.clone()));
@@ -3354,7 +3335,7 @@ impl Render for ConnectionsPanelView {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .min_w_0()
-                        .child(neutral_pill(format!("共 {conn_count} 个连接"), &tokens)),
+                        .child(neutral_badge(format!("共 {conn_count} 个连接"), &tokens)),
                 )
                 .child(
                     div()
@@ -3401,7 +3382,7 @@ impl Render for ConnectionsPanelView {
                 .py(px(SPACE_SM))
                 .border_b_1()
                 .border_color(ThemeTokens::color(tokens.border))
-                .child(neutral_pill(format!("共 {conn_count} 个连接"), &tokens))
+                .child(neutral_badge(format!("共 {conn_count} 个连接"), &tokens))
                 .child(
                     div()
                         .flex()
@@ -3572,18 +3553,6 @@ impl Render for ConnectionsPanelView {
     }
 }
 
-trait ConnWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
 /// Format connection card subtitle without a trailing `· 用户:` when username is blank (e.g. SQLite).
 pub fn format_connection_subtitle(jdbc_url: &str, username: &str) -> String {
     if username.trim().is_empty() {
@@ -3592,10 +3561,6 @@ pub fn format_connection_subtitle(jdbc_url: &str, username: &str) -> String {
         format!("{jdbc_url}  ·  用户: {username}")
     }
 }
-
-impl ConnWhenExt for gpui_kit::Div {}
-impl ConnWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl ConnWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {

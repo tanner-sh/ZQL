@@ -1,31 +1,33 @@
 use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
 };
-use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_row, centered_content, control_well_bg, flat_row, form_cell,
-    form_row, form_section, full_width_content, group_header, mono_code_pill, neutral_pill,
-    panel_toolbar, section_card, soft_pill,
-};
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window,
+    Render, Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
 };
+use std::ops::Range;
+use std::sync::Arc;
+use zql_core::DatabaseSession;
 use zql_core::blocking_chain::{
     BlockingNode, is_long_running, order_sessions, session_duration_label,
 };
 use zql_engine::{CapabilityReport, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, PanelEmpty, PanelLoading,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font,
-    db_type_badge, inline_feedback_banner,
+    AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, MGMT_CONTENT_MAX_W, PanelEmpty,
+    PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens, active_mono_font, callout_row, centered_content, control_well_bg, db_type_badge,
+    flat_row, form_cell, form_row, form_section, group_header, inline_feedback_banner,
+    mono_code_badge, neutral_badge, panel_toolbar, section_card, tinted_badge,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,13 +64,12 @@ fn classify_session_state(state: Option<&str>) -> (&str, SessionStateTone) {
 fn session_state_badge(state: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::Div {
     let (raw, tone) = classify_session_state(state);
     match tone {
-        SessionStateTone::Active => soft_pill(raw.to_string(), tokens.success, tokens),
-        SessionStateTone::IdleInTx => soft_pill(raw.to_string(), tokens.warning, tokens),
-        SessionStateTone::Blocked => soft_pill(raw.to_string(), tokens.danger, tokens),
-        SessionStateTone::Idle => neutral_pill(raw.to_string(), tokens),
+        SessionStateTone::Active => tinted_badge(raw.to_string(), tokens.success, tokens),
+        SessionStateTone::IdleInTx => tinted_badge(raw.to_string(), tokens.warning, tokens),
+        SessionStateTone::Blocked => tinted_badge(raw.to_string(), tokens.danger, tokens),
+        SessionStateTone::Idle => neutral_badge(raw.to_string(), tokens),
     }
 }
-use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // 1. Sessions & Blocking Chain Panel (`ManagementSection::Sessions`)
@@ -78,6 +79,8 @@ pub struct SessionsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
     overview: Option<SessionOverview>,
+    ordered_sessions: Vec<DatabaseSession>,
+    sessions_scroll_handle: UniformListScrollHandle,
     loading: bool,
     error: Option<String>,
     status_msg: Option<(bool, String)>,
@@ -96,6 +99,8 @@ impl SessionsPanelView {
             services,
             app_state,
             overview: None,
+            ordered_sessions: Vec::new(),
+            sessions_scroll_handle: UniformListScrollHandle::new(),
             loading: false,
             error: None,
             status_msg: None,
@@ -108,6 +113,7 @@ impl SessionsPanelView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             self.overview = None;
+            self.ordered_sessions.clear();
             cx.notify();
             return;
         };
@@ -125,7 +131,10 @@ impl SessionsPanelView {
             update_weak(&weak, cx, |this, _, cx| {
                 this.loading = false;
                 match res {
-                    Ok(ov) => this.overview = Some(ov),
+                    Ok(ov) => {
+                        this.ordered_sessions = order_sessions(&ov.page.sessions);
+                        this.overview = Some(ov);
+                    }
                     Err(err) => this.error = Some(err.message),
                 }
                 cx.notify();
@@ -250,13 +259,13 @@ impl SessionsPanelView {
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
-                            .child(soft_pill(
+                            .child(tinted_badge(
                                 format!("SID {}", node.session_id),
                                 if is_root { tokens.danger } else { tokens.warning },
                                 tokens,
                             ))
                             .when(is_root, |d| {
-                                d.child(soft_pill(
+                                d.child(tinted_badge(
                                     format!("阻塞下游 {} 个会话", node.blocked_count),
                                     tokens.danger,
                                     tokens,
@@ -305,17 +314,17 @@ impl Render for SessionsPanelView {
                 .gap(px(SPACE_SM))
                 .min_w_0()
                 .overflow_hidden()
-                .child(soft_pill(
+                .child(tinted_badge(
                     format!("活动会话 {}", ov.page.sessions.len()),
                     tokens.primary,
                     &tokens,
                 ))
-                .child(neutral_pill(
+                .child(neutral_badge(
                     format!("阻塞根 {}", ov.blocking.trees.len()),
                     &tokens,
                 ))
                 .when(ov.blocking.blocked_sessions > 0, |d| {
-                    d.child(soft_pill(
+                    d.child(tinted_badge(
                         format!("被阻塞 {}", ov.blocking.blocked_sessions),
                         tokens.danger,
                         &tokens,
@@ -371,172 +380,233 @@ impl Render for SessionsPanelView {
                 )
                 .into_any_element()
             } else {
-                let ordered = order_sessions(&ov.page.sessions);
+                let session_count = self.ordered_sessions.len();
                 let can_kill = ov.page.can_kill;
                 let blocking = ov.blocking.clone();
                 let blocking_msg = ov.page.blocking_message.clone();
 
-                div()
-                    .id("sess-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(
-                        full_width_content()
-                            // Deadlock cycle alert
-                            .when(!blocking.cycle_session_ids.is_empty(), |d| {
-                                d.child(callout_row(
-                                    IconName::TriangleAlert,
-                                    tokens.danger,
-                                    format!(
-                                        "检测到相互等待死锁环（涉及会话：{}）",
-                                        blocking.cycle_session_ids.join(", ")
-                                    ),
-                                ))
-                            })
-                            // Blocking chain section
-                            .child(
-                                section_card(&tokens)
-                                    .child(group_header(
-                                        format!(
-                                            "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
-                                            blocking.trees.len(),
-                                            blocking.blocked_sessions
-                                        ),
-                                        None,
-                                        None,
-                                        &tokens,
-                                    ))
-                                    .when_some(blocking_msg, |d, m| {
-                                        d.child(
+                let sessions_body: AnyElement = if session_count == 0 {
+                    div()
+                        .py(px(SPACE_LG))
+                        .child(PanelEmpty::render(
+                            IconName::Server,
+                            "当前无活动会话",
+                            None,
+                            &tokens,
+                        ))
+                        .into_any_element()
+                } else {
+                    let list = uniform_list(
+                        "sessions-virtual-list",
+                        session_count,
+                        cx.processor(move |this, visible_range: Range<usize>, _window, cx| {
+                            let tokens = this.app_state.read(cx).tokens();
+                            let mut rows = Vec::with_capacity(visible_range.len());
+                            for i in visible_range {
+                                let Some(s) = this.ordered_sessions.get(i) else {
+                                    continue;
+                                };
+                                let sid = s.session_id.clone().unwrap_or_default();
+                                let sid_kill = sid.clone();
+                                let long_run = is_long_running(s);
+                                let dur = session_duration_label(s);
+                                let sql_line = s.sql.clone().unwrap_or_else(|| "—".to_string());
+                                rows.push(
+                                    flat_row(&tokens)
+                                        .h(px(ROW_LIST_TWO_LINE + SPACE_SM))
+                                        .py(px(SPACE_XS))
+                                        .overflow_hidden()
+                                        .child(
                                             div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.warning))
-                                                .child(m),
-                                        )
-                                    })
-                                    .when(blocking.trees.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child("当前未检测到锁阻塞链。"),
-                                        )
-                                    })
-                                    .children(
-                                        blocking
-                                            .trees
-                                            .iter()
-                                            .map(|n| Self::render_blocking_node(n, 0, &tokens)),
-                                    ),
-                            )
-                            // Active sessions table
-                            .child(
-                                section_card(&tokens)
-                                    .child(group_header(
-                                        format!("活动会话列表 ({})", ordered.len()),
-                                        None,
-                                        None,
-                                        &tokens,
-                                    ))
-                                    .children(ordered.into_iter().enumerate().map(|(i, s)| {
-                                        let sid = s.session_id.clone().unwrap_or_default();
-                                        let sid_kill = sid.clone();
-                                        let long_run = is_long_running(&s);
-                                        let dur = session_duration_label(&s);
-                                        flat_row(&tokens)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(SPACE_2XS))
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(SPACE_SM))
-                                                            .child(soft_pill(
-                                                                format!("#{sid}"),
-                                                                tokens.primary,
+                                                .flex()
+                                                .flex_col()
+                                                .justify_center()
+                                                .gap(px(SPACE_2XS))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .child(tinted_badge(
+                                                            format!("#{sid}"),
+                                                            tokens.primary,
+                                                            &tokens,
+                                                        ))
+                                                        .when(long_run, |d| {
+                                                            d.child(tinted_badge(
+                                                                "长耗时",
+                                                                tokens.warning,
                                                                 &tokens,
                                                             ))
-                                                            .when(long_run, |d| {
-                                                                d.child(soft_pill(
-                                                                    "长耗时",
-                                                                    tokens.warning,
-                                                                    &tokens,
-                                                                ))
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .truncate()
-                                                                    .text_size(px(FONT_MD))
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text,
-                                                                    ))
-                                                                    .child(format!(
-                                                                        "{}@{}",
-                                                                        s.user
-                                                                            .as_deref()
-                                                                            .unwrap_or("-"),
-                                                                        s.host
-                                                                            .as_deref()
-                                                                            .unwrap_or("-"),
-                                                                    )),
-                                                            )
-                                                            .child(session_state_badge(
-                                                                s.state.as_deref(),
-                                                                &tokens,
-                                                            ))
-                                                            .child(mono_code_pill(dur, &tokens)),
-                                                    )
-                                                    .when_some(s.sql.clone(), |d, sql| {
-                                                        d.child(
+                                                        })
+                                                        .child(
                                                             div()
                                                                 .min_w_0()
                                                                 .overflow_hidden()
                                                                 .truncate()
-                                                                .font_family(active_mono_font())
-                                                                .text_size(px(FONT_SM))
+                                                                .text_size(px(FONT_MD))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
                                                                 .text_color(ThemeTokens::color(
-                                                                    if long_run {
-                                                                        tokens.warning
-                                                                    } else {
-                                                                        tokens.text_secondary
-                                                                    },
+                                                                    tokens.text,
                                                                 ))
-                                                                .child(sql),
+                                                                .child(format!(
+                                                                    "{}@{}",
+                                                                    s.user
+                                                                        .as_deref()
+                                                                        .unwrap_or("-"),
+                                                                    s.host
+                                                                        .as_deref()
+                                                                        .unwrap_or("-"),
+                                                                )),
                                                         )
-                                                    }),
-                                            )
-                                            .when(can_kill && !sid.is_empty(), |d| {
-                                                d.child(
-                                                    Button::new(("sess-kill", i))
-                                                        .danger()
-                                                        .small()
-                                                        .label("终止会话")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.kill_session(
-                                                                    sid_kill.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                        .child(session_state_badge(
+                                                            s.state.as_deref(),
+                                                            &tokens,
+                                                        ))
+                                                        .child(mono_code_badge(dur, &tokens)),
                                                 )
-                                            })
-                                    })),
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .truncate()
+                                                        .font_family(active_mono_font())
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            if long_run {
+                                                                tokens.warning
+                                                            } else {
+                                                                tokens.text_secondary
+                                                            },
+                                                        ))
+                                                        .child(sql_line),
+                                                ),
+                                        )
+                                        .when(can_kill && !sid.is_empty(), |d| {
+                                            d.child(
+                                                Button::new(("sess-kill", i))
+                                                    .danger()
+                                                    .small()
+                                                    .label("终止会话")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.kill_session(
+                                                                sid_kill.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .into_any_element(),
+                                );
+                            }
+                            rows
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.sessions_scroll_handle);
+
+                    div()
+                        .id("sess-virtual-wrap")
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(list)
+                        .vertical_scrollbar(&self.sessions_scroll_handle)
+                        .into_any_element()
+                };
+
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
+                    // Deadlock cycle alert
+                    .when(!blocking.cycle_session_ids.is_empty(), |d| {
+                        d.child(div().flex_shrink_0().child(callout_row(
+                            IconName::TriangleAlert,
+                            tokens.danger,
+                            format!(
+                                "检测到相互等待死锁环（涉及会话：{}）",
+                                blocking.cycle_session_ids.join(", ")
                             ),
+                        )))
+                    })
+                    // Blocking chain section (bounded height so virtualized active sessions always fill the rest)
+                    .child(
+                        section_card(&tokens)
+                            .flex_shrink_0()
+                            .child(group_header(
+                                format!(
+                                    "锁阻塞链（根节点 {} · 被阻塞会话 {}）",
+                                    blocking.trees.len(),
+                                    blocking.blocked_sessions
+                                ),
+                                None,
+                                None,
+                                &tokens,
+                            ))
+                            .when_some(blocking_msg, |d, m| {
+                                d.child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.warning))
+                                        .child(m),
+                                )
+                            })
+                            .when(blocking.trees.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child("当前未检测到锁阻塞链。"),
+                                )
+                            })
+                            .when(!blocking.trees.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("sess-blocking-scroll")
+                                        .max_h(px(180.0))
+                                        .overflow_y_scrollbar()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_XS))
+                                                .children(blocking.trees.iter().map(|n| {
+                                                    Self::render_blocking_node(n, 0, &tokens)
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Virtualized active sessions table
+                    .child(
+                        section_card(&tokens)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(group_header(
+                                format!("活动会话列表 ({session_count})"),
+                                None,
+                                None,
+                                &tokens,
+                            ))
+                            .child(sessions_body),
                     )
                     .into_any_element()
             }
@@ -678,9 +748,9 @@ impl Render for ServerInfoPanelView {
             let caps = &rep.capabilities;
             let bool_pill = |label: &'static str, ok: bool| {
                 if ok {
-                    soft_pill(format!("{label} · 支持"), tokens.success, &tokens)
+                    tinted_badge(format!("{label} · 支持"), tokens.success, &tokens)
                 } else {
-                    neutral_pill(format!("{label} · 不支持"), &tokens)
+                    neutral_badge(format!("{label} · 不支持"), &tokens)
                 }
             };
             let kv_cell = |label: &'static str, value: String| {
@@ -814,20 +884,22 @@ impl Render for ServerInfoPanelView {
                                         let op_pills = so.operations.iter().map(|o| {
                                             let raw = format!("{o:?}");
                                             match raw.as_str() {
-                                                "List" => neutral_pill("列表", &tokens),
-                                                "Detail" => neutral_pill("详情", &tokens),
-                                                "Source" => neutral_pill("源码", &tokens),
+                                                "List" => neutral_badge("列表", &tokens),
+                                                "Detail" => neutral_badge("详情", &tokens),
+                                                "Source" => neutral_badge("源码", &tokens),
                                                 "Create" => {
-                                                    soft_pill("新建", tokens.primary, &tokens)
+                                                    tinted_badge("新建", tokens.primary, &tokens)
                                                 }
                                                 "Alter" | "Replace" => {
-                                                    soft_pill("修改", tokens.primary, &tokens)
+                                                    tinted_badge("修改", tokens.primary, &tokens)
                                                 }
                                                 "Invoke" | "Execute" => {
-                                                    soft_pill("调用", tokens.primary, &tokens)
+                                                    tinted_badge("调用", tokens.primary, &tokens)
                                                 }
-                                                "Drop" => soft_pill("删除", tokens.danger, &tokens),
-                                                other => neutral_pill(other.to_string(), &tokens),
+                                                "Drop" => {
+                                                    tinted_badge("删除", tokens.danger, &tokens)
+                                                }
+                                                other => neutral_badge(other.to_string(), &tokens),
                                             }
                                         });
                                         flat_row(&tokens)
@@ -895,20 +967,6 @@ impl Render for ServerInfoPanelView {
             )
     }
 }
-
-trait OpsWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl OpsWhenExt for gpui_kit::Div {}
 
 #[cfg(test)]
 mod tests {

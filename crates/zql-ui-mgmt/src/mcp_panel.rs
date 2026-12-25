@@ -5,25 +5,26 @@ use crate::mcp_clients::{
     detect_installed_clients, install_mcp_client_config, uninstall_mcp_client_config,
 };
 use crate::runtime::{request_confirmation, update_weak};
-use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, centered_content, control_well_bg, flat_row, form_cell,
-    form_row, form_section, group_header, labeled_field, list_row, mono_code_pill, neutral_pill,
-    panel_toolbar, section_card, settings_card, soft_pill,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
+        ActiveTheme as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,9 +32,12 @@ use zql_core::McpAccessLevel;
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_MONO, FONT_SM,
-    ICON_LG, ICON_SM, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens, inline_feedback_banner, segmented_trough, status_beacon,
+    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_MD, FONT_MONO, FONT_SM, ICON_SM,
+    MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    SegmentedControl, SegmentedOption, ThemeTokens, callout_box, centered_content, control_well_bg,
+    flat_row, form_cell, form_row, form_section, group_header, inline_feedback_banner,
+    labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar, section_card,
+    settings_card, status_beacon, tinted_badge, zql_icon_button,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,41 +45,6 @@ enum McpSubTab {
     Settings,
     Agents,
     Guides,
-}
-
-fn render_empty_block(
-    icon: IconName,
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    tokens: &ThemeTokens,
-) -> gpui_kit::Div {
-    div()
-        .w_full()
-        .py(px(SPACE_2XL))
-        .px(px(SPACE_LG))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(SPACE_XS))
-        .child(
-            Icon::new(icon)
-                .size(px(ICON_LG))
-                .text_color(ThemeTokens::color(tokens.text_disabled)),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_LG))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(subtitle.into()),
-        )
 }
 
 /// Embedded MCP Server management panel: enable toggle, Allowed Origins, all 15 resource limits,
@@ -114,11 +83,12 @@ pub struct McpPanelView {
 
     // Client guides & auto-detected local agents
     guide_kind: McpClientGuideKind,
+    guide_kind_select: Entity<SelectState<SearchableVec<PlainSelectItem<McpClientGuideKind>>>>,
     guide_editor: Entity<EditorState>,
     detected_clients: Vec<DetectedMcpClient>,
 
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl McpPanelView {
@@ -167,6 +137,34 @@ impl McpPanelView {
             .find(|c| c.installed)
             .map(|c| c.kind)
             .unwrap_or(McpClientGuideKind::CodexCli);
+        let guide_items: Vec<PlainSelectItem<McpClientGuideKind>> = McpClientGuideKind::ALL
+            .iter()
+            .copied()
+            .map(|gk| PlainSelectItem::new(gk, format!("{} · {}", gk.label(), gk.format_badge())))
+            .collect();
+        let init_guide_ix = McpClientGuideKind::ALL
+            .iter()
+            .position(|&gk| gk == initial_guide_kind)
+            .unwrap_or(0);
+        let guide_kind_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(guide_items),
+                Some(IndexPath::new(init_guide_ix)),
+                window,
+                cx,
+            )
+        });
+        let guide_sub = cx.subscribe_in(
+            &guide_kind_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<McpClientGuideKind>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(gk)) = ev {
+                    this.guide_kind = *gk;
+                    this.update_guide_text(window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let guide_text = build_mcp_client_guide_json(initial_guide_kind, &initial_endpoint, "");
         let guide_editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -176,7 +174,7 @@ impl McpPanelView {
                 .default_value(guide_text)
         });
 
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
 
         Self {
             services,
@@ -210,10 +208,11 @@ impl McpPanelView {
             new_agent_allow_conn_mgmt: false,
             revealed_api_key: None,
             guide_kind: initial_guide_kind,
+            guide_kind_select,
             guide_editor,
             detected_clients,
             status_msg: None,
-            _app_state_sub,
+            _subs: vec![guide_sub, app_state_sub],
         }
     }
 
@@ -402,6 +401,8 @@ impl McpPanelView {
                     format!("（使用 Agent「{agent_id}」密钥）")
                 };
                 self.guide_kind = kind;
+                self.guide_kind_select
+                    .update(cx, |s, cx| s.set_selected_value(&kind, window, cx));
                 self.update_guide_text(window, cx);
                 self.refresh_detected_clients(cx);
                 self.status_msg = Some((
@@ -557,7 +558,7 @@ impl McpPanelView {
         let mono_font = cx.theme().mono_font_family.clone();
 
         let endpoint_slot = div()
-            .h(px(CONTROL_SM + 2.0))
+            .h(px(CONTROL_SM))
             .pl(px(SPACE_SM))
             .pr(px(SPACE_2XS))
             .rounded(ThemeTokens::radius_sm())
@@ -579,11 +580,7 @@ impl McpPanelView {
                     .child(endpoint_url),
             )
             .child(
-                Button::new("mcp-copy-endpoint")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(IconName::Copy)
+                zql_icon_button("mcp-copy-endpoint", IconName::Copy)
                     .tooltip("复制 MCP Streamable HTTP 端点地址")
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(endpoint_copy.clone()));
@@ -623,7 +620,7 @@ impl McpPanelView {
                                                 Switch::new("mcp-enabled-toggle")
                                                     .checked(enabled)
                                                     .label("启用嵌入式 MCP Server")
-                                                    .on_click(cx.listener(
+                                                    .on_change(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.settings.enabled = *checked;
                                                             cx.notify();
@@ -631,9 +628,13 @@ impl McpPanelView {
                                                     )),
                                             )
                                             .child(if enabled {
-                                                soft_pill("Loopback 运行中", tokens.success, tokens)
+                                                tinted_badge(
+                                                    "Loopback 运行中",
+                                                    tokens.success,
+                                                    tokens,
+                                                )
                                             } else {
-                                                neutral_pill("已停用", tokens)
+                                                neutral_badge("已停用", tokens)
                                             })
                                             .child(endpoint_slot),
                                     )
@@ -663,9 +664,9 @@ impl McpPanelView {
                                             .text_color(ThemeTokens::color(tokens.text_secondary))
                                             .child("20 个标准工具权限分级："),
                                     )
-                                    .child(soft_pill("只读查询与元数据", tokens.success, tokens))
-                                    .child(soft_pill("数据写入 (DML)", tokens.warning, tokens))
-                                    .child(soft_pill(
+                                    .child(tinted_badge("只读查询与元数据", tokens.success, tokens))
+                                    .child(tinted_badge("数据写入 (DML)", tokens.warning, tokens))
+                                    .child(tinted_badge(
                                         "DDL 与连接管理（受限）",
                                         tokens.danger,
                                         tokens,
@@ -866,7 +867,7 @@ impl McpPanelView {
                                                 Checkbox::new("mcp-new-prod")
                                                     .checked(self.new_agent_allow_prod)
                                                     .label("允许访问生产连接")
-                                                    .on_click(cx.listener(
+                                                    .on_change(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.new_agent_allow_prod = *checked;
                                                             cx.notify();
@@ -877,7 +878,7 @@ impl McpPanelView {
                                                 Checkbox::new("mcp-new-cmgmt")
                                                     .checked(self.new_agent_allow_conn_mgmt)
                                                     .label("允许连接管理")
-                                                    .on_click(cx.listener(
+                                                    .on_change(cx.listener(
                                                         |this, checked: &bool, _, cx| {
                                                             this.new_agent_allow_conn_mgmt =
                                                                 *checked;
@@ -972,10 +973,10 @@ impl McpPanelView {
                                 tokens,
                             ))
                             .child(if agents.is_empty() {
-                                render_empty_block(
+                                PanelEmpty::render(
                                     IconName::Key,
                                     "尚未签发任何 MCP Agent 密钥",
-                                    "在上方输入 Agent 标识并点击「创建 Agent 并签发密钥」后，即可在此配置连接级权限",
+                                    Some("在上方输入 Agent 标识并点击「创建 Agent 并签发密钥」后，即可在此配置连接级权限".into()),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -1042,21 +1043,25 @@ impl McpPanelView {
                                                                     ))
                                                                     .child(ag.agent_id.clone()),
                                                             )
-                                                            .child(mono_code_pill(key_mask, tokens))
+                                                            .child(mono_code_badge(key_mask, tokens))
                                                             .child(if en {
-                                                                soft_pill("已启用", tokens.success, tokens)
+                                                                tinted_badge(
+                                                                    "已启用",
+                                                                    tokens.success,
+                                                                    tokens,
+                                                                )
                                                             } else {
-                                                                neutral_pill("已停用", tokens)
+                                                                neutral_badge("已停用", tokens)
                                                             })
                                                             .when(allow_p, |d| {
-                                                                d.child(soft_pill(
+                                                                d.child(tinted_badge(
                                                                     "允许生产连接",
                                                                     tokens.danger,
                                                                     tokens,
                                                                 ))
                                                             })
                                                             .when(allow_c, |d| {
-                                                                d.child(soft_pill(
+                                                                d.child(tinted_badge(
                                                                     "允许连接管理",
                                                                     tokens.warning,
                                                                     tokens,
@@ -1135,16 +1140,13 @@ impl McpPanelView {
                                                                     .hover(move |s| {
                                                                         s.border_color(hover_bdr)
                                                                     })
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        cx.listener(
-                                                                            move |this, _, _, cx| {
-                                                                                this.cycle_agent_connection_grant(
-                                                                                    &ag_c, cid, cx,
-                                                                                );
-                                                                            },
-                                                                        ),
-                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.cycle_agent_connection_grant(
+                                                                                &ag_c, cid, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(SPACE_XS))
@@ -1212,11 +1214,11 @@ impl McpPanelView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("mcp-ag-more", ag_id_row))
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Ellipsis)
-                                                            .tooltip("更多权限与管理操作")
+                                                        zql_icon_button(
+                                                            ("mcp-ag-more", ag_id_row),
+                                                            IconName::Ellipsis,
+                                                        )
+                                                        .tooltip("更多权限与管理操作")
                                                             .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
@@ -1341,38 +1343,14 @@ impl McpPanelView {
             None => "一键配置时将自动为未建档工具创建同名最小权限（默认只读、禁生产）Agent 密钥"
                 .to_string(),
         };
-        let entity = cx.entity().clone();
-        let current_kind = self.guide_kind;
         let mono_font = cx.theme().mono_font_family.clone();
 
-        let client_picker = Button::new("mcp-guide-client-select")
-            .outline()
-            .small()
-            .min_w(px(230.0))
-            .label(format!(
-                "{} ({})",
-                current_kind.label(),
-                current_kind.format_badge()
-            ))
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(260.0)).max_h(px(360.0)).scrollable(true);
-                for &gk in McpClientGuideKind::ALL {
-                    let e = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("{} · {}", gk.label(), gk.format_badge()))
-                            .checked(gk == current_kind)
-                            .on_click(move |_, window, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.guide_kind = gk;
-                                    this.update_guide_text(window, cx);
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let client_picker = div().w(px(260.0)).child(
+            Select::new(&self.guide_kind_select)
+                .id("mcp-guide-client-select")
+                .small()
+                .menu_width(px(260.0)),
+        );
 
         let detected_rows = self
             .detected_clients
@@ -1389,18 +1367,18 @@ impl McpPanelView {
                 );
                 let status_pill = match &client.status {
                     McpClientConfigStatus::ConfiguredCurrent => {
-                        soft_pill("已接入", tokens.success, tokens)
+                        tinted_badge("已接入", tokens.success, tokens)
                     }
                     McpClientConfigStatus::ConfiguredStale(_) => {
-                        soft_pill("端点需更新", tokens.warning, tokens)
+                        tinted_badge("端点需更新", tokens.warning, tokens)
                     }
                     McpClientConfigStatus::InvalidConfig(_) => {
-                        soft_pill("配置格式异常", tokens.danger, tokens)
+                        tinted_badge("配置格式异常", tokens.danger, tokens)
                     }
                     McpClientConfigStatus::NotConfigured if client.installed => {
-                        soft_pill("已安装 · 未配置", tokens.primary, tokens)
+                        tinted_badge("已安装 · 未配置", tokens.primary, tokens)
                     }
-                    McpClientConfigStatus::NotConfigured => neutral_pill("未检测到", tokens),
+                    McpClientConfigStatus::NotConfigured => neutral_badge("未检测到", tokens),
                 };
                 let subtitle = match &client.status {
                     McpClientConfigStatus::InvalidConfig(err) => {
@@ -1448,7 +1426,7 @@ impl McpPanelView {
                                             }))
                                             .child(kind.label()),
                                     )
-                                    .child(mono_code_pill(kind.format_badge(), tokens))
+                                    .child(mono_code_badge(kind.format_badge(), tokens))
                                     .child(status_pill),
                             )
                             .child(
@@ -1469,13 +1447,13 @@ impl McpPanelView {
                             .gap(px(SPACE_XS))
                             .flex_shrink_0()
                             .child(
-                                Button::new(("mcp-client-preview", ix))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Code)
+                                zql_icon_button(("mcp-client-preview", ix), IconName::Code)
                                     .tooltip("在下方预览此客户端配置片段")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.guide_kind = kind;
+                                        this.guide_kind_select.update(cx, |s, cx| {
+                                            s.set_selected_value(&kind, window, cx);
+                                        });
                                         this.update_guide_text(window, cx);
                                         cx.notify();
                                     })),
@@ -1540,12 +1518,12 @@ impl McpPanelView {
                                                     .text_color(ThemeTokens::color(tokens.text))
                                                     .child("本机 Agent 工具自动检测与一键配置"),
                                             )
-                                            .child(soft_pill(
+                                            .child(tinted_badge(
                                                 format!("已安装 {installed_count}"),
                                                 tokens.primary,
                                                 tokens,
                                             ))
-                                            .child(soft_pill(
+                                            .child(tinted_badge(
                                                 format!("已接入 {configured_count}"),
                                                 tokens.success,
                                                 tokens,
@@ -1629,7 +1607,8 @@ impl McpPanelView {
 impl Render for McpPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let sub_bar = segmented_trough(&tokens).children(
+        let ent_tab = cx.entity();
+        let sub_bar = SegmentedControl::new("mcp-sub-tab-ctrl").md().items(
             [
                 (McpSubTab::Settings, "服务与资源限额".to_string()),
                 (
@@ -1641,50 +1620,19 @@ impl Render for McpPanelView {
             .into_iter()
             .enumerate()
             .map(|(ix, (tab, lbl))| {
-                let is_active = self.sub_tab == tab;
-                let mut item = div()
-                    .id(("mcp-sub-tab", ix))
-                    .h(px(ROW_MENU - 2.0))
-                    .px(px(SPACE_LG))
-                    .rounded(ThemeTokens::radius_sm())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(FONT_MD))
-                    .font_weight(if is_active {
-                        gpui_kit::FontWeight::MEDIUM
-                    } else {
-                        gpui_kit::FontWeight::NORMAL
-                    })
-                    .text_color(ThemeTokens::color(if is_active {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.text_color(ThemeTokens::color(tokens.text))
-                        }
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                let ent = ent_tab.clone();
+                SegmentedOption::new(("mcp-sub-tab", ix), lbl)
+                    .selected(self.sub_tab == tab)
+                    .on_select(move |window, cx| {
+                        ent.update(cx, |this, cx| {
                             this.sub_tab = tab;
                             if tab == McpSubTab::Guides {
                                 this.refresh_detected_clients(cx);
                                 this.update_guide_text(window, cx);
                             }
                             cx.notify();
-                        }),
-                    );
-                if is_active {
-                    item = item
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .shadow(tokens.thumb_shadow());
-                }
-                item.child(lbl)
+                        });
+                    })
             }),
         );
 
@@ -1723,22 +1671,6 @@ impl Render for McpPanelView {
             .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }
 }
-
-trait McpWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl McpWhenExt for gpui_kit::Div {}
-impl McpWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl McpWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {

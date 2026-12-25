@@ -2,28 +2,28 @@ use crate::runtime::{
     delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
     run_on_tokio, update_weak,
 };
-use crate::style::{
-    MGMT_CONTENT_MAX_W, callout_box, callout_row, centered_content, control_well_bg, flat_row,
-    form_row, form_section, format_byte_size, group_header, labeled_field,
-    labeled_field_with_action, mono_code_pill, neutral_pill, panel_toolbar, progress_meter,
-    section_card, soft_pill,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, PathPromptOptions, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription,
+    UniformListScrollHandle, Window,
     assets::IconName,
     component::{
-        Sizable as _,
+        IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
@@ -37,10 +37,13 @@ use zql_store::{
     StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, PanelEmpty,
-    PanelLoading, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, active_mono_font, inline_feedback_banner, segmented_text_item, segmented_trough,
-    status_beacon,
+    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
+    MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
+    active_mono_font, callout_box, callout_row, centered_content, control_well_bg, flat_row,
+    form_row, form_section, format_byte_size, group_header, inline_feedback_banner, labeled_field,
+    labeled_field_with_action, mono_code_badge, neutral_badge, panel_toolbar, progress_bar,
+    section_card, status_beacon, tinted_badge, zql_icon_button,
 };
 
 /// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color.
@@ -175,6 +178,7 @@ pub struct BackupPanelView {
     // Data
     tasks: Vec<BackupTask>,
     history: Vec<BackupHistoryRecord>,
+    history_scroll_handle: UniformListScrollHandle,
     restore_jobs: Vec<RestoreJobRecord>,
     storage_profiles: Vec<StorageProfileRecord>,
     native_tools: Option<NativeToolsResponse>,
@@ -193,6 +197,7 @@ pub struct BackupPanelView {
     task_retention_days_input: Entity<InputState>,
     task_retention_days_map: HashMap<i64, u32>,
     task_storage_id: Option<i64>,
+    task_storage_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<i64>>>>>,
     task_remote_path_input: Entity<InputState>,
     cron_preview: Vec<String>,
 
@@ -254,6 +259,24 @@ impl BackupPanelView {
                     cx.notify();
                 }
             });
+        let task_storage_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec![PlainSelectItem::new(None, "仅本地存储")]),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let storage_select_sub = cx.subscribe_in(
+            &task_storage_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<i64>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(spid)) = ev {
+                    this.task_storage_id = *spid;
+                    cx.notify();
+                }
+            },
+        );
         let env_retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -264,6 +287,7 @@ impl BackupPanelView {
             sub_tab: BackupSubTab::Tasks,
             tasks: Vec::new(),
             history: Vec::new(),
+            history_scroll_handle: UniformListScrollHandle::new(),
             restore_jobs: Vec::new(),
             storage_profiles: Vec::new(),
             native_tools: None,
@@ -301,6 +325,7 @@ impl BackupPanelView {
             }),
             task_retention_days_map: HashMap::new(),
             task_storage_id: None,
+            task_storage_select,
             task_remote_path_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("例如 daily/orders（可选）")),
             cron_preview: Vec::new(),
@@ -353,19 +378,35 @@ impl BackupPanelView {
             sp_groups: cx.new(|cx| InputState::new(window, cx).placeholder("例如 20,30（可选）")),
             busy: false,
             status_msg: None,
-            _subs: vec![app_state_sub, restore_input_sub],
+            _subs: vec![app_state_sub, restore_input_sub, storage_select_sub],
         };
         view.reload_all(window, cx);
         view
+    }
+
+    fn sync_storage_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items = vec![PlainSelectItem::new(None, "仅本地存储")];
+        for sp in &self.storage_profiles {
+            items.push(PlainSelectItem::new(
+                Some(sp.id),
+                format!("{} ({})", sp.name, sp.storage_type),
+            ));
+        }
+        let selected = self.task_storage_id;
+        self.task_storage_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&selected, window, cx);
+        });
     }
 
     pub fn reload_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let conn_id = self.app_state.read(cx).active_connection_id;
         let services = self.services.clone();
         self.tasks = services.ops.backup.list_tasks(conn_id).unwrap_or_default();
-        self.history = services.ops.backup.list_history(None, 100).unwrap_or_default();
+        self.history = services.ops.backup.list_history(None, 200).unwrap_or_default();
         self.restore_jobs = list_restore_jobs(&services.store, 50).unwrap_or_default();
         self.storage_profiles = services.store.list_storage_profiles().unwrap_or_default();
+        self.sync_storage_select(window, cx);
         self.detect_native_tools(window, cx);
         cx.notify();
     }
@@ -409,6 +450,9 @@ impl BackupPanelView {
         self.task_scope = task.scope.clone();
         self.task_method = task.backup_method.clone();
         self.task_storage_id = task.storage_profile_id;
+        self.task_storage_select.update(cx, |s, cx| {
+            s.set_selected_value(&task.storage_profile_id, window, cx);
+        });
         self.task_name_input
             .update(cx, |i, cx| i.set_value(task.name.clone(), window, cx));
         self.task_schema_input.update(cx, |i, cx| {
@@ -453,6 +497,9 @@ impl BackupPanelView {
     fn reset_task_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_task_id = None;
         self.task_enabled = true;
+        self.task_storage_id = None;
+        self.task_storage_select
+            .update(cx, |s, cx| s.set_selected_value(&None, window, cx));
         self.cron_preview.clear();
         self.task_name_input
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -1328,7 +1375,6 @@ impl BackupPanelView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tasks = self.tasks.clone();
-        let storage_profiles = self.storage_profiles.clone();
         let entity = cx.entity().clone();
 
         let active_native = self
@@ -1347,29 +1393,30 @@ impl BackupPanelView {
             }
         }
 
-        let scope_trough = segmented_trough(tokens).w_full().children(
-            [
-                ("FULL", "全库 FULL"),
-                ("SCHEMA", "指定 Schema"),
-                ("TABLES", "指定表"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (sc, lbl))| {
-                segmented_text_item(
-                    ("bk-sc-seg", i),
-                    lbl,
-                    self.task_scope == sc,
-                    false,
-                    tokens,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.task_scope = sc.into();
-                    cx.notify();
-                }))
-            }),
-        );
+        let ent_sc = entity.clone();
+        let scope_trough = SegmentedControl::new("bk-sc-seg-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    ("FULL", "全库 FULL"),
+                    ("SCHEMA", "指定 Schema"),
+                    ("TABLES", "指定表"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (sc, lbl))| {
+                    let ent = ent_sc.clone();
+                    SegmentedOption::new(("bk-sc-seg", i), lbl)
+                        .selected(self.task_scope == sc)
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.task_scope = sc.into();
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
         let method_control: gpui_kit::AnyElement = if methods.len() <= 1 {
             let lbl = methods.first().map(|(_, l)| *l).unwrap_or("逻辑 SQL");
@@ -1392,67 +1439,30 @@ impl BackupPanelView {
                         .text_color(ThemeTokens::color(tokens.text))
                         .child(lbl),
                 )
-                .child(neutral_pill("当前方言内置", tokens))
+                .child(neutral_badge("当前方言内置", tokens))
                 .into_any_element()
         } else {
-            segmented_trough(tokens)
-                .w_full()
-                .children(methods.into_iter().enumerate().map(|(i, (m, lbl))| {
-                    segmented_text_item(
-                        ("bk-method-seg", i),
-                        lbl,
-                        self.task_method == m,
-                        false,
-                        tokens,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.task_method = m.into();
-                        cx.notify();
-                    }))
+            let ent_m = entity.clone();
+            SegmentedControl::new("bk-method-seg-ctrl")
+                .md()
+                .full_width()
+                .items(methods.into_iter().enumerate().map(|(i, (m, lbl))| {
+                    let ent = ent_m.clone();
+                    SegmentedOption::new(("bk-method-seg", i), lbl)
+                        .selected(self.task_method == m)
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.task_method = m.into();
+                                cx.notify();
+                            });
+                        })
                 }))
                 .into_any_element()
         };
 
-        let selected_storage_label = match self.task_storage_id {
-            None => "仅本地存储".to_string(),
-            Some(spid) => storage_profiles
-                .iter()
-                .find(|s| s.id == spid)
-                .map(|s| format!("{} ({})", s.name, s.storage_type))
-                .unwrap_or_else(|| "仅本地存储".into()),
-        };
-
-        let sp_list_for_menu = storage_profiles.clone();
-        let e_for_sp = entity.clone();
-        let storage_selector = Button::new("bk-storage-select")
-            .outline()
-            .w_full()
-            .label(selected_storage_label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                let e_local = e_for_sp.clone();
-                menu = menu.min_w(px(220.0)).item(
-                    PopupMenuItem::new("仅本地存储").on_click(move |_, _, cx| {
-                        e_local.update(cx, |this, cx| {
-                            this.task_storage_id = None;
-                            cx.notify();
-                        });
-                    }),
-                );
-                for sp in &sp_list_for_menu {
-                    let spid = sp.id;
-                    let lbl = format!("{} ({})", sp.name, sp.storage_type);
-                    let e_item = e_for_sp.clone();
-                    menu = menu.item(PopupMenuItem::new(lbl).on_click(move |_, _, cx| {
-                        e_item.update(cx, |this, cx| {
-                            this.task_storage_id = Some(spid);
-                            cx.notify();
-                        });
-                    }));
-                }
-                menu
-            });
+        let storage_selector = Select::new(&self.task_storage_select)
+            .id("bk-storage-select")
+            .menu_width(px(280.0));
 
         let cron_hint = (!self.cron_preview.is_empty()).then(|| {
             (
@@ -1666,12 +1676,11 @@ impl BackupPanelView {
                                             .map(|d| format!(" · 保留 {d} 天"))
                                             .unwrap_or_default();
 
-                                        let more_btn = Button::new(("bk-more", tid as usize))
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(IconName::Ellipsis)
-                                            .tooltip("更多操作")
+                                        let more_btn = zql_icon_button(
+                                            ("bk-more", tid as usize),
+                                            IconName::Ellipsis,
+                                        )
+                                        .tooltip("更多操作")
                                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                 let e1 = e_menu.clone();
                                                 let e2 = e_menu.clone();
@@ -1733,18 +1742,22 @@ impl BackupPanelView {
                                             .as_deref()
                                         {
                                             Some("SUCCESS") => {
-                                                soft_pill("上次成功", tokens.success, tokens)
+                                                tinted_badge("上次成功", tokens.success, tokens)
                                             }
                                             Some("RUNNING" | "PENDING") => {
-                                                soft_pill("运行中", tokens.primary, tokens)
+                                                tinted_badge("运行中", tokens.primary, tokens)
                                             }
                                             Some("FAILED" | "ERROR") => {
-                                                soft_pill("上次失败", tokens.danger, tokens)
+                                                tinted_badge("上次失败", tokens.danger, tokens)
                                             }
                                             Some(other) if !other.is_empty() => {
-                                                soft_pill(other.to_string(), tokens.warning, tokens)
+                                                tinted_badge(
+                                                    other.to_string(),
+                                                    tokens.warning,
+                                                    tokens,
+                                                )
                                             }
-                                            _ => neutral_pill("未运行", tokens),
+                                            _ => neutral_badge("未运行", tokens),
                                         };
 
                                         flat_row(tokens)
@@ -1774,20 +1787,20 @@ impl BackupPanelView {
                                                                     .child(t.name),
                                                             )
                                                             .child(if enabled {
-                                                                soft_pill(
+                                                                tinted_badge(
                                                                     "已启用",
                                                                     tokens.success,
                                                                     tokens,
                                                                 )
                                                             } else {
-                                                                neutral_pill("已停用", tokens)
+                                                                neutral_badge("已停用", tokens)
                                                             })
-                                                            .child(soft_pill(
+                                                            .child(tinted_badge(
                                                                 t.scope,
                                                                 tokens.primary,
                                                                 tokens,
                                                             ))
-                                                            .child(mono_code_pill(
+                                                            .child(mono_code_badge(
                                                                 t.backup_method,
                                                                 tokens,
                                                             ))
@@ -1800,7 +1813,7 @@ impl BackupPanelView {
                                                             .gap(px(SPACE_SM))
                                                             .min_w_0()
                                                             .overflow_hidden()
-                                                            .child(mono_code_pill(
+                                                            .child(mono_code_badge(
                                                                 t.cron
                                                                     .as_deref()
                                                                     .unwrap_or("仅手动触发"),
@@ -1872,19 +1885,283 @@ impl BackupPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let history = self.history.clone();
+        let history_count = self.history.len();
         let verify = self.last_verify.clone();
-        let entity = cx.entity().clone();
+
+        let history_list = if history_count == 0 {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(PanelEmpty::render(
+                    IconName::FileText,
+                    "暂无备份历史记录",
+                    Some("在「备份任务」中创建并执行备份后，产物将在此列出并支持 SHA-256 完整性校验。".into()),
+                    tokens,
+                ))
+                .into_any_element()
+        } else {
+            let list = uniform_list(
+                "bk-history-virtual-list",
+                history_count,
+                cx.processor(move |this, visible_range: Range<usize>, _window, cx| {
+                    let tokens = this.app_state.read(cx).tokens();
+                    let entity = cx.entity().clone();
+                    let mut rows = Vec::with_capacity(visible_range.len());
+                    for idx in visible_range {
+                        let Some(h) = this.history.get(idx).cloned() else {
+                            continue;
+                        };
+                        let hid = h.id;
+                        let h_verify = h.clone();
+                        let h_cancel = h.clone();
+                        let is_running = matches!(h.status.as_str(), "RUNNING" | "PENDING");
+                        let fp = h.file_path.clone().unwrap_or_default();
+                        let fp_copy = fp.clone();
+                        let fp_restore = fp.clone();
+                        let e_menu = entity.clone();
+
+                        let more_btn = zql_icon_button(
+                            ("bkh-more", hid as usize),
+                            IconName::Ellipsis,
+                        )
+                        .tooltip("更多操作")
+                        .dropdown_menu(move |menu: PopupMenu, _, _| {
+                            let fp_c = fp_copy.clone();
+                            let e_del = e_menu.clone();
+                            menu.min_w(px(160.0))
+                                .item(
+                                    PopupMenuItem::new("复制产物路径")
+                                        .icon(IconName::Copy)
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                fp_c.clone(),
+                                            ));
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("删除历史记录")
+                                        .icon(IconName::Trash)
+                                        .danger()
+                                        .on_click(move |_, window, cx| {
+                                            e_del.update(cx, |this, cx| {
+                                                let _ = delete_backup_history(
+                                                    &this.services.store,
+                                                    hid,
+                                                );
+                                                this.reload_all(window, cx);
+                                            });
+                                        }),
+                                )
+                        });
+
+                        let size_txt = format_byte_size(h.file_size.unwrap_or(0).max(0) as u64);
+                        let short_sha = h
+                            .checksum_sha256
+                            .as_deref()
+                            .map(|s| format!("SHA256:{}", &s[..s.len().min(12)]))
+                            .unwrap_or_else(|| "SHA256:-".into());
+
+                        rows.push(
+                            flat_row(&tokens)
+                                .h(px(ROW_LIST_TWO_LINE + SPACE_MD))
+                                .py(px(SPACE_XS))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(SPACE_XS))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .when(is_running, |d| {
+                                                    d.child(status_beacon(
+                                                        tokens.primary,
+                                                        12.0,
+                                                        &tokens,
+                                                    ))
+                                                })
+                                                .child(tinted_badge(
+                                                    h.status.clone(),
+                                                    if h.status == "SUCCESS" {
+                                                        tokens.success
+                                                    } else if is_running {
+                                                        tokens.primary
+                                                    } else {
+                                                        tokens.danger
+                                                    },
+                                                    &tokens,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .truncate()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(
+                                                            gpui_kit::FontWeight::MEDIUM,
+                                                        )
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text,
+                                                        ))
+                                                        .child(fp),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(neutral_badge(size_txt, &tokens))
+                                                .child(mono_code_badge(short_sha, &tokens))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .truncate()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(h.started_at),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .flex_shrink_0()
+                                        .when(is_running, |d| {
+                                            d.child(
+                                                Button::new(("bkh-cancel", hid as usize))
+                                                    .danger()
+                                                    .small()
+                                                    .icon(IconName::Square)
+                                                    .label("取消任务")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.cancel_backup_run(
+                                                                h_cancel.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(("bkh-verify", hid as usize))
+                                                .secondary()
+                                                .small()
+                                                .icon(IconName::CircleCheck)
+                                                .label("校验 SHA-256")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.verify_history(
+                                                            h_verify.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("bkh-restore", hid as usize))
+                                                .ghost()
+                                                .small()
+                                                .label("用于恢复")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.restore_source_kind =
+                                                            "BACKUP_HISTORY".into();
+                                                        this.restore_source_id = hid;
+                                                        this.restore_format_override = None;
+                                                        this.restore_preflight = None;
+                                                        this.restore_file_input.update(
+                                                            cx,
+                                                            |i, cx| {
+                                                                i.set_value(
+                                                                    fp_restore.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                        this.sub_tab = BackupSubTab::Restore;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(more_btn),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    rows
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.history_scroll_handle);
+
+            section_card(tokens)
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(group_header(
+                    format!("备份历史记录 ({history_count})"),
+                    None,
+                    None,
+                    tokens,
+                ))
+                .child(
+                    div()
+                        .id("bk-hist-virtual-wrap")
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(list)
+                        .vertical_scrollbar(&self.history_scroll_handle),
+                )
+                .into_any_element()
+        };
+
         div()
-            .id("bk-hist-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scrollbar()
+            .overflow_hidden()
             .px(px(SPACE_XL))
             .py(px(SPACE_LG))
+            .flex()
+            .flex_col()
             .child(
-                centered_content()
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
                     .when_some(verify, |d, v| {
                         let c = if v.valid {
                             tokens.success
@@ -1892,247 +2169,34 @@ impl BackupPanelView {
                             tokens.danger
                         };
                         d.child(
-                            callout_box(c)
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(c))
-                                        .child(format!(
-                                            "校验结果 #{} ({})：{}",
-                                            v.history_id,
-                                            if v.valid { "通过" } else { "失败" },
-                                            v.message
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(format!(
-                                            "SHA-256: {} · 大小: {} B（文件级完整性校验，不等同于可恢复性证明）",
-                                            v.actual_checksum, v.actual_size
-                                        )),
-                                ),
+                            div().flex_shrink_0().child(
+                                callout_box(c)
+                                    .gap(px(SPACE_XS))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(ThemeTokens::color(c))
+                                            .child(format!(
+                                                "校验结果 #{} ({})：{}",
+                                                v.history_id,
+                                                if v.valid { "通过" } else { "失败" },
+                                                v.message
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(format!(
+                                                "SHA-256: {} · 大小: {} B（文件级完整性校验，不等同于可恢复性证明）",
+                                                v.actual_checksum, v.actual_size
+                                            )),
+                                    ),
+                            ),
                         )
                     })
-                    .child(if history.is_empty() {
-                        div()
-                            .py(px(SPACE_XL))
-                            .child(PanelEmpty::render(
-                                IconName::FileText,
-                                "暂无备份历史记录",
-                                Some("在「备份任务」中创建并执行备份后，产物将在此列出并支持 SHA-256 完整性校验。".into()),
-                                tokens,
-                            ))
-                            .into_any_element()
-                    } else {
-                        section_card(tokens)
-                            .child(group_header(
-                                format!("备份历史记录 ({})", history.len()),
-                                None,
-                                None,
-                                tokens,
-                            ))
-                            .children(history.into_iter().map(|h| {
-                                let hid = h.id;
-                                let h_verify = h.clone();
-                                let h_cancel = h.clone();
-                                let is_running =
-                                    matches!(h.status.as_str(), "RUNNING" | "PENDING");
-                                let fp = h.file_path.clone().unwrap_or_default();
-                                let fp_copy = fp.clone();
-                                let fp_restore = fp.clone();
-                                let e_menu = entity.clone();
-
-                                let more_btn = Button::new(("bkh-more", hid as usize))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(IconName::Ellipsis)
-                                    .tooltip("更多操作")
-                                    .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                        let fp_c = fp_copy.clone();
-                                        let e_del = e_menu.clone();
-                                        menu.min_w(px(160.0))
-                                            .item(
-                                                PopupMenuItem::new("复制产物路径")
-                                                    .icon(IconName::Copy)
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(fp_c.clone()),
-                                                        );
-                                                    }),
-                                            )
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new("删除历史记录")
-                                                    .icon(IconName::Trash)
-                                                    .danger()
-                                                    .on_click(move |_, window, cx| {
-                                                        e_del.update(cx, |this, cx| {
-                                                            let _ = delete_backup_history(
-                                                                &this.services.store,
-                                                                hid,
-                                                            );
-                                                            this.reload_all(window, cx);
-                                                        });
-                                                    }),
-                                            )
-                                    });
-
-                                let size_txt = format_byte_size(
-                                    h.file_size.unwrap_or(0).max(0) as u64,
-                                );
-                                let short_sha = h
-                                    .checksum_sha256
-                                    .as_deref()
-                                    .map(|s| format!("SHA256:{}", &s[..s.len().min(12)]))
-                                    .unwrap_or_else(|| "SHA256:-".into());
-
-                                flat_row(tokens)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_XS))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .when(is_running, |d| {
-                                                        d.child(status_beacon(
-                                                            tokens.primary,
-                                                            12.0,
-                                                            tokens,
-                                                        ))
-                                                    })
-                                                    .child(soft_pill(
-                                                        h.status.clone(),
-                                                        if h.status == "SUCCESS" {
-                                                            tokens.success
-                                                        } else if is_running {
-                                                            tokens.primary
-                                                        } else {
-                                                            tokens.danger
-                                                        },
-                                                        tokens,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .overflow_hidden()
-                                                            .truncate()
-                                                            .text_size(px(FONT_MD))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::MEDIUM,
-                                                            )
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child(fp),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .child(neutral_pill(size_txt, tokens))
-                                                    .child(mono_code_pill(short_sha, tokens))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .truncate()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_secondary,
-                                                            ))
-                                                            .child(h.started_at),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_XS))
-                                            .flex_shrink_0()
-                                            .when(is_running, |d| {
-                                                d.child(
-                                                    Button::new(("bkh-cancel", hid as usize))
-                                                        .danger()
-                                                        .small()
-                                                        .icon(IconName::Square)
-                                                        .label("取消任务")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.cancel_backup_run(
-                                                                    h_cancel.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new(("bkh-verify", hid as usize))
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::CircleCheck)
-                                                    .label("校验 SHA-256")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.verify_history(
-                                                                h_verify.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("bkh-restore", hid as usize))
-                                                    .ghost()
-                                                    .small()
-                                                    .label("用于恢复")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.restore_source_kind =
-                                                                "BACKUP_HISTORY".into();
-                                                            this.restore_source_id = hid;
-                                                            this.restore_format_override = None;
-                                                            this.restore_preflight = None;
-                                                            this.restore_file_input.update(
-                                                                cx,
-                                                                |i, cx| {
-                                                                    i.set_value(
-                                                                        fp_restore.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            );
-                                                            this.sub_tab = BackupSubTab::Restore;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .child(more_btn),
-                                    )
-                            }))
-                            .into_any_element()
-                    }),
+                    .child(history_list),
             )
     }
 
@@ -2157,7 +2221,7 @@ impl BackupPanelView {
             .child(div().flex_1().min_w_0().child(Input::new(&self.restore_file_input)))
             .child(
                 Button::new("rst-browse-file")
-                    .secondary()
+                    .outline()
                     .icon(IconName::FolderOpen)
                     .label("选择文件…")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2190,52 +2254,64 @@ impl BackupPanelView {
                     })),
             );
 
-        let format_trough = segmented_trough(tokens).w_full().children(
-            [
-                (None, "自动检测"),
-                (Some("SQL"), "SQL"),
-                (Some("PG_DUMP"), "PG_DUMP"),
-                (Some("ORACLE_DMP"), "ORACLE_DMP"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (fmt, lbl))| {
-                let active = self.restore_format_override.as_deref() == fmt;
-                let fmt_owned = fmt.map(ToString::to_string);
-                segmented_text_item(("rst-fmt-seg", i), lbl, active, false, tokens)
-                    .flex_1()
-                    .px(px(SPACE_SM))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.restore_format_override = fmt_owned.clone();
-                        cx.notify();
-                    }))
-            }),
-        );
+        let ent_fmt = cx.entity();
+        let format_trough = SegmentedControl::new("rst-fmt-seg-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (None, "自动检测"),
+                    (Some("SQL"), "SQL"),
+                    (Some("PG_DUMP"), "PG_DUMP"),
+                    (Some("ORACLE_DMP"), "ORACLE_DMP"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (fmt, lbl))| {
+                    let active = self.restore_format_override.as_deref() == fmt;
+                    let fmt_owned = fmt.map(ToString::to_string);
+                    let ent = ent_fmt.clone();
+                    SegmentedOption::new(("rst-fmt-seg", i), lbl)
+                        .selected(active)
+                        .on_select(move |_, cx| {
+                            let f = fmt_owned.clone();
+                            ent.update(cx, |this, cx| {
+                                this.restore_format_override = f;
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
-        let conflict_trough = segmented_trough(tokens).w_full().children(
-            [
-                (RestoreConflictMode::Safe, "安全 SAFE", false),
-                (RestoreConflictMode::Append, "追加 APPEND", false),
-                (RestoreConflictMode::Overwrite, "覆盖 OVERWRITE", true),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (cm, lbl, is_danger))| {
-                segmented_text_item(
-                    ("rst-cm-seg", i),
-                    lbl,
-                    self.restore_conflict_mode == cm,
-                    is_danger,
-                    tokens,
-                )
-                .flex_1()
-                .px(px(SPACE_SM))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.restore_conflict_mode = cm;
-                    cx.notify();
-                }))
-            }),
-        );
+        let ent_cm = cx.entity();
+        let conflict_trough = SegmentedControl::new("rst-cm-seg-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (RestoreConflictMode::Safe, "安全 SAFE", false),
+                    (RestoreConflictMode::Append, "追加 APPEND", false),
+                    (RestoreConflictMode::Overwrite, "覆盖 OVERWRITE", true),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (cm, lbl, is_danger))| {
+                    let ent = ent_cm.clone();
+                    SegmentedOption::new(("rst-cm-seg", i), lbl)
+                        .selected(self.restore_conflict_mode == cm)
+                        .tone(if is_danger {
+                            SegmentedTone::Danger
+                        } else {
+                            SegmentedTone::Normal
+                        })
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.restore_conflict_mode = cm;
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
         let native_engine_control = div()
             .h(px(CONTROL_MD))
@@ -2281,7 +2357,7 @@ impl BackupPanelView {
                         )
                         .child(labeled_field_with_action(
                             "待恢复备份文件路径 *",
-                            soft_pill(
+                            tinted_badge(
                                 format!("识别格式：{detected_fmt}"),
                                 if is_binary_native {
                                     tokens.warning
@@ -2452,12 +2528,12 @@ impl BackupPanelView {
                                                             p.target_db_type
                                                         )),
                                                 )
-                                                .child(soft_pill(
+                                                .child(tinted_badge(
                                                     p.file_format.clone(),
                                                     tokens.primary,
                                                     tokens,
                                                 ))
-                                                .child(mono_code_pill(
+                                                .child(mono_code_badge(
                                                     format!(
                                                         "plan:{}",
                                                         &p.plan_token[..p.plan_token.len().min(10)]
@@ -2466,7 +2542,7 @@ impl BackupPanelView {
                                                 )),
                                         )
                                         .when(p.requires_native_tool, |d2| {
-                                            d2.child(soft_pill(
+                                            d2.child(tinted_badge(
                                                 format!(
                                                     "需原生工具: {}",
                                                     p.native_tool.as_deref().unwrap_or("CLI")
@@ -2610,14 +2686,14 @@ impl BackupPanelView {
                                                     .child(
                                                         div()
                                                             .w(px(84.0))
-                                                            .child(progress_meter(
-                                                                pct,
+                                                            .child(progress_bar(
+                                                                ("rst-job-prog", j.id as usize),
+                                                                Some(pct),
                                                                 status_hex,
                                                                 5.0,
-                                                                tokens,
                                                             )),
                                                     )
-                                                    .child(soft_pill(
+                                                    .child(tinted_badge(
                                                         j.status.clone(),
                                                         status_hex,
                                                         tokens,
@@ -2638,76 +2714,76 @@ impl BackupPanelView {
         let profiles = self.storage_profiles.clone();
         let entity = cx.entity().clone();
 
-        let protocol_trough = segmented_trough(tokens).w_full().children(
-            ["SFTP", "FTP", "SMB", "NFS"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, st)| {
-                    segmented_text_item(
-                        ("sp-type-seg", i),
-                        st,
-                        self.sp_type == st,
-                        false,
-                        tokens,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.sp_type == st {
-                            return;
-                        }
-                        this.sp_type = st.into();
-                        this.sp_port_input
-                            .update(cx, |i, cx| i.set_value("", window, cx));
-                        this.sp_pass_input
-                            .update(cx, |i, cx| i.set_value("", window, cx));
-                        cx.notify();
-                    }))
-                }),
-        );
+        let ent_proto = entity.clone();
+        let protocol_trough = SegmentedControl::new("sp-type-seg-ctrl")
+            .md()
+            .full_width()
+            .items(["SFTP", "FTP", "SMB", "NFS"].into_iter().enumerate().map(
+                |(i, st)| {
+                    let ent = ent_proto.clone();
+                    SegmentedOption::new(("sp-type-seg", i), st)
+                        .selected(self.sp_type == st)
+                        .on_select(move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.sp_type == st {
+                                    return;
+                                }
+                                this.sp_type = st.into();
+                                this.sp_port_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.sp_pass_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            });
+                        })
+                },
+            ));
 
-        let sftp_auth_trough = segmented_trough(tokens).w_full().children(
-            [("PASSWORD", "密码认证"), ("PRIVATE_KEY", "私钥 + 密语")]
+        let ent_sftp_auth = entity.clone();
+        let sftp_auth_trough = SegmentedControl::new("sp-sftp-auth-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [("PASSWORD", "密码认证"), ("PRIVATE_KEY", "私钥 + 密语")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (mode, lbl))| {
+                        let ent = ent_sftp_auth.clone();
+                        SegmentedOption::new(("sp-sftp-auth-seg", i), lbl)
+                            .selected(self.sp_sftp_auth_mode == mode)
+                            .on_select(move |_, cx| {
+                                ent.update(cx, |this, cx| {
+                                    this.sp_sftp_auth_mode = mode.into();
+                                    cx.notify();
+                                });
+                            })
+                    }),
+            );
+
+        let ent_ftp_tls = entity.clone();
+        let ftp_tls_trough = SegmentedControl::new("sp-ftp-tls-ctrl")
+            .md()
+            .full_width()
+            .items(
+                [
+                    ("NONE", "明文 FTP"),
+                    ("EXPLICIT", "显式 FTPS"),
+                    ("IMPLICIT", "隐式 FTPS"),
+                ]
                 .into_iter()
                 .enumerate()
                 .map(|(i, (mode, lbl))| {
-                    segmented_text_item(
-                        ("sp-sftp-auth-seg", i),
-                        lbl,
-                        self.sp_sftp_auth_mode == mode,
-                        false,
-                        tokens,
-                    )
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sp_sftp_auth_mode = mode.into();
-                        cx.notify();
-                    }))
+                    let ent = ent_ftp_tls.clone();
+                    SegmentedOption::new(("sp-ftp-tls-seg", i), lbl)
+                        .selected(self.sp_ftp_tls_mode == mode)
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.sp_ftp_tls_mode = mode.into();
+                                cx.notify();
+                            });
+                        })
                 }),
-        );
-
-        let ftp_tls_trough = segmented_trough(tokens).w_full().children(
-            [
-                ("NONE", "明文 FTP"),
-                ("EXPLICIT", "显式 FTPS"),
-                ("IMPLICIT", "隐式 FTPS"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (mode, lbl))| {
-                segmented_text_item(
-                    ("sp-ftp-tls-seg", i),
-                    lbl,
-                    self.sp_ftp_tls_mode == mode,
-                    false,
-                    tokens,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sp_ftp_tls_mode = mode.into();
-                    cx.notify();
-                }))
-            }),
-        );
+            );
 
         let skip_verify_box = |id: &'static str, label: &'static str| {
             div()
@@ -3066,12 +3142,11 @@ impl BackupPanelView {
                                         let sp_edit = sp.clone();
                                         let e_del = entity.clone();
 
-                                        let more_btn = Button::new(("sp-more", spid as usize))
-                                            .ghost()
-                                            .small()
-                                            .compact()
-                                            .icon(IconName::Ellipsis)
-                                            .tooltip("更多操作")
+                                        let more_btn = zql_icon_button(
+                                            ("sp-more", spid as usize),
+                                            IconName::Ellipsis,
+                                        )
+                                        .tooltip("更多操作")
                                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                 let e_d = e_del.clone();
                                                 menu.min_w(px(148.0)).item(
@@ -3108,17 +3183,19 @@ impl BackupPanelView {
                                                     .min_w_0()
                                                     .flex_1()
                                                     .overflow_hidden()
-                                                    .child(soft_pill(
+                                                    .child(tinted_badge(
                                                         proto_lbl,
                                                         proto_hex,
                                                         tokens,
                                                     ))
                                                     .child(match ready_hex {
-                                                        Some(c) => soft_pill(ready_lbl, c, tokens),
-                                                        None => neutral_pill(ready_lbl, tokens),
+                                                        Some(c) => {
+                                                            tinted_badge(ready_lbl, c, tokens)
+                                                        }
+                                                        None => neutral_badge(ready_lbl, tokens),
                                                     })
                                                     .when(skip_v, |d| {
-                                                        d.child(soft_pill(
+                                                        d.child(tinted_badge(
                                                             "跳过校验",
                                                             tokens.warning,
                                                             tokens,
@@ -3219,7 +3296,7 @@ impl BackupPanelView {
                     )
                     .child(
                         panel_toolbar()
-                            .child(neutral_pill(
+                            .child(neutral_badge(
                                 format!(
                                     "已就绪 {} / {}",
                                     tools.iter().filter(|t| t.available).count(),
@@ -3278,9 +3355,9 @@ impl BackupPanelView {
                                             ),
                                     )
                                     .child(if t.available {
-                                        soft_pill("可用", tokens.success, tokens)
+                                        tinted_badge("可用", tokens.success, tokens)
                                     } else {
-                                        neutral_pill("未安装", tokens)
+                                        neutral_badge("未安装", tokens)
                                     })
                             })),
                     ),
@@ -3293,6 +3370,7 @@ impl BackupPanelView {
 impl Render for BackupPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
+        let ent_sub = cx.entity();
 
         // Full-width segmented sub-tab strip matching `drawer.rs` merged sub-tabs & `mcp_panel.rs`
         let sub_tabs_strip = div()
@@ -3309,51 +3387,20 @@ impl Render for BackupPanelView {
             .justify_between()
             .gap(px(SPACE_MD))
             .child(
-                segmented_trough(&tokens).children(BackupSubTab::ALL.into_iter().enumerate().map(
-                    |(i, tab)| {
-                        let is_active = self.sub_tab == tab;
-                        let mut item = div()
-                            .id(("bk-sub-pill", i))
-                            .h(px(ROW_MENU - 2.0))
-                            .px(px(SPACE_LG))
-                            .rounded(ThemeTokens::radius_sm())
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(FONT_MD))
-                            .font_weight(if is_active {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(ThemeTokens::color(if is_active {
-                                tokens.text
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .hover(|s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.text_color(ThemeTokens::color(tokens.text))
-                                }
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                SegmentedControl::new("bk-sub-tab-ctrl").md().items(
+                    BackupSubTab::ALL.into_iter().enumerate().map(|(i, tab)| {
+                        let ent = ent_sub.clone();
+                        SegmentedOption::new(("bk-sub-pill", i), tab.label())
+                            .selected(self.sub_tab == tab)
+                            .on_select(move |_, cx| {
+                                ent.update(cx, |this, cx| {
                                     this.sub_tab = tab;
                                     this.status_msg = None;
                                     cx.notify();
-                                }),
-                            );
-                        if is_active {
-                            item = item
-                                .bg(ThemeTokens::color(tokens.surface_raised))
-                                .shadow(tokens.thumb_shadow());
-                        }
-                        item.child(tab.label())
-                    },
-                )),
+                                });
+                            })
+                    }),
+                ),
             )
             .child(
                 Button::new("bk-refresh-all")
@@ -3410,22 +3457,6 @@ impl Render for BackupPanelView {
             )
     }
 }
-
-trait BkWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl BkWhenExt for gpui_kit::Div {}
-impl BkWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
-impl BkWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {

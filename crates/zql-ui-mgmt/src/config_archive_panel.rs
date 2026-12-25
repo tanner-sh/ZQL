@@ -3,13 +3,9 @@
 //! 数据库连接配置与可选 MCP Server / Agent 授权归档。
 
 use crate::runtime::{run_on_tokio, update_weak};
-use crate::style::{
-    action_bar, centered_content, control_well_bg, form_row, form_section, labeled_field,
-    labeled_field_with_action,
-};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    PathPromptOptions, Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Sizable as _,
@@ -32,8 +28,10 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, ThemeTokens,
-    inline_feedback_banner, segmented_text_item, segmented_trough,
+    AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, action_bar, centered_content,
+    control_well_bg, form_row, form_section, inline_feedback_banner, labeled_field,
+    labeled_field_with_action,
 };
 
 /// 格式化配置归档导入结果摘要（包含重命名与可选 MCP 统计）。
@@ -317,29 +315,35 @@ impl Render for ConfigArchivePanelView {
         };
         let selected_count = self.selected_ids.len();
 
-        let conflict_trough = segmented_trough(&tokens).w_full().children(
-            [
-                (ConfigArchiveConflictStrategy::Skip, "跳过同名", false),
-                (ConfigArchiveConflictStrategy::Rename, "自动重命名", false),
-                (ConfigArchiveConflictStrategy::Overwrite, "覆盖原连接", true),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (strategy, lbl, is_danger))| {
-                segmented_text_item(
-                    ("settings-arch-conflict-seg", i),
-                    lbl,
-                    self.conflict_strategy == strategy,
-                    is_danger,
-                    &tokens,
-                )
-                .flex_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conflict_strategy = strategy;
-                    cx.notify();
-                }))
-            }),
-        );
+        let entity_seg = cx.entity();
+        let conflict_trough = SegmentedControl::new("settings-arch-conflict")
+            .md()
+            .full_width()
+            .items(
+                [
+                    (ConfigArchiveConflictStrategy::Skip, "跳过同名", false),
+                    (ConfigArchiveConflictStrategy::Rename, "自动重命名", false),
+                    (ConfigArchiveConflictStrategy::Overwrite, "覆盖原连接", true),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (strategy, lbl, is_danger))| {
+                    let ent = entity_seg.clone();
+                    SegmentedOption::new(("settings-arch-conflict-seg", i), lbl)
+                        .selected(self.conflict_strategy == strategy)
+                        .tone(if is_danger {
+                            SegmentedTone::Danger
+                        } else {
+                            SegmentedTone::Normal
+                        })
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.conflict_strategy = strategy;
+                                cx.notify();
+                            });
+                        })
+                }),
+            );
 
         let mcp_switch_box = div()
             .h(px(CONTROL_MD))

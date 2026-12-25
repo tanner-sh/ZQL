@@ -1,27 +1,26 @@
 use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
-use crate::style::{
-    MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content, control_well_bg,
-    flat_row, form_cell, form_row, form_section, format_byte_size, group_header, labeled_field,
-    list_row, mono_code_pill, neutral_pill, panel_toolbar, progress_meter, section_card,
-    segmented_meter, soft_pill,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Side, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{Select, SelectEvent, SelectState},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use zql_core::{ConnectionProfile, Environment};
 use zql_ops::{
@@ -31,10 +30,13 @@ use zql_ops::{
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
-    AppState, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS, ROW_MENU, SPACE_2XL,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, connection_avatar,
-    connection_env_badge, connection_menu_item, db_type_badge, inline_feedback_banner,
-    readonly_badge, segmented_text_item, segmented_trough,
+    AppState, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD, FONT_SM, FONT_XS,
+    ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, action_bar,
+    callout_box, callout_row, centered_content, connection_env_badge, connection_select_trigger,
+    control_well_bg, db_type_badge, flat_row, form_cell, form_row, form_section, format_byte_size,
+    group_header, inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge,
+    panel_toolbar, progress_bar, section_card, segmented_meter, tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,123 +72,6 @@ pub fn parse_column_type_overrides(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn mig_empty_block(
-    icon: IconName,
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    tokens: &ThemeTokens,
-) -> gpui_kit::Div {
-    div()
-        .w_full()
-        .py(px(SPACE_2XL))
-        .px(px(SPACE_LG))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(SPACE_XS))
-        .child(
-            Icon::new(icon)
-                .size(px(ICON_LG))
-                .text_color(ThemeTokens::color(tokens.text_disabled)),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_LG))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(subtitle.into()),
-        )
-}
-
-fn mig_conn_dropdown(
-    id: &'static str,
-    selected_id: Option<i64>,
-    connections: &[ConnectionProfile],
-    tokens: &ThemeTokens,
-    entity: Entity<MigrationPanelView>,
-    is_source: bool,
-) -> gpui_kit::AnyElement {
-    let selected = selected_id.and_then(|cid| connections.iter().find(|c| c.id == cid));
-    let trigger = div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_SM))
-        .child(connection_avatar(
-            selected.map(|c| c.db_type),
-            selected.map(|c| c.environment),
-            18.0,
-            tokens,
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(FONT_MD))
-                .text_color(ThemeTokens::color(if selected.is_some() {
-                    tokens.text
-                } else {
-                    tokens.text_muted
-                }))
-                .child(
-                    selected
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "请选择数据库连接".to_string()),
-                ),
-        )
-        .when_some(selected, |d, c| {
-            d.child(connection_env_badge(c.environment, &c.tags, tokens))
-                .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
-        });
-
-    let list = connections.to_vec();
-    Button::new(id)
-        .outline()
-        .w_full()
-        .dropdown_caret(true)
-        .child(trigger)
-        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            menu = menu
-                .min_w(px(296.0))
-                .max_h(px(320.0))
-                .scrollable(true)
-                .check_side(Side::Right);
-            if list.is_empty() {
-                menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
-            } else {
-                for c in &list {
-                    let cid = c.id;
-                    let checked = selected_id == Some(cid);
-                    let ent = entity.clone();
-                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
-                        move |_, _, cx| {
-                            ent.update(cx, |this, cx| {
-                                if is_source {
-                                    this.source_conn_id = Some(cid);
-                                } else {
-                                    this.target_conn_id = Some(cid);
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-            }
-            menu
-        })
-        .into_any_element()
-}
-
 /// Full 11-dialect Heterogeneous Database Migration Panel:
 /// Direct Online / Export `.zqlpkg` / Import `.zqlpkg` wizard, Assessment & type mapping overrides,
 /// Execution monitor with checkpoint `retry_failed` & cancel, and `L1`/`L2`/`L3_FULL_HASH`
@@ -201,6 +86,8 @@ pub struct MigrationPanelView {
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
     selected_artifact_id: Option<i64>,
+    artifact_select: Entity<SelectState<SearchableVec<PlainSelectItem<i64>>>>,
+    artifact_select_dirty: bool,
     src_schema_input: Entity<InputState>,
     dst_schema_input: Entity<InputState>,
     tables_input: Entity<InputState>,
@@ -224,7 +111,7 @@ pub struct MigrationPanelView {
 
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 async fn confirm_migration(
@@ -250,7 +137,19 @@ impl MigrationPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let active = app_state.read(cx).active_connection_id;
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let artifact_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
+        let art_sub = cx.subscribe_in(
+            &artifact_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<i64>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(aid)) = ev {
+                    this.selected_artifact_id = Some(*aid);
+                    cx.notify();
+                }
+            },
+        );
         let mut view = Self {
             services,
             app_state,
@@ -260,6 +159,8 @@ impl MigrationPanelView {
             source_conn_id: active,
             target_conn_id: None,
             selected_artifact_id: None,
+            artifact_select,
+            artifact_select_dirty: true,
             src_schema_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("留空使用默认 Schema")),
             dst_schema_input: cx
@@ -292,7 +193,7 @@ impl MigrationPanelView {
             report_editor: None,
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subs: vec![app_state_sub, art_sub],
         };
         view.reload_records(cx);
         view
@@ -309,6 +210,7 @@ impl MigrationPanelView {
         if self.selected_artifact_id.is_none() {
             self.selected_artifact_id = self.artifacts.first().map(|a| a.id);
         }
+        self.artifact_select_dirty = true;
         if let Some(jid) = self.selected_job_id {
             self.selected_job_items = self
                 .services
@@ -318,6 +220,32 @@ impl MigrationPanelView {
                 .unwrap_or_default();
         }
         cx.notify();
+    }
+
+    fn sync_artifact_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.artifact_select_dirty {
+            return;
+        }
+        self.artifact_select_dirty = false;
+        let items: Vec<PlainSelectItem<i64>> = self
+            .artifacts
+            .iter()
+            .map(|a| {
+                PlainSelectItem::new(
+                    a.id,
+                    format!("#{} {} ({} 表 · {} 行)", a.id, a.name, a.table_count, a.total_rows),
+                )
+            })
+            .collect();
+        let selected = self.selected_artifact_id;
+        self.artifact_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            if let Some(aid) = selected {
+                s.set_selected_value(&aid, window, cx);
+            } else {
+                s.set_selected_index(None, window, cx);
+            }
+        });
     }
 
     fn build_options(&self, cx: &Context<Self>, prod_confirmed: bool) -> MigrationOptions {
@@ -766,7 +694,7 @@ impl MigrationPanelView {
                             )
                     })),
             )
-            .child(neutral_pill(
+            .child(neutral_badge(
                 format!("支持 {dialect_count} 种数据库方言"),
                 tokens,
             ))
@@ -775,84 +703,49 @@ impl MigrationPanelView {
     fn render_wizard_step_0(
         &self,
         connections: &[ConnectionProfile],
+        favorites: &HashSet<i64>,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let entity = cx.entity().clone();
-        let selected_art = self
-            .selected_artifact_id
-            .and_then(|aid| self.artifacts.iter().find(|a| a.id == aid));
-        let art_label = selected_art
-            .map(|a| format!("#{} {} ({} 表 · {} 行)", a.id, a.name, a.table_count, a.total_rows))
-            .unwrap_or_else(|| "请选择 .zqlpkg 离线迁移包".to_string());
-        let arts_list = self.artifacts.clone();
-        let sel_art_id = self.selected_artifact_id;
-        let ent_art = entity.clone();
+        let ent_src = entity.clone();
+        let ent_dst = entity.clone();
 
         let source_cell = if self.mode == MigrationWizardMode::ImportArtifact {
             form_cell().child(labeled_field(
                 "源 .zqlpkg 迁移包 *",
-                Button::new("mig-art-select")
-                    .outline()
-                    .w_full()
-                    .dropdown_caret(true)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(FONT_MD))
-                            .text_color(ThemeTokens::color(if selected_art.is_some() {
-                                tokens.text
-                            } else {
-                                tokens.text_muted
-                            }))
-                            .child(art_label),
-                    )
-                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                        menu = menu.min_w(px(280.0)).max_h(px(300.0)).scrollable(true);
-                        if arts_list.is_empty() {
-                            menu = menu.item(
-                                PopupMenuItem::new("暂无迁移包资产，请先执行导出").disabled(true),
-                            );
-                        } else {
-                            for a in &arts_list {
-                                let aid = a.id;
-                                let ent = ent_art.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!(
-                                        "#{} {} ({} 表)",
-                                        a.id, a.name, a.table_count
-                                    ))
-                                    .checked(sel_art_id == Some(aid))
-                                    .on_click(move |_, _, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.selected_artifact_id = Some(aid);
-                                            cx.notify();
-                                        });
-                                    }),
-                                );
-                            }
-                        }
-                        menu
+                Select::new(&self.artifact_select)
+                    .id("mig-art-select")
+                    .placeholder(if self.artifacts.is_empty() {
+                        "暂无迁移包资产，请先执行导出"
+                    } else {
+                        "请选择 .zqlpkg 离线迁移包"
                     })
+                    .disabled(self.artifacts.is_empty())
+                    .menu_width(px(360.0))
                     .into_any_element(),
                 Some("可在顶部「迁移包资产 .zqlpkg」标签页查看全部已生成归档".into()),
                 tokens,
             ))
         } else {
+            let on_src: ConnectionSelectCallback = Rc::new(move |cid, _, cx| {
+                ent_src.update(cx, |this, cx| {
+                    this.source_conn_id = Some(cid);
+                    cx.notify();
+                });
+            });
             form_cell()
                 .gap(px(SPACE_LG))
                 .child(labeled_field(
                     "源数据库连接 *",
-                    mig_conn_dropdown(
+                    connection_select_trigger(
                         "mig-src-conn",
-                        self.source_conn_id,
-                        connections,
+                        ConnectionSelectOptions::new(self.source_conn_id, connections)
+                            .favorites(favorites),
                         tokens,
-                        entity.clone(),
-                        true,
-                    ),
+                        on_src,
+                    )
+                    .into_any_element(),
                     None,
                     tokens,
                 ))
@@ -872,18 +765,24 @@ impl MigrationPanelView {
                 tokens,
             ))
         } else {
+            let on_dst: ConnectionSelectCallback = Rc::new(move |cid, _, cx| {
+                ent_dst.update(cx, |this, cx| {
+                    this.target_conn_id = Some(cid);
+                    cx.notify();
+                });
+            });
             form_cell()
                 .gap(px(SPACE_LG))
                 .child(labeled_field(
                     "目标数据库连接 *",
-                    mig_conn_dropdown(
+                    connection_select_trigger(
                         "mig-dst-conn",
-                        self.target_conn_id,
-                        connections,
+                        ConnectionSelectOptions::new(self.target_conn_id, connections)
+                            .favorites(favorites),
                         tokens,
-                        entity,
-                        false,
-                    ),
+                        on_dst,
+                    )
+                    .into_any_element(),
                     None,
                     tokens,
                 ))
@@ -934,12 +833,22 @@ impl MigrationPanelView {
             "源端与目标端",
             Some("左右两列分别配置数据来源与写入目标，目标为生产环境时将触发连接名确认".into()),
             tokens,
-        );
+        )
+        .relative()
+        .overflow_hidden();
         if target_is_prod {
-            endpoints_section = endpoints_section
-                .border_color(ThemeTokens::color_alpha(tokens.danger, 0.45));
+            endpoints_section = endpoints_section.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(px(2.0))
+                    .bg(ThemeTokens::color(tokens.danger)),
+            );
         }
 
+        let ent_mode = entity.clone();
         div()
             .flex()
             .flex_col()
@@ -951,23 +860,28 @@ impl MigrationPanelView {
                     tokens,
                 )
                 .child(
-                    segmented_trough(tokens).self_start().children(
-                        [
-                            (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
-                            (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
-                            (MigrationWizardMode::ImportArtifact, "导入迁移包 (.zqlpkg)"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (m, lbl))| {
-                            let active = self.mode == m;
-                            segmented_text_item(("mig-mode", i), lbl, active, false, tokens)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mode = m;
-                                    this.assessment = None;
-                                    cx.notify();
-                                }))
-                        }),
+                    div().self_start().child(
+                        SegmentedControl::new("mig-mode-ctrl").md().items(
+                            [
+                                (MigrationWizardMode::DirectOnline, "在线直迁 (Direct)"),
+                                (MigrationWizardMode::ExportArtifact, "导出迁移包 (.zqlpkg)"),
+                                (MigrationWizardMode::ImportArtifact, "导入迁移包 (.zqlpkg)"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (m, lbl))| {
+                                let ent = ent_mode.clone();
+                                SegmentedOption::new(("mig-mode", i), lbl)
+                                    .selected(self.mode == m)
+                                    .on_select(move |_, cx| {
+                                        ent.update(cx, |this, cx| {
+                                            this.mode = m;
+                                            this.assessment = None;
+                                            cx.notify();
+                                        });
+                                    })
+                            }),
+                        ),
                     ),
                 ),
             )
@@ -1034,11 +948,13 @@ impl MigrationPanelView {
                     tokens,
                 )
                 .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
+                    let ent_cm = cx.entity();
                     d.child(labeled_field(
                         "目标同名表冲突策略",
-                        segmented_trough(tokens)
-                            .w_full()
-                            .children(
+                        SegmentedControl::new("mig-cm-ctrl")
+                            .md()
+                            .full_width()
+                            .items(
                                 [
                                     (MigrationConflictMode::Fail, "冲突失败", false),
                                     (MigrationConflictMode::Skip, "跳过已存在", false),
@@ -1048,13 +964,20 @@ impl MigrationPanelView {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(i, (cm, lbl, danger))| {
-                                    let active = self.conflict_mode == cm;
-                                    segmented_text_item(("mig-cm", i), lbl, active, danger, tokens)
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.conflict_mode = cm;
-                                            cx.notify();
-                                        }))
+                                    let ent = ent_cm.clone();
+                                    SegmentedOption::new(("mig-cm", i), lbl)
+                                        .selected(self.conflict_mode == cm)
+                                        .tone(if danger {
+                                            SegmentedTone::Danger
+                                        } else {
+                                            SegmentedTone::Normal
+                                        })
+                                        .on_select(move |_, cx| {
+                                            ent.update(cx, |this, cx| {
+                                                this.conflict_mode = cm;
+                                                cx.notify();
+                                            });
+                                        })
                                 }),
                             )
                             .into_any_element(),
@@ -1062,13 +985,16 @@ impl MigrationPanelView {
                         tokens,
                     ))
                 })
-                .child(
+                .child({
+                    let ent_cp = cx.entity();
+                    let ent_vl = cx.entity();
                     form_row()
                         .child(labeled_field(
                             "标识符大小写策略",
-                            segmented_trough(tokens)
-                                .w_full()
-                                .children(
+                            SegmentedControl::new("mig-cp-ctrl")
+                                .md()
+                                .full_width()
+                                .items(
                                     [
                                         (IdentifierCasePolicy::Preserve, "保留大小写"),
                                         (IdentifierCasePolicy::Lower, "全小写"),
@@ -1077,13 +1003,15 @@ impl MigrationPanelView {
                                     .into_iter()
                                     .enumerate()
                                     .map(|(i, (cp, lbl))| {
-                                        let active = self.case_policy == cp;
-                                        segmented_text_item(("mig-cp", i), lbl, active, false, tokens)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.case_policy = cp;
-                                                cx.notify();
-                                            }))
+                                        let ent = ent_cp.clone();
+                                        SegmentedOption::new(("mig-cp", i), lbl)
+                                            .selected(self.case_policy == cp)
+                                            .on_select(move |_, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.case_policy = cp;
+                                                    cx.notify();
+                                                });
+                                            })
                                     }),
                                 )
                                 .into_any_element(),
@@ -1092,9 +1020,10 @@ impl MigrationPanelView {
                         ))
                         .child(labeled_field(
                             "迁移后数据校验级别",
-                            segmented_trough(tokens)
-                                .w_full()
-                                .children(
+                            SegmentedControl::new("mig-vl-ctrl")
+                                .md()
+                                .full_width()
+                                .items(
                                     [
                                         (VerificationLevel::L1Count, "L1 行数"),
                                         (VerificationLevel::L2Sampled, "L2 采样"),
@@ -1103,25 +1032,27 @@ impl MigrationPanelView {
                                     .into_iter()
                                     .enumerate()
                                     .map(|(i, (vl, lbl))| {
-                                        let active = self.verify_level == vl;
-                                        segmented_text_item(("mig-vl", i), lbl, active, false, tokens)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.verify_level = vl;
-                                                cx.notify();
-                                            }))
+                                        let ent = ent_vl.clone();
+                                        SegmentedOption::new(("mig-vl", i), lbl)
+                                            .selected(self.verify_level == vl)
+                                            .on_select(move |_, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.verify_level = vl;
+                                                    cx.notify();
+                                                });
+                                            })
                                     }),
                                 )
                                 .into_any_element(),
                             None,
                             tokens,
-                        )),
-                )
+                        ))
+                })
                 .child(
                     Checkbox::new("mig-create-indexes")
                         .checked(self.create_indexes)
                         .label("数据写入完成后自动创建目标表二级索引")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
                             this.create_indexes = *checked;
                             cx.notify();
                         })),
@@ -1374,10 +1305,10 @@ impl MigrationPanelView {
                     }))
                     .into_any_element()
             } else {
-                mig_empty_block(
+                PanelEmpty::render(
                     IconName::Eye,
                     "尚未生成迁移兼容性评估",
-                    "点击左下角「迁移评估与 DDL 预览」检查方言类型映射与表拓扑依赖，或直接点击右下角启动迁移",
+                    Some("点击左下角「迁移评估与 DDL 预览」检查方言类型映射与表拓扑依赖，或直接点击右下角启动迁移".into()),
                     tokens,
                 )
                 .into_any_element()
@@ -1389,11 +1320,14 @@ impl MigrationPanelView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let connections = self.app_state.read(cx).connections.clone();
+        let (connections, favorites) = {
+            let st = self.app_state.read(cx);
+            (st.connections.clone(), st.favorite_connection_ids.clone())
+        };
         let dialect_count = self.services.ops.migration.supported_dialects().len();
 
         let step_body = match self.wizard_step {
-            0 => self.render_wizard_step_0(&connections, tokens, cx),
+            0 => self.render_wizard_step_0(&connections, &favorites, tokens, cx),
             1 => self.render_wizard_step_1(tokens, cx),
             _ => self.render_wizard_step_2(&connections, tokens, cx),
         };
@@ -1531,10 +1465,10 @@ impl MigrationPanelView {
                                     ),
                             )
                             .child(if jobs.is_empty() {
-                                mig_empty_block(
+                                PanelEmpty::render(
                                     IconName::Layers,
                                     "暂无异构迁移任务",
-                                    "通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告",
+                                    Some("通过「迁移向导与评估」启动在线直迁或导出/导入迁移包后，可在此监控进度与校验报告".into()),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -1557,15 +1491,15 @@ impl MigrationPanelView {
                                     .as_deref()
                                 {
                                     Some("PASSED" | "SUCCESS" | "VALID") => {
-                                        soft_pill("校验通过", tokens.success, tokens)
+                                        tinted_badge("校验通过", tokens.success, tokens)
                                     }
                                     Some("FAILED" | "MISMATCH" | "INVALID") => {
-                                        soft_pill("校验差异", tokens.danger, tokens)
+                                        tinted_badge("校验差异", tokens.danger, tokens)
                                     }
                                     Some(other) if !other.is_empty() => {
-                                        soft_pill(other.to_string(), tokens.warning, tokens)
+                                        tinted_badge(other.to_string(), tokens.warning, tokens)
                                     }
-                                    _ => neutral_pill("未校验", tokens),
+                                    _ => neutral_badge("未校验", tokens),
                                 };
                                 list_row(("mig-job-row", jid as usize), is_sel, tokens)
                                     .child(
@@ -1581,12 +1515,12 @@ impl MigrationPanelView {
                                                     .items_center()
                                                     .gap(px(SPACE_SM))
                                                     .flex_wrap()
-                                                    .child(soft_pill(
+                                                    .child(tinted_badge(
                                                         format!("#{jid} {}", j.mode),
                                                         tokens.primary,
                                                         tokens,
                                                     ))
-                                                    .child(soft_pill(
+                                                    .child(tinted_badge(
                                                         j.status.clone(),
                                                         if matches!(
                                                             j.status.as_str(),
@@ -1780,14 +1714,14 @@ impl MigrationPanelView {
                                                 .child(
                                                     div()
                                                         .w(px(72.0))
-                                                        .child(progress_meter(
-                                                            row_pct,
+                                                        .child(progress_bar(
+                                                            ("mig-item-prog", it.id as usize),
+                                                            Some(row_pct),
                                                             item_color,
                                                             5.0,
-                                                            tokens,
                                                         )),
                                                 )
-                                                .child(soft_pill(it.status, item_color, tokens)),
+                                                .child(tinted_badge(it.status, item_color, tokens)),
                                         )
                                 })),
                         )
@@ -1813,7 +1747,7 @@ impl MigrationPanelView {
                                             .flex()
                                             .items_center()
                                             .gap(px(SPACE_SM))
-                                            .child(soft_pill(
+                                            .child(tinted_badge(
                                                 if rep.passed {
                                                     "一致性校验通过"
                                                 } else {
@@ -1822,17 +1756,17 @@ impl MigrationPanelView {
                                                 banner_hex,
                                                 tokens,
                                             ))
-                                            .child(mono_code_pill(
+                                            .child(mono_code_badge(
                                                 rep.level.as_str().to_string(),
                                                 tokens,
                                             ))
-                                            .child(soft_pill(
+                                            .child(tinted_badge(
                                                 format!("一致 {passed_cnt} 表"),
                                                 tokens.success,
                                                 tokens,
                                             ))
                                             .when(diff_cnt > 0, |d2| {
-                                                d2.child(soft_pill(
+                                                d2.child(tinted_badge(
                                                     format!("差异 {diff_cnt} 表"),
                                                     tokens.danger,
                                                     tokens,
@@ -1986,10 +1920,10 @@ impl MigrationPanelView {
                                     ),
                             )
                             .child(if arts.is_empty() {
-                                mig_empty_block(
+                                PanelEmpty::render(
                                     IconName::Folder,
                                     "暂无 .zqlpkg 迁移包资产",
-                                    "在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入",
+                                    Some("在向导中选择「导出迁移包 (.zqlpkg)」即可打包源库结构与数据供离线导入".into()),
                                     tokens,
                                 )
                                 .into_any_element()
@@ -2022,7 +1956,7 @@ impl MigrationPanelView {
                                                     .items_center()
                                                     .gap(px(SPACE_SM))
                                                     .min_w_0()
-                                                    .child(mono_code_pill(
+                                                    .child(mono_code_badge(
                                                         a.source_db_type,
                                                         tokens,
                                                     ))
@@ -2050,8 +1984,11 @@ impl MigrationPanelView {
                                             .secondary()
                                             .small()
                                             .label("用于导入")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.selected_artifact_id = Some(aid);
+                                                this.artifact_select.update(cx, |s, cx| {
+                                                    s.set_selected_value(&aid, window, cx);
+                                                });
                                                 this.mode = MigrationWizardMode::ImportArtifact;
                                                 this.wizard_step = 0;
                                                 this.sub_tab = MigrationSubTab::Wizard;
@@ -2067,9 +2004,11 @@ impl MigrationPanelView {
 }
 
 impl Render for MigrationPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_artifact_select(window, cx);
         let tokens = self.app_state.read(cx).tokens();
-        let sub_bar = segmented_trough(&tokens).children(
+        let ent_tab = cx.entity();
+        let sub_bar = SegmentedControl::new("mig-sub-tab-ctrl").md().items(
             [
                 (MigrationSubTab::Wizard, "迁移向导与评估".to_string()),
                 (
@@ -2084,46 +2023,15 @@ impl Render for MigrationPanelView {
             .into_iter()
             .enumerate()
             .map(|(ix, (tab, lbl))| {
-                let is_active = self.sub_tab == tab;
-                let mut item = div()
-                    .id(("mig-sub-tab", ix))
-                    .h(px(ROW_MENU - 2.0))
-                    .px(px(SPACE_LG))
-                    .rounded(ThemeTokens::radius_sm())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(FONT_MD))
-                    .font_weight(if is_active {
-                        gpui_kit::FontWeight::MEDIUM
-                    } else {
-                        gpui_kit::FontWeight::NORMAL
-                    })
-                    .text_color(ThemeTokens::color(if is_active {
-                        tokens.text
-                    } else {
-                        tokens.text_secondary
-                    }))
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.text_color(ThemeTokens::color(tokens.text))
-                        }
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                let ent = ent_tab.clone();
+                SegmentedOption::new(("mig-sub-tab", ix), lbl)
+                    .selected(self.sub_tab == tab)
+                    .on_select(move |_, cx| {
+                        ent.update(cx, |this, cx| {
                             this.sub_tab = tab;
                             cx.notify();
-                        }),
-                    );
-                if is_active {
-                    item = item
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .shadow(tokens.thumb_shadow());
-                }
-                item.child(lbl)
+                        });
+                    })
             }),
         );
 
@@ -2162,20 +2070,6 @@ impl Render for MigrationPanelView {
             .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
     }
 }
-
-trait MigWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl MigWhenExt for gpui_kit::Div {}
 
 #[cfg(test)]
 mod tests {

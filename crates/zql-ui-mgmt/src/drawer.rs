@@ -17,24 +17,25 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Icon,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::sync::Arc;
 use zql_core::{Environment, ManagementSection};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT, PanelEmpty,
-    ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SettingsSection,
-    ThemeTokens, WorkspaceToolKind, connection_avatar, connection_env_badge, readonly_badge,
-    segmented_trough,
+    AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT,
+    PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, SettingsSection, ThemeTokens, WorkspaceToolKind, connection_avatar,
+    connection_env_badge, readonly_badge,
 };
 
 /// Width of the System Settings left navigation rail (`docs/agents/gpui.md` §1).
@@ -291,7 +292,7 @@ impl Render for ManagementDrawerView {
                         let mut row = div()
                             .id(("settings-nav-item", ix))
                             .relative()
-                            .h(px(ROW_MENU + 2.0))
+                            .h(px(CONTROL_MD))
                             .px(px(SPACE_MD))
                             .rounded(ThemeTokens::radius_md())
                             .bg(if is_active {
@@ -471,18 +472,6 @@ impl Render for ManagementDrawerView {
             .into_any_element()
     }
 }
-
-trait DrawerWhenExt: Sized {
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl DrawerWhenExt for gpui_kit::Div {}
-impl DrawerWhenExt for gpui_kit::Stateful<gpui_kit::Div> {}
 
 /// Standalone first-class workbench tool view hosted inside `DocumentTabId::Tool(WorkspaceToolKind)`.
 /// Provides full-width space without the System Settings left rail; multi-panel tool families
@@ -680,6 +669,22 @@ impl Render for WorkspaceToolView {
         let sections = self.tool_kind.sections();
         let tool_kind = self.tool_kind;
         let sub_tabs_bar = (sections.len() > 1).then(|| {
+            let app_state_seg = self.app_state.clone();
+            let seg = SegmentedControl::new("tool-seg-ctrl").md().items(
+                sections.iter().enumerate().map(|(i, &sec)| {
+                    let is_active = sec == section;
+                    let disabled = section_requires_active_connection(sec) && !has_active_conn;
+                    let st = app_state_seg.clone();
+                    SegmentedOption::new(("tool-seg", i), section_label(sec))
+                        .selected(is_active)
+                        .disabled(disabled)
+                        .on_select(move |_, cx| {
+                            st.update(cx, |s, cx| {
+                                s.set_tool_section(tool_kind, sec, cx);
+                            });
+                        })
+                }),
+            );
             div()
                 .w_full()
                 .min_w_0()
@@ -691,58 +696,7 @@ impl Render for WorkspaceToolView {
                 .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
-                .child(
-                    segmented_trough(&tokens).children(sections.iter().enumerate().map(|(i, &sec)| {
-                        let is_active = sec == section;
-                        let disabled =
-                            section_requires_active_connection(sec) && !has_active_conn;
-                        let mut item = div()
-                            .id(("tool-seg", i))
-                            .h(px(ROW_MENU - 2.0))
-                            .px(px(SPACE_LG))
-                            .rounded(ThemeTokens::radius_sm())
-                            .flex()
-                            .items_center()
-                            .text_size(px(FONT_MD))
-                            .font_weight(if is_active {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(ThemeTokens::color(if is_active {
-                                tokens.text
-                            } else {
-                                tokens.text_secondary
-                            }));
-                        if is_active {
-                            item = item
-                                .bg(ThemeTokens::color(tokens.surface_raised))
-                                .shadow(tokens.thumb_shadow());
-                        }
-                        if disabled {
-                            item = item.opacity(0.45).cursor_default();
-                        } else {
-                            item = item
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    if is_active {
-                                        s
-                                    } else {
-                                        s.text_color(ThemeTokens::color(tokens.text))
-                                    }
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.app_state.update(cx, |s, cx| {
-                                            s.set_tool_section(tool_kind, sec, cx);
-                                        });
-                                    }),
-                                );
-                        }
-                        item.child(section_label(sec))
-                    })),
-                )
+                .child(seg)
         });
 
         let needs_conn = section_requires_active_connection(section) && !has_active_conn;

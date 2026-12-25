@@ -2,21 +2,19 @@
 //! `McpPanelView` to form the 5-category System Settings workspace.
 
 use crate::runtime::update_weak;
-use crate::style::{
-    centered_content, control_well_bg, group_header, mono_code_pill, neutral_pill, settings_card,
-    soft_pill,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Subscription, Window,
+    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::SearchableVec,
+        select::{Select, SelectEvent, SelectState},
         switch::Switch,
     },
     div,
@@ -27,11 +25,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    ALL_SHORTCUT_DESCRIPTORS, AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
-    ICON_LG, ICON_SM, ICON_XS, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, ThemeMode, ThemeTokens, WorkbenchEvent, effective_shortcut_raw,
-    find_shortcut_conflict, format_keystroke_for_display, inline_feedback_banner, kbd_chip,
-    keystroke_to_binding_str, segmented_text_item, segmented_trough, zql_brand_icon,
+    ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
+    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content, control_well_bg,
+    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display, group_header,
+    inline_feedback_banner, kbd_chip, keystroke_to_binding_str, mono_code_badge, neutral_badge,
+    settings_card, tinted_badge, zql_brand_icon, zql_icon_button,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,6 +56,7 @@ const CURATED_MONO_FONTS: &[&str] = &[
 ];
 
 const EDITOR_FONT_SIZES: &[f32] = &[13.0, 14.0, 15.0, 16.0];
+const SQL_PAGE_SIZES: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
 
 fn setting_row(
     title: impl Into<SharedString>,
@@ -110,35 +110,67 @@ fn setting_row(
 pub struct GeneralSettingsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
-    _app_state_sub: Subscription,
+    sql_page_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<usize>>>>,
+    _subs: Vec<Subscription>,
 }
 
 impl GeneralSettingsPanelView {
     pub fn new(
         services: Arc<AppServices>,
         app_state: Entity<AppState>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_page_size = app_state.read(cx).sql_page_size;
+        let items: Vec<PlainSelectItem<usize>> = SQL_PAGE_SIZES
+            .iter()
+            .copied()
+            .map(|sz| PlainSelectItem::new(sz, format!("每页 {sz} 行")))
+            .collect();
+        let init_ix = SQL_PAGE_SIZES
+            .iter()
+            .position(|&sz| sz == initial_page_size)
+            .map(IndexPath::new);
+        let sql_page_size_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(items), init_ix, window, cx));
+
+        let select_sub = cx.subscribe_in(
+            &sql_page_size_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<usize>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(sz)) = ev {
+                    let chosen = *sz;
+                    this.app_state
+                        .update(cx, |s, cx| s.set_sql_page_size(chosen, cx));
+                }
+            },
+        );
+        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            let cur = app_state.read(cx).sql_page_size;
+            if this.sql_page_size_select.read(cx).selected_value() != Some(&cur) {
+                this.sql_page_size_select
+                    .update(cx, |s, cx| s.set_selected_value(&cur, window, cx));
+            }
+            cx.notify();
+        });
         Self {
             services,
             app_state,
-            _app_state_sub,
+            sql_page_size_select,
+            _subs: vec![select_sub, app_state_sub],
         }
     }
 }
 
 impl Render for GeneralSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, language, export_dir, has_custom_export, sql_page_size) = {
+        let (tokens, language, export_dir, has_custom_export) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.language.clone(),
                 st.default_export_dir(),
                 st.last_export_dir.is_some(),
-                st.sql_page_size,
             )
         };
         let data_dir = self.services.store.home().root().display().to_string();
@@ -146,53 +178,24 @@ impl Render for GeneralSettingsPanelView {
         let export_dir_str = export_dir.display().to_string();
         let data_dir_copy = data_dir.clone();
 
-        let lang_control = segmented_trough(&tokens)
-            .child(
-                segmented_text_item(
-                    "set-lang-system",
-                    "跟随系统",
-                    language == "system",
-                    false,
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |s, cx| s.set_language("system", cx));
-                    }),
-                ),
-            )
-            .child(
-                segmented_text_item(
-                    "set-lang-zh",
-                    "简体中文",
-                    language == "zh-CN",
-                    false,
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |s, cx| s.set_language("zh-CN", cx));
-                    }),
-                ),
-            )
-            .child(
-                segmented_text_item(
-                    "set-lang-en",
-                    "English",
-                    language == "en",
-                    false,
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| s.set_language("en", cx));
-                    }),
-                ),
+        let st_lang = self.app_state.clone();
+        let lang_control = SegmentedControl::new("set-lang-seg")
+            .md()
+            .items(
+                [
+                    ("set-lang-system", "跟随系统", "system"),
+                    ("set-lang-zh", "简体中文", "zh-CN"),
+                    ("set-lang-en", "English", "en"),
+                ]
+                .into_iter()
+                .map(|(id, lbl, code)| {
+                    let st = st_lang.clone();
+                    SegmentedOption::new(id, lbl)
+                        .selected(language == code)
+                        .on_select(move |_, cx| {
+                            st.update(cx, |s, cx| s.set_language(code, cx));
+                        })
+                }),
             )
             .into_any_element();
 
@@ -270,11 +273,7 @@ impl Render for GeneralSettingsPanelView {
                     })),
             )
             .child(
-                Button::new("set-copy-data-dir")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .icon(IconName::Copy)
+                zql_icon_button("set-copy-data-dir", IconName::Copy)
                     .tooltip("复制数据目录路径")
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(data_dir_copy.clone()));
@@ -293,25 +292,13 @@ impl Render for GeneralSettingsPanelView {
             }))
             .into_any_element();
 
-        let app_for_page_sz = self.app_state.clone();
-        let sql_page_size_control = Button::new("set-sql-page-size")
-            .outline()
-            .small()
-            .label(format!("每页 {sql_page_size} 行"))
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                for &sz in &[100usize, 200, 500, 1000, 2000, 5000] {
-                    let st = app_for_page_sz.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("每页 {sz} 行"))
-                            .checked(sql_page_size == sz)
-                            .on_click(move |_, _, cx| {
-                                st.update(cx, |s, cx| s.set_sql_page_size(sz, cx));
-                            }),
-                    );
-                }
-                menu
-            })
+        let sql_page_size_control = div()
+            .w(px(164.0))
+            .child(
+                Select::new(&self.sql_page_size_select)
+                    .id("set-sql-page-size")
+                    .menu_width(px(164.0)),
+            )
             .into_any_element();
 
         div()
@@ -377,14 +364,14 @@ impl Render for GeneralSettingsPanelView {
 
 pub struct AppearanceSettingsPanelView {
     app_state: Entity<AppState>,
-    installed_mono_fonts: Vec<String>,
-    _app_state_sub: Subscription,
+    font_family_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
+    _subs: Vec<Subscription>,
 }
 
 impl AppearanceSettingsPanelView {
     pub fn new(
         app_state: Entity<AppState>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let installed_set: HashSet<String> = cx
@@ -405,11 +392,61 @@ impl AppearanceSettingsPanelView {
                 .map(|s| (*s).to_string())
                 .collect();
         }
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+
+        let current_font = app_state.read(cx).editor_font_family.clone();
+        let mut font_items: Vec<PlainSelectItem<Option<String>>> =
+            vec![PlainSelectItem::new(None, "系统默认等宽")];
+        for name in &installed_mono_fonts {
+            font_items.push(PlainSelectItem::new(Some(name.clone()), name.clone()));
+        }
+        if let Some(ref custom) = current_font
+            && !installed_mono_fonts
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(custom))
+        {
+            font_items.push(PlainSelectItem::new(Some(custom.clone()), custom.clone()));
+        }
+        let init_ix = font_items
+            .iter()
+            .position(|it| match (&it.value, &current_font) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+            .unwrap_or(0);
+        let font_family_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(font_items),
+                Some(IndexPath::new(init_ix)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        let select_sub = cx.subscribe_in(
+            &font_family_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<String>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let next = chosen.clone();
+                    this.app_state
+                        .update(cx, |s, cx| s.set_editor_font_family(next, cx));
+                }
+            },
+        );
+        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            let cur = app_state.read(cx).editor_font_family.clone();
+            if this.font_family_select.read(cx).selected_value() != Some(&cur) {
+                this.font_family_select
+                    .update(cx, |s, cx| s.set_selected_value(&cur, window, cx));
+            }
+            cx.notify();
+        });
         Self {
             app_state,
-            installed_mono_fonts,
-            _app_state_sub,
+            font_family_select,
+            _subs: vec![select_sub, app_state_sub],
         }
     }
 }
@@ -670,14 +707,13 @@ fn render_large_theme_card(
 
 impl Render for AppearanceSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, theme_mode, sidebar_default_open, explorer_width, font_family, font_size) = {
+        let (tokens, theme_mode, sidebar_default_open, explorer_width, font_size) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.theme_mode,
                 !st.preferred_explorer_collapsed(),
                 st.explorer_width,
-                st.editor_font_family.clone(),
                 st.editor_font_size,
             )
         };
@@ -710,13 +746,10 @@ impl Render for AppearanceSettingsPanelView {
                             theme_mode == ThemeMode::Light,
                             &tokens,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state
-                                    .update(cx, |s, cx| s.set_theme_mode(ThemeMode::Light, cx));
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state
+                                .update(cx, |s, cx| s.set_theme_mode(ThemeMode::Light, cx));
+                        })),
                     )
                     .child(
                         render_large_theme_card(
@@ -727,19 +760,16 @@ impl Render for AppearanceSettingsPanelView {
                             theme_mode == ThemeMode::Dark,
                             &tokens,
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_state
-                                    .update(cx, |s, cx| s.set_theme_mode(ThemeMode::Dark, cx));
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state
+                                .update(cx, |s, cx| s.set_theme_mode(ThemeMode::Dark, cx));
+                        })),
                     ),
             );
 
         let sidebar_switch = Switch::new("settings-sidebar-default-open")
             .checked(sidebar_default_open)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 this.app_state.update(cx, |s, cx| {
                     s.set_preferred_explorer_collapsed(!*checked, cx);
                 });
@@ -751,7 +781,7 @@ impl Render for AppearanceSettingsPanelView {
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
-            .child(mono_code_pill(format!("{width_rounded} px"), &tokens))
+            .child(mono_code_badge(format!("{width_rounded} px"), &tokens))
             .child(
                 Button::new("settings-reset-sidebar-width")
                     .outline()
@@ -764,71 +794,27 @@ impl Render for AppearanceSettingsPanelView {
             )
             .into_any_element();
 
-        let st_font = self.app_state.clone();
-        let fonts_for_menu = self.installed_mono_fonts.clone();
-        let cur_font = font_family.clone();
-        let font_label = font_family
-            .clone()
-            .unwrap_or_else(|| "系统默认等宽".to_string());
-        let font_picker = Button::new("settings-editor-font-family")
-            .ghost()
-            .h(px(CONTROL_MD))
-            .min_w(px(200.0))
-            .px(px(SPACE_MD))
-            .bg(control_well_bg(&tokens))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_strong))
-            .rounded(ThemeTokens::radius_md())
-            .label(font_label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(220.0)).max_h(px(320.0)).scrollable(true);
-                let st_def = st_font.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("系统默认等宽")
-                        .checked(cur_font.is_none())
-                        .on_click(move |_, _, cx| {
-                            st_def.update(cx, |s, cx| s.set_editor_font_family(None, cx));
-                        }),
-                );
-                menu = menu.separator();
-                for name in &fonts_for_menu {
-                    let st_item = st_font.clone();
-                    let chosen = name.clone();
-                    let is_sel = cur_font
-                        .as_deref()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(name));
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(is_sel)
-                            .on_click(move |_, _, cx| {
-                                st_item.update(cx, |s, cx| {
-                                    s.set_editor_font_family(Some(chosen.clone()), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
+        let font_picker = div()
+            .w(px(220.0))
+            .child(
+                Select::new(&self.font_family_select)
+                    .id("settings-editor-font-family")
+                    .menu_width(px(220.0))
+                    .search_placeholder("筛选等宽字体…"),
+            )
             .into_any_element();
 
-        let size_control = segmented_trough(&tokens)
-            .children(EDITOR_FONT_SIZES.iter().enumerate().map(|(ix, &sz)| {
+        let st_size = self.app_state.clone();
+        let size_control = SegmentedControl::new("settings-font-size-seg")
+            .md()
+            .items(EDITOR_FONT_SIZES.iter().enumerate().map(|(ix, &sz)| {
                 let active = (font_size - sz).abs() < 0.5;
-                segmented_text_item(
-                    ("settings-font-size", ix),
-                    format!("{}px", sz as u32),
-                    active,
-                    false,
-                    &tokens,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |s, cx| s.set_editor_font_size(sz, cx));
-                    }),
-                )
+                let st = st_size.clone();
+                SegmentedOption::new(("settings-font-size", ix), format!("{}px", sz as u32))
+                    .selected(active)
+                    .on_select(move |_, cx| {
+                        st.update(cx, |s, cx| s.set_editor_font_size(sz, cx));
+                    })
             }))
             .into_any_element();
 
@@ -1033,7 +1019,7 @@ impl Render for ShortcutsSettingsPanelView {
                     .gap(px(SPACE_SM))
                     .flex_shrink_0()
                     .when(custom_count > 0, |d| {
-                        d.child(soft_pill(
+                        d.child(tinted_badge(
                             format!("已自定义 {custom_count} 项"),
                             tokens.primary,
                             &tokens,
@@ -1102,7 +1088,7 @@ impl Render for ShortcutsSettingsPanelView {
 
                     if is_recording {
                         right = right
-                            .child(soft_pill("请按下组合键 (Esc 取消)", tokens.primary, &tokens))
+                            .child(tinted_badge("请按下组合键 (Esc 取消)", tokens.primary, &tokens))
                             .child(
                                 Button::new(("sc-cancel", ix))
                                     .ghost()
@@ -1116,7 +1102,7 @@ impl Render for ShortcutsSettingsPanelView {
                             );
                     } else {
                         if display.is_empty() {
-                            right = right.child(neutral_pill("未设置", &tokens));
+                            right = right.child(neutral_badge("未设置", &tokens));
                         } else {
                             right = right.child(kbd_chip(display, &tokens));
                         }
@@ -1132,26 +1118,25 @@ impl Render for ShortcutsSettingsPanelView {
                             );
                             if is_customized {
                                 right = right.child(
-                                    Button::new(SharedString::from(format!("sc-reset-{desc_id}")))
-                                        .ghost()
-                                        .small()
-                                        .compact()
-                                        .icon(IconName::Undo2)
-                                        .tooltip("恢复默认")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.app_state.update(cx, |s, cx| {
-                                                s.reset_custom_shortcut(desc_id, cx);
-                                            });
-                                            this.feedback = Some((
-                                                true,
-                                                format!("已恢复「{}」默认快捷键", desc.label),
-                                            ));
-                                            cx.notify();
-                                        })),
+                                    zql_icon_button(
+                                        SharedString::from(format!("sc-reset-{desc_id}")),
+                                        IconName::Undo2,
+                                    )
+                                    .tooltip("恢复默认")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.reset_custom_shortcut(desc_id, cx);
+                                        });
+                                        this.feedback = Some((
+                                            true,
+                                            format!("已恢复「{}」默认快捷键", desc.label),
+                                        ));
+                                        cx.notify();
+                                    })),
                                 );
                             }
                         } else {
-                            right = right.child(neutral_pill("固定", &tokens));
+                            right = right.child(neutral_badge("固定", &tokens));
                         }
                     }
 
@@ -1192,7 +1177,7 @@ impl Render for ShortcutsSettingsPanelView {
                                         .child(desc.label),
                                 )
                                 .when(is_customized, |d| {
-                                    d.child(soft_pill("已修改", tokens.primary, &tokens))
+                                    d.child(tinted_badge("已修改", tokens.primary, &tokens))
                                 }),
                         )
                         .child(right)
@@ -1216,25 +1201,12 @@ impl Render for ShortcutsSettingsPanelView {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
                     .when(cards.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .py(px(SPACE_XL))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .size(px(ICON_LG))
-                                        .text_color(ThemeTokens::color(tokens.text_disabled)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_LG))
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child("未找到匹配的快捷键"),
-                                ),
-                        )
+                        d.child(PanelEmpty::render(
+                            IconName::Search,
+                            "未找到匹配的快捷键",
+                            None,
+                            &tokens,
+                        ))
                     })
                     .children(cards),
             )
@@ -1304,12 +1276,12 @@ impl Render for AboutSettingsPanelView {
                                                 .text_color(ThemeTokens::color(tokens.text))
                                                 .child("ZQL"),
                                         )
-                                        .child(soft_pill(
+                                        .child(tinted_badge(
                                             format!("v{APP_VERSION}"),
                                             tokens.primary,
                                             &tokens,
                                         ))
-                                        .child(neutral_pill(platform_tag, &tokens)),
+                                        .child(neutral_badge(platform_tag, &tokens)),
                                 )
                                 .child(
                                     div()
@@ -1323,7 +1295,7 @@ impl Render for AboutSettingsPanelView {
 
         let auto_update_switch = Switch::new("settings-auto-check-updates")
             .checked(auto_check_updates)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 this.app_state
                     .update(cx, |s, cx| s.set_auto_check_updates(*checked, cx));
             }))
@@ -1364,7 +1336,7 @@ impl Render for AboutSettingsPanelView {
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_click(move |_, _, cx| {
                     cx.open_url(url);
                 })
                 .flex()

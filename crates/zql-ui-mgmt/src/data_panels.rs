@@ -3,35 +3,31 @@ use crate::runtime::{
     ensure_production_confirmation, list_scheduled_queries, list_scheduled_query_runs,
     list_snapshot_targets, request_confirmation, run_on_tokio, update_weak,
 };
-use crate::style::{
-    callout_box, callout_row, centered_content, control_well_bg, flat_row, form_cell, form_row,
-    format_byte_size, full_width_content, group_header, inline_field, labeled_field, list_row,
-    mono_code_pill, neutral_pill, panel_toolbar, progress_meter, section_card, settings_card,
-    soft_pill, task_kind_badge,
-};
+use crate::select_item::PlainSelectItem;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, ElementId, Entity,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Side, Sizable as _,
+        Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        select::{SearchableVec, Select, SelectEvent, SelectState},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
-use zql_core::{
-    ConnectionProfile, DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind,
-    WorkspaceStatus,
-};
+use zql_core::{DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus};
 use zql_ops::{
     AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
     DataSearchResponse, DataTransferPreparedTask, DataTransferRequest, DataTransferResult,
@@ -43,13 +39,32 @@ use zql_store::{
     SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG, ICON_SM,
-    ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
-    connection_env_badge, connection_menu_item, inline_feedback_banner, null_pill, readonly_badge,
-    segmented_text_item,
-    segmented_trough, type_chip,
+    AppState, ConfirmationPrompt, ConnectionSelectOptions, FONT_MD, FONT_SM, ICON_SM,
+    MGMT_CONTENT_MAX_W, PanelEmpty, ROW_LIST, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens, WorkbenchEvent,
+    active_mono_font, callout_box, callout_row, centered_content, connection_select_trigger,
+    control_well_bg, flat_row, form_cell, form_row, format_byte_size, group_header,
+    inline_feedback_banner, inline_field, labeled_field, list_row, mono_code_badge, neutral_badge,
+    null_pill, panel_toolbar, progress_bar, section_card, settings_card, table_head_strip,
+    task_kind_badge, tinted_badge, type_chip, zql_icon_button,
 };
+
+const EXPORT_FORMAT_OPTIONS: &[(ExportFormat, &str)] = &[
+    (ExportFormat::Csv, "CSV · 逗号分隔表格 (.csv)"),
+    (ExportFormat::Json, "JSON · 结构化数组 (.json)"),
+    (ExportFormat::Sql, "SQL · INSERT 脚本 (.sql)"),
+    (ExportFormat::Xml, "XML · 标记文档 (.xml)"),
+    (ExportFormat::Markdown, "Markdown · 文本表格 (.md)"),
+    (ExportFormat::Xlsx, "Excel · 工作簿 (.xlsx)"),
+];
+
+const TZ_PRESET_OPTIONS: &[&str] = &[
+    "Asia/Shanghai",
+    "UTC",
+    "Asia/Tokyo",
+    "America/New_York",
+    "Europe/London",
+];
 
 fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -65,13 +80,23 @@ fn export_format_accent(raw: &str, tokens: &ThemeTokens) -> u32 {
 fn export_run_status_pill(status: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::Div {
     let raw = status.map(str::trim).filter(|s| !s.is_empty());
     let Some(s) = raw else {
-        return neutral_pill("未运行", tokens);
+        return neutral_badge("未运行", tokens);
     };
     match s.to_ascii_uppercase().as_str() {
-        "SUCCESS" | "COMPLETED" | "OK" => soft_pill("成功", tokens.success, tokens),
-        "FAILED" | "ERROR" => soft_pill("失败", tokens.danger, tokens),
-        "RUNNING" => soft_pill("执行中", tokens.primary, tokens),
-        _ => neutral_pill(s.to_string(), tokens),
+        "SUCCESS" | "COMPLETED" | "OK" => tinted_badge("成功", tokens.success, tokens),
+        "FAILED" | "ERROR" => tinted_badge("失败", tokens.danger, tokens),
+        "RUNNING" => tinted_badge("执行中", tokens.primary, tokens),
+        _ => neutral_badge(s.to_string(), tokens),
+    }
+}
+
+fn truncate_diff_value(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -92,157 +117,6 @@ fn send_sql_to_workbench(
             sql,
         });
     });
-}
-
-fn data_empty_block(
-    icon: IconName,
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    tokens: &ThemeTokens,
-) -> gpui_kit::Div {
-    div()
-        .w_full()
-        .py(px(SPACE_2XL))
-        .px(px(SPACE_LG))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(SPACE_XS))
-        .child(
-            Icon::new(icon)
-                .size(px(ICON_LG))
-                .text_color(ThemeTokens::color(tokens.text_disabled)),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_LG))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(subtitle.into()),
-        )
-}
-
-/// Compact `CONTROL_SM` (24px) segmented item so filter strips in `.small()` toolbars stay strictly
-/// equal-height (`24px`) alongside `.small()` buttons and inputs.
-fn toolbar_segmented_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    tokens: &ThemeTokens,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let hover_fg = ThemeTokens::color(tokens.text);
-    let mut item = div()
-        .id(id)
-        .h(px(CONTROL_SM - SPACE_XS))
-        .px(px(SPACE_MD))
-        .rounded(ThemeTokens::radius_sm())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(px(FONT_SM))
-        .text_color(ThemeTokens::color(if selected {
-            tokens.text
-        } else {
-            tokens.text_secondary
-        }))
-        .hover(move |s| s.text_color(hover_fg))
-        .child(label.into());
-    if selected {
-        item = item
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .bg(ThemeTokens::color(tokens.surface_raised))
-            .shadow(tokens.thumb_shadow());
-    }
-    item
-}
-
-/// Full-width `CONTROL_MD` (32px) connection dropdown selector for two-column form cells.
-fn conn_select_control<V: 'static>(
-    id: &'static str,
-    selected_id: Option<i64>,
-    connections: &[ConnectionProfile],
-    tokens: &ThemeTokens,
-    entity: Entity<V>,
-    on_pick: impl Fn(i64, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    let selected = selected_id.and_then(|cid| connections.iter().find(|c| c.id == cid));
-    let trigger = div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_SM))
-        .child(connection_avatar(
-            selected.map(|c| c.db_type),
-            selected.map(|c| c.environment),
-            18.0,
-            tokens,
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(FONT_MD))
-                .text_color(ThemeTokens::color(if selected.is_some() {
-                    tokens.text
-                } else {
-                    tokens.text_muted
-                }))
-                .child(
-                    selected
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "请选择数据库连接".to_string()),
-                ),
-        )
-        .when_some(selected, |d, c| {
-            d.child(connection_env_badge(c.environment, &c.tags, tokens))
-                .when(c.readonly, |d2| d2.child(readonly_badge(tokens)))
-        });
-
-    let list = connections.to_vec();
-    Button::new(id)
-        .outline()
-        .w_full()
-        .dropdown_caret(true)
-        .child(trigger)
-        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-            menu = menu
-                .min_w(px(296.0))
-                .max_h(px(320.0))
-                .scrollable(true)
-                .check_side(Side::Right);
-            if list.is_empty() {
-                menu = menu.item(PopupMenuItem::new("暂无可用连接").disabled(true));
-            } else {
-                for c in &list {
-                    let cid = c.id;
-                    let checked = selected_id == Some(cid);
-                    let ent = entity.clone();
-                    let cb = on_pick.clone();
-                    menu = menu.item(connection_menu_item(c, false, checked).on_click(
-                        move |_, window, cx| {
-                            ent.update(cx, |this, cx| {
-                                cb(cid, this, window, cx);
-                            });
-                        },
-                    ));
-                }
-            }
-            menu
-        })
-        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -363,33 +237,40 @@ impl SchemaDiffPanelView {
 
 impl Render for SchemaDiffPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, connections, favorites) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (
+                st.tokens(),
+                st.connections.clone(),
+                st.favorite_connection_ids.clone(),
+            )
         };
         let entity = cx.entity().clone();
-        let src_picker = conn_select_control(
+        let ent_src = entity.clone();
+        let src_picker = connection_select_trigger(
             "sd-src-conn",
-            self.source_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.source_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity.clone(),
-            |id, this: &mut Self, _, cx| {
-                this.source_conn_id = Some(id);
-                cx.notify();
-            },
-        );
-        let dst_picker = conn_select_control(
+            Rc::new(move |id, _, cx| {
+                ent_src.update(cx, |this, cx| {
+                    this.source_conn_id = Some(id);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
+        let dst_picker = connection_select_trigger(
             "sd-dst-conn",
-            self.target_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.target_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity,
-            |id, this: &mut Self, _, cx| {
-                this.target_conn_id = Some(id);
-                cx.notify();
-            },
-        );
+            Rc::new(move |id, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.target_conn_id = Some(id);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
         let script_opt = self
             .result
             .as_ref()
@@ -414,10 +295,9 @@ impl Render for SchemaDiffPanelView {
                                     .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         Checkbox::new("sd-include-drops")
-                                            .small()
                                             .checked(self.include_drops)
                                             .label("包含删表 / 删列语句 (DROP，默认关闭)")
-                                            .on_click(cx.listener(
+                                            .on_change(cx.listener(
                                                 |this, checked: &bool, _, cx| {
                                                     this.include_drops = *checked;
                                                     cx.notify();
@@ -539,22 +419,22 @@ impl Render for SchemaDiffPanelView {
                                         .flex()
                                         .items_center()
                                         .gap(px(SPACE_SM))
-                                        .child(soft_pill(
+                                        .child(tinted_badge(
                                             format!("新增 {}", res.added_tables),
                                             tokens.success,
                                             &tokens,
                                         ))
-                                        .child(soft_pill(
+                                        .child(tinted_badge(
                                             format!("修改 {}", res.modified_tables),
                                             tokens.warning,
                                             &tokens,
                                         ))
-                                        .child(soft_pill(
+                                        .child(tinted_badge(
                                             format!("删除 {}", res.removed_tables),
                                             tokens.danger,
                                             &tokens,
                                         ))
-                                        .child(neutral_pill(
+                                        .child(neutral_badge(
                                             format!("一致 {}", res.identical_tables),
                                             &tokens,
                                         ))
@@ -604,13 +484,13 @@ impl Render for SchemaDiffPanelView {
                                 )
                             })
                             .child(if diff_items.is_empty() {
-                                data_empty_block(
+                                PanelEmpty::render(
                                     IconName::CircleCheck,
                                     "源库与目标库表结构完全一致",
-                                    format!(
+                                    Some(SharedString::from(format!(
                                         "共比对 {} 张表，未检测到表、列或索引差异",
                                         res.identical_tables
-                                    ),
+                                    ))),
                                     &tokens,
                                 )
                                 .into_any_element()
@@ -642,26 +522,34 @@ impl Render for SchemaDiffPanelView {
                                                 ),
                                             };
                                         div()
+                                            .relative()
+                                            .overflow_hidden()
                                             .min_h(px(ROW_LIST))
                                             .px(px(SPACE_LG))
                                             .py(px(SPACE_MD))
                                             .rounded(ThemeTokens::radius_md())
                                             .bg(ThemeTokens::color(row_bg))
-                                            .border_l_2()
                                             .border_b_1()
-                                            .border_color(ThemeTokens::color_alpha(
-                                                rail_color, 0.28,
-                                            ))
+                                            .border_color(ThemeTokens::color(tokens.border_subtle))
                                             .flex()
                                             .flex_col()
                                             .justify_center()
                                             .gap(px(SPACE_XS))
                                             .child(
                                                 div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .w(px(2.5))
+                                                    .bg(ThemeTokens::color(rail_color)),
+                                            )
+                                            .child(
+                                                div()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(SPACE_SM))
-                                                    .child(soft_pill(
+                                                    .child(tinted_badge(
                                                         status_lbl, badge_fg, &tokens,
                                                     ))
                                                     .child(
@@ -695,10 +583,13 @@ impl Render for SchemaDiffPanelView {
                             })
                             .into_any_element()
                     } else {
-                        data_empty_block(
+                        PanelEmpty::render(
                             IconName::Layers,
                             "选择源库与目标库后开始结构对比",
-                            "支持跨连接或跨 Schema 比对表、列、主键与索引差异，并自动生成增量迁移 DDL",
+                            Some(
+                                "支持跨连接或跨 Schema 比对表、列、主键与索引差异，并自动生成增量迁移 DDL"
+                                    .into(),
+                            ),
                             &tokens,
                         )
                         .into_any_element()
@@ -1087,23 +978,23 @@ impl Render for SchemaSnapshotsPanelView {
                                             .gap(px(SPACE_SM))
                                             .min_w_0()
                                             .flex_wrap()
-                                            .child(neutral_pill(
+                                            .child(neutral_badge(
                                                 format!("{} 份快照", self.snapshots.len()),
                                                 &tokens,
                                             ))
-                                            .child(neutral_pill(
+                                            .child(neutral_badge(
                                                 format!("{} 个定时策略", self.targets.len()),
                                                 &tokens,
                                             ))
                                             .when_some(a_opt, |d, aid| {
-                                                d.child(soft_pill(
+                                                d.child(tinted_badge(
                                                     format!("基线 A: #{aid}"),
                                                     tokens.primary,
                                                     &tokens,
                                                 ))
                                             })
                                             .when_some(b_opt, |d, bid| {
-                                                d.child(soft_pill(
+                                                d.child(tinted_badge(
                                                     format!("目标 B: #{bid}"),
                                                     tokens.warning,
                                                     &tokens,
@@ -1237,9 +1128,9 @@ impl Render for SchemaSnapshotsPanelView {
                                                     .min_w_0()
                                                     .flex_1()
                                                     .child(if enabled {
-                                                        soft_pill("已启用", tokens.success, &tokens)
+                                                        tinted_badge("已启用", tokens.success, &tokens)
                                                     } else {
-                                                        neutral_pill("已停用", &tokens)
+                                                        neutral_badge("已停用", &tokens)
                                                     })
                                                     .child(
                                                         div()
@@ -1254,14 +1145,14 @@ impl Render for SchemaSnapshotsPanelView {
                                                             ))
                                                             .child(t.schema_name.clone()),
                                                     )
-                                                    .child(mono_code_pill(
+                                                    .child(mono_code_badge(
                                                         format!(
                                                             "{} ({})",
                                                             t.cron, t.schedule_zone
                                                         ),
                                                         &tokens,
                                                     ))
-                                                    .child(neutral_pill(
+                                                    .child(neutral_badge(
                                                         format!("最多保留 {} 份", t.keep_snapshots),
                                                         &tokens,
                                                     )),
@@ -1287,11 +1178,12 @@ impl Render for SchemaSnapshotsPanelView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("snap-tmore", tid as usize))
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Ellipsis)
-                                                            .dropdown_menu(
+                                                        zql_icon_button(
+                                                            ("snap-tmore", tid as usize),
+                                                            IconName::Ellipsis,
+                                                        )
+                                                        .tooltip("定时策略操作")
+                                                        .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
@@ -1413,7 +1305,7 @@ impl Render for SchemaSnapshotsPanelView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .text_size(px(FONT_SM))
-                                        .child(soft_pill(t.status, c, &tokens))
+                                        .child(tinted_badge(t.status, c, &tokens))
                                         .child(
                                             div()
                                                 .text_color(ThemeTokens::color(tokens.text))
@@ -1447,10 +1339,13 @@ impl Render for SchemaSnapshotsPanelView {
                                 &tokens,
                             ))
                             .child(if self.snapshots.is_empty() {
-                                data_empty_block(
+                                PanelEmpty::render(
                                     IconName::Clock,
                                     "暂无结构快照记录",
-                                    "确认上方 Schema 名称后点击右上角「捕获当前快照」，即可保存去重结构基线并诊断漂移",
+                                    Some(
+                                        "确认上方 Schema 名称后点击右上角「捕获当前快照」，即可保存去重结构基线并诊断漂移"
+                                            .into(),
+                                    ),
                                     &tokens,
                                 )
                                 .into_any_element()
@@ -1478,7 +1373,7 @@ impl Render for SchemaSnapshotsPanelView {
                                                             .items_center()
                                                             .gap(px(SPACE_SM))
                                                             .flex_wrap()
-                                                            .child(soft_pill(
+                                                            .child(tinted_badge(
                                                                 format!("#{sid}"),
                                                                 tokens.primary,
                                                                 &tokens,
@@ -1494,14 +1389,14 @@ impl Render for SchemaSnapshotsPanelView {
                                                                     ))
                                                                     .child(s.schema_name.clone()),
                                                             )
-                                                            .child(neutral_pill(
+                                                            .child(neutral_badge(
                                                                 format!("{} 张表", s.table_count),
                                                                 &tokens,
                                                             ))
                                                             .when_some(
                                                                 s.label.clone().filter(|l| !l.is_empty()),
                                                                 |d, lbl| {
-                                                                    d.child(soft_pill(
+                                                                    d.child(tinted_badge(
                                                                         lbl,
                                                                         tokens.success,
                                                                         &tokens,
@@ -1509,14 +1404,14 @@ impl Render for SchemaSnapshotsPanelView {
                                                                 },
                                                             )
                                                             .when(is_a, |d| {
-                                                                d.child(soft_pill(
+                                                                d.child(tinted_badge(
                                                                     "基线 A",
                                                                     tokens.primary,
                                                                     &tokens,
                                                                 ))
                                                             })
                                                             .when(is_b, |d| {
-                                                                d.child(soft_pill(
+                                                                d.child(tinted_badge(
                                                                     "目标 B",
                                                                     tokens.warning,
                                                                     &tokens,
@@ -1562,12 +1457,12 @@ impl Render for SchemaSnapshotsPanelView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("snap-more", sid as usize))
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Ellipsis)
-                                                            .tooltip("基线选择与管理")
-                                                            .dropdown_menu(
+                                                        zql_icon_button(
+                                                            ("snap-more", sid as usize),
+                                                            IconName::Ellipsis,
+                                                        )
+                                                        .tooltip("基线选择与管理")
+                                                        .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
@@ -1670,7 +1565,9 @@ pub struct DataDiffPanelView {
     dst_table: Entity<InputState>,
     include_delete: bool,
     kind_filter: Option<&'static str>,
-    visible_limit: usize,
+    filtered_indices: Vec<usize>,
+    changes_scroll_handle: UniformListScrollHandle,
+    sync_script_expanded: bool,
     result: Option<DataDiffResponse>,
     sync_editor: Option<Entity<EditorState>>,
     busy: bool,
@@ -1698,12 +1595,30 @@ impl DataDiffPanelView {
             dst_table: cx.new(|cx| InputState::new(window, cx).placeholder("例如 orders")),
             include_delete: false,
             kind_filter: None,
-            visible_limit: 150,
+            filtered_indices: Vec::new(),
+            changes_scroll_handle: UniformListScrollHandle::new(),
+            sync_script_expanded: true,
             result: None,
             sync_editor: None,
             busy: false,
             error: None,
             _app_state_sub,
+        }
+    }
+
+    fn rebuild_filtered_indices(&mut self) {
+        self.filtered_indices.clear();
+        if let Some(res) = &self.result {
+            self.filtered_indices.extend(
+                res.changes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ch)| {
+                        self.kind_filter
+                            .is_none_or(|f| ch.kind.eq_ignore_ascii_case(f))
+                    })
+                    .map(|(ix, _)| ix),
+            );
         }
     }
 
@@ -1768,6 +1683,9 @@ impl DataDiffPanelView {
                             }))
                         };
                         this.result = Some(resp);
+                        this.rebuild_filtered_indices();
+                        this.changes_scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Err(err) => this.error = Some(err.message),
                 }
@@ -1780,33 +1698,41 @@ impl DataDiffPanelView {
 
 impl Render for DataDiffPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, connections, favorites) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.connections.clone())
+            (
+                st.tokens(),
+                st.connections.clone(),
+                st.favorite_connection_ids.clone(),
+            )
         };
         let entity = cx.entity().clone();
-        let src_picker = conn_select_control(
+        let ent_src = entity.clone();
+        let src_picker = connection_select_trigger(
             "dd-src-conn",
-            self.source_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.source_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity.clone(),
-            |id, this: &mut Self, _, cx| {
-                this.source_conn_id = Some(id);
-                cx.notify();
-            },
-        );
-        let dst_picker = conn_select_control(
+            Rc::new(move |id, _, cx| {
+                ent_src.update(cx, |this, cx| {
+                    this.source_conn_id = Some(id);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
+        let ent_dst = entity.clone();
+        let dst_picker = connection_select_trigger(
             "dd-dst-conn",
-            self.target_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.target_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity,
-            |id, this: &mut Self, _, cx| {
-                this.target_conn_id = Some(id);
-                cx.notify();
-            },
-        );
+            Rc::new(move |id, _, cx| {
+                ent_dst.update(cx, |this, cx| {
+                    this.target_conn_id = Some(id);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
         let sync_script_opt = self
             .result
             .as_ref()
@@ -1815,356 +1741,390 @@ impl Render for DataDiffPanelView {
         let dst_cid = self.target_conn_id.unwrap_or(0);
 
         div()
-            .id("dd-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scrollbar()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            // Grouped Source vs Target data diff configuration card
             .child(
-                full_width_content()
-                    // Grouped Source vs Target data diff configuration card
+                settings_card(&tokens)
+                    .flex_shrink_0()
                     .child(
-                        settings_card(&tokens)
+                        panel_toolbar()
+                            .pb(px(SPACE_SM))
+                            .border_b_1()
+                            .border_color(ThemeTokens::color(tokens.border))
                             .child(
-                                panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
-                                    .child(
-                                        Checkbox::new("dd-inc-del")
-                                            .small()
-                                            .checked(self.include_delete)
-                                            .label("同步脚本包含 DELETE 语句（默认关闭防误删）")
-                                            .on_click(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    this.include_delete = *checked;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .flex_shrink_0()
-                                            .when_some(sync_script_opt, |d, script| {
-                                                d.child(
-                                                    Button::new("dd-send-sql")
-                                                        .secondary()
-                                                        .small()
-                                                        .icon(IconName::FileCode)
-                                                        .label("发送到 SQL 工作台")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                send_sql_to_workbench(
-                                                                    &this.app_state,
-                                                                    dst_cid,
-                                                                    None,
-                                                                    "数据差异同步脚本".into(),
-                                                                    script.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new("dd-go")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label("开始数据对比")
-                                                    .loading(self.busy)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.compare(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                form_row()
-                                    .child(labeled_field("源数据库连接 *", src_picker, None, &tokens))
-                                    .child(labeled_field(
-                                        "目标数据库连接 *",
-                                        dst_picker,
-                                        None,
-                                        &tokens,
+                                Checkbox::new("dd-inc-del")
+                                    .checked(self.include_delete)
+                                    .label("同步脚本包含 DELETE 语句（默认关闭防误删）")
+                                    .on_change(cx.listener(
+                                        |this, checked: &bool, _, cx| {
+                                            this.include_delete = *checked;
+                                            cx.notify();
+                                        },
                                     )),
                             )
-                            .child(
-                                form_row()
-                                    .child(
-                                        form_cell().child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_start()
-                                                .gap(px(SPACE_MD))
-                                                .child(
-                                                    div().w(px(156.0)).flex_shrink_0().child(
-                                                        labeled_field(
-                                                            "源 Schema（可选）",
-                                                            Input::new(&self.src_schema)
-                                                                .into_any_element(),
-                                                            None,
-                                                            &tokens,
-                                                        ),
-                                                    ),
-                                                )
-                                                .child(labeled_field(
-                                                    "源表名 *",
-                                                    Input::new(&self.src_table).into_any_element(),
-                                                    None,
-                                                    &tokens,
-                                                )),
-                                        ),
-                                    )
-                                    .child(
-                                        form_cell().child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_start()
-                                                .gap(px(SPACE_MD))
-                                                .child(
-                                                    div().w(px(156.0)).flex_shrink_0().child(
-                                                        labeled_field(
-                                                            "目标 Schema（可选）",
-                                                            Input::new(&self.dst_schema)
-                                                                .into_any_element(),
-                                                            None,
-                                                            &tokens,
-                                                        ),
-                                                    ),
-                                                )
-                                                .child(labeled_field(
-                                                    "目标表名 *",
-                                                    Input::new(&self.dst_table).into_any_element(),
-                                                    None,
-                                                    &tokens,
-                                                )),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(inline_feedback_banner(false, e, &tokens))
-                    })
-                    .child(if let Some(res) = self.result.clone() {
-                        let filtered_changes: Vec<_> = res
-                            .changes
-                            .iter()
-                            .filter(|ch| {
-                                self.kind_filter
-                                    .is_none_or(|f| ch.kind.eq_ignore_ascii_case(f))
-                            })
-                            .collect();
-                        let total_filtered = filtered_changes.len();
-                        let shown_changes: Vec<_> = filtered_changes
-                            .into_iter()
-                            .take(self.visible_limit)
-                            .cloned()
-                            .collect();
-                        let compared_cols = res.compared_columns.clone();
-
-                        let filter_trough = segmented_trough(&tokens).children(
-                            [
-                                (None, format!("全部 ({})", res.changes.len())),
-                                (
-                                    Some("SOURCE_ONLY"),
-                                    format!("仅源表 ({})", res.source_only_count),
-                                ),
-                                (Some("MODIFIED"), format!("差异行 ({})", res.modified_count)),
-                                (
-                                    Some("TARGET_ONLY"),
-                                    format!("仅目标 ({})", res.target_only_count),
-                                ),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (f_val, lbl))| {
-                                let active = self.kind_filter == f_val;
-                                toolbar_segmented_item(("dd-flt", ix), lbl, active, &tokens)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.kind_filter = f_val;
-                                        this.visible_limit = 150;
-                                        cx.notify();
-                                    }))
-                            }),
-                        );
-
-                        section_card(&tokens)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(SPACE_MD))
-                                    .flex_wrap()
-                                    .child(filter_trough)
-                                    .child(neutral_pill(
-                                        format!("一致 {} 行", res.identical_count),
-                                        &tokens,
-                                    )),
+                                    .gap(px(SPACE_SM))
+                                    .flex_shrink_0()
+                                    .when_some(sync_script_opt, |d, script| {
+                                        d.child(
+                                            Button::new("dd-send-sql")
+                                                .secondary()
+                                                .small()
+                                                .icon(IconName::FileCode)
+                                                .label("发送到 SQL 工作台")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        send_sql_to_workbench(
+                                                            &this.app_state,
+                                                            dst_cid,
+                                                            None,
+                                                            "数据差异同步脚本".into(),
+                                                            script.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("dd-go")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Play)
+                                            .label("开始数据对比")
+                                            .loading(self.busy)
+                                            .on_click(cx.listener(
+                                                |this, _, window, cx| {
+                                                    this.compare(window, cx);
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        form_row()
+                            .child(labeled_field("源数据库连接 *", src_picker, None, &tokens))
+                            .child(labeled_field(
+                                "目标数据库连接 *",
+                                dst_picker,
+                                None,
+                                &tokens,
+                            )),
+                    )
+                    .child(
+                        form_row()
+                            .child(
+                                form_cell().child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(SPACE_MD))
+                                        .child(
+                                            div().w(px(156.0)).flex_shrink_0().child(
+                                                labeled_field(
+                                                    "源 Schema（可选）",
+                                                    Input::new(&self.src_schema)
+                                                        .into_any_element(),
+                                                    None,
+                                                    &tokens,
+                                                ),
+                                            ),
+                                        )
+                                        .child(labeled_field(
+                                            "源表名 *",
+                                            Input::new(&self.src_table).into_any_element(),
+                                            None,
+                                            &tokens,
+                                        )),
+                                ),
                             )
-                            .when(res.truncated, |d2| {
-                                d2.child(callout_row(
-                                    IconName::TriangleAlert,
-                                    tokens.warning,
-                                    format!(
-                                        "差异结果已达单次展示阈值：仅展示前 {} 条明细与同步语句，上方计数仍为全量统计。",
-                                        res.changes.len()
-                                    ),
-                                ))
-                            })
-                            .when(!res.warnings.is_empty(), |d2| {
-                                d2.child(
-                                    callout_box(tokens.warning)
-                                        .gap(px(SPACE_XS))
-                                        .children(res.warnings.iter().map(|w| {
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.warning))
-                                                .child(format!("• {w}"))
-                                        })),
-                                )
-                            })
-                            .when(!res.skipped_columns.is_empty(), |d2| {
-                                d2.child(callout_row(
-                                    IconName::Info,
-                                    tokens.warning,
-                                    format!(
-                                        "已跳过二进制/LOB 列：{}",
-                                        res.skipped_columns.join(", ")
-                                    ),
-                                ))
-                            })
+                            .child(
+                                form_cell().child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(SPACE_MD))
+                                        .child(
+                                            div().w(px(156.0)).flex_shrink_0().child(
+                                                labeled_field(
+                                                    "目标 Schema（可选）",
+                                                    Input::new(&self.dst_schema)
+                                                        .into_any_element(),
+                                                    None,
+                                                    &tokens,
+                                                ),
+                                            ),
+                                        )
+                                        .child(labeled_field(
+                                            "目标表名 *",
+                                            Input::new(&self.dst_table).into_any_element(),
+                                            None,
+                                            &tokens,
+                                        )),
+                                ),
+                            ),
+                    ),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(div().flex_shrink_0().child(inline_feedback_banner(false, e, &tokens)))
+            })
+            .child(if let Some(res) = &self.result {
+                let total_filtered = self.filtered_indices.len();
+                let filter_options = [
+                    (None, format!("全部 ({})", res.changes.len())),
+                    (
+                        Some("SOURCE_ONLY"),
+                        format!("仅源表 ({})", res.source_only_count),
+                    ),
+                    (Some("MODIFIED"), format!("差异行 ({})", res.modified_count)),
+                    (
+                        Some("TARGET_ONLY"),
+                        format!("仅目标 ({})", res.target_only_count),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (f_val, lbl))| {
+                    let ent = entity.clone();
+                    SegmentedOption::new(("dd-flt", ix), lbl)
+                        .selected(self.kind_filter == f_val)
+                        .on_select(move |_, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.kind_filter = f_val;
+                                this.rebuild_filtered_indices();
+                                this.changes_scroll_handle
+                                    .scroll_to_item(0, ScrollStrategy::Top);
+                                cx.notify();
+                            });
+                        })
+                });
+                let filter_trough = SegmentedControl::new("dd-flt-ctrl")
+                    .sm()
+                    .items(filter_options);
+
+                let key_cols_label = format!("主键 ({})", res.key_columns.join(", "));
+                let truncated = res.truncated;
+                let total_changes = res.changes.len();
+                let warnings = res.warnings.clone();
+                let skipped_columns = res.skipped_columns.clone();
+                let identical_count = res.identical_count;
+
+                section_card(&tokens)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
+                            .flex_wrap()
+                            .child(filter_trough)
                             .child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(neutral_badge(
+                                        format!("当前视图 {total_filtered} 条"),
+                                        &tokens,
+                                    ))
+                                    .child(neutral_badge(
+                                        format!("一致 {identical_count} 行"),
+                                        &tokens,
+                                    )),
+                            ),
+                    )
+                    .when(truncated, |d2| {
+                        d2.child(div().flex_shrink_0().child(callout_row(
+                            IconName::TriangleAlert,
+                            tokens.warning,
+                            format!(
+                                "差异结果已达单次展示阈值：已虚拟加载全部 {total_changes} 条明细与同步语句，上方计数为全量统计。"
+                            ),
+                        )))
+                    })
+                    .when(!warnings.is_empty(), |d2| {
+                        d2.child(
+                            callout_box(tokens.warning)
+                                .flex_shrink_0()
+                                .gap(px(SPACE_XS))
+                                .children(warnings.iter().map(|w| {
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.warning))
+                                        .child(format!("• {w}"))
+                                })),
+                        )
+                    })
+                    .when(!skipped_columns.is_empty(), |d2| {
+                        d2.child(div().flex_shrink_0().child(callout_row(
+                            IconName::Info,
+                            tokens.warning,
+                            format!(
+                                "已跳过二进制/LOB 列：{}",
+                                skipped_columns.join(", ")
+                            ),
+                        )))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                table_head_strip(&tokens)
+                                    .flex_shrink_0()
+                                    .gap(px(SPACE_LG))
+                                    .child(div().w(px(96.0)).flex_shrink_0().child("差异类型"))
                                     .child(
                                         div()
-                                            .h(px(ROW_MENU))
-                                            .px(px(SPACE_MD))
-                                            .border_t_1()
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_LG))
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(div().w(px(96.0)).flex_shrink_0().child("差异类型"))
-                                            .child(
-                                                div()
-                                                    .w(px(180.0))
-                                                    .flex_shrink_0()
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "主键 ({})",
-                                                        res.key_columns.join(", ")
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child("逐列值对比（源值 → 目标值，变更列高亮）"),
-                                            ),
+                                            .w(px(180.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .child(key_cols_label),
                                     )
-                                    .child(if shown_changes.is_empty() {
-                                        data_empty_block(
-                                            IconName::CircleCheck,
-                                            "当前筛选条件下无差异行",
-                                            "源表与目标表在所选维度的数据完全一致",
-                                            &tokens,
-                                        )
-                                        .into_any_element()
-                                    } else {
+                                    .child(
                                         div()
-                                            .id("dd-changes-scroll")
-                                            .max_h(px(320.0))
-                                            .overflow_y_scrollbar()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .children(shown_changes.into_iter().map(|ch| {
-                                                        let (badge_txt, badge_color, row_bg) =
-                                                            match ch.kind.as_str() {
-                                                                "SOURCE_ONLY" => (
-                                                                    "仅源表",
-                                                                    tokens.success,
-                                                                    tokens.diff_add_bg,
-                                                                ),
-                                                                "TARGET_ONLY" => (
-                                                                    "仅目标",
-                                                                    tokens.danger,
-                                                                    tokens.diff_del_bg,
-                                                                ),
-                                                                _ => (
-                                                                    "已修改",
-                                                                    tokens.warning,
-                                                                    tokens.row_update_bg,
-                                                                ),
-                                                            };
-                                                        let pk_text = ch
-                                                            .key
-                                                            .iter()
-                                                            .map(|(k, v)| format!("{k}={v}"))
-                                                            .collect::<Vec<_>>()
-                                                            .join(", ");
-                                                        let changed_set: HashSet<String> = ch
-                                                            .changed_columns
-                                                            .iter()
-                                                            .map(|c| c.to_ascii_lowercase())
-                                                            .collect();
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child("逐列值对比（源值 → 目标值，变更列高亮）"),
+                                    ),
+                            )
+                            .child(if total_filtered == 0 {
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(PanelEmpty::render(
+                                        IconName::CircleCheck,
+                                        "当前筛选条件下无差异行",
+                                        Some("源表与目标表在所选维度的数据完全一致".into()),
+                                        &tokens,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                let row_tokens = tokens.clone();
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        uniform_list(
+                                            "dd-changes-list",
+                                            total_filtered,
+                                            cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                                                let Some(res) = &this.result else {
+                                                    return Vec::new();
+                                                };
+                                                let mut items = Vec::with_capacity(range.len());
+                                                for row_ix in range {
+                                                    let Some(&change_ix) =
+                                                        this.filtered_indices.get(row_ix)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(ch) = res.changes.get(change_ix) else {
+                                                        continue;
+                                                    };
+                                                    let (badge_txt, badge_color, row_bg) =
+                                                        match ch.kind.as_str() {
+                                                            "SOURCE_ONLY" => (
+                                                                "仅源表",
+                                                                row_tokens.success,
+                                                                row_tokens.diff_add_bg,
+                                                            ),
+                                                            "TARGET_ONLY" => (
+                                                                "仅目标",
+                                                                row_tokens.danger,
+                                                                row_tokens.diff_del_bg,
+                                                            ),
+                                                            _ => (
+                                                                "已修改",
+                                                                row_tokens.warning,
+                                                                row_tokens.row_update_bg,
+                                                            ),
+                                                        };
+                                                    let pk_text = ch
+                                                        .key
+                                                        .iter()
+                                                        .map(|(k, v)| format!("{k}={v}"))
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
+                                                    let changed_set: HashSet<String> = ch
+                                                        .changed_columns
+                                                        .iter()
+                                                        .map(|c| c.to_ascii_lowercase())
+                                                        .collect();
+                                                    let all_cols: &[String] =
+                                                        if ch.kind == "MODIFIED"
+                                                            && !ch.changed_columns.is_empty()
+                                                        {
+                                                            &ch.changed_columns
+                                                        } else {
+                                                            &res.compared_columns
+                                                        };
+                                                    let max_inline_cols = 5;
+                                                    let extra_cols = all_cols
+                                                        .len()
+                                                        .saturating_sub(max_inline_cols);
 
-                                                        let display_cols: Vec<String> =
-                                                            if ch.kind == "MODIFIED"
-                                                                && !ch.changed_columns.is_empty()
-                                                            {
-                                                                ch.changed_columns.clone()
-                                                            } else {
-                                                                compared_cols
-                                                                    .iter()
-                                                                    .take(12)
-                                                                    .cloned()
-                                                                    .collect()
-                                                            };
-
+                                                    items.push(
                                                         div()
-                                                            .min_h(px(ROW_LIST))
+                                                            .id(("dd-chg-row", row_ix))
+                                                            .relative()
+                                                            .w_full()
+                                                            .h(px(ROW_LIST + SPACE_XS))
+                                                            .overflow_hidden()
                                                             .px(px(SPACE_LG))
-                                                            .py(px(SPACE_SM))
                                                             .bg(ThemeTokens::color(row_bg))
-                                                            .border_l_2()
                                                             .border_b_1()
-                                                            .border_color(ThemeTokens::color_alpha(
-                                                                badge_color,
-                                                                0.24,
+                                                            .border_color(ThemeTokens::color(
+                                                                row_tokens.border_subtle,
                                                             ))
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(SPACE_LG))
                                                             .child(
                                                                 div()
+                                                                    .absolute()
+                                                                    .left_0()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .w(px(2.5))
+                                                                    .bg(ThemeTokens::color(
+                                                                        badge_color,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
                                                                     .w(px(96.0))
                                                                     .flex_shrink_0()
-                                                                    .child(soft_pill(
+                                                                    .child(tinted_badge(
                                                                         badge_txt,
                                                                         badge_color,
-                                                                        &tokens,
+                                                                        &row_tokens,
                                                                     )),
                                                             )
                                                             .child(
@@ -2176,7 +2136,7 @@ impl Render for DataDiffPanelView {
                                                                         gpui_kit::FontWeight::MEDIUM,
                                                                     )
                                                                     .text_color(ThemeTokens::color(
-                                                                        tokens.text,
+                                                                        row_tokens.text,
                                                                     ))
                                                                     .truncate()
                                                                     .child(pk_text),
@@ -2185,12 +2145,14 @@ impl Render for DataDiffPanelView {
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
+                                                                    .overflow_hidden()
                                                                     .flex()
-                                                                    .flex_wrap()
+                                                                    .items_center()
                                                                     .gap(px(SPACE_SM))
                                                                     .children(
-                                                                        display_cols
-                                                                            .into_iter()
+                                                                        all_cols
+                                                                            .iter()
+                                                                            .take(max_inline_cols)
                                                                             .map(|col| {
                                                                                 let is_changed =
                                                                                     changed_set
@@ -2201,36 +2163,44 @@ impl Render for DataDiffPanelView {
                                                                                     .source_values
                                                                                     .as_ref()
                                                                                     .and_then(|m| {
-                                                                                        m.get(&col)
+                                                                                        m.get(col)
                                                                                     })
-                                                                                    .map(
-                                                                                        ToString::to_string,
-                                                                                    );
+                                                                                    .map(|v| {
+                                                                                        truncate_diff_value(
+                                                                                            &v.to_string(),
+                                                                                            28,
+                                                                                        )
+                                                                                    });
                                                                                 let dst_v = ch
                                                                                     .target_values
                                                                                     .as_ref()
                                                                                     .and_then(|m| {
-                                                                                        m.get(&col)
+                                                                                        m.get(col)
                                                                                     })
-                                                                                    .map(
-                                                                                        ToString::to_string,
-                                                                                    );
+                                                                                    .map(|v| {
+                                                                                        truncate_diff_value(
+                                                                                            &v.to_string(),
+                                                                                            28,
+                                                                                        )
+                                                                                    });
                                                                                 let chip_base = div()
+                                                                                    .flex_shrink_0()
                                                                                     .px(px(SPACE_SM))
                                                                                     .py(px(SPACE_2XS))
                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                    .bg(control_well_bg(&tokens))
+                                                                                    .bg(control_well_bg(&row_tokens))
                                                                                     .border_1()
                                                                                     .border_color(ThemeTokens::color(
                                                                                         if is_changed {
-                                                                                            tokens.border
+                                                                                            row_tokens.border
                                                                                         } else {
-                                                                                            tokens.border_subtle
+                                                                                            row_tokens.border_subtle
                                                                                         },
                                                                                     ))
                                                                                     .flex()
                                                                                     .items_center()
                                                                                     .gap(px(SPACE_XS))
+                                                                                    .whitespace_nowrap()
                                                                                     .text_size(px(FONT_SM));
 
                                                                                 match (src_v, dst_v) {
@@ -2239,30 +2209,30 @@ impl Render for DataDiffPanelView {
                                                                                             .child(
                                                                                                 div()
                                                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.text_secondary))
                                                                                                     .child(format!("{col}:")),
                                                                                             )
                                                                                             .child(
                                                                                                 div()
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                                    .bg(ThemeTokens::color(tokens.diff_del_bg))
+                                                                                                    .bg(ThemeTokens::color(row_tokens.diff_del_bg))
                                                                                                     .font_family(active_mono_font())
-                                                                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.danger))
                                                                                                     .child(s),
                                                                                             )
                                                                                             .child(
                                                                                                 div()
-                                                                                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.text_muted))
                                                                                                     .child("→"),
                                                                                             )
                                                                                             .child(
                                                                                                 div()
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                                    .bg(ThemeTokens::color(tokens.diff_add_bg))
+                                                                                                    .bg(ThemeTokens::color(row_tokens.diff_add_bg))
                                                                                                     .font_family(active_mono_font())
-                                                                                                    .text_color(ThemeTokens::color(tokens.success))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.success))
                                                                                                     .child(t),
                                                                                             )
                                                                                     }
@@ -2270,16 +2240,16 @@ impl Render for DataDiffPanelView {
                                                                                         chip_base
                                                                                             .child(
                                                                                                 div()
-                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.text_secondary))
                                                                                                     .child(format!("{col}:")),
                                                                                             )
                                                                                             .child(
                                                                                                 div()
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                                    .bg(ThemeTokens::color(tokens.diff_add_bg))
+                                                                                                    .bg(ThemeTokens::color(row_tokens.diff_add_bg))
                                                                                                     .font_family(active_mono_font())
-                                                                                                    .text_color(ThemeTokens::color(tokens.success))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.success))
                                                                                                     .child(s),
                                                                                             )
                                                                                     }
@@ -2287,16 +2257,16 @@ impl Render for DataDiffPanelView {
                                                                                         chip_base
                                                                                             .child(
                                                                                                 div()
-                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.text_secondary))
                                                                                                     .child(format!("{col}:")),
                                                                                             )
                                                                                             .child(
                                                                                                 div()
                                                                                                     .px(px(SPACE_XS))
                                                                                                     .rounded(ThemeTokens::radius_xs())
-                                                                                                    .bg(ThemeTokens::color(tokens.diff_del_bg))
+                                                                                                    .bg(ThemeTokens::color(row_tokens.diff_del_bg))
                                                                                                     .font_family(active_mono_font())
-                                                                                                    .text_color(ThemeTokens::color(tokens.danger))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.danger))
                                                                                                     .child(t),
                                                                                             )
                                                                                     }
@@ -2304,72 +2274,85 @@ impl Render for DataDiffPanelView {
                                                                                         chip_base
                                                                                             .child(
                                                                                                 div()
-                                                                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                                    .text_color(ThemeTokens::color(row_tokens.text_secondary))
                                                                                                     .child(format!("{col}:")),
                                                                                             )
-                                                                                            .child(null_pill(false, &tokens))
+                                                                                            .child(null_pill(false, &row_tokens))
                                                                                     }
                                                                                     (Some(s), Some(_)) => {
                                                                                         chip_base
-                                                                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                                                                            .text_color(ThemeTokens::color(row_tokens.text_secondary))
                                                                                             .child(format!("{col}: {s}"))
                                                                                     }
                                                                                 }
                                                                             }),
-                                                                    ),
+                                                                    )
+                                                                    .when(extra_cols > 0, |d2| {
+                                                                        d2.child(neutral_badge(
+                                                                            format!("+{extra_cols} 列"),
+                                                                            &row_tokens,
+                                                                        ))
+                                                                    }),
                                                             )
-                                                    })),
-                                            )
-                                            .into_any_element()
-                                    })
-                                    .when(total_filtered > self.visible_limit, |d2| {
-                                        d2.child(
-                                            div()
-                                                .p(px(SPACE_SM))
-                                                .border_t_1()
-                                                .border_color(ThemeTokens::color(
-                                                    tokens.border_subtle,
-                                                ))
-                                                .flex()
-                                                .justify_center()
-                                                .child(
-                                                    Button::new("dd-load-more-rows")
-                                                        .ghost()
-                                                        .small()
-                                                        .label(format!(
-                                                            "加载更多差异行（已显示 {} / {}）",
-                                                            self.visible_limit, total_filtered
-                                                        ))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.visible_limit += 150;
-                                                            cx.notify();
-                                                        })),
-                                                ),
+                                                            .into_any_element(),
+                                                    );
+                                                }
+                                                items
+                                            }),
                                         )
-                                    }),
-                            )
-                            .into_any_element()
-                    } else {
-                        data_empty_block(
-                            IconName::Table2,
-                            "配置源表与目标表后执行主键哈希对比",
-                            "支持跨数据库方言按主键比对新增、修改与缺失行，并一键生成同步 DML 脚本",
+                                        .size_full()
+                                        .track_scroll(&self.changes_scroll_handle),
+                                    )
+                                    .vertical_scrollbar(&self.changes_scroll_handle)
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(PanelEmpty::render(
+                        IconName::Table2,
+                        "配置源表与目标表后执行主键哈希对比",
+                        Some(
+                            "支持跨数据库方言按主键比对新增、修改与缺失行，并一键生成同步 DML 脚本"
+                                .into(),
+                        ),
+                        &tokens,
+                    ))
+                    .into_any_element()
+            })
+            .when_some(self.sync_editor.clone(), |d, ed| {
+                let expanded = self.sync_script_expanded;
+                d.child(
+                    section_card(&tokens)
+                        .flex_shrink_0()
+                        .child(group_header(
+                            "数据同步脚本预览",
+                            None,
+                            Some(
+                                Button::new("dd-toggle-sync-script")
+                                    .ghost()
+                                    .small()
+                                    .label(if expanded { "收起脚本" } else { "展开脚本" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_script_expanded = !this.sync_script_expanded;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            ),
                             &tokens,
-                        )
-                        .into_any_element()
-                    })
-                    .when_some(self.sync_editor.clone(), |d, ed| {
-                        d.child(
-                            section_card(&tokens)
-                                .child(group_header("数据同步脚本预览", None, None, &tokens))
-                                .child(
-                                    div().h(px(210.0)).child(
-                                        Editor::new(&ed).h_full().bordered(true).readonly(true),
-                                    ),
+                        ))
+                        .when(expanded, |card| {
+                            card.child(
+                                div().h(px(164.0)).child(
+                                    Editor::new(&ed).h_full().bordered(true).readonly(true),
                                 ),
-                        )
-                    }),
-            )
+                            )
+                        }),
+                )
+            })
     }
 }
 
@@ -2383,6 +2366,7 @@ pub struct SchemaExportPanelView {
     schema_input: Entity<InputState>,
     search_input: Entity<InputState>,
     type_filter: Option<String>,
+    type_filter_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     candidates: Vec<(String, String)>, // (name, object_type)
     selected: HashSet<String>,
     result: Option<SchemaExportResponse>,
@@ -2393,6 +2377,33 @@ pub struct SchemaExportPanelView {
 }
 
 impl SchemaExportPanelView {
+    fn type_filter_items(
+        candidates: &[(String, String)],
+    ) -> Vec<PlainSelectItem<Option<String>>> {
+        let mut available_types: Vec<String> =
+            candidates.iter().map(|(_, ty)| ty.clone()).collect();
+        available_types.sort();
+        available_types.dedup();
+        let mut items = Vec::with_capacity(available_types.len() + 1);
+        items.push(PlainSelectItem::new(
+            None,
+            format!("全部类型 ({})", candidates.len()),
+        ));
+        for ty in available_types {
+            items.push(PlainSelectItem::new(Some(ty.clone()), ty));
+        }
+        items
+    }
+
+    fn sync_type_filter_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = Self::type_filter_items(&self.candidates);
+        let cur = self.type_filter.clone();
+        self.type_filter_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&cur, window, cx);
+        });
+    }
+
     pub fn new(
         services: Arc<AppServices>,
         app_state: Entity<AppState>,
@@ -2410,6 +2421,24 @@ impl SchemaExportPanelView {
                 cx.notify();
             }
         });
+        let type_filter_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Self::type_filter_items(&[])),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let type_filter_sub = cx.subscribe_in(
+            &type_filter_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<String>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    this.type_filter = val.clone();
+                    cx.notify();
+                }
+            },
+        );
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let mut view = Self {
             services,
@@ -2421,13 +2450,14 @@ impl SchemaExportPanelView {
             }),
             search_input,
             type_filter: None,
+            type_filter_select,
             candidates: Vec::new(),
             selected: HashSet::new(),
             result: None,
             ddl_editor: None,
             busy: false,
             status_msg: None,
-            _subscriptions: vec![search_sub, app_state_sub],
+            _subscriptions: vec![search_sub, type_filter_sub, app_state_sub],
         };
         view.load_candidates(window, cx);
         view
@@ -2453,11 +2483,12 @@ impl SchemaExportPanelView {
                     .unwrap_or_default()
             })
             .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 this.candidates = objs
                     .into_iter()
                     .map(|o| (o.name, o.object_type.to_ascii_uppercase()))
                     .collect();
+                this.sync_type_filter_select(window, cx);
                 cx.notify();
             });
         })
@@ -2735,77 +2766,61 @@ impl Render for SchemaExportPanelView {
                     })
                     // Candidate list section (hairline rows, NO nested subtle_card!)
                     .child(if self.candidates.is_empty() {
-                        data_empty_block(
+                        PanelEmpty::render(
                             IconName::Database,
                             "当前 Schema 暂无可导出对象",
-                            "确认上方 Schema 名称后点击「刷新对象」即可加载表、视图与可编程对象",
+                            Some(
+                                "确认上方 Schema 名称后点击「刷新对象」即可加载表、视图与可编程对象"
+                                    .into(),
+                            ),
                             &tokens,
                         )
                         .into_any_element()
                     } else {
                         let type_selector: AnyElement = if available_types.len() <= 3 {
-                            segmented_trough(&tokens)
-                                .child(
-                                    toolbar_segmented_item(
-                                        "se-ty-all",
-                                        format!("全部 ({total_count})"),
-                                        self.type_filter.is_none(),
-                                        &tokens,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.type_filter = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .children(available_types.into_iter().enumerate().map(|(i, ty)| {
-                                    let active = self.type_filter.as_deref() == Some(ty.as_str());
-                                    let ty_click = ty.clone();
-                                    toolbar_segmented_item(("se-ty", i), ty, active, &tokens)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.type_filter = Some(ty_click.clone());
+                            let ent_all = entity.clone();
+                            let mut opts = Vec::with_capacity(available_types.len() + 1);
+                            opts.push(
+                                SegmentedOption::new("se-ty-all", format!("全部 ({total_count})"))
+                                    .selected(self.type_filter.is_none())
+                                    .on_select(move |window, cx| {
+                                        ent_all.update(cx, |this, cx| {
+                                            this.type_filter = None;
+                                            this.sync_type_filter_select(window, cx);
                                             cx.notify();
-                                        }))
-                                }))
+                                        });
+                                    }),
+                            );
+                            for (i, ty) in available_types.into_iter().enumerate() {
+                                let active = self.type_filter.as_deref() == Some(ty.as_str());
+                                let ty_click = ty.clone();
+                                let ent = entity.clone();
+                                opts.push(
+                                    SegmentedOption::new(("se-ty", i), ty)
+                                        .selected(active)
+                                        .on_select(move |window, cx| {
+                                            let next = ty_click.clone();
+                                            ent.update(cx, |this, cx| {
+                                                this.type_filter = Some(next);
+                                                this.sync_type_filter_select(window, cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            SegmentedControl::new("se-ty-seg")
+                                .sm()
+                                .items(opts)
                                 .into_any_element()
                         } else {
-                            let cur_label = self
-                                .type_filter
-                                .clone()
-                                .unwrap_or_else(|| format!("全部类型 ({total_count})"));
-                            let cur_flt = self.type_filter.clone();
-                            Button::new("se-ty-dropdown")
-                                .outline()
-                                .small()
-                                .label(cur_label)
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    let e_all = entity.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("全部类型 ({total_count})"))
-                                            .checked(cur_flt.is_none())
-                                            .on_click(move |_, _, cx| {
-                                                e_all.update(cx, |this, cx| {
-                                                    this.type_filter = None;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    );
-                                    for ty in &available_types {
-                                        let ty_v = ty.clone();
-                                        let ent = entity.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(ty.clone())
-                                                .checked(cur_flt.as_deref() == Some(ty.as_str()))
-                                                .on_click(move |_, _, cx| {
-                                                    ent.update(cx, |this, cx| {
-                                                        this.type_filter = Some(ty_v.clone());
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                })
+                            div()
+                                .w(px(196.0))
+                                .child(
+                                    Select::new(&self.type_filter_select)
+                                        .id("se-ty-select")
+                                        .small()
+                                        .menu_width(px(220.0)),
+                                )
                                 .into_any_element()
                         };
 
@@ -2874,15 +2889,12 @@ impl Render for SchemaExportPanelView {
                                             let sel = self.selected.contains(&name);
                                             list_row(("se-obj-row", i), sel, &tokens)
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if !this.selected.remove(&nm_row) {
-                                                            this.selected.insert(nm_row.clone());
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.selected.remove(&nm_row) {
+                                                        this.selected.insert(nm_row.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
                                                 .child(
                                                     div()
                                                         .flex()
@@ -2893,7 +2905,7 @@ impl Render for SchemaExportPanelView {
                                                         .child(
                                                             Checkbox::new(("se-obj-chk", i))
                                                                 .checked(sel)
-                                                                .on_click(cx.listener(
+                                                                .on_change(cx.listener(
                                                                     move |this,
                                                                           checked: &bool,
                                                                           _,
@@ -2954,6 +2966,8 @@ pub struct ScheduledExportsPanelView {
     name_input: Entity<InputState>,
     cron_input: Entity<InputState>,
     tz_input: Entity<InputState>,
+    format_select: Entity<SelectState<SearchableVec<PlainSelectItem<ExportFormat>>>>,
+    tz_preset_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
     cron_preview: Vec<String>,
     sql_editor: Entity<EditorState>,
     format: ExportFormat,
@@ -2961,7 +2975,7 @@ pub struct ScheduledExportsPanelView {
     runs: Vec<ScheduledQueryRunRecord>,
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ScheduledExportsPanelView {
@@ -2971,7 +2985,56 @@ impl ScheduledExportsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let format_items: Vec<PlainSelectItem<ExportFormat>> = EXPORT_FORMAT_OPTIONS
+            .iter()
+            .map(|&(fmt, label)| PlainSelectItem::new(fmt, label))
+            .collect();
+        let format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(format_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let format_sub = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ExportFormat>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = ev {
+                    this.format = *fmt;
+                    cx.notify();
+                }
+            },
+        );
+
+        let tz_items: Vec<PlainSelectItem<String>> = TZ_PRESET_OPTIONS
+            .iter()
+            .map(|&tz| PlainSelectItem::new(tz.to_string(), tz))
+            .collect();
+        let tz_preset_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(tz_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let tz_sub = cx.subscribe_in(
+            &tz_preset_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(tz)) = ev {
+                    let val = tz.clone();
+                    this.tz_input.update(cx, |inp, cx| {
+                        inp.set_value(val, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
+
         let mut view = Self {
             services,
             app_state,
@@ -2986,6 +3049,8 @@ impl ScheduledExportsPanelView {
                     .placeholder("Asia/Shanghai")
                     .default_value("Asia/Shanghai")
             }),
+            format_select,
+            tz_preset_select,
             cron_preview: Vec::new(),
             sql_editor: cx.new(|cx| {
                 zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), None)
@@ -2997,7 +3062,7 @@ impl ScheduledExportsPanelView {
             runs: Vec::new(),
             busy: false,
             status_msg: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, format_sub, tz_sub],
         };
         view.reload(cx);
         view
@@ -3035,6 +3100,11 @@ impl ScheduledExportsPanelView {
         self.editing_task_id = Some(task.id);
         self.task_enabled = task.enabled;
         self.format = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
+        let fmt = self.format;
+        self.format_select
+            .update(cx, |s, cx| s.set_selected_value(&fmt, window, cx));
+        self.tz_preset_select
+            .update(cx, |s, cx| s.set_selected_value(&task.schedule_zone, window, cx));
         self.name_input
             .update(cx, |i, cx| i.set_value(task.name.clone(), window, cx));
         self.cron_input
@@ -3051,6 +3121,9 @@ impl ScheduledExportsPanelView {
     fn reset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_task_id = None;
         self.task_enabled = true;
+        self.format = ExportFormat::Csv;
+        self.format_select
+            .update(cx, |s, cx| s.set_selected_value(&ExportFormat::Csv, window, cx));
         self.name_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         cx.notify();
@@ -3248,85 +3321,18 @@ impl ScheduledExportsPanelView {
 impl Render for ScheduledExportsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.app_state.read(cx).tokens();
-        let fmts = [
-            (ExportFormat::Csv, "CSV · 逗号分隔表格 (.csv)"),
-            (ExportFormat::Json, "JSON · 结构化数组 (.json)"),
-            (ExportFormat::Sql, "SQL · INSERT 脚本 (.sql)"),
-            (ExportFormat::Xml, "XML · 标记文档 (.xml)"),
-            (ExportFormat::Markdown, "Markdown · 文本表格 (.md)"),
-            (ExportFormat::Xlsx, "Excel · 工作簿 (.xlsx)"),
-        ];
-        let cur_fmt = self.format;
-        let cur_fmt_label = fmts
-            .iter()
-            .find(|(f, _)| *f == cur_fmt)
-            .map(|(_, l)| *l)
-            .unwrap_or("CSV");
         let entity = cx.entity().clone();
-        let ent_fmt = entity.clone();
-        let ent_tz = entity.clone();
 
-        let fmt_dropdown = Button::new("sq-fmt-select")
-            .outline()
-            .w_full()
-            .dropdown_caret(true)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(FONT_MD))
-                    .text_color(ThemeTokens::color(tokens.text))
-                    .child(cur_fmt_label),
-            )
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(240.0));
-                for (f, lbl) in fmts {
-                    let ent = ent_fmt.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(lbl)
-                            .checked(cur_fmt == f)
-                            .on_click(move |_, _, cx| {
-                                ent.update(cx, |this, cx| {
-                                    this.format = f;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let fmt_dropdown = Select::new(&self.format_select)
+            .id("sq-fmt-select")
+            .menu_width(px(260.0));
 
-        let cur_tz = self.tz_input.read(cx).value().trim().to_string();
-        let tz_dropdown = Button::new("sq-tz-preset")
-            .outline()
-            .label("常用时区")
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(196.0));
-                for tz in [
-                    "Asia/Shanghai",
-                    "UTC",
-                    "Asia/Tokyo",
-                    "America/New_York",
-                    "Europe/London",
-                ] {
-                    let ent = ent_tz.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(tz)
-                            .checked(cur_tz == tz)
-                            .on_click(move |_, window, cx| {
-                                ent.update(cx, |this, cx| {
-                                    this.tz_input.update(cx, |inp, cx| {
-                                        inp.set_value(tz, window, cx);
-                                    });
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let tz_dropdown = div().w(px(148.0)).flex_shrink_0().child(
+            Select::new(&self.tz_preset_select)
+                .id("sq-tz-preset")
+                .placeholder("常用时区")
+                .menu_width(px(196.0)),
+        );
 
         div()
             .id("sq-scroll")
@@ -3484,10 +3490,13 @@ impl Render for ScheduledExportsPanelView {
                                 &tokens,
                             ))
                             .child(if self.tasks.is_empty() {
-                                data_empty_block(
+                                PanelEmpty::render(
                                     IconName::Clock,
                                     "暂无定时查询导出任务",
-                                    "配置上方 Cron 周期、导出格式与只读查询后点击右上角「创建定时导出」",
+                                    Some(
+                                        "配置上方 Cron 周期、导出格式与只读查询后点击右上角「创建定时导出」"
+                                            .into(),
+                                    ),
                                     &tokens,
                                 )
                                 .into_any_element()
@@ -3529,15 +3538,15 @@ impl Render for ScheduledExportsPanelView {
                                                                     .child(t.name.clone()),
                                                             )
                                                             .child(if enabled {
-                                                                soft_pill(
+                                                                tinted_badge(
                                                                     "已启用",
                                                                     tokens.success,
                                                                     &tokens,
                                                                 )
                                                             } else {
-                                                                neutral_pill("已停用", &tokens)
+                                                                neutral_badge("已停用", &tokens)
                                                             })
-                                                            .child(soft_pill(
+                                                            .child(tinted_badge(
                                                                 t.export_format.to_uppercase(),
                                                                 export_format_accent(
                                                                     &t.export_format,
@@ -3556,7 +3565,7 @@ impl Render for ScheduledExportsPanelView {
                                                             .items_center()
                                                             .gap(px(SPACE_SM))
                                                             .min_w_0()
-                                                            .child(mono_code_pill(
+                                                            .child(mono_code_badge(
                                                                 format!(
                                                                     "{} ({})",
                                                                     t.cron, t.schedule_zone
@@ -3614,11 +3623,12 @@ impl Render for ScheduledExportsPanelView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("sq-more", tid as usize))
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(IconName::Ellipsis)
-                                                            .dropdown_menu(
+                                                        zql_icon_button(
+                                                            ("sq-more", tid as usize),
+                                                            IconName::Ellipsis,
+                                                        )
+                                                        .tooltip("定时任务操作")
+                                                        .dropdown_menu(
                                                                 move |menu: PopupMenu, _, _| {
                                                                     let e1 = ent_menu.clone();
                                                                     let e2 = ent_menu.clone();
@@ -3708,7 +3718,7 @@ impl Render for ScheduledExportsPanelView {
                                                     Some(&r.status),
                                                     &tokens,
                                                 ))
-                                                .child(neutral_pill(
+                                                .child(neutral_badge(
                                                     format_byte_size(
                                                         r.file_size.unwrap_or(0).max(0) as u64,
                                                     ),
@@ -3825,18 +3835,18 @@ impl Render for ScheduledExportsPanelView {
                                                     )
                                                 })
                                                 .child(
-                                                    Button::new(("sqr-cp", r.id as usize))
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Copy)
-                                                        .tooltip("复制产物路径")
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    fp_copy.clone(),
-                                                                ),
-                                                            );
-                                                        }),
+                                                    zql_icon_button(
+                                                        ("sqr-cp", r.id as usize),
+                                                        IconName::Copy,
+                                                    )
+                                                    .tooltip("复制产物路径")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                fp_copy.clone(),
+                                                            ),
+                                                        );
+                                                    }),
                                                 ),
                                         )
                                 })),
@@ -4333,7 +4343,7 @@ impl Render for DataTransferPanelView {
             .prepared_task
             .as_ref()
             .map(|p| format!("sqlfile:{}", p.execution.id));
-        let (tokens, connections, active_transfer) = {
+        let (tokens, connections, favorites, active_transfer) = {
             let st = self.app_state.read(cx);
             let active_op = st
                 .active_operations
@@ -4346,42 +4356,55 @@ impl Render for DataTransferPanelView {
                             .is_some_and(|op| t.task_id == op)
                 })
                 .cloned();
-            (st.tokens(), st.connections.clone(), active_op)
+            (
+                st.tokens(),
+                st.connections.clone(),
+                st.favorite_connection_ids.clone(),
+                active_op,
+            )
         };
         let entity = cx.entity().clone();
-        let src_picker = conn_select_control(
+        let ent_src = entity.clone();
+        let src_picker = connection_select_trigger(
             "dt-src-conn",
-            self.source_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.source_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity.clone(),
-            |id, this: &mut Self, window, cx| {
-                this.source_conn_id = Some(id);
-                this.load_metadata(true, id, None, window, cx);
-                cx.notify();
-            },
-        );
-        let dst_picker = conn_select_control(
+            Rc::new(move |id, window, cx| {
+                ent_src.update(cx, |this, cx| {
+                    this.source_conn_id = Some(id);
+                    this.load_metadata(true, id, None, window, cx);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
+        let ent_dst = entity.clone();
+        let dst_picker = connection_select_trigger(
             "dt-dst-conn",
-            self.target_conn_id,
-            &connections,
+            ConnectionSelectOptions::new(self.target_conn_id, &connections).favorites(&favorites),
             &tokens,
-            entity.clone(),
-            |id, this: &mut Self, window, cx| {
-                this.target_conn_id = Some(id);
-                this.load_metadata(false, id, None, window, cx);
-                cx.notify();
-            },
-        );
+            Rc::new(move |id, window, cx| {
+                ent_dst.update(cx, |this, cx| {
+                    this.target_conn_id = Some(id);
+                    this.load_metadata(false, id, None, window, cx);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element();
 
         let src_schemas_menu = self.src_schemas.clone();
         let src_tables_menu = self.src_tables.clone();
         let dst_schemas_menu = self.dst_schemas.clone();
         let dst_tables_menu = self.dst_tables.clone();
+        let cur_src_sc = self.src_schema.read(cx).value().trim().to_string();
+        let cur_src_tbl = self.src_table.read(cx).value().trim().to_string();
+        let cur_dst_sc = self.dst_schema.read(cx).value().trim().to_string();
+        let cur_dst_tbl = self.dst_table.read(cx).value().trim().to_string();
         let ent_src_sc = entity.clone();
         let ent_src_tbl = entity.clone();
         let ent_dst_sc = entity.clone();
-        let ent_dst_tbl = entity;
+        let ent_dst_tbl = entity.clone();
         let src_cid_opt = self.source_conn_id;
         let dst_cid_opt = self.target_conn_id;
 
@@ -4430,9 +4453,12 @@ impl Render for DataTransferPanelView {
                                     } else {
                                         for sc in &src_schemas_menu {
                                             let sc_v = sc.clone();
+                                            let checked = cur_src_sc.eq_ignore_ascii_case(sc);
                                             let ent = ent_src_sc.clone();
                                             menu = menu.item(
-                                                PopupMenuItem::new(sc.clone()).on_click(
+                                                PopupMenuItem::new(sc.clone())
+                                                    .checked(checked)
+                                                    .on_click(
                                                     move |_, window, cx| {
                                                         ent.update(cx, |this, cx| {
                                                             this.src_schema.update(cx, |i, cx| {
@@ -4487,9 +4513,12 @@ impl Render for DataTransferPanelView {
                                     } else {
                                         for tbl in &src_tables_menu {
                                             let tbl_v = tbl.clone();
+                                            let checked = cur_src_tbl.eq_ignore_ascii_case(tbl);
                                             let ent = ent_src_tbl.clone();
                                             menu = menu.item(
-                                                PopupMenuItem::new(tbl.clone()).on_click(
+                                                PopupMenuItem::new(tbl.clone())
+                                                    .checked(checked)
+                                                    .on_click(
                                                     move |_, window, cx| {
                                                         ent.update(cx, |this, cx| {
                                                             this.src_table.update(cx, |i, cx| {
@@ -4538,9 +4567,12 @@ impl Render for DataTransferPanelView {
                                 } else {
                                     for sc in &dst_schemas_menu {
                                         let sc_v = sc.clone();
+                                        let checked = cur_dst_sc.eq_ignore_ascii_case(sc);
                                         let ent = ent_dst_sc.clone();
                                         menu = menu.item(
-                                            PopupMenuItem::new(sc.clone()).on_click(
+                                            PopupMenuItem::new(sc.clone())
+                                                .checked(checked)
+                                                .on_click(
                                                 move |_, window, cx| {
                                                     ent.update(cx, |this, cx| {
                                                         this.dst_schema.update(cx, |i, cx| {
@@ -4590,9 +4622,12 @@ impl Render for DataTransferPanelView {
                                 } else {
                                     for tbl in &dst_tables_menu {
                                         let tbl_v = tbl.clone();
+                                        let checked = cur_dst_tbl.eq_ignore_ascii_case(tbl);
                                         let ent = ent_dst_tbl.clone();
                                         menu = menu.item(
-                                            PopupMenuItem::new(tbl.clone()).on_click(
+                                            PopupMenuItem::new(tbl.clone())
+                                                .checked(checked)
+                                                .on_click(
                                                 move |_, window, cx| {
                                                     ent.update(cx, |this, cx| {
                                                         this.dst_table.update(cx, |i, cx| {
@@ -4691,45 +4726,46 @@ impl Render for DataTransferPanelView {
                                 form_row()
                                     .child(labeled_field(
                                         "源数据读取方式",
-                                        segmented_trough(&tokens)
-                                            .w_full()
-                                            .child(
-                                                segmented_text_item(
-                                                    "dt-mode-tbl",
-                                                    "源表直传",
-                                                    !self.use_sql_source,
-                                                    false,
-                                                    &tokens,
+                                        {
+                                            let ent_tbl = entity.clone();
+                                            let ent_sql = entity.clone();
+                                            SegmentedControl::new("dt-mode-seg")
+                                                .md()
+                                                .full_width()
+                                                .item(
+                                                    SegmentedOption::new("dt-mode-tbl", "源表直传")
+                                                        .selected(!self.use_sql_source)
+                                                        .on_select(move |_, cx| {
+                                                            ent_tbl.update(cx, |this, cx| {
+                                                                this.use_sql_source = false;
+                                                                cx.notify();
+                                                            });
+                                                        }),
                                                 )
-                                                .flex_1()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.use_sql_source = false;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                segmented_text_item(
-                                                    "dt-mode-sql",
-                                                    "自定义 SELECT 查询",
-                                                    self.use_sql_source,
-                                                    false,
-                                                    &tokens,
+                                                .item(
+                                                    SegmentedOption::new(
+                                                        "dt-mode-sql",
+                                                        "自定义 SELECT 查询",
+                                                    )
+                                                    .selected(self.use_sql_source)
+                                                    .on_select(move |_, cx| {
+                                                        ent_sql.update(cx, |this, cx| {
+                                                            this.use_sql_source = true;
+                                                            cx.notify();
+                                                        });
+                                                    }),
                                                 )
-                                                .flex_1()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.use_sql_source = true;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .into_any_element(),
+                                                .into_any_element()
+                                        },
                                         None,
                                         &tokens,
                                     ))
                                     .child(labeled_field(
                                         "目标写入冲突策略",
-                                        segmented_trough(&tokens)
-                                            .w_full()
-                                            .children(
+                                        SegmentedControl::new("dt-cm-seg")
+                                            .md()
+                                            .full_width()
+                                            .items(
                                                 [
                                                     (ImportConflictMode::Insert, "INSERT"),
                                                     (ImportConflictMode::Skip, "SKIP"),
@@ -4738,19 +4774,15 @@ impl Render for DataTransferPanelView {
                                                 .into_iter()
                                                 .enumerate()
                                                 .map(|(i, (cm, lbl))| {
-                                                    let active = self.conflict_mode == cm;
-                                                    segmented_text_item(
-                                                        ("dt-cm", i),
-                                                        lbl,
-                                                        active,
-                                                        false,
-                                                        &tokens,
-                                                    )
-                                                    .flex_1()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.conflict_mode = cm;
-                                                        cx.notify();
-                                                    }))
+                                                    let ent = entity.clone();
+                                                    SegmentedOption::new(("dt-cm", i), lbl)
+                                                        .selected(self.conflict_mode == cm)
+                                                        .on_select(move |_, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.conflict_mode = cm;
+                                                                cx.notify();
+                                                            });
+                                                        })
                                                 }),
                                             )
                                             .into_any_element(),
@@ -4780,7 +4812,7 @@ impl Render for DataTransferPanelView {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(SPACE_SM))
-                                                .child(soft_pill(
+                                                .child(tinted_badge(
                                                     format!("任务 #{}", prep.execution.id),
                                                     tokens.primary,
                                                     &tokens,
@@ -4869,17 +4901,19 @@ impl Render for DataTransferPanelView {
                                             prep.matched_columns
                                                 .iter()
                                                 .take(14)
-                                                .map(|c| soft_pill(c.clone(), tokens.success, &tokens)),
+                                                .map(|c| {
+                                                    tinted_badge(c.clone(), tokens.success, &tokens)
+                                                }),
                                         )
                                         .when(extra_matched > 0, |d2| {
-                                            d2.child(neutral_pill(
+                                            d2.child(neutral_badge(
                                                 format!("+{extra_matched} 匹配列"),
                                                 &tokens,
                                             ))
                                         })
                                         .children(prep.skipped_source_columns.iter().take(8).map(
                                             |c| {
-                                                soft_pill(
+                                                tinted_badge(
                                                     format!("跳过 {c}"),
                                                     tokens.warning,
                                                     &tokens,
@@ -4908,7 +4942,7 @@ impl Render for DataTransferPanelView {
                         ))
                     })
                     .when_some(active_transfer, |d, op| {
-                        let pct = op.progress_pct.unwrap_or(15) as f32;
+                        let pct_opt = op.progress_pct.map(|p| (p as f32).clamp(0.0, 100.0));
                         let pct_lbl = op
                             .progress_pct
                             .map(|p| format!("{p}%"))
@@ -4958,12 +4992,7 @@ impl Render for DataTransferPanelView {
                                                 })),
                                         ),
                                 )
-                                .child(progress_meter(
-                                    pct.clamp(5.0, 100.0),
-                                    tokens.primary,
-                                    6.0,
-                                    &tokens,
-                                )),
+                                .child(progress_bar("dt-active-prog", pct_opt, tokens.primary, 6.0)),
                         )
                     })
                     .when_some(self.error.clone(), |d, e| {
@@ -5000,6 +5029,7 @@ pub struct DataSearchPanelView {
     selected_connection_id: Option<i64>,
     selected_schema: Option<String>,
     available_schemas: Vec<String>,
+    schema_select: Entity<SelectState<SearchableVec<PlainSelectItem<Option<String>>>>>,
     schemas_loading: bool,
     last_search_connection_id: Option<i64>,
     last_search_schema: Option<String>,
@@ -5009,9 +5039,10 @@ pub struct DataSearchPanelView {
     time_budget_input: Entity<InputState>,
     cancel_token: Option<CancellationToken>,
     response: Option<DataSearchResponse>,
+    hits_scroll_handle: UniformListScrollHandle,
     busy: bool,
     error: Option<String>,
-    _app_state_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn parse_optional_positive_usize(raw: &str, label: &str) -> Result<Option<usize>, String> {
@@ -5037,6 +5068,33 @@ fn parse_optional_positive_u64(raw: &str, label: &str) -> Result<Option<u64>, St
 }
 
 impl DataSearchPanelView {
+    fn schema_select_items(schemas: &[String]) -> Vec<PlainSelectItem<Option<String>>> {
+        let mut items = Vec::with_capacity(schemas.len() + 1);
+        items.push(PlainSelectItem::new(None, "默认 Schema（不限定）"));
+        for sc in schemas {
+            items.push(PlainSelectItem::new(Some(sc.clone()), sc.clone()));
+        }
+        items
+    }
+
+    fn sync_schema_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = Self::schema_select_items(&self.available_schemas);
+        let cur = self
+            .selected_schema
+            .as_ref()
+            .and_then(|s| {
+                self.available_schemas
+                    .iter()
+                    .find(|cand| cand.eq_ignore_ascii_case(s))
+                    .cloned()
+                    .or_else(|| Some(s.clone()))
+            });
+        self.schema_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&cur, window, cx);
+        });
+    }
+
     pub fn new(
         services: Arc<AppServices>,
         app_state: Entity<AppState>,
@@ -5063,7 +5121,7 @@ impl DataSearchPanelView {
             }
         };
 
-        let _app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+        let app_state_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
             let pending = app_state.update(cx, |s, _| s.pending_data_search_target.take());
             if let Some((cid, sc)) = pending {
                 this.apply_target(cid, sc.filter(|v| !v.trim().is_empty()), window, cx);
@@ -5083,12 +5141,33 @@ impl DataSearchPanelView {
             cx.notify();
         });
 
+        let schema_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Self::schema_select_items(&[])),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let schema_sub = cx.subscribe_in(
+            &schema_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<Option<String>>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    this.selected_schema = val.clone();
+                    cx.notify();
+                }
+            },
+        );
+
         let mut view = Self {
             services,
             app_state,
             selected_connection_id: initial_cid,
             selected_schema: initial_schema,
             available_schemas: Vec::new(),
+            schema_select,
             schemas_loading: false,
             last_search_connection_id: initial_cid,
             last_search_schema: None,
@@ -5099,9 +5178,10 @@ impl DataSearchPanelView {
             time_budget_input: cx.new(|cx| InputState::new(window, cx).placeholder("不限制")),
             cancel_token: None,
             response: None,
+            hits_scroll_handle: UniformListScrollHandle::new(),
             busy: false,
             error: None,
-            _app_state_sub,
+            _subscriptions: vec![app_state_sub, schema_sub],
         };
         if let Some(cid) = initial_cid {
             view.load_schemas(cid, window, cx);
@@ -5122,7 +5202,10 @@ impl DataSearchPanelView {
         self.error = None;
         if conn_changed || self.available_schemas.is_empty() {
             self.available_schemas.clear();
+            self.sync_schema_select(window, cx);
             self.load_schemas(cid, window, cx);
+        } else {
+            self.sync_schema_select(window, cx);
         }
         cx.notify();
     }
@@ -5134,6 +5217,7 @@ impl DataSearchPanelView {
         self.selected_connection_id = Some(cid);
         self.selected_schema = None;
         self.available_schemas.clear();
+        self.sync_schema_select(window, cx);
         self.error = None;
         self.load_schemas(cid, window, cx);
         cx.notify();
@@ -5154,7 +5238,7 @@ impl DataSearchPanelView {
                     .unwrap_or_default()
             })
             .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 if this.selected_connection_id == Some(cid) {
                     this.schemas_loading = false;
                     this.available_schemas = schemas;
@@ -5167,6 +5251,7 @@ impl DataSearchPanelView {
                     {
                         this.selected_schema = None;
                     }
+                    this.sync_schema_select(window, cx);
                     cx.notify();
                 }
             });
@@ -5324,6 +5409,8 @@ impl DataSearchPanelView {
                             );
                         });
                         this.response = Some(resp);
+                        this.hits_scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Err(err) => this.error = Some(err.message),
                 }
@@ -5336,9 +5423,13 @@ impl DataSearchPanelView {
 
 impl Render for DataSearchPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, connections) = {
+        let (tokens, connections, favorites) = {
             let s = self.app_state.read(cx);
-            (s.tokens(), s.connections.clone())
+            (
+                s.tokens(),
+                s.connections.clone(),
+                s.favorite_connection_ids.clone(),
+            )
         };
         let drill_cid = self
             .last_search_connection_id
@@ -5357,93 +5448,54 @@ impl Render for DataSearchPanelView {
                 .to_string(),
         };
 
-        let conn_picker = conn_select_control(
+        let entity = cx.entity().clone();
+        let ent_conn = entity.clone();
+        let conn_picker = connection_select_trigger(
             "ds-conn-pick",
-            self.selected_connection_id,
-            &connections,
+            ConnectionSelectOptions::new(self.selected_connection_id, &connections)
+                .favorites(&favorites),
             &tokens,
-            cx.entity(),
-            |cid, this, window, cx| this.select_connection(cid, window, cx),
-        );
+            Rc::new(move |cid, window, cx| {
+                ent_conn.update(cx, |this, cx| this.select_connection(cid, window, cx));
+            }),
+        )
+        .into_any_element();
 
-        let schema_label = if self.schemas_loading {
-            "加载 Schema 中...".to_string()
-        } else {
-            self.selected_schema
-                .clone()
-                .unwrap_or_else(|| "默认 Schema（不限定）".to_string())
-        };
-        let schema_muted = self.selected_schema.is_none() || self.schemas_loading;
-        let schemas = self.available_schemas.clone();
-        let current_schema = self.selected_schema.clone();
-        let entity = cx.entity();
-        let schema_picker = Button::new("ds-schema-pick")
-            .outline()
-            .w_full()
-            .dropdown_caret(true)
-            .disabled(self.selected_connection_id.is_none() || self.schemas_loading)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .truncate()
-                    .text_size(px(FONT_MD))
-                    .text_color(ThemeTokens::color(if schema_muted {
-                        tokens.text_muted
-                    } else {
-                        tokens.text
-                    }))
-                    .child(schema_label),
-            )
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(220.0)).max_h(px(320.0)).scrollable(true);
-                let ent_default = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("默认 Schema（不限定）")
-                        .checked(current_schema.is_none())
-                        .on_click(move |_, _, cx| {
-                            ent_default.update(cx, |this, cx| {
-                                this.selected_schema = None;
-                                cx.notify();
-                            });
-                        }),
-                );
-                if !schemas.is_empty() {
-                    menu = menu.separator();
-                    for sc in &schemas {
-                        let sc_val = sc.clone();
-                        let checked = current_schema
-                            .as_deref()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&sc_val));
-                        let ent = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(sc_val.clone())
-                                .checked(checked)
-                                .on_click(move |_, _, cx| {
-                                    ent.update(cx, |this, cx| {
-                                        this.selected_schema = Some(sc_val.clone());
-                                        cx.notify();
-                                    });
-                                }),
-                        );
-                    }
-                }
-                menu
+        let schema_picker = Select::new(&self.schema_select)
+            .id("ds-schema-pick")
+            .placeholder(if self.schemas_loading {
+                "加载 Schema 中..."
+            } else {
+                "默认 Schema（不限定）"
             })
+            .search_placeholder("搜索 Schema…")
+            .disabled(self.selected_connection_id.is_none() || self.schemas_loading)
+            .menu_width(px(280.0))
             .into_any_element();
 
         div()
-            .id("ds-scroll")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scrollbar()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
             .child(
-                centered_content()
+                div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
                     // Grouped full-schema search configuration card
                     .child(
                         settings_card(&tokens)
+                            .flex_shrink_0()
                             .child(
                                 panel_toolbar()
                                     .pb(px(SPACE_SM))
@@ -5537,163 +5589,225 @@ impl Render for DataSearchPanelView {
                             ),
                     )
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(inline_feedback_banner(false, e, &tokens))
+                        d.child(div().flex_shrink_0().child(inline_feedback_banner(false, e, &tokens)))
                     })
-                    .child(if let Some(resp) = self.response.clone() {
+                    .child(if let Some(resp) = &self.response {
+                        let complete = resp.complete;
+                        let stop_reason = resp.stop_reason.clone();
+                        let hit_count = resp.hits.len();
+                        let scanned_tables = resp.scanned_tables;
+                        let total_tables = resp.total_tables;
+                        let elapsed_ms = resp.elapsed_ms;
                         section_card(&tokens)
-                            .when(!resp.complete, |d2| {
-                                d2.child(callout_row(
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .when(!complete, |d2| {
+                                d2.child(div().flex_shrink_0().child(callout_row(
                                     IconName::TriangleAlert,
                                     tokens.warning,
-                                    resp.stop_reason
-                                        .clone()
+                                    stop_reason
                                         .unwrap_or_else(|| "本次检索未完整覆盖所有基础表。".into()),
-                                ))
+                                )))
                             })
-                            .child(group_header(
-                                format!("检索结果（命中 {} 张表）", resp.hits.len()),
+                            .child(div().flex_shrink_0().child(group_header(
+                                format!("检索结果（命中 {hit_count} 张表）"),
                                 None,
                                 None,
                                 &tokens,
-                            ))
-                            .child(if resp.hits.is_empty() {
-                                data_empty_block(
-                                    IconName::Search,
-                                    "未检索到包含该关键字的数据行",
-                                    format!(
-                                        "已扫描 {}/{} 张表（耗时 {} ms）",
-                                        resp.scanned_tables, resp.total_tables, resp.elapsed_ms
-                                    ),
-                                    &tokens,
-                                )
-                                .into_any_element()
-                            } else {
+                            )))
+                            .child(if hit_count == 0 {
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .children(resp.hits.into_iter().enumerate().map(|(i, hit)| {
-                                        let sql = hit.drill_down_sql.clone();
-                                        let tbl_title = format!("检索命中: {}", hit.table_name);
-                                        let drill_schema_row = drill_schema.clone();
-                                        list_row(("ds-hit-row", i), false, &tokens)
-                                            .min_h(px(ROW_LIST_TWO_LINE))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(SPACE_2XS))
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(SPACE_SM))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(PanelEmpty::render(
+                                        IconName::Search,
+                                        "未检索到包含该关键字的数据行",
+                                        Some(SharedString::from(format!(
+                                            "已扫描 {scanned_tables}/{total_tables} 张表（耗时 {elapsed_ms} ms）"
+                                        ))),
+                                        &tokens,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                let row_tokens = tokens.clone();
+                                let drill_schema_base = drill_schema.clone();
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        uniform_list(
+                                            "ds-hits-list",
+                                            hit_count,
+                                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                                let Some(resp) = &this.response else {
+                                                    return Vec::new();
+                                                };
+                                                let mut items = Vec::with_capacity(range.len());
+                                                for i in range {
+                                                    let Some(hit) = resp.hits.get(i) else {
+                                                        continue;
+                                                    };
+                                                    let sql = hit.drill_down_sql.clone();
+                                                    let tbl_title =
+                                                        format!("检索命中: {}", hit.table_name);
+                                                    let drill_schema_row =
+                                                        drill_schema_base.clone();
+                                                    let extra_cols = hit
+                                                        .matched_columns
+                                                        .len()
+                                                        .saturating_sub(6);
+
+                                                    items.push(
+                                                        list_row(("ds-hit-row", i), false, &row_tokens)
+                                                            .h(px(ROW_LIST_TWO_LINE + SPACE_SM))
+                                                            .overflow_hidden()
                                                             .child(
                                                                 div()
-                                                                    .truncate()
-                                                                    .text_size(px(FONT_MD))
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .justify_center()
+                                                                    .gap(px(SPACE_2XS))
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(SPACE_SM))
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                div()
+                                                                                    .truncate()
+                                                                                    .text_size(px(
+                                                                                        FONT_MD,
+                                                                                    ))
+                                                                                    .font_weight(
+                                                                                        gpui_kit::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        ThemeTokens::color(
+                                                                                            row_tokens.text,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        hit.table_name
+                                                                                            .clone(),
+                                                                                    ),
+                                                                            )
+                                                                            .child(tinted_badge(
+                                                                                format!(
+                                                                                    "{} 命中行",
+                                                                                    hit.sample_rows
+                                                                                        .len()
+                                                                                ),
+                                                                                row_tokens.primary,
+                                                                                &row_tokens,
+                                                                            )),
                                                                     )
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text,
-                                                                    ))
-                                                                    .child(hit.table_name),
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(SPACE_XS))
+                                                                            .overflow_hidden()
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .text_size(px(
+                                                                                        FONT_SM,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        ThemeTokens::color(
+                                                                                            row_tokens
+                                                                                                .text_secondary,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child("命中列："),
+                                                                            )
+                                                                            .children(
+                                                                                hit.matched_columns
+                                                                                    .iter()
+                                                                                    .take(6)
+                                                                                    .map(|c| {
+                                                                                        tinted_badge(
+                                                                                            c.clone(),
+                                                                                            row_tokens
+                                                                                                .primary,
+                                                                                            &row_tokens,
+                                                                                        )
+                                                                                    }),
+                                                                            )
+                                                                            .when(
+                                                                                extra_cols > 0,
+                                                                                |d2| {
+                                                                                    d2.child(
+                                                                                        neutral_badge(
+                                                                                            format!(
+                                                                                                "+{extra_cols}"
+                                                                                            ),
+                                                                                            &row_tokens,
+                                                                                        ),
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    ),
                                                             )
-                                                            .child(soft_pill(
-                                                                format!(
-                                                                    "{} 命中行",
-                                                                    hit.sample_rows.len()
-                                                                ),
-                                                                tokens.primary,
-                                                                &tokens,
-                                                            )),
-                                                    )
-                                                    .child({
-                                                        let extra_cols =
-                                                            hit.matched_columns.len().saturating_sub(10);
-                                                        div()
-                                                            .flex()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap(px(SPACE_XS))
                                                             .child(
-                                                                div()
-                                                                    .text_size(px(FONT_SM))
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text_secondary,
-                                                                    ))
-                                                                    .child("命中列："),
+                                                                Button::new(("ds-open-sql", i))
+                                                                    .secondary()
+                                                                    .small()
+                                                                    .icon(IconName::FileCode)
+                                                                    .label("打开钻取查询")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            send_sql_to_workbench(
+                                                                                &this.app_state,
+                                                                                drill_cid,
+                                                                                drill_schema_row
+                                                                                    .clone(),
+                                                                                tbl_title.clone(),
+                                                                                sql.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
                                                             )
-                                                            .children(
-                                                                hit.matched_columns
-                                                                    .iter()
-                                                                    .take(10)
-                                                                    .map(|c| {
-                                                                        soft_pill(
-                                                                            c.clone(),
-                                                                            tokens.primary,
-                                                                            &tokens,
-                                                                        )
-                                                                    }),
-                                                            )
-                                                            .when(extra_cols > 0, |d2| {
-                                                                d2.child(neutral_pill(
-                                                                    format!("+{extra_cols}"),
-                                                                    &tokens,
-                                                                ))
-                                                            })
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new(("ds-open-sql", i))
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::FileCode)
-                                                    .label("打开钻取查询")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        send_sql_to_workbench(
-                                                            &this.app_state,
-                                                            drill_cid,
-                                                            drill_schema_row.clone(),
-                                                            tbl_title.clone(),
-                                                            sql.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                    }))
+                                                            .into_any_element(),
+                                                    );
+                                                }
+                                                items
+                                            }),
+                                        )
+                                        .size_full()
+                                        .track_scroll(&self.hits_scroll_handle),
+                                    )
+                                    .vertical_scrollbar(&self.hits_scroll_handle)
                                     .into_any_element()
                             })
                             .into_any_element()
                     } else {
-                        data_empty_block(
-                            IconName::Search,
-                            "选择数据库连接并输入关键字开始检索",
-                            "默认不限制表数、行数与时间预算，命中目标表后可一键跳转至 SQL 工作台执行钻取查询",
-                            &tokens,
-                        )
-                        .into_any_element()
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(PanelEmpty::render(
+                                IconName::Search,
+                                "选择数据库连接并输入关键字开始检索",
+                                Some(
+                                    "默认不限制表数、行数与时间预算，命中目标表后可一键跳转至 SQL 工作台执行钻取查询"
+                                        .into(),
+                                ),
+                                &tokens,
+                            ))
+                            .into_any_element()
                     }),
             )
     }
 }
-
-trait DataWhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-    fn when_some<T>(self, opt: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
-        match opt {
-            Some(v) => f(self, v),
-            None => self,
-        }
-    }
-}
-
-impl DataWhenExt for gpui_kit::Div {}
-impl DataWhenExt for Button {}
 
 #[cfg(test)]
 mod tests {
@@ -5748,5 +5862,38 @@ mod tests {
         assert_eq!(infer_default_snapshot_schema(&state), "public");
         state.explorer_schema = Some("analytics".into());
         assert_eq!(infer_default_snapshot_schema(&state), "analytics");
+    }
+
+    #[test]
+    fn truncate_diff_value_preserves_short_text_and_caps_unicode_cleanly() {
+        assert_eq!(truncate_diff_value("short", 10), "short");
+        assert_eq!(truncate_diff_value("0123456789", 10), "0123456789");
+        assert_eq!(truncate_diff_value("你好世界这是一段很长的字段值", 4), "你好世界…");
+    }
+
+    #[test]
+    fn schema_export_type_filter_items_dedupes_and_includes_all_option() {
+        let cands = vec![
+            ("orders".into(), "TABLE".into()),
+            ("users".into(), "TABLE".into()),
+            ("v_orders".into(), "VIEW".into()),
+            ("trg_audit".into(), "TRIGGER".into()),
+        ];
+        let items = SchemaExportPanelView::type_filter_items(&cands);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].value, None);
+        assert_eq!(items[0].label.as_ref(), "全部类型 (4)");
+        assert_eq!(items[1].value.as_deref(), Some("TABLE"));
+        assert_eq!(items[2].value.as_deref(), Some("TRIGGER"));
+        assert_eq!(items[3].value.as_deref(), Some("VIEW"));
+    }
+
+    #[test]
+    fn data_search_schema_select_items_prepends_default_namespace() {
+        let items = DataSearchPanelView::schema_select_items(&["public".into(), "sales".into()]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].value, None);
+        assert_eq!(items[1].value.as_deref(), Some("public"));
+        assert_eq!(items[2].value.as_deref(), Some("sales"));
     }
 }
