@@ -4,7 +4,7 @@ use crate::{
     export_modal::SqlExportModal,
     params_modal::SqlParameterModal,
     result_grid::ResultGridView,
-    style::{emit_dock_action, keycap, tool_button},
+    style::{emit_dock_action, keycap},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
@@ -14,6 +14,7 @@ use gpui_kit::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        separator::Separator,
     },
     div, px,
 };
@@ -26,12 +27,13 @@ use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use zql_ui_shell::{
-    ActiveTxStatus, AppState, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_MD, FONT_SM,
-    FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer, SHELL_INSET,
-    SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
+    ActiveTxStatus, AppState, CONTROL_SM, ConfirmationPrompt, DocumentTab, DocumentTabId, FONT_MD,
+    FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM, PaneResizer,
+    SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
     TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
-    status_beacon, status_dot, tinted_badge,
+    status_beacon, status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar,
+    zql_icon_button, zql_tool_button,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1617,25 +1619,25 @@ impl Render for SqlWorkspaceView {
                 .min_w_0()
                 .overflow_hidden()
                 .child(
-                    tool_button("sql-tb-format", IconName::Sparkles, Some("格式化".into()))
+                    zql_tool_button("sql-tb-format", IconName::Sparkles, Some("格式化".into()))
                         .tooltip("格式化 SQL（选中时仅格式化选中片段）(⌘⇧F)")
                         .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 )
                 .child(
-                    tool_button("sql-tb-history", IconName::Clock, Some("历史".into()))
+                    zql_tool_button("sql-tb-history", IconName::Clock, Some("历史".into()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_history(window, cx);
                         })),
                 )
                 .child(
-                    tool_button("sql-tb-snippets", IconName::BookOpen, Some("片段".into()))
+                    zql_tool_button("sql-tb-snippets", IconName::BookOpen, Some("片段".into()))
                         .tooltip("SQL 片段库")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_snippets(window, cx);
                         })),
                 )
                 .child(
-                    tool_button("sql-tb-explain", IconName::Zap, Some("执行计划".into()))
+                    zql_tool_button("sql-tb-explain", IconName::Zap, Some("执行计划".into()))
                         .tooltip("查看执行计划 (EXPLAIN)")
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
@@ -1650,7 +1652,7 @@ impl Render for SqlWorkspaceView {
                         &tokens,
                     ))
                     .child(
-                        tool_button("sql-tx-commit", IconName::Save, Some("提交".into()))
+                        zql_tool_button("sql-tx-commit", IconName::Save, Some("提交".into()))
                             .text_color(ThemeTokens::color(tokens.success))
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
@@ -1666,7 +1668,7 @@ impl Render for SqlWorkspaceView {
                     );
             } else {
                 left = left.child(
-                    tool_button("sql-tx-begin", IconName::Lock, Some("手动事务".into()))
+                    zql_tool_button("sql-tx-begin", IconName::Lock, Some("手动事务".into()))
                         .disabled(self.running)
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
@@ -1776,40 +1778,37 @@ impl Render for SqlWorkspaceView {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_execution(cx))),
                 );
             }
+            let split_bg = if self.running {
+                ThemeTokens::transparent()
+            } else {
+                ThemeTokens::color(tokens.primary_button_bg())
+            };
+            let split_div_color = ThemeTokens::color_alpha(
+                tokens.primary_foreground(),
+                if self.running { 0.14 } else { 0.26 },
+            );
             right = right.child(
                 div()
+                    .h(px(CONTROL_SM))
                     .flex()
                     .items_center()
                     .rounded(ThemeTokens::radius_md())
                     .overflow_hidden()
-                    .bg(ThemeTokens::color(tokens.primary_button_bg()))
+                    .bg(split_bg)
                     .flex_shrink_0()
                     .child(run_main_btn)
                     .child(
-                        div()
+                        Separator::vertical()
+                            .relative()
                             .w(px(1.0))
                             .h(px(14.0))
-                            .bg(ThemeTokens::color_alpha(tokens.primary_foreground(), 0.25))
+                            .color(split_div_color)
                             .flex_shrink_0(),
                     )
                     .child(run_split_menu),
             );
 
-            div()
-                .w_full()
-                .h(px(TOOLBAR_HEIGHT))
-                .flex_shrink_0()
-                .px(px(SPACE_LG))
-                .bg(ThemeTokens::color(tokens.surface))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_MD))
-                .overflow_hidden()
-                .child(left)
-                .child(right)
+            workspace_toolbar(&tokens).child(left).child(right)
         });
 
         let split_body = match self.results_mode {
@@ -1848,69 +1847,53 @@ impl Render for SqlWorkspaceView {
                             .overflow_hidden()
                             .child(self.editor.clone()),
                     )
-                    .child(
+                    .child(workspace_footer_bar(
                         div()
-                            .w_full()
-                            .h(px(FOOTER_BAR_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(SPACE_LG))
-                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(SPACE_SM))
+                            .child(status_dot(dot_hex))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_SM))
-                                    .child(status_dot(dot_hex))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("执行结果"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(res_summary),
-                                    )
-                                    .children(elapsed_badge.map(|(ms, acc)| {
-                                        tinted_badge(ms, acc, &tokens)
-                                    })),
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child("执行结果"),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        tool_button(
-                                            "sql-res-expand",
-                                            IconName::ChevronUp,
-                                            Some("展开".into()),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_results_mode(ResultsPaneMode::Normal, cx);
-                                        })),
-                                    )
-                                    .child(
-                                        tool_button(
-                                            "sql-res-max-from-col",
-                                            IconName::Maximize2,
-                                            None,
-                                        )
-                                        .tooltip("最大化结果区")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_results_mode(ResultsPaneMode::Maximized, cx);
-                                        })),
-                                    ),
-                            ),
-                    )
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(res_summary),
+                            )
+                            .children(elapsed_badge.map(|(ms, acc)| {
+                                tinted_badge(ms, acc, &tokens)
+                            }))
+                            .into_any_element(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                zql_tool_button(
+                                    "sql-res-expand",
+                                    IconName::ChevronUp,
+                                    Some("展开".into()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_results_mode(ResultsPaneMode::Normal, cx);
+                                })),
+                            )
+                            .child(
+                                zql_icon_button("sql-res-max-from-col", IconName::Maximize2)
+                                    .tooltip("最大化结果区")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_results_mode(ResultsPaneMode::Maximized, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                        &tokens,
+                    ))
                     .into_any_element()
             }
             ResultsPaneMode::Maximized => div()

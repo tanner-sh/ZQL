@@ -3,13 +3,14 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{ActiveTheme as _, Icon, scroll::ScrollableElement as _},
-    div, px, relative,
+    div, px,
 };
 use zql_core::{CellValue, ResultColumn};
 use zql_engine::ExplainResponse;
 use zql_ui_shell::{
     AppState, FONT_GRID, FONT_MD, FONT_SM, FONT_XS, ICON_MD, PanelEmpty, ROW_GRID, SPACE_2XS,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, null_pill, tinted_badge,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, null_pill, progress_bar,
+    tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,21 +449,10 @@ impl Render for ExplainInsightsView {
                         ExplainOpRisk::Medium => tokens.warning,
                         ExplainOpRisk::Efficient => tokens.success,
                     };
-                    let (fg, b_bg, b_border) = tokens.badge_tint(accent);
                     cell_el = cell_el.child(
-                        div()
-                            .px(px(SPACE_XS))
-                            .py(px(1.0))
-                            .rounded(ThemeTokens::radius_xs())
-                            .bg(b_bg)
-                            .border_1()
-                            .border_color(b_border)
-                            .flex_shrink_0()
+                        tinted_badge(tag, accent, &tokens)
                             .font_family(active_mono_font())
-                            .text_size(px(FONT_XS))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(tag),
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                     );
                 }
 
@@ -533,20 +523,12 @@ impl Render for ExplainInsightsView {
                         .justify_end()
                         .gap(px(SPACE_SM))
                         .child(
-                            div()
-                                .w(px(72.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(ThemeTokens::color(tokens.surface_inset))
-                                .overflow_hidden()
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(r.max(0.04)))
-                                        .rounded(px(3.0))
-                                        .bg(ThemeTokens::color(bar_hex)),
-                                ),
+                            div().w(px(72.0)).flex_shrink_0().child(progress_bar(
+                                SharedString::from(format!("explain-heat-{rix}")),
+                                Some((r * 100.0).max(4.0)),
+                                bar_hex,
+                                6.0,
+                            )),
                         )
                         .child(
                             div()

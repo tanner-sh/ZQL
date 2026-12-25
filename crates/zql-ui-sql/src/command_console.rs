@@ -1,8 +1,8 @@
-use crate::style::{guide_strip, small_segmented_item, tool_button};
+use crate::style::guide_strip;
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _,
@@ -18,9 +18,10 @@ use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DocumentTabId, FONT_SM, HeaderDockAction,
     HeaderDockState, ICON_SM, ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens,
-    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, connection_avatar, connection_env_badge, db_type_badge,
-    hairline_v, readonly_badge, segmented_trough, status_beacon, tinted_badge,
+    SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, TAB_STRIP_HEIGHT,
+    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, connection_avatar,
+    connection_env_badge, db_type_badge, hairline_v, readonly_badge, status_beacon, tinted_badge,
+    workspace_toolbar, zql_tool_button,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -471,19 +472,9 @@ impl Render for CommandConsoleView {
             (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + BREADCRUMB_HEIGHT)).max(220.0);
         let has_log_output = !self.logs.is_empty() || self.running;
 
-        let toolbar = div()
-            .w_full()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_shrink_0()
-            .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_MD))
-            .overflow_hidden()
+        let weak_stop = cx.weak_entity();
+        let weak_cont = cx.weak_entity();
+        let toolbar = workspace_toolbar(&tokens)
             .child(
                 div()
                     .flex()
@@ -491,47 +482,38 @@ impl Render for CommandConsoleView {
                     .gap(px(SPACE_SM))
                     .min_w_0()
                     .child(
-                        segmented_trough(&tokens)
-                            .child(
-                                small_segmented_item(
-                                    "cmd-err-stop",
-                                    "遇错停止",
-                                    self.on_error == CommandOnError::Stop,
-                                    &tokens,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if this.on_error != CommandOnError::Stop {
-                                            this.on_error = CommandOnError::Stop;
-                                            this.sync_header_dock(cx);
-                                            cx.notify();
-                                        }
+                        SegmentedControl::new("cmd-on-error-seg")
+                            .sm()
+                            .item(
+                                SegmentedOption::new("cmd-err-stop", "遇错停止")
+                                    .selected(self.on_error == CommandOnError::Stop)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_stop.update(cx, |this, cx| {
+                                            if this.on_error != CommandOnError::Stop {
+                                                this.on_error = CommandOnError::Stop;
+                                                this.sync_header_dock(cx);
+                                                cx.notify();
+                                            }
+                                        });
                                     }),
-                                ),
                             )
-                            .child(
-                                small_segmented_item(
-                                    "cmd-err-cont",
-                                    "继续执行",
-                                    self.on_error == CommandOnError::Continue,
-                                    &tokens,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if this.on_error != CommandOnError::Continue {
-                                            this.on_error = CommandOnError::Continue;
-                                            this.sync_header_dock(cx);
-                                            cx.notify();
-                                        }
+                            .item(
+                                SegmentedOption::new("cmd-err-cont", "继续执行")
+                                    .selected(self.on_error == CommandOnError::Continue)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_cont.update(cx, |this, cx| {
+                                            if this.on_error != CommandOnError::Continue {
+                                                this.on_error = CommandOnError::Continue;
+                                                this.sync_header_dock(cx);
+                                                cx.notify();
+                                            }
+                                        });
                                     }),
-                                ),
                             ),
                     )
                     .child(hairline_v(14.0, &tokens))
                     .child(
-                        tool_button("cmd-console-clear", IconName::Trash, Some("清空日志".into()))
+                        zql_tool_button("cmd-console-clear", IconName::Trash, Some("清空日志".into()))
                             .disabled(self.logs.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs.clear();
@@ -802,32 +784,29 @@ impl Render for CommandConsoleView {
                                                         ))
                                                         .hover(move |s| s.text_color(hover_fg))
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.located_line =
-                                                                        Some(start_ln);
-                                                                    this.sync_header_dock(cx);
-                                                                    let line_0 = start_ln
-                                                                        .saturating_sub(1)
-                                                                        as u32;
-                                                                    this.editor_state.update(
-                                                                        cx,
-                                                                        |ed, cx| {
-                                                                            ed.set_cursor_position(
-                                                                                Position::new(
-                                                                                    line_0, 0,
-                                                                                ),
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ),
-                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.located_line =
+                                                                    Some(start_ln);
+                                                                this.sync_header_dock(cx);
+                                                                let line_0 = start_ln
+                                                                    .saturating_sub(1)
+                                                                    as u32;
+                                                                this.editor_state.update(
+                                                                    cx,
+                                                                    |ed, cx| {
+                                                                        ed.set_cursor_position(
+                                                                            Position::new(
+                                                                                line_0, 0,
+                                                                            ),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
                                                         .child(format!(
                                                             "定位 L{}-{}",
                                                             entry.start_line, entry.end_line
@@ -868,11 +847,15 @@ impl Render for CommandConsoleView {
                                                 .child(entry.sql_preview.clone()),
                                         ),
                                 )
-                                .children(entry.compilation_errors.iter().map(|ce| {
+                                .children(entry.compilation_errors.iter().enumerate().map(|(cix, ce)| {
                                     let (w_fg, w_bg, w_border) =
                                         tokens.badge_tint(tokens.warning);
                                     let err_line = (ce.line.max(1)) as usize;
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "cmd-ce-{}-{cix}",
+                                            entry.seq
+                                        )))
                                         .px(px(SPACE_SM))
                                         .py(px(SPACE_XS))
                                         .rounded(ThemeTokens::radius_sm())
@@ -883,24 +866,21 @@ impl Render for CommandConsoleView {
                                         .items_center()
                                         .gap(px(SPACE_SM))
                                         .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.located_line = Some(err_line);
-                                                this.sync_header_dock(cx);
-                                                this.editor_state.update(cx, |ed, cx| {
-                                                    ed.set_cursor_position(
-                                                        Position::new(
-                                                            err_line.saturating_sub(1) as u32,
-                                                            0,
-                                                        ),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                                cx.notify();
-                                            }),
-                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.located_line = Some(err_line);
+                                            this.sync_header_dock(cx);
+                                            this.editor_state.update(cx, |ed, cx| {
+                                                ed.set_cursor_position(
+                                                    Position::new(
+                                                        err_line.saturating_sub(1) as u32,
+                                                        0,
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                            cx.notify();
+                                        }))
                                         .child(tinted_badge(
                                             format!("L{}:{}", ce.line, ce.position),
                                             tokens.warning,

@@ -1,17 +1,15 @@
-use crate::style::{small_segmented_item, tool_button};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
     },
-    div, px, relative,
+    div, px,
 };
 use zql_core::{DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, ZqlResult};
 use zql_dialects::{SqlParameters, SqlSplitter};
@@ -21,12 +19,12 @@ use zql_store::{
     SqlSnippetRequest, crypto::CryptoService,
 };
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, FONT_LG, FONT_MD, FONT_SM, FONT_XL,
-    FONT_XS, ICON_MD, ICON_XS, OVERLAY_WORKSPACE_PRIORITY, PanelEmpty, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font, animate_drawer_panel,
-    connection_avatar, connection_env_badge, db_type_badge, inline_feedback_banner, readonly_badge,
-    segmented_text_item, segmented_trough, shortcuts::CloseModal, status_beacon, status_dot,
-    tinted_badge, window_overlay,
+    AppState, CONTROL_MD, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DrawerShell, FONT_MD, FONT_SM,
+    FONT_XL, FONT_XS, ICON_XS, OverlayCloseCallback, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens, active_mono_font,
+    connection_avatar, connection_env_badge, db_type_badge, form_row, inline_feedback_banner,
+    labeled_field, neutral_badge, progress_bar, readonly_badge, status_beacon, status_dot,
+    tinted_badge, zql_icon_button, zql_tool_button,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -378,7 +376,7 @@ impl Render for SqlHistoryDrawer {
                                             .text_color(ThemeTokens::color(tokens.text))
                                             .child("最慢查询 TOP 10"),
                                     )
-                                    .children(st.slowest.iter().map(|r| {
+                                    .children(st.slowest.iter().enumerate().map(|(ix, r)| {
                                         let ratio = ((r.elapsed_ms as f32) / max_slow_ms).clamp(0.06, 1.0);
                                         let heat_hex = if ratio >= 0.75 {
                                             tokens.danger
@@ -412,22 +410,16 @@ impl Render for SqlHistoryDrawer {
                                                     .gap(px(SPACE_SM))
                                                     .flex_shrink_0()
                                                     .child(
-                                                        div()
-                                                            .w(px(64.0))
-                                                            .h(px(5.0))
-                                                            .rounded(px(2.5))
-                                                            .bg(ThemeTokens::color(
-                                                                tokens.surface_inset,
-                                                            ))
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .h_full()
-                                                                    .w(relative(ratio))
-                                                                    .bg(ThemeTokens::color(
-                                                                        heat_hex,
-                                                                    )),
+                                                        div().w(px(64.0)).flex_shrink_0().child(
+                                                            progress_bar(
+                                                                SharedString::from(format!(
+                                                                    "hist-slow-bar-{ix}"
+                                                                )),
+                                                                Some(ratio * 100.0),
+                                                                heat_hex,
+                                                                5.0,
                                                             ),
+                                                        ),
                                                     )
                                                     .child(tinted_badge(
                                                         format!("{} ms", r.elapsed_ms),
@@ -517,107 +509,107 @@ impl Render for SqlHistoryDrawer {
         };
 
         let close_weak = cx.weak_entity();
-        drawer_shell(
-            window,
-            "sql-history-drawer",
-            "SQL 执行历史与统计",
-            IconName::Clock,
-            DRAWER_BROWSE_WIDTH,
-            &self.focus_handle,
-            &tokens,
-            Rc::new(move |_, cx| {
-                let _ = close_weak.update(cx, |this, cx| this.close(cx));
-            }),
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_LG))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(SPACE_MD))
-                        .child(
-                            segmented_trough(&tokens)
-                                .child(
-                                    small_segmented_item(
-                                        "hist-tab-records",
-                                        "历史记录",
-                                        self.tab == HistoryDrawerTab::Records,
-                                        &tokens,
+        let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+            let _ = close_weak.update(cx, |this, cx| this.close(cx));
+        });
+        let weak_tab_records = cx.weak_entity();
+        let weak_tab_stats = cx.weak_entity();
+        let tab_control = SegmentedControl::new("sql-hist-tabs")
+            .sm()
+            .item(
+                SegmentedOption::new("hist-tab-records", "历史记录")
+                    .selected(self.tab == HistoryDrawerTab::Records)
+                    .on_select(move |_, cx| {
+                        let _ = weak_tab_records.update(cx, |this, cx| {
+                            this.tab = HistoryDrawerTab::Records;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                SegmentedOption::new("hist-tab-stats", "SQL 统计")
+                    .selected(self.tab == HistoryDrawerTab::Stats)
+                    .on_select(move |_, cx| {
+                        let _ = weak_tab_stats.update(cx, |this, cx| {
+                            this.tab = HistoryDrawerTab::Stats;
+                            cx.notify();
+                        });
+                    }),
+            );
+
+        let status_filter_opts = [
+            ("hist-filter-all", "全部", None),
+            ("hist-filter-ok", "成功", Some("SUCCESS")),
+            ("hist-filter-err", "失败", Some("FAILED")),
+        ]
+        .into_iter()
+        .map(|(id, lbl, val)| {
+            let active = self.status_filter.as_deref() == val;
+            let next_val = val.map(ToString::to_string);
+            let weak_f = cx.weak_entity();
+            SegmentedOption::new(id, lbl)
+                .selected(active)
+                .on_select(move |_, cx| {
+                    let next = next_val.clone();
+                    let _ = weak_f.update(cx, |this, cx| {
+                        this.status_filter = next;
+                        this.reload(cx);
+                    });
+                })
+        });
+
+        DrawerShell::new("sql-history-drawer", IconName::Clock, "SQL 执行历史与统计")
+            .width(DRAWER_BROWSE_WIDTH)
+            .focus_handle(self.focus_handle.clone())
+            .on_close(on_close)
+            .body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
+                            .flex_shrink_0()
+                            .child(tab_control)
+                            .children((self.tab == HistoryDrawerTab::Records).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(SPACE_MD))
+                                    .child(
+                                        SegmentedControl::new("sql-hist-status-filter")
+                                            .sm()
+                                            .items(status_filter_opts),
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.tab = HistoryDrawerTab::Records;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    small_segmented_item(
-                                        "hist-tab-stats",
-                                        "SQL 统计",
-                                        self.tab == HistoryDrawerTab::Stats,
-                                        &tokens,
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(160.0))
+                                            .max_w(px(230.0))
+                                            .child(
+                                                Input::new(&self.search_input)
+                                                    .small()
+                                                    .cleanable(true),
+                                            ),
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.tab = HistoryDrawerTab::Stats;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .children((self.tab == HistoryDrawerTab::Records).then(|| {
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    segmented_trough(&tokens).children(
-                                        [
-                                            ("hist-filter-all", "全部", None),
-                                            ("hist-filter-ok", "成功", Some("SUCCESS")),
-                                            ("hist-filter-err", "失败", Some("FAILED")),
-                                        ]
-                                        .into_iter()
-                                        .map(|(id, lbl, val)| {
-                                            let active = self.status_filter.as_deref() == val;
-                                            let next_val = val.map(ToString::to_string);
-                                            small_segmented_item(id, lbl, active, &tokens)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.status_filter = next_val.clone();
-                                                        this.reload(cx);
-                                                    }),
-                                                )
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(160.0))
-                                        .max_w(px(230.0))
-                                        .child(
-                                            Input::new(&self.search_input)
-                                                .small()
-                                                .cleanable(true),
-                                        ),
-                                )
-                        })),
-                )
-                .child(body),
-        )
-        .into_any_element()
+                            })),
+                    )
+                    .child(body),
+            )
+            .render(window, &tokens)
+            .into_any_element()
     }
 }
 
@@ -792,54 +784,32 @@ impl Render for SqlSnippetDrawer {
             .flex()
             .flex_col()
             .gap(px(SPACE_MD))
+            .flex_shrink_0()
             .child(
-                div()
-                    .flex()
-                    .gap(px(SPACE_MD))
+                form_row()
+                    .child(labeled_field(
+                        "片段名称",
+                        Input::new(&self.name_input).into_any_element(),
+                        None,
+                        &tokens,
+                    ))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("片段名称"),
-                            )
-                            .child(Input::new(&self.name_input)),
-                    )
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("标签"),
-                            )
-                            .child(Input::new(&self.tags_input)),
+                        div().w(px(180.0)).flex_shrink_0().child(labeled_field(
+                            "标签",
+                            Input::new(&self.tags_input).into_any_element(),
+                            None,
+                            &tokens,
+                        )),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_XS))
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("SQL 模板"),
-                    )
-                    .child(Textarea::new(&self.sql_input).h(px(86.0))),
-            )
+            .child(labeled_field(
+                "SQL 模板",
+                Textarea::new(&self.sql_input)
+                    .h(px(CONTROL_MD * 3.0))
+                    .into_any_element(),
+                None,
+                &tokens,
+            ))
             .children(
                 self.error_msg
                     .clone()
@@ -1019,7 +989,7 @@ impl Render for SqlSnippetDrawer {
                                                     )),
                                                 )
                                                 .child(
-                                                    tool_button(
+                                                    zql_tool_button(
                                                         SharedString::from(format!(
                                                             "snip-edit-{sid}"
                                                         )),
@@ -1056,12 +1026,11 @@ impl Render for SqlSnippetDrawer {
                                                     )),
                                                 )
                                                 .child(
-                                                    tool_button(
+                                                    zql_icon_button(
                                                         SharedString::from(format!(
                                                             "snip-more-{sid}"
                                                         )),
                                                         IconName::Ellipsis,
-                                                        None,
                                                     )
                                                     .tooltip("更多操作")
                                                     .dropdown_menu(move |menu: PopupMenu, _, _| {
@@ -1154,18 +1123,7 @@ impl Render for SqlSnippetDrawer {
                                                 .items_center()
                                                 .gap(px(SPACE_XS))
                                                 .children(tag_items.into_iter().map(|tg| {
-                                                    div()
-                                                        .px(px(SPACE_SM))
-                                                        .py(px(1.0))
-                                                        .rounded(ThemeTokens::radius_xs())
-                                                        .bg(ThemeTokens::color(
-                                                            tokens.surface_inset,
-                                                        ))
-                                                        .text_size(px(FONT_XS))
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_secondary,
-                                                        ))
-                                                        .child(format!("#{tg}"))
+                                                    neutral_badge(format!("#{tg}"), &tokens)
                                                 }))
                                                 .children(parsed_params.into_iter().take(6).map(
                                                     |p| {
@@ -1197,27 +1155,29 @@ impl Render for SqlSnippetDrawer {
         };
 
         let close_weak = cx.weak_entity();
-        drawer_shell(
-            window,
-            "sql-snippet-drawer",
-            "SQL 片段与参数模板",
-            IconName::BookOpen,
-            DRAWER_BROWSE_WIDTH,
-            &self.focus_handle,
-            &tokens,
-            Rc::new(move |_, cx| {
-                let _ = close_weak.update(cx, |this, cx| this.close(cx));
-            }),
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_LG))
-                .child(Input::new(&self.search_input).cleanable(true))
-                .child(form)
-                .child(list),
-        )
-        .into_any_element()
+        let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+            let _ = close_weak.update(cx, |this, cx| this.close(cx));
+        });
+        DrawerShell::new("sql-snippet-drawer", IconName::BookOpen, "SQL 片段与参数模板")
+            .width(DRAWER_BROWSE_WIDTH)
+            .focus_handle(self.focus_handle.clone())
+            .on_close(on_close)
+            .body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
+                    .child(div().flex_shrink_0().child(Input::new(&self.search_input).cleanable(true)))
+                    .child(form)
+                    .child(list),
+            )
+            .render(window, &tokens)
+            .into_any_element()
     }
 }
 
@@ -1832,168 +1792,122 @@ impl Render for SqlFileExecutionDrawer {
                     .child(schema),
             );
 
+        let weak_tx_auto = cx.weak_entity();
+        let weak_tx_script = cx.weak_entity();
+        let weak_eof_rb = cx.weak_entity();
+        let weak_eof_cm = cx.weak_entity();
+
         let controls = div()
             .pb(px(SPACE_LG))
-            .child(target_bar)
             .border_b_1()
             .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .flex_col()
             .gap(px(SPACE_MD))
-            .child(
+            .flex_shrink_0()
+            .child(target_bar)
+            .child(labeled_field(
+                "SQL 脚本文件路径",
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(SPACE_XS))
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input)))
                     .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("SQL 脚本文件路径"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.file_path_input)))
-                            .child(
-                                Button::new("sqlfile-browse")
-                                    .secondary()
-                                    .icon(IconName::FolderOpen)
-                                    .label("选择文件…")
-                                    .disabled(self.running)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                                            files: true,
-                                            directories: false,
-                                            multiple: false,
-                                            prompt: Some("选择要执行的 SQL 文件".into()),
+                        Button::new("sqlfile-browse")
+                            .secondary()
+                            .icon(IconName::FolderOpen)
+                            .label("选择文件…")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some("选择要执行的 SQL 文件".into()),
+                                });
+                                let inp = this.file_path_input.clone();
+                                cx.spawn_in(window, async move |_, cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await
+                                        && let Some(first) = paths.into_iter().next()
+                                    {
+                                        let p = first.to_string_lossy().to_string();
+                                        let _ = inp.update_in(cx, |state, window, cx| {
+                                            state.set_value(p, window, cx);
                                         });
-                                        let inp = this.file_path_input.clone();
-                                        cx.spawn_in(window, async move |_, cx| {
-                                            if let Ok(Ok(Some(paths))) = rx.await
-                                                && let Some(first) = paths.into_iter().next()
-                                            {
-                                                let p = first.to_string_lossy().to_string();
-                                                let _ = inp.update_in(cx, |state, window, cx| {
-                                                    state.set_value(p, window, cx);
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(SPACE_MD))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("事务模式"),
-                            )
-                            .child(
-                                segmented_trough(&tokens)
-                                    .w_full()
-                                    .child(
-                                        segmented_text_item(
-                                            "sqlfile-tx-auto",
-                                            "自动提交",
-                                            self.tx_mode == ScriptTransactionMode::Autocommit,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.tx_mode = ScriptTransactionMode::Autocommit;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_text_item(
-                                            "sqlfile-tx-script",
-                                            "单事务脚本",
-                                            self.tx_mode == ScriptTransactionMode::Script,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.tx_mode = ScriptTransactionMode::Script;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            ),
+                                    }
+                                })
+                                .detach();
+                            })),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("文件结束动作"),
+                    .into_any_element(),
+                None,
+                &tokens,
+            ))
+            .child(
+                form_row()
+                    .child(labeled_field(
+                        "事务模式",
+                        SegmentedControl::new("sqlfile-tx-mode")
+                            .md()
+                            .full_width()
+                            .item(
+                                SegmentedOption::new("sqlfile-tx-auto", "自动提交")
+                                    .selected(self.tx_mode == ScriptTransactionMode::Autocommit)
+                                    .disabled(self.running)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_tx_auto.update(cx, |this, cx| {
+                                            this.tx_mode = ScriptTransactionMode::Autocommit;
+                                            cx.notify();
+                                        });
+                                    }),
                             )
-                            .child(
-                                segmented_trough(&tokens)
-                                    .w_full()
-                                    .child(
-                                        segmented_text_item(
-                                            "sqlfile-eof-rollback",
-                                            "回滚 (ROLLBACK)",
-                                            self.eof_action == ScriptEofAction::Rollback,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.eof_action = ScriptEofAction::Rollback;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_text_item(
-                                            "sqlfile-eof-commit",
-                                            "提交 (COMMIT)",
-                                            self.eof_action == ScriptEofAction::Commit,
-                                            false,
-                                            &tokens,
-                                        )
-                                        .flex_1()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.eof_action = ScriptEofAction::Commit;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    ),
+                            .item(
+                                SegmentedOption::new("sqlfile-tx-script", "单事务脚本")
+                                    .selected(self.tx_mode == ScriptTransactionMode::Script)
+                                    .disabled(self.running)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_tx_script.update(cx, |this, cx| {
+                                            this.tx_mode = ScriptTransactionMode::Script;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .into_any_element(),
+                        None,
+                        &tokens,
+                    ))
+                    .child(labeled_field(
+                        "文件结束动作",
+                        SegmentedControl::new("sqlfile-eof-action")
+                            .md()
+                            .full_width()
+                            .item(
+                                SegmentedOption::new("sqlfile-eof-rollback", "回滚 (ROLLBACK)")
+                                    .selected(self.eof_action == ScriptEofAction::Rollback)
+                                    .disabled(self.running)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_eof_rb.update(cx, |this, cx| {
+                                            this.eof_action = ScriptEofAction::Rollback;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .item(
+                                SegmentedOption::new("sqlfile-eof-commit", "提交 (COMMIT)")
+                                    .selected(self.eof_action == ScriptEofAction::Commit)
+                                    .disabled(self.running)
+                                    .on_select(move |_, cx| {
+                                        let _ = weak_eof_cm.update(cx, |this, cx| {
+                                            this.eof_action = ScriptEofAction::Commit;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .into_any_element(),
+                        None,
+                        &tokens,
+                    )),
             )
             .children(self.status_msg.clone().map(|m| {
                 let is_err = m.starts_with('[')
@@ -2150,22 +2064,24 @@ impl Render for SqlFileExecutionDrawer {
                                 )
                                 .children((j.statement_total > 0 || status_up == "RUNNING").then(
                                     || {
-                                        div()
-                                            .w_full()
-                                            .h(px(4.0))
-                                            .rounded(px(2.0))
-                                            .bg(ThemeTokens::color(tokens.surface_inset))
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(if status_up == "RUNNING" {
-                                                        progress_ratio.max(0.08)
-                                                    } else {
-                                                        progress_ratio
-                                                    }))
-                                                    .bg(ThemeTokens::color(status_accent)),
+                                        let pct = if status_up == "RUNNING" && j.statement_total == 0
+                                        {
+                                            None
+                                        } else {
+                                            Some(
+                                                if status_up == "RUNNING" {
+                                                    progress_ratio.max(0.08)
+                                                } else {
+                                                    progress_ratio
+                                                } * 100.0,
                                             )
+                                        };
+                                        div().w_full().child(progress_bar(
+                                            SharedString::from(format!("sqlfile-prog-{}", j.id)),
+                                            pct,
+                                            status_accent,
+                                            4.0,
+                                        ))
                                     },
                                 ))
                                 .children(j.message.clone().map(|m| {
@@ -2191,26 +2107,28 @@ impl Render for SqlFileExecutionDrawer {
         };
 
         let close_weak = cx.weak_entity();
-        drawer_shell(
-            window,
-            "sql-file-drawer",
-            "大 SQL 文件执行",
-            IconName::FileCode,
-            DRAWER_BROWSE_WIDTH,
-            &self.focus_handle,
-            &tokens,
-            Rc::new(move |_, cx| {
-                let _ = close_weak.update(cx, |this, cx| this.close(cx));
-            }),
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_LG))
-                .child(controls)
-                .child(jobs_list),
-        )
-        .into_any_element()
+        let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+            let _ = close_weak.update(cx, |this, cx| this.close(cx));
+        });
+        DrawerShell::new("sql-file-drawer", IconName::FileCode, "大 SQL 文件执行")
+            .width(DRAWER_BROWSE_WIDTH)
+            .focus_handle(self.focus_handle.clone())
+            .on_close(on_close)
+            .body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_LG))
+                    .child(controls)
+                    .child(jobs_list),
+            )
+            .render(window, &tokens)
+            .into_any_element()
     }
 }
 
@@ -2250,95 +2168,6 @@ fn stat_card(label: &str, value: i64, accent: u32, tokens: &ThemeTokens) -> impl
                 .text_color(ThemeTokens::color(accent))
                 .child(value.to_string()),
         )
-}
-
-type DrawerCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
-
-#[allow(clippy::too_many_arguments)]
-fn drawer_shell(
-    window: &Window,
-    id: &'static str,
-    title: &'static str,
-    icon: IconName,
-    width: f32,
-    focus_handle: &FocusHandle,
-    tokens: &ThemeTokens,
-    on_close: DrawerCloseCallback,
-    body: impl IntoElement,
-) -> impl IntoElement {
-    let close_backdrop = on_close.clone();
-    let close_action = on_close.clone();
-    let close_key = on_close.clone();
-    let backdrop = div()
-        .id(SharedString::from(format!("{id}-backdrop")))
-        .absolute()
-        .inset_0()
-        .track_focus(focus_handle)
-        .on_action(move |_: &CloseModal, window, cx| close_action(window, cx))
-        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            if ev.keystroke.key == "escape" {
-                cx.stop_propagation();
-                close_key(window, cx);
-            }
-        })
-        .bg(tokens.overlay_scrim())
-        .p(px(SPACE_SM))
-        .flex()
-        .justify_end()
-        .on_click(move |_, window, cx| {
-            close_backdrop(window, cx);
-        })
-        .child(animate_drawer_panel(
-            SharedString::from(format!("{id}-anim")),
-            div()
-                .id(SharedString::from(id))
-                .w(px(width))
-                .h_full()
-                .rounded(ThemeTokens::radius_lg())
-                .bg(ThemeTokens::color(tokens.surface_raised))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border))
-                .shadow(tokens.popover_shadow())
-                .p(px(SPACE_XL))
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_LG))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    Icon::new(icon)
-                                        .size(px(ICON_MD))
-                                        .text_color(ThemeTokens::color(tokens.primary)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_LG))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("{id}-close")))
-                                .ghost()
-                                .small()
-                                .icon(ComponentIconName::Close)
-                                .on_click(move |_, window, cx| on_close(window, cx)),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().w_full().child(body)),
-        ));
-    window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop)
 }
 
 /// Suggest a short, readable snippet name from the first meaningful line of SQL.

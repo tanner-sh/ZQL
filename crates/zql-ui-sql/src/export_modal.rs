@@ -1,13 +1,11 @@
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
-    assets::IconName,
+    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window,
     component::{
-        Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, IndexPath,
         input::{Input, InputState},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        searchable_list::{SearchableListItem, SearchableVec},
+        select::{Select, SelectEvent, SelectState},
     },
     div, px,
 };
@@ -17,15 +15,16 @@ use zql_core::{
 };
 use zql_engine::{EngineHub, QueryExportRequest};
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, NotificationKind,
-    OVERLAY_WORKSPACE_PRIORITY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    animate_modal_card, inline_feedback_banner, shortcuts::CloseModal, status_beacon,
-    window_overlay,
+    AppState, ConfirmationPrompt, ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec,
+    FONT_MD, FONT_SM, NotificationKind, OverlayCloseCallback, SPACE_LG, SPACE_SM, ThemeTokens,
+    labeled_field, render_export_modal, status_beacon,
 };
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 const FULL_EXPORT_LIMIT: usize = 100_000;
+const EXPORT_SELECT_MENU_WIDTH: f32 = 278.0;
 
 const SQL_EXPORT_FORMATS: &[(ExportFormat, &str)] = &[
     (ExportFormat::Csv, "CSV (.csv)"),
@@ -35,6 +34,99 @@ const SQL_EXPORT_FORMATS: &[(ExportFormat, &str)] = &[
     (ExportFormat::Markdown, "Markdown (.md)"),
     (ExportFormat::Xlsx, "Excel (.xlsx)"),
 ];
+
+#[derive(Clone, Debug)]
+struct FormatSelectItem {
+    format: ExportFormat,
+    label: &'static str,
+}
+
+impl FormatSelectItem {
+    fn all() -> Vec<Self> {
+        SQL_EXPORT_FORMATS
+            .iter()
+            .map(|&(format, label)| Self { format, label })
+            .collect()
+    }
+
+    fn index_of(format: ExportFormat) -> usize {
+        SQL_EXPORT_FORMATS
+            .iter()
+            .position(|(fmt, _)| *fmt == format)
+            .unwrap_or(0)
+    }
+}
+
+impl SearchableListItem for FormatSelectItem {
+    type Value = ExportFormat;
+
+    fn title(&self) -> SharedString {
+        self.label.into()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_MD))
+            .text_color(cx.theme().foreground)
+            .child(self.label)
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.format
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScopeSelectItem {
+    scope: SqlExportScope,
+    label: SharedString,
+}
+
+impl ScopeSelectItem {
+    fn for_selected_count(selected_count: usize) -> Vec<Self> {
+        let mut items = Vec::with_capacity(3);
+        if selected_count > 0 {
+            items.push(Self {
+                scope: SqlExportScope::SelectedRows,
+                label: format!("已选行 ({selected_count})").into(),
+            });
+        }
+        items.push(Self {
+            scope: SqlExportScope::LoadedBatch,
+            label: "当前已加载批次".into(),
+        });
+        items.push(Self {
+            scope: SqlExportScope::FullQuery,
+            label: "重新执行完整查询（最多 10 万行）".into(),
+        });
+        items
+    }
+}
+
+impl SearchableListItem for ScopeSelectItem {
+    type Value = SqlExportScope;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_MD))
+            .text_color(cx.theme().foreground)
+            .child(self.label.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.scope
+    }
+}
 
 fn validate_complete_export(truncated: bool, row_limit: Option<usize>) -> Result<(), String> {
     if truncated {
@@ -70,7 +162,9 @@ pub struct SqlExportModal {
     focus_handle: FocusHandle,
     open: bool,
     format: ExportFormat,
+    format_select: Entity<SelectState<SearchableVec<FormatSelectItem>>>,
     scope: SqlExportScope,
+    scope_select: Entity<SelectState<SearchableVec<ScopeSelectItem>>>,
     csv_bom: bool,
     table_input: Entity<InputState>,
     connection_id: i64,
@@ -90,11 +184,47 @@ impl SqlExportModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let format_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(FormatSelectItem::all()),
+                Some(IndexPath::new(FormatSelectItem::index_of(ExportFormat::Csv))),
+                window,
+                cx,
+            )
+        });
+        let scope_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(ScopeSelectItem::for_selected_count(0)),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let table_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("目标表名 (SQL INSERT 模式)")
                 .default_value("exported_table")
         });
+        let sub_format = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<FormatSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(fmt)) = ev {
+                    this.format = *fmt;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_scope = cx.subscribe_in(
+            &scope_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<ScopeSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(scope)) = ev {
+                    this.scope = *scope;
+                    cx.notify();
+                }
+            },
+        );
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             engine,
@@ -102,7 +232,9 @@ impl SqlExportModal {
             focus_handle: cx.focus_handle(),
             open: false,
             format: ExportFormat::Csv,
+            format_select,
             scope: SqlExportScope::LoadedBatch,
+            scope_select,
             csv_bom: true,
             table_input,
             connection_id: 0,
@@ -112,7 +244,7 @@ impl SqlExportModal {
             selected_rows: Vec::new(),
             exporting: false,
             last_message: None,
-            _subscriptions: vec![obs],
+            _subscriptions: vec![sub_format, sub_scope, obs],
         }
     }
 
@@ -129,11 +261,21 @@ impl SqlExportModal {
             self.table_input
                 .update(cx, |i, cx| i.set_value(tbl.clone(), window, cx));
         }
-        self.scope = if !export_ctx.selected_rows.is_empty() {
+        let selected_count = export_ctx.selected_rows.len();
+        self.scope = if selected_count > 0 {
             SqlExportScope::SelectedRows
         } else {
             SqlExportScope::LoadedBatch
         };
+        let scope_items = ScopeSelectItem::for_selected_count(selected_count);
+        self.scope_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(scope_items), window, cx);
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx);
+        });
+        let fmt_ix = FormatSelectItem::index_of(self.format);
+        self.format_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(fmt_ix)), window, cx);
+        });
         self.selected_rows = export_ctx.selected_rows;
         self.loaded_result = Some(export_ctx.result);
         self.exporting = false;
@@ -383,298 +525,117 @@ impl Render for SqlExportModal {
             return div().into_any_element();
         }
         let tokens = self.app_state.read(cx).tokens();
-        let current_format = self.format;
-        let current_format_label = SQL_EXPORT_FORMATS
-            .iter()
-            .find(|(fmt, _)| *fmt == current_format)
-            .map(|(_, lbl)| *lbl)
-            .unwrap_or("CSV (.csv)");
-        let entity = cx.entity().clone();
-        let format_dropdown = Button::new("sql-exp-format-select")
-            .outline()
-            .w_full()
-            .label(current_format_label)
-            .dropdown_caret(true)
+        let format_control = Select::new(&self.format_select)
+            .id("sql-exp-format-select")
+            .menu_width(px(EXPORT_SELECT_MENU_WIDTH))
             .disabled(self.exporting)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(240.0));
-                for &(fmt, lbl) in SQL_EXPORT_FORMATS {
-                    let e = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(lbl)
-                            .checked(current_format == fmt)
-                            .on_click(move |_, _, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.format = fmt;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+            .into_any_element();
+        let scope_control = Select::new(&self.scope_select)
+            .id("sql-exp-scope-select")
+            .menu_width(px(EXPORT_SELECT_MENU_WIDTH))
+            .disabled(self.exporting)
+            .into_any_element();
 
-        let selected_count = self.selected_rows.len();
-        let current_scope = self.scope;
-        let current_scope_label = match current_scope {
-            SqlExportScope::SelectedRows => format!("已选行 ({selected_count})"),
-            SqlExportScope::LoadedBatch => "当前已加载批次".to_string(),
-            SqlExportScope::FullQuery => "重新执行完整查询（最多 10 万行）".to_string(),
-        };
-        let entity_scope = cx.entity().clone();
-        let scope_dropdown = Button::new("sql-exp-scope-select")
-            .outline()
-            .w_full()
-            .label(current_scope_label)
-            .dropdown_caret(true)
-            .disabled(self.exporting)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                menu = menu.min_w(px(280.0));
-                if selected_count > 0 {
-                    let e = entity_scope.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("已选行 ({selected_count})"))
-                            .checked(current_scope == SqlExportScope::SelectedRows)
-                            .on_click(move |_, _, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.scope = SqlExportScope::SelectedRows;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                let e_batch = entity_scope.clone();
-                let e_full = entity_scope.clone();
-                menu.item(
-                    PopupMenuItem::new("当前已加载批次")
-                        .checked(current_scope == SqlExportScope::LoadedBatch)
-                        .on_click(move |_, _, cx| {
-                            e_batch.update(cx, |this, cx| {
-                                this.scope = SqlExportScope::LoadedBatch;
-                                cx.notify();
-                            });
-                        }),
+        let mut extra_fields = Vec::new();
+        if self.format == ExportFormat::Sql {
+            extra_fields.push(
+                labeled_field(
+                    "目标表名",
+                    Input::new(&self.table_input).disabled(self.exporting).into_any_element(),
+                    None,
+                    &tokens,
                 )
-                .item(
-                    PopupMenuItem::new("重新执行完整查询（最多 10 万行）")
-                        .checked(current_scope == SqlExportScope::FullQuery)
-                        .on_click(move |_, _, cx| {
-                            e_full.update(cx, |this, cx| {
-                                this.scope = SqlExportScope::FullQuery;
-                                cx.notify();
-                            });
-                        }),
-                )
-            });
+                .into_any_element(),
+            );
+        }
 
-        let current_bom = self.csv_bom;
-        let current_bom_label = if current_bom {
-            "UTF-8 + BOM（Excel 兼容）"
-        } else {
-            "纯 UTF-8（无 BOM）"
-        };
-        let entity_bom = cx.entity().clone();
-        let bom_dropdown = Button::new("sql-exp-bom-select")
-            .outline()
-            .w_full()
-            .label(current_bom_label)
-            .dropdown_caret(true)
-            .disabled(self.exporting)
-            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                let e_on = entity_bom.clone();
-                let e_off = entity_bom.clone();
-                menu.min_w(px(260.0))
-                    .item(
-                        PopupMenuItem::new("UTF-8 + BOM（Excel 兼容）")
-                            .checked(current_bom)
-                            .on_click(move |_, _, cx| {
-                                e_on.update(cx, |this, cx| {
-                                    this.csv_bom = true;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("纯 UTF-8（无 BOM）")
-                            .checked(!current_bom)
-                            .on_click(move |_, _, cx| {
-                                e_off.update(cx, |this, cx| {
-                                    this.csv_bom = false;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-            });
-
-        let backdrop = div()
-            .id("sql-export-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(cx);
+        let mut status_message = None;
+        let mut error_message = None;
+        if let Some(msg) = self.last_message.clone() {
+            if self.exporting || msg.starts_with("正在") || msg.starts_with("等待") {
+                let (fg, bg, border) = tokens.badge_tint(tokens.primary);
+                extra_fields.push(
+                    div()
+                        .px(px(SPACE_LG))
+                        .py(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_md())
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(status_beacon(tokens.primary, 12.0, &tokens))
+                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg))
+                        .into_any_element(),
+                );
+            } else {
+                let is_err = msg.contains("失败")
+                    || msg.contains("异常")
+                    || msg.contains("二进制格式")
+                    || msg.starts_with('[');
+                if is_err {
+                    error_message = Some(msg.into());
+                } else {
+                    status_message = Some(msg.into());
                 }
-            }))
-            .bg(tokens.overlay_scrim())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_modal_card(
-                "sql-export-anim",
-                div()
-                    .id("sql-export-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .p(px(SPACE_XL))
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_LG))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::Download)
-                                            .size(px(ICON_MD))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("导出查询结果"),
-                                    ),
-                            )
-                            .child(
-                                Button::new("sql-export-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("导出格式"),
-                            )
-                            .child(format_dropdown),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("导出范围"),
-                            )
-                            .child(scope_dropdown),
-                    )
-                    .children((self.format == ExportFormat::Csv).then(|| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("字符编码"),
-                            )
-                            .child(bom_dropdown)
-                    }))
-                    .children((self.format == ExportFormat::Sql).then(|| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child("目标表名"),
-                            )
-                            .child(Input::new(&self.table_input))
-                    }))
-                    .children(self.last_message.clone().map(|msg| {
-                        if self.exporting || msg.starts_with("正在") || msg.starts_with("等待") {
-                            let (fg, bg, border) = tokens.badge_tint(tokens.primary);
-                            div()
-                                .px(px(SPACE_LG))
-                                .py(px(SPACE_SM))
-                                .rounded(ThemeTokens::radius_md())
-                                .bg(bg)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_SM))
-                                .child(status_beacon(tokens.primary, 12.0, &tokens))
-                                .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg))
-                                .into_any_element()
-                        } else {
-                            let is_err = msg.contains("失败")
-                                || msg.contains("异常")
-                                || msg.contains("二进制格式")
-                                || msg.starts_with('[');
-                            inline_feedback_banner(!is_err, msg, &tokens).into_any_element()
-                        }
-                    }))
-                    .child(
-                        div()
-                            .pt(px(SPACE_MD))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                Button::new("exp-cancel")
-                                    .ghost()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            )
-                            .child(
-                                Button::new("exp-file")
-                                    .primary()
-                                    .icon(IconName::Download)
-                                    .label("选择路径并导出…")
-                                    .loading(self.exporting)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export_to_file(window, cx);
-                                    })),
-                            ),
-                    ),
-            ));
+            }
+        }
 
-        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
+        let footer_hint: Option<SharedString> = match self.scope {
+            SqlExportScope::SelectedRows => {
+                Some(format!("将导出已选 {} 行", self.selected_rows.len()).into())
+            }
+            SqlExportScope::LoadedBatch => self
+                .loaded_result
+                .as_ref()
+                .map(|r| format!("当前批次 {} 行", r.rows.len()).into()),
+            SqlExportScope::FullQuery => Some("完整查询上限 100,000 行".into()),
+        };
+
+        let weak_bom = cx.weak_entity();
+        let on_toggle_csv_bom: ExportBoolToggleCallback = Rc::new(move |checked, _, cx| {
+            let _ = weak_bom.update(cx, |this, cx| {
+                this.csv_bom = checked;
+                cx.notify();
+            });
+        });
+
+        let weak_close = cx.weak_entity();
+        let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+            let _ = weak_close.update(cx, |this, cx| this.close(cx));
+        });
+
+        let weak_confirm = cx.weak_entity();
+        let on_confirm: ExportConfirmCallback = Rc::new(move |_, window, cx| {
+            let _ = weak_confirm.update(cx, |this, cx| this.export_to_file(window, cx));
+        });
+
+        render_export_modal(
+            ExportModalSpec {
+                id: "sql-export".into(),
+                title: "导出查询结果".into(),
+                format_label: "导出格式".into(),
+                format_control,
+                secondary_field: Some(("导出范围".into(), scope_control, None)),
+                show_csv_bom: self.format == ExportFormat::Csv,
+                csv_bom: self.csv_bom,
+                on_toggle_csv_bom: Some(on_toggle_csv_bom),
+                extra_fields,
+                status_message,
+                error_message,
+                footer_hint,
+                confirm_label: "选择路径并导出…".into(),
+                exporting: self.exporting,
+                can_export: self.loaded_result.is_some(),
+                focus_handle: Some(self.focus_handle.clone()),
+                on_close,
+                on_confirm,
+            },
+            window,
+            &tokens,
+        )
+        .into_any_element()
     }
 }
 

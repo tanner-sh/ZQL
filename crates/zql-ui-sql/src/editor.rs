@@ -5,7 +5,7 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _, HighlightStyle,
     HitboxBehavior, InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollHandle, Styled as _, Subscription, UnderlineStyle, Window,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, UnderlineStyle, Window,
     assets::IconName,
     base::input::{
         Diagnostic, DiagnosticSeverity, InputHitArea, Position, TextDecoration,
@@ -2746,12 +2746,9 @@ impl Render for SqlEditorView {
                     .text_color(diag_fg)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.jump_to_next_diagnostic(window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.jump_to_next_diagnostic(window, cx);
+                    }))
                     .child(
                         Icon::new(IconName::TriangleAlert)
                             .size(px(ICON_SM))

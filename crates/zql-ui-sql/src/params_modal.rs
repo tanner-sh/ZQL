@@ -1,10 +1,9 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -14,9 +13,8 @@ use gpui_kit::{
 };
 use zql_core::CellValue;
 use zql_ui_shell::{
-    AppState, CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH,
-    OVERLAY_WORKSPACE_PRIORITY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
-    animate_modal_card, null_pill, shortcuts::CloseModal, window_overlay,
+    AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XS, MODAL_FORM_WIDTH, ModalShell,
+    OverlayCloseCallback, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, null_pill,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -338,117 +336,65 @@ impl Render for SqlParameterModal {
                 })
         });
 
-        let backdrop = div()
-            .id("sql-param-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseModal, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(cx);
-                }
-            }))
-            .bg(tokens.overlay_scrim())
+        let body = div()
+            .p(px(SPACE_XL))
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .child(
+                div()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child("检测到命名参数占位符，请填写各参数值后继续执行："),
+            )
+            .child(
+                div()
+                    .id("sql-param-list")
+                    .min_h_0()
+                    .max_h(px(300.0))
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_MD))
+                            .children(rows),
+                    ),
+            );
+
+        let footer_right = div()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(animate_modal_card(
-                "sql-param-modal-anim",
-                div()
-                    .id("sql-param-modal-card")
-                    .w(px(MODAL_FORM_WIDTH))
-                    .rounded(ThemeTokens::radius_lg())
-                    .bg(ThemeTokens::color(tokens.surface_raised))
-                    .border_1()
-                    .border_color(ThemeTokens::color(tokens.border))
-                    .shadow(tokens.popover_shadow())
-                    .p(px(SPACE_XL))
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_LG))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_MD))
-                                    .child(
-                                        Icon::new(IconName::Braces)
-                                            .size(px(ICON_MD))
-                                            .text_color(ThemeTokens::color(tokens.primary)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child("绑定 SQL 参数"),
-                                    ),
-                            )
-                            .child(
-                                Button::new("param-modal-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("检测到命名参数占位符，请填写各参数值后继续执行："),
-                    )
-                    .child(
-                        div()
-                            .id("sql-param-list")
-                            .min_h_0()
-                            .max_h(px(300.0))
-                            .overflow_y_scrollbar()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_MD))
-                                    .children(rows),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pt(px(SPACE_MD))
-                            .border_t_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(SPACE_MD))
-                            .child(
-                                Button::new("param-cancel")
-                                    .ghost()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                            )
-                            .child(
-                                Button::new("param-run")
-                                    .primary()
-                                    .icon(IconName::Play)
-                                    .label("执行查询")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit(window, cx);
-                                    })),
-                            ),
-                    ),
-            ));
+            .gap(px(SPACE_MD))
+            .child(
+                Button::new("param-cancel")
+                    .ghost()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            )
+            .child(
+                Button::new("param-run")
+                    .primary()
+                    .icon(IconName::Play)
+                    .label("执行查询")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit(window, cx);
+                    })),
+            )
+            .into_any_element();
 
-        window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop).into_any_element()
+        let close_weak = cx.weak_entity();
+        let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+            let _ = close_weak.update(cx, |this, cx| this.close(cx));
+        });
+
+        ModalShell::new("sql-param-modal", IconName::Braces, "绑定 SQL 参数")
+            .width(MODAL_FORM_WIDTH)
+            .focus_handle(self.focus_handle.clone())
+            .body(body)
+            .footer(None, Some(footer_right))
+            .on_close(on_close)
+            .render(window, &tokens)
+            .into_any_element()
     }
 }

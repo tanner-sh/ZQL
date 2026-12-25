@@ -1,44 +1,16 @@
 //! SQL 工作区本地视觉 helper：只组合 `zql-ui-shell` 已有刻度 token，不引入新的孤立尺寸。
 
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    AnyElement, App, ClickEvent, Entity, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window,
     assets::IconName,
-    component::{
-        Icon, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    },
+    component::Icon,
     div, px,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, FONT_MD, FONT_SM, ICON_MD, ICON_SM, SPACE_MD, SPACE_XS, ThemeTokens,
+    AppState, CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_MD, SPACE_XS, ThemeTokens,
     WorkbenchEvent, inline_kbd_chip,
 };
-
-/// 工具栏 / 行内按钮：`.small()`（`CONTROL_SM` 高）+ `ICON_MD` 图标，可选文字。
-///
-/// gpui-kit 的 `Button::icon` 会按按钮档位把图标强制缩到 14px（small），而工具栏图标统一 `ICON_MD`，
-/// 因此图标以子元素方式放入；纯图标按钮固定为 `CONTROL_SM` 见方。
-pub fn tool_button(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    label: Option<SharedString>,
-) -> Button {
-    let btn = Button::new(id).ghost().small();
-    let glyph = Icon::new(icon).size(px(ICON_MD));
-    match label {
-        Some(label) => btn.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .child(glyph)
-                .child(label),
-        ),
-        None => btn.w(px(CONTROL_SM)).px_0().child(glyph),
-    }
-}
 
 /// 按钮内的快捷键键帽（统一委托至 `zql_ui_shell::inline_kbd_chip`，保证修饰符符号与字母光学基线对齐）。
 pub fn keycap(label: impl Into<SharedString>, on_primary: bool, tokens: &ThemeTokens) -> AnyElement {
@@ -119,46 +91,6 @@ pub fn guide_strip(
         )
         .child(hint_el)
         .into_any_element()
-}
-
-/// 工具栏级分段控件子项：放入 `zql_ui_shell::segmented_trough` 后整槽高度恰好为 `CONTROL_SM`（24px），
-/// 与同行 `.small()` 输入框 / 按钮严格等高。
-pub fn small_segmented_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    tokens: &ThemeTokens,
-) -> Stateful<Div> {
-    let hover_fg = ThemeTokens::color(tokens.text);
-    let active_bg = ThemeTokens::color(tokens.surface_active);
-    let mut item = div()
-        .id(id)
-        .h(px(CONTROL_SM - SPACE_XS))
-        .px(px(SPACE_MD))
-        .rounded(ThemeTokens::radius_sm())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .text_size(px(FONT_SM))
-        .text_color(ThemeTokens::color(if selected {
-            tokens.text
-        } else {
-            tokens.text_secondary
-        }))
-        .hover(move |s| s.text_color(hover_fg))
-        .child(label.into());
-    if selected {
-        item = item
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .bg(ThemeTokens::color(tokens.surface_raised))
-            .shadow(tokens.thumb_shadow());
-    } else {
-        item = item.active(move |s| s.bg(active_bg).text_color(hover_fg));
-    }
-    item
 }
 
 /// 菜单项点击后复用 Dock 的动作分发（`WorkbenchEvent::HeaderDockActionClicked`），

@@ -421,4 +421,205 @@ mod tests {
         assert!(items.iter().any(|i| i.label == "v_active_users" && i.kind == "VIEW"));
         assert!(items.iter().any(|i| i.label == "seq_order_id" && i.kind == "SEQ"));
     }
+
+    /// 端到端无头渲染回归：验证收口至 `zql-ui-shell` 规范原语后的浮层壳（`ModalShell` / `DrawerShell` /
+    /// `render_export_modal` + `Select`/`Switch` / `render_conflict_modal`）与 `ResultGridView` 列筛选
+    /// `Select` + `SegmentedControl` 在真实 GPUI 帧渲染中零 panic、无借用冲突且正确挂载。
+    #[gpui_kit::test]
+    fn unified_modals_drawers_and_result_grid_render_cleanly(cx: &mut gpui_kit::TestAppContext) {
+        use crate::export_modal::SqlExportContext;
+        use crate::result_grid::ResultConflictState;
+        use gpui_kit::{AppContext as _, base::Root, px, size, test::TestWindowExt as _};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use zql_dialects::DialectRegistry;
+        use zql_engine::EngineHub;
+        use zql_store::Store;
+        use zql_ui_shell::{AppState, DocumentTabId};
+
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+
+        let engine = Arc::new(EngineHub::new(
+            Arc::new(Store::open_in_memory("sql-ui-unify-test").unwrap()),
+            Arc::new(DialectRegistry::default()),
+        ));
+
+        let sample_result = SqlResult {
+            columns: vec![
+                ResultColumn {
+                    key: "c0".into(),
+                    label: "id".into(),
+                    type_name: Some("INT".into()),
+                    nullable: false,
+                    source_table: Some("users".into()),
+                    source_column: Some("id".into()),
+                    editable: false,
+                    remarks: None,
+                },
+                ResultColumn {
+                    key: "c1".into(),
+                    label: "name".into(),
+                    type_name: Some("VARCHAR".into()),
+                    nullable: true,
+                    source_table: Some("users".into()),
+                    source_column: Some("name".into()),
+                    editable: true,
+                    remarks: None,
+                },
+            ],
+            rows: vec![
+                vec![CellValue::Int(1), CellValue::String("Alice".into())],
+                vec![CellValue::Int(2), CellValue::Null],
+            ],
+            row_locators: vec![Some("pk:1".into()), Some("pk:2".into())],
+            edit_pk_columns: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms: 4,
+            has_more: false,
+            offset: 0,
+            page_size: 200,
+            pageable: true,
+            editable: true,
+            edit_schema: Some("main".into()),
+            edit_table: Some("users".into()),
+            warnings: Vec::new(),
+            compilation_errors: Vec::new(),
+        };
+
+        let mut ws_slot = None;
+        let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+            let state = cx.new(|_| AppState::new(None));
+            let tab_id = state.update(cx, |s, cx| {
+                s.open_new_sql_tab(1, Some("main".into()), None, Some("SELECT * FROM users".into()), cx)
+            });
+            let ws = cx.new(|cx| {
+                SqlWorkspaceView::new(
+                    tab_id,
+                    1,
+                    Some("main".into()),
+                    Some("SELECT * FROM users".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            ws_slot = Some(ws.clone());
+            Root::new(ws, window, cx)
+        });
+        let ws = ws_slot.unwrap();
+
+        // 1. Load results + narrow-screen toolbar (< 1200px) + open column filter builder (Select + SegmentedControl) + conflict modal
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            let results_ent = ws.read(cx).results.clone();
+            results_ent.update(cx, |rg, cx| {
+                rg.set_single_result(1, Some("main".into()), sample_result.clone(), cx);
+            });
+            window.render_frame(cx);
+            // Toggle column filter builder via real icon button to exercise live Select + SegmentedControl
+            window.click("res-toggle-col-filters", cx);
+            window.render_frame(cx);
+            results_ent.update(cx, |rg, cx| {
+                rg.conflict_modal = Some(ResultConflictState {
+                    message: "检测到其他会话已更新该行".into(),
+                    columns: vec!["id".into(), "name".into()],
+                    original: HashMap::from([
+                        ("id".into(), CellValue::Int(1)),
+                        ("name".into(), CellValue::String("Alice".into())),
+                    ]),
+                    mine: HashMap::from([
+                        ("id".into(), CellValue::Int(1)),
+                        ("name".into(), CellValue::String("Alicia".into())),
+                    ]),
+                    latest: Some(HashMap::from([
+                        ("id".into(), CellValue::Int(1)),
+                        ("name".into(), CellValue::String("Bob".into())),
+                    ])),
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 2. Open Export Modal (`render_export_modal` + `Select` + `Switch`), Parameter Modal (`ModalShell`), and all 3 Drawers (`DrawerShell` + `SegmentedControl`)
+        cx.update_window(window.into(), |_, window, cx| {
+            let results_ent = ws.read(cx).results.clone();
+            results_ent.update(cx, |rg, cx| {
+                rg.conflict_modal = None;
+                cx.notify();
+            });
+            let param_modal = cx.new(|cx| SqlParameterModal::new(cx.new(|_| AppState::new(None)), cx));
+            param_modal.update(cx, |m, cx| {
+                m.open_for_params(
+                    &["uid".into()],
+                    &HashMap::new(),
+                    |_, _, _| {},
+                    window,
+                    cx,
+                );
+            });
+            ws.update(cx, |w, cx| {
+                w.param_modal = Some(param_modal);
+                w.open_history(window, cx);
+                w.open_snippets(window, cx);
+                w.open_files(window, cx);
+            });
+            window.render_frame(cx);
+
+            // Also verify SqlExportModal directly with selected rows + format/scope Selects + BOM Switch
+            let exp = cx.new(|cx| {
+                SqlExportModal::new(engine.clone(), cx.new(|_| AppState::new(None)), window, cx)
+            });
+            exp.update(cx, |m, cx| {
+                m.open_for(
+                    SqlExportContext {
+                        connection_id: 1,
+                        schema_name: Some("main".into()),
+                        sql: "SELECT * FROM users".into(),
+                        result: Arc::new(sample_result.clone()),
+                        selected_rows: vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]],
+                    },
+                    window,
+                    cx,
+                );
+            });
+            ws.update(cx, |w, cx| {
+                w.export_modal = Some(exp);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 3. Also verify CommandConsoleView narrow toolbar (`workspace_toolbar` + `SegmentedControl::sm()` + `zql_tool_button`)
+        let cmd_window = cx.open_window(size(px(1100.), px(640.)), |window, cx| {
+            let state = cx.new(|_| AppState::new(None));
+            let cmd = cx.new(|cx| {
+                CommandConsoleView::new(
+                    DocumentTabId::CommandWindow("cmd-unify".into()),
+                    1,
+                    Some("main".into()),
+                    Some("SELECT 1;".into()),
+                    engine.clone(),
+                    state,
+                    window,
+                    cx,
+                )
+            });
+            Root::new(cmd, window, cx)
+        });
+        cx.update_window(cmd_window.into(), |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
 }

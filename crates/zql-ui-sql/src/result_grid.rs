@@ -1,20 +1,23 @@
 use crate::{
     explain::ExplainInsightsView,
-    style::{guide_strip, tool_button},
+    style::guide_strip,
     workspace::ResultsPaneMode,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, IndexPath,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
+        searchable_list::{SearchableListItem, SearchableVec},
+        select::{Select, SelectEvent, SelectState},
         table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
         tooltip::Tooltip,
     },
@@ -32,12 +35,12 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG,
-    FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_MD, ICON_SM, ICON_XS, MODAL_WIDE_WIDTH,
-    OVERLAY_WORKSPACE_PRIORITY, PanelLoading, ROW_GRID, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, animate_modal_card, hairline_v,
-    null_pill, shortcuts::CloseModal, status_dot, tinted_badge, window_overlay,
-    workspace_footer_bar,
+    AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConflictCellDisplay, ConflictColumnRow,
+    ConflictModalSpec, ConfirmationPrompt, ErrorBanner, FONT_GRID, FONT_LG, FONT_SM, FONT_XS,
+    ICON_LG, ICON_SM, ICON_XS, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
+    SegmentedOption, SegmentedTone, ThemeTokens, classify_conflict_column, hairline_v, null_pill,
+    render_conflict_modal, status_dot, sub_toolbar, tinted_badge, workspace_footer_bar,
+    zql_icon_button,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -477,13 +480,16 @@ fn render_bool_pill(val: bool, edited: bool, mono_font: SharedString, tokens: &T
         )
     };
     div()
+        .h(px(BADGE_HEIGHT - SPACE_2XS))
         .px(px(SPACE_XS + 1.0))
-        .py(px(1.0))
         .rounded(ThemeTokens::radius_xs())
         .bg(bg)
+        .flex()
+        .items_center()
         .flex_shrink_0()
         .font_family(mono_font)
         .text_size(px(FONT_XS))
+        .line_height(px(BADGE_HEIGHT - SPACE_2XS))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(fg)
         .child(if val { "true" } else { "false" })
@@ -1671,11 +1677,16 @@ impl TableDelegate for SqlResultTableDelegate {
             if !is_numeric && text.is_empty() {
                 cell_wrap.child(
                     div()
+                        .h(px(BADGE_HEIGHT - SPACE_2XS))
                         .px(px(SPACE_XS))
                         .rounded(ThemeTokens::radius_xs())
                         .bg(ThemeTokens::color(self.tokens.surface_inset))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
                         .font_family(mono_font)
                         .text_size(px(FONT_XS))
+                        .line_height(px(BADGE_HEIGHT - SPACE_2XS))
                         .text_color(ThemeTokens::color(if is_edited {
                             self.tokens.warning
                         } else {
@@ -2098,6 +2109,76 @@ impl TableDelegate for SqlResultTableDelegate {
     }
 }
 
+#[derive(Clone, Debug)]
+struct FilterColSelectItem {
+    index: usize,
+    label: SharedString,
+}
+
+impl SearchableListItem for FilterColSelectItem {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .text_color(cx.theme().foreground)
+            .child(self.label.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.index
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        q.is_empty() || self.label.to_ascii_lowercase().contains(&q)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FilterOpSelectItem {
+    op: FilterOperator,
+    label: &'static str,
+}
+
+impl FilterOpSelectItem {
+    fn all() -> Vec<Self> {
+        RESULT_FILTER_OPERATORS
+            .iter()
+            .map(|&(op, label, _)| Self { op, label })
+            .collect()
+    }
+}
+
+impl SearchableListItem for FilterOpSelectItem {
+    type Value = FilterOperator;
+
+    fn title(&self) -> SharedString {
+        self.label.into()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .text_color(cx.theme().foreground)
+            .child(self.label)
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.op
+    }
+}
+
 /// State for the inline result-grid concurrent edit conflict comparison modal.
 #[derive(Clone, Debug)]
 pub struct ResultConflictState {
@@ -2120,6 +2201,9 @@ pub struct ResultGridView {
     show_filter_builder: bool,
     draft_filter_col: usize,
     draft_filter_op: FilterOperator,
+    draft_filter_col_select: Entity<SelectState<SearchableVec<FilterColSelectItem>>>,
+    draft_filter_op_select: Entity<SelectState<SearchableVec<FilterOpSelectItem>>>,
+    filter_col_select_labels: Vec<String>,
     draft_filter_val_input: Entity<InputState>,
     conflict_focus: FocusHandle,
     conflict_focused: bool,
@@ -2246,6 +2330,18 @@ impl ResultGridView {
                 .placeholder("输入筛选值后按 Enter 添加...")
                 .clean_on_escape()
         });
+        let draft_filter_col_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::<FilterColSelectItem>::new(Vec::new()), None, window, cx)
+                .searchable(true)
+        });
+        let draft_filter_op_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(FilterOpSelectItem::all()),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let explain_view = cx.new(|cx| ExplainInsightsView::new(app_state.clone(), cx));
 
         let filter_sub =
@@ -2327,6 +2423,26 @@ impl ResultGridView {
                 }
             },
         );
+        let draft_col_sub = cx.subscribe_in(
+            &draft_filter_col_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<FilterColSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(ix)) = ev {
+                    this.draft_filter_col = *ix;
+                    cx.notify();
+                }
+            },
+        );
+        let draft_op_sub = cx.subscribe_in(
+            &draft_filter_op_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<FilterOpSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(op)) = ev {
+                    this.draft_filter_op = *op;
+                    cx.notify();
+                }
+            },
+        );
         let custom_psz_sub = cx.subscribe_in(
             &custom_page_size_input,
             window,
@@ -2362,6 +2478,9 @@ impl ResultGridView {
             show_filter_builder: false,
             draft_filter_col: 0,
             draft_filter_op: FilterOperator::Contains,
+            draft_filter_col_select,
+            draft_filter_op_select,
+            filter_col_select_labels: Vec::new(),
             draft_filter_val_input,
             conflict_focus: cx.focus_handle(),
             conflict_focused: false,
@@ -2402,6 +2521,8 @@ impl ResultGridView {
                 filter_sub,
                 table_sub,
                 draft_filter_sub,
+                draft_col_sub,
+                draft_op_sub,
                 custom_psz_sub,
                 app_obs,
             ],
@@ -2859,6 +2980,73 @@ impl ResultGridView {
                 st.scroll_to_col(tbl_c, cx);
             });
             cx.notify();
+        }
+    }
+
+    fn render_page_size_control(
+        &self,
+        id: &'static str,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let grid_ent = cx.entity().clone();
+        let cur_psz = self.configured_page_size;
+        if self.editing_custom_page_size {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2XS))
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("每页"),
+                )
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .child(Input::new(&self.custom_page_size_input).small()),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child("行"),
+                )
+                .into_any_element()
+        } else {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label(format!("每页 {cur_psz} 行"))
+                .dropdown_caret(true)
+                .tooltip("切换或自定义查询每页行数（1 ~ 10000）")
+                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                    menu = menu.min_w(px(164.0));
+                    for &sz in SQL_PAGE_SIZE_PRESETS {
+                        let g = grid_ent.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("每页 {sz} 行"))
+                                .checked(cur_psz == sz)
+                                .on_click(move |_, window, cx| {
+                                    g.update(cx, |this, cx| {
+                                        this.apply_page_size(sz, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    let g_custom = grid_ent.clone();
+                    menu.separator().item(
+                        PopupMenuItem::new("自定义每页行数…")
+                            .icon(IconName::Pencil)
+                            .on_click(move |_, window, cx| {
+                                g_custom.update(cx, |this, cx| {
+                                    this.begin_custom_page_size_edit(window, cx);
+                                });
+                            }),
+                    )
+                })
+                .into_any_element()
         }
     }
 
@@ -3917,7 +4105,7 @@ impl Render for ResultGridView {
             .child(hairline_v(14.0, &tokens))
             .child(div().w(px(SPACE_2XS)))
             .child(
-                tool_button("res-pane-collapse", IconName::ChevronDown, None)
+                zql_icon_button("res-pane-collapse", IconName::ChevronDown)
                     .tooltip("折叠结果区")
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_mode_1 {
@@ -3926,7 +4114,7 @@ impl Render for ResultGridView {
                     }),
             )
             .child(
-                tool_button("res-pane-normal", IconName::PanelBottom, None)
+                zql_icon_button("res-pane-normal", IconName::PanelBottom)
                     .tooltip("标准分屏")
                     .bg(if cur_mode == ResultsPaneMode::Normal {
                         ThemeTokens::color(tokens.surface_active)
@@ -3940,14 +4128,13 @@ impl Render for ResultGridView {
                     }),
             )
             .child(
-                tool_button(
+                zql_icon_button(
                     "res-pane-maximize",
                     if cur_mode == ResultsPaneMode::Maximized {
                         IconName::Minimize2
                     } else {
                         IconName::Maximize2
                     },
-                    None,
                 )
                 .tooltip(if cur_mode == ResultsPaneMode::Maximized {
                     "还原分屏"
@@ -3971,20 +4158,8 @@ impl Render for ResultGridView {
                 }),
             );
 
-        // Winc light-capsule result sub-tab bar (TOOLBAR_HEIGHT, clean `surface` canvas)
-        let mut tab_row = div()
-            .w_full()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_shrink_0()
-            .px(px(SPACE_LG))
-            .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_MD))
-            .overflow_hidden();
+        // Unified sub-toolbar result tab bar (`sub_toolbar` + `SegmentedControl::sm()`)
+        let mut tab_row = sub_toolbar(&tokens);
 
         let mut left_tabs = div()
             .h_full()
@@ -3993,80 +4168,6 @@ impl Render for ResultGridView {
             .gap(px(SPACE_XS))
             .min_w_0()
             .overflow_hidden();
-
-        type SubTabClickFn =
-            Box<dyn Fn(&mut ResultGridView, &mut Window, &mut Context<ResultGridView>)>;
-        let make_sub_tab = |id: SharedString,
-                            icon: IconName,
-                            icon_accent: u32,
-                            label: String,
-                            alert_dot: Option<u32>,
-                            active: bool,
-                            tokens: &ThemeTokens,
-                            on_click: SubTabClickFn,
-                            cx: &mut Context<ResultGridView>| {
-            let hover_bg = ThemeTokens::color(tokens.surface_hover);
-            let hover_fg = ThemeTokens::color(tokens.text);
-            let mut pill = div()
-                .id(id)
-                .relative()
-                .h(px(CONTROL_SM))
-                .px(px(SPACE_MD))
-                .rounded(ThemeTokens::radius_md())
-                .bg(if active {
-                    ThemeTokens::color(tokens.surface_subtle)
-                } else {
-                    ThemeTokens::transparent()
-                })
-                .border_1()
-                .border_color(if active {
-                    ThemeTokens::color(tokens.border_subtle)
-                } else {
-                    ThemeTokens::transparent()
-                })
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .flex_shrink_0()
-                .cursor_pointer()
-                .text_size(px(FONT_MD))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(ThemeTokens::color(if active {
-                    tokens.text
-                } else {
-                    tokens.text_secondary
-                }))
-                .hover(move |s| {
-                    if active {
-                        s.text_color(hover_fg)
-                    } else {
-                        s.bg(hover_bg).text_color(hover_fg)
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
-                )
-                .child(
-                    Icon::new(icon)
-                        .size(px(ICON_SM))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(if active {
-                            icon_accent
-                        } else {
-                            tokens.text_muted
-                        })),
-                )
-                .child(label);
-            if let Some(dot_hex) = alert_dot {
-                pill = pill.child(status_dot(dot_hex));
-            }
-            pill
-        };
 
         if is_empty_idle {
             left_tabs = left_tabs.child(
@@ -4081,21 +4182,20 @@ impl Render for ResultGridView {
                     .child("执行结果"),
             );
         } else {
+            let mut sub_tab_opts: Vec<SegmentedOption> = Vec::new();
             if self.results.is_empty() {
-                left_tabs = left_tabs.child(make_sub_tab(
-                    SharedString::from("res-tab-empty"),
-                    IconName::Table2,
-                    tokens.object_table,
-                    "结果".to_string(),
-                    None,
-                    self.sub_tab == ResultSubTab::Grid,
-                    &tokens,
-                    Box::new(|this, _, cx| {
-                        this.sub_tab = ResultSubTab::Grid;
-                        cx.notify();
-                    }),
-                    cx,
-                ));
+                let weak_empty = cx.weak_entity();
+                sub_tab_opts.push(
+                    SegmentedOption::new("res-tab-empty", "结果")
+                        .icon(IconName::Table2)
+                        .selected(self.sub_tab == ResultSubTab::Grid)
+                        .on_select(move |_, cx| {
+                            let _ = weak_empty.update(cx, |this, cx| {
+                                this.sub_tab = ResultSubTab::Grid;
+                                cx.notify();
+                            });
+                        }),
+                );
             } else {
                 for idx in 0..self.results.len() {
                     let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
@@ -4109,74 +4209,75 @@ impl Render for ResultGridView {
                         None if self.results.len() == 1 => format!("结果 ({row_cnt})"),
                         None => format!("结果 {} ({row_cnt})", idx + 1),
                     };
-                    left_tabs = left_tabs.child(make_sub_tab(
-                        SharedString::from(format!("res-tab-{idx}")),
-                        IconName::Table2,
-                        tokens.object_table,
-                        lbl,
-                        None,
-                        active,
-                        &tokens,
-                        Box::new(move |this, _, cx| {
-                            if this.active_result_idx != idx {
-                                if !this.can_replace_results(cx) {
-                                    return;
-                                }
-                                this.active_result_idx = idx;
-                                this.sync_active_result_to_views(false, cx);
-                            }
-                            this.sub_tab = ResultSubTab::Grid;
-                            this.clear_row_edit_state(cx);
-                            cx.notify();
-                        }),
-                        cx,
-                    ));
+                    let weak_res = cx.weak_entity();
+                    sub_tab_opts.push(
+                        SegmentedOption::new(SharedString::from(format!("res-tab-{idx}")), lbl)
+                            .icon(IconName::Table2)
+                            .selected(active)
+                            .on_select(move |_, cx| {
+                                let _ = weak_res.update(cx, |this, cx| {
+                                    if this.active_result_idx != idx {
+                                        if !this.can_replace_results(cx) {
+                                            return;
+                                        }
+                                        this.active_result_idx = idx;
+                                        this.sync_active_result_to_views(false, cx);
+                                    }
+                                    this.sub_tab = ResultSubTab::Grid;
+                                    this.clear_row_edit_state(cx);
+                                    cx.notify();
+                                });
+                            }),
+                    );
                 }
             }
 
-            let has_explain = self.has_explain(cx);
-            let has_script_failure = self.script_log.iter().any(|s| s.error.is_some());
-            left_tabs = left_tabs
-                .children(has_explain.then(|| {
-                    make_sub_tab(
-                        SharedString::from("res-sub-explain"),
-                        IconName::Zap,
-                        tokens.warning,
-                        "执行计划".to_string(),
-                        None,
-                        self.sub_tab == ResultSubTab::Explain,
-                        &tokens,
-                        Box::new(|this, _, cx| {
-                            this.sub_tab = ResultSubTab::Explain;
-                            cx.notify();
+            if self.has_explain(cx) {
+                let weak_exp = cx.weak_entity();
+                sub_tab_opts.push(
+                    SegmentedOption::new("res-sub-explain", "执行计划")
+                        .icon(IconName::Zap)
+                        .selected(self.sub_tab == ResultSubTab::Explain)
+                        .tone(SegmentedTone::Tinted(tokens.warning))
+                        .on_select(move |_, cx| {
+                            let _ = weak_exp.update(cx, |this, cx| {
+                                this.sub_tab = ResultSubTab::Explain;
+                                cx.notify();
+                            });
                         }),
-                        cx,
-                    )
-                }))
-                .children((!self.script_log.is_empty()).then(|| {
-                    make_sub_tab(
-                        SharedString::from("res-sub-log"),
-                        IconName::FileText,
-                        if has_script_failure {
-                            tokens.danger
+                );
+            }
+            if !self.script_log.is_empty() {
+                let has_script_failure = self.script_log.iter().any(|s| s.error.is_some());
+                let weak_log = cx.weak_entity();
+                let log_label = if has_script_failure {
+                    format!("日志 ({} · 有失败)", self.script_log.len())
+                } else {
+                    format!("日志 ({})", self.script_log.len())
+                };
+                sub_tab_opts.push(
+                    SegmentedOption::new("res-sub-log", log_label)
+                        .icon(IconName::FileText)
+                        .selected(self.sub_tab == ResultSubTab::ScriptLog)
+                        .tone(if has_script_failure {
+                            SegmentedTone::Danger
                         } else {
-                            tokens.primary
-                        },
-                        format!("日志 ({})", self.script_log.len()),
-                        has_script_failure.then_some(tokens.danger),
-                        self.sub_tab == ResultSubTab::ScriptLog,
-                        &tokens,
-                        Box::new(|this, _, cx| {
-                            this.sub_tab = ResultSubTab::ScriptLog;
-                            cx.notify();
+                            SegmentedTone::Normal
+                        })
+                        .on_select(move |_, cx| {
+                            let _ = weak_log.update(cx, |this, cx| {
+                                this.sub_tab = ResultSubTab::ScriptLog;
+                                cx.notify();
+                            });
                         }),
-                        cx,
-                    )
-                }));
+                );
+            }
 
-            // Execution elapsed time is shown exclusively in the bottom pagination/summary bar
-            // (and in the centered summary card for non-tabular DML/DDL results) to avoid duplicate
-            // elapsed readouts above and below the grid.
+            left_tabs = left_tabs.child(
+                SegmentedControl::new("res-sub-tabs")
+                    .sm()
+                    .items(sub_tab_opts),
+            );
         }
 
         // Right toolbar: filter input, inline edit/commit, export, + 3 pane-mode icons (hidden when empty)
@@ -4203,7 +4304,7 @@ impl Render for ResultGridView {
             };
             let filter_active = self.show_filter_builder || !col_filters.is_empty();
             right_tools = right_tools.child(
-                tool_button("res-toggle-col-filters", IconName::ListFilter, None)
+                zql_icon_button("res-toggle-col-filters", IconName::ListFilter)
                     .tooltip(filter_tip)
                     .bg(if filter_active {
                         ThemeTokens::color(tokens.surface_active)
@@ -4310,7 +4411,7 @@ impl Render for ResultGridView {
                 && let Some((raw_row, data_col)) = selected_editable_cell
             {
                 right_tools = right_tools.child(
-                    tool_button("res-inline-edit-btn", IconName::Pencil, None)
+                    zql_icon_button("res-inline-edit-btn", IconName::Pencil)
                         .tooltip("编辑当前行")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_row_edit(raw_row, data_col, window, cx);
@@ -4321,11 +4422,7 @@ impl Render for ResultGridView {
             if pending_edit_count > 0 {
                 right_tools = right_tools
                     .child(
-                        Button::new("res-inline-discard")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(IconName::Undo2)
+                        zql_icon_button("res-inline-discard", IconName::Undo2)
                             .tooltip(format!("放弃 {pending_edit_count} 处未提交修改"))
                             .disabled(self.committing)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4351,7 +4448,7 @@ impl Render for ResultGridView {
 
             let on_export = self.on_export.clone();
             right_tools = right_tools.child(
-                tool_button("res-export-btn", IconName::Download, None)
+                zql_icon_button("res-export-btn", IconName::Download)
                     .tooltip("导出查询结果")
                     .on_click(move |_, window, cx| {
                         if let Some(ref cb) = on_export {
@@ -4360,56 +4457,11 @@ impl Render for ResultGridView {
                     }),
             );
         } else if is_empty_idle {
-            let grid_ent_idle = cx.entity().clone();
-            let cur_psz = self.configured_page_size;
-            if self.editing_custom_page_size {
-                right_tools = right_tools
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("每页行数:"),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.0))
-                            .child(Input::new(&self.custom_page_size_input).small()),
-                    );
-            } else {
-                right_tools = right_tools.child(
-                    Button::new("res-idle-page-size")
-                        .ghost()
-                        .small()
-                        .label(format!("每页 {cur_psz} 行"))
-                        .dropdown_caret(true)
-                        .tooltip("设置查询每页返回的最大行数（1 ~ 10000）")
-                        .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                            menu = menu.min_w(px(164.0));
-                            for &sz in SQL_PAGE_SIZE_PRESETS {
-                                let g = grid_ent_idle.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("每页 {sz} 行"))
-                                        .checked(cur_psz == sz)
-                                        .on_click(move |_, window, cx| {
-                                            g.update(cx, |this, cx| {
-                                                this.apply_page_size(sz, window, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                            let g_custom = grid_ent_idle.clone();
-                            menu.separator().item(
-                                PopupMenuItem::new("自定义每页行数…")
-                                    .icon(IconName::Pencil)
-                                    .on_click(move |_, window, cx| {
-                                        g_custom.update(cx, |this, cx| {
-                                            this.begin_custom_page_size_edit(window, cx);
-                                        });
-                                    }),
-                            )
-                        }),
-                );
-            }
+            right_tools = right_tools.child(self.render_page_size_control(
+                "res-idle-page-size",
+                &tokens,
+                cx,
+            ));
         }
 
         right_tools = right_tools.child(pane_mode_controls);
@@ -4516,8 +4568,8 @@ impl Render for ResultGridView {
                     }
                 }
                 let mut stat_pill = div()
+                    .h(px(BADGE_HEIGHT))
                     .px(px(SPACE_SM))
-                    .py(px(1.0))
                     .rounded(ThemeTokens::radius_xs())
                     .bg(ThemeTokens::color(tokens.surface_inset))
                     .flex()
@@ -4526,7 +4578,8 @@ impl Render for ResultGridView {
                     .min_w_0()
                     .overflow_hidden()
                     .font_family(mono_font.clone())
-                    .text_size(px(FONT_XS));
+                    .text_size(px(FONT_XS))
+                    .line_height(px(BADGE_HEIGHT));
                 stat_pill = stat_pill.child(
                     div()
                         .truncate()
@@ -4546,65 +4599,7 @@ impl Render for ResultGridView {
                 left_meta = left_meta.child(stat_pill);
             }
 
-            let grid_ent_pager = cx.entity().clone();
-            let cur_psz = self.configured_page_size;
-            let page_size_ctrl = if self.editing_custom_page_size {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2XS))
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("每页"),
-                    )
-                    .child(
-                        div()
-                            .w(px(72.0))
-                            .child(Input::new(&self.custom_page_size_input).small()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                            .child("行"),
-                    )
-                    .into_any_element()
-            } else {
-                Button::new("res-footer-page-size")
-                    .ghost()
-                    .small()
-                    .label(format!("每页 {cur_psz} 行"))
-                    .dropdown_caret(true)
-                    .tooltip("切换或自定义查询每页行数（1 ~ 10000）")
-                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                        menu = menu.min_w(px(164.0));
-                        for &sz in SQL_PAGE_SIZE_PRESETS {
-                            let g = grid_ent_pager.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("每页 {sz} 行"))
-                                    .checked(cur_psz == sz)
-                                    .on_click(move |_, window, cx| {
-                                        g.update(cx, |this, cx| {
-                                            this.apply_page_size(sz, window, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                        let g_custom = grid_ent_pager.clone();
-                        menu.separator().item(
-                            PopupMenuItem::new("自定义每页行数…")
-                                .icon(IconName::Pencil)
-                                .on_click(move |_, window, cx| {
-                                    g_custom.update(cx, |this, cx| {
-                                        this.begin_custom_page_size_edit(window, cx);
-                                    });
-                                }),
-                        )
-                    })
-                    .into_any_element()
-            };
+            let page_size_ctrl = self.render_page_size_control("res-footer-page-size", &tokens, cx);
 
             let right_pager = div()
                 .flex()
@@ -4614,11 +4609,7 @@ impl Render for ResultGridView {
                 .child(page_size_ctrl)
                 .child(hairline_v(12.0, &tokens))
                 .child(
-                    Button::new("res-page-prev")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::ChevronLeft)
+                    zql_icon_button("res-page-prev", IconName::ChevronLeft)
                         .tooltip("上一页")
                         .disabled(disable_prev)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4636,11 +4627,7 @@ impl Render for ResultGridView {
                         .child(format!("第 {page_num} 页")),
                 )
                 .child(
-                    Button::new("res-page-next")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::ChevronRight)
+                    zql_icon_button("res-page-next", IconName::ChevronRight)
                         .tooltip("下一页")
                         .disabled(disable_next)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4896,7 +4883,7 @@ impl Render for ResultGridView {
                                 .p(px(SPACE_2XL))
                                 .child(
                                     div()
-                                        .size(px(40.0))
+                                        .size(px(ROW_LIST))
                                         .rounded(ThemeTokens::radius_lg())
                                         .bg(ok_bg)
                                         .border_1()
@@ -5007,351 +4994,112 @@ impl Render for ResultGridView {
                 self.conflict_focused = true;
                 window.focus(&self.conflict_focus, cx);
             }
-            let conflict_clone = conflict.clone();
-            let rows: Vec<_> = conflict_clone
+            let deleted_remotely = conflict.latest.is_none();
+            let rows: Vec<ConflictColumnRow> = conflict
                 .columns
                 .iter()
                 .map(|col| {
-                    let orig_val = conflict_clone.original.get(col);
-                    let mine_val = conflict_clone.mine.get(col);
-                    let live_val = conflict_clone.latest.as_ref().and_then(|m| m.get(col));
-                    let orig = orig_val
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "NULL".into());
-                    let mine = mine_val
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "NULL".into());
-                    let live = live_val.map(ToString::to_string).unwrap_or_else(|| {
-                        if conflict_clone.latest.is_none() {
-                            "(行已删除)".into()
-                        } else {
-                            "NULL".into()
-                        }
-                    });
-                    let mine_changed = mine != orig;
-                    let live_changed = live != orig;
-                    let true_conflict = mine_changed && live_changed && mine != live;
-                    let orig_is_null = orig_val.is_none_or(CellValue::is_null);
-                    let mine_is_null = mine_val.is_none_or(CellValue::is_null);
-                    let live_is_null =
-                        conflict_clone.latest.is_some() && live_val.is_none_or(CellValue::is_null);
-                    div()
-                        .w_full()
-                        .px(px(SPACE_LG))
-                        .py(px(SPACE_SM))
-                        .bg(if true_conflict {
-                            ThemeTokens::color_alpha(
-                                tokens.danger,
-                                if tokens.mode.is_dark() { 0.06 } else { 0.035 },
-                            )
-                        } else {
-                            ThemeTokens::transparent()
-                        })
-                        .border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_MD))
-                        .text_size(px(FONT_SM))
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex_shrink_0()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .truncate()
-                                .child(col.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(if orig_is_null {
-                                    null_pill(false, &tokens).into_any_element()
-                                } else {
-                                    div()
-                                        .font_family(mono_font.clone())
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .truncate()
-                                        .child(orig)
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .px(px(SPACE_XS))
-                                .py(px(1.0))
-                                .rounded(ThemeTokens::radius_xs())
-                                .bg(if mine_changed {
-                                    ThemeTokens::color(tokens.row_update_bg)
-                                } else {
-                                    ThemeTokens::transparent()
-                                })
-                                .child(if mine_is_null {
-                                    null_pill(mine_changed, &tokens).into_any_element()
-                                } else {
-                                    div()
-                                        .font_family(mono_font.clone())
-                                        .text_color(ThemeTokens::color(if mine_changed {
-                                            tokens.warning
-                                        } else {
-                                            tokens.text
-                                        }))
-                                        .truncate()
-                                        .child(mine)
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .px(px(SPACE_XS))
-                                .py(px(1.0))
-                                .rounded(ThemeTokens::radius_xs())
-                                .bg(if live_changed {
-                                    ThemeTokens::color(tokens.diff_del_bg)
-                                } else {
-                                    ThemeTokens::transparent()
-                                })
-                                .child(if live_is_null {
-                                    null_pill(false, &tokens).into_any_element()
-                                } else {
-                                    div()
-                                        .font_family(mono_font.clone())
-                                        .text_color(ThemeTokens::color(if live_changed {
-                                            tokens.danger
-                                        } else {
-                                            tokens.text
-                                        }))
-                                        .truncate()
-                                        .child(live)
-                                        .into_any_element()
-                                }),
-                        )
+                    let orig = conflict.original.get(col).unwrap_or(&CellValue::Null);
+                    let mine = conflict.mine.get(col).unwrap_or(&CellValue::Null);
+                    let latest_val = conflict
+                        .latest
+                        .as_ref()
+                        .map(|m| m.get(col).unwrap_or(&CellValue::Null));
+                    let kind = classify_conflict_column(orig, mine, latest_val);
+                    ConflictColumnRow {
+                        column: col.clone().into(),
+                        kind,
+                        original: ConflictCellDisplay::from_cell_value(
+                            orig,
+                            CellValue::as_display_string,
+                        ),
+                        mine: ConflictCellDisplay::from_cell_value(
+                            mine,
+                            CellValue::as_display_string,
+                        ),
+                        latest: latest_val.map(|v| {
+                            ConflictCellDisplay::from_cell_value(v, CellValue::as_display_string)
+                        }),
+                    }
                 })
                 .collect();
 
-            let retry_cb = self.on_retry.clone();
-            let backdrop = div()
-                .id("res-conflict-backdrop")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.conflict_focus)
-                .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
+            let close_weak = cx.weak_entity();
+            let on_cancel: OverlayCloseCallback = Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| {
                     this.conflict_modal = None;
                     this.conflict_focused = false;
                     cx.notify();
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        cx.stop_propagation();
+                });
+            });
+
+            let retry_cb = self.on_retry.clone();
+            let footer_actions = vec![
+                Button::new("res-conflict-refresh")
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label("放弃修改并刷新最新行")
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.conflict_modal = None;
                         this.conflict_focused = false;
+                        this.clear_row_edit_state(cx);
+                        this.table_state.update(cx, |st, cx| {
+                            st.delegate_mut().pending_edits.clear();
+                            st.refresh(cx);
+                        });
+                        if let Some(ref cb) = retry_cb {
+                            cb(window, cx);
+                        }
                         cx.notify();
-                    }
-                }))
-                .bg(tokens.overlay_scrim())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.conflict_modal = None;
-                    this.conflict_focused = false;
-                    cx.notify();
-                }))
-                .child(animate_modal_card(
-                    "res-conflict-anim",
-                    div()
-                        .id("res-conflict-card")
-                        .w(px(MODAL_WIDE_WIDTH))
-                        .max_h(px(560.0))
-                        .rounded(ThemeTokens::radius_lg())
-                        .bg(ThemeTokens::color(tokens.surface_raised))
-                        .border_1()
-                        .border_color(ThemeTokens::color_alpha(tokens.danger, 0.55))
-                        .shadow(tokens.popover_shadow())
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(3.0))
-                                    .flex_shrink_0()
-                                    .bg(ThemeTokens::color(tokens.danger)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .p(px(SPACE_XL))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_LG))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_MD))
-                                                    .child(
-                                                        Icon::new(IconName::TriangleAlert)
-                                                            .size(px(ICON_MD))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.danger,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_LG))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text,
-                                                            ))
-                                                            .child("行内编辑并发冲突"),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new("res-conflict-close-x")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(ComponentIconName::Close)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.conflict_modal = None;
-                                                        this.conflict_focused = false;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.danger))
-                                            .child(conflict_clone.message),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(SPACE_LG))
-                                            .py(px(SPACE_SM))
-                                            .bg(ThemeTokens::color(tokens.surface_subtle))
-                                            .rounded(ThemeTokens::radius_md())
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_MD))
-                                            .text_size(px(FONT_SM))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.text_secondary))
-                                            .child(div().w(px(120.0)).flex_shrink_0().child("列"))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .child("原始值"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_color(ThemeTokens::color(tokens.warning))
-                                                    .child("我的修改"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_color(ThemeTokens::color(tokens.danger))
-                                                    .child("线上最新"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("res-conflict-rows")
-                                            .flex_1()
-                                            .min_h_0()
-                                            .max_h(px(300.0))
-                                            .overflow_y_scrollbar()
-                                            .child(div().flex().flex_col().children(rows)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .gap(px(SPACE_MD))
-                                            .child(
-                                                Button::new("res-conflict-dismiss")
-                                                    .ghost()
-                                                    .label("稍后处理")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.conflict_modal = None;
-                                                        this.conflict_focused = false;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("res-conflict-refresh")
-                                                    .primary()
-                                                    .icon(IconName::RefreshCw)
-                                                    .label("放弃修改并刷新最新行")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.conflict_modal = None;
-                                                            this.conflict_focused = false;
-                                                            this.clear_row_edit_state(cx);
-                                                            this.table_state.update(cx, |st, cx| {
-                                                                st.delegate_mut()
-                                                                    .pending_edits
-                                                                    .clear();
-                                                                st.refresh(cx);
-                                                            });
-                                                            if let Some(ref cb) = retry_cb {
-                                                                cb(window, cx);
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            ),
-                ));
-            Some(window_overlay(window, OVERLAY_WORKSPACE_PRIORITY, backdrop))
+                    }))
+                    .into_any_element(),
+            ];
+
+            Some(render_conflict_modal(
+                ConflictModalSpec {
+                    id: "res-conflict".into(),
+                    title: "行内编辑并发冲突".into(),
+                    message: conflict.message.clone().into(),
+                    deleted_remotely,
+                    rows,
+                    focus_handle: self.conflict_focus.clone(),
+                    on_cancel,
+                    footer_actions,
+                },
+                window,
+                &tokens,
+            ))
         } else {
             self.conflict_focused = false;
             None
         };
 
         // Per-column independent operator filter builder strip
-        let col_filter_strip = (self.show_filter_builder
+        let col_filter_strip = if self.show_filter_builder
             && self.sub_tab == ResultSubTab::Grid
-            && !col_labels.is_empty())
-        .then(|| {
-            let sel_col_ix = self.draft_filter_col.min(col_labels.len().saturating_sub(1));
-            let sel_col_name = col_labels
-                .get(sel_col_ix)
-                .cloned()
-                .unwrap_or_else(|| "选择列".into());
+            && !col_labels.is_empty()
+        {
+            if self.filter_col_select_labels != col_labels {
+                self.filter_col_select_labels = col_labels.clone();
+                let items: Vec<FilterColSelectItem> = col_labels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| FilterColSelectItem {
+                        index,
+                        label: label.clone().into(),
+                    })
+                    .collect();
+                let sel_ix = self.draft_filter_col.min(items.len().saturating_sub(1));
+                self.draft_filter_col = sel_ix;
+                self.draft_filter_col_select.update(cx, |s, cx| {
+                    s.set_items(SearchableVec::new(items), window, cx);
+                    s.set_selected_index(Some(IndexPath::new(sel_ix)), window, cx);
+                });
+            }
             let sel_op = self.draft_filter_op;
             let takes_val = filter_operator_takes_value(sel_op);
-            let cols_for_menu = col_labels;
-            let this_ent_col = cx.entity().clone();
-            let this_ent_op = cx.entity().clone();
+            let weak_and = cx.weak_entity();
+            let weak_or = cx.weak_entity();
 
             let mut row = div()
                 .w_full()
@@ -5371,77 +5119,90 @@ impl Render for ResultGridView {
                         .gap(px(SPACE_SM))
                         .flex_wrap()
                         .child(
-                            Button::new("res-cf-logic")
-                                .ghost()
-                                .small()
-                                .label(if col_filter_logic == FilterLogic::And {
-                                    "逻辑: AND"
-                                } else {
-                                    "逻辑: OR"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let can_push =
-                                        this.table_state.read(cx).delegate().can_pushdown();
-                                    this.table_state.update(cx, |st, cx| {
-                                        let next = match st.delegate().column_filter_logic {
-                                            FilterLogic::And => FilterLogic::Or,
-                                            FilterLogic::Or => FilterLogic::And,
-                                        };
-                                        st.delegate_mut().column_filter_logic = next;
-                                        if !can_push {
-                                            st.delegate_mut().rebuild_visible();
-                                            st.refresh(cx);
-                                        }
-                                    });
-                                    if can_push {
-                                        this.trigger_pushdown(window, cx);
-                                    }
-                                    cx.notify();
-                                })),
+                            SegmentedControl::new("res-cf-logic-seg")
+                                .sm()
+                                .item(
+                                    SegmentedOption::new("res-cf-logic-and", "AND")
+                                        .selected(col_filter_logic == FilterLogic::And)
+                                        .tone(SegmentedTone::Tinted(tokens.primary))
+                                        .on_select(move |window, cx| {
+                                            let _ = weak_and.update(cx, |this, cx| {
+                                                let can_push = this
+                                                    .table_state
+                                                    .read(cx)
+                                                    .delegate()
+                                                    .can_pushdown();
+                                                let changed =
+                                                    this.table_state.update(cx, |st, cx| {
+                                                        if st.delegate().column_filter_logic
+                                                            == FilterLogic::And
+                                                        {
+                                                            return false;
+                                                        }
+                                                        st.delegate_mut().column_filter_logic =
+                                                            FilterLogic::And;
+                                                        if !can_push {
+                                                            st.delegate_mut().rebuild_visible();
+                                                            st.refresh(cx);
+                                                        }
+                                                        true
+                                                    });
+                                                if changed && can_push {
+                                                    this.trigger_pushdown(window, cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    SegmentedOption::new("res-cf-logic-or", "OR")
+                                        .selected(col_filter_logic == FilterLogic::Or)
+                                        .tone(SegmentedTone::Tinted(tokens.warning))
+                                        .on_select(move |window, cx| {
+                                            let _ = weak_or.update(cx, |this, cx| {
+                                                let can_push = this
+                                                    .table_state
+                                                    .read(cx)
+                                                    .delegate()
+                                                    .can_pushdown();
+                                                let changed =
+                                                    this.table_state.update(cx, |st, cx| {
+                                                        if st.delegate().column_filter_logic
+                                                            == FilterLogic::Or
+                                                        {
+                                                            return false;
+                                                        }
+                                                        st.delegate_mut().column_filter_logic =
+                                                            FilterLogic::Or;
+                                                        if !can_push {
+                                                            st.delegate_mut().rebuild_visible();
+                                                            st.refresh(cx);
+                                                        }
+                                                        true
+                                                    });
+                                                if changed && can_push {
+                                                    this.trigger_pushdown(window, cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
                         )
                         .child(
-                            Button::new("res-cf-col-select")
-                                .secondary()
-                                .small()
-                                .label(sel_col_name)
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu = menu.min_w(px(160.0)).max_h(px(260.0)).scrollable(true);
-                                    for (ix, name) in cols_for_menu.iter().enumerate() {
-                                        let ent = this_ent_col.clone();
-                                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                                            move |_, _, cx| {
-                                                ent.update(cx, |this, cx| {
-                                                    this.draft_filter_col = ix;
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
+                            div().w(px(164.0)).child(
+                                Select::new(&self.draft_filter_col_select)
+                                    .id("res-cf-col-select")
+                                    .small()
+                                    .menu_width(px(200.0)),
+                            ),
                         )
                         .child(
-                            Button::new("res-cf-op-select")
-                                .secondary()
-                                .small()
-                                .label(filter_operator_label(sel_op))
-                                .dropdown_caret(true)
-                                .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu = menu.min_w(px(150.0)).max_h(px(280.0)).scrollable(true);
-                                    for &(op, lbl, _) in RESULT_FILTER_OPERATORS {
-                                        let ent = this_ent_op.clone();
-                                        menu = menu.item(PopupMenuItem::new(lbl).on_click(
-                                            move |_, _, cx| {
-                                                ent.update(cx, |this, cx| {
-                                                    this.draft_filter_op = op;
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
+                            div().w(px(140.0)).child(
+                                Select::new(&self.draft_filter_op_select)
+                                    .id("res-cf-op-select")
+                                    .small()
+                                    .menu_width(px(164.0)),
+                            ),
                         )
                         .children(takes_val.then(|| {
                             div()
@@ -5505,11 +5266,7 @@ impl Render for ResultGridView {
                                         .child(summary),
                                 )
                                 .child(
-                                    Button::new(("res-cf-rm", ix))
-                                        .ghost()
-                                        .small()
-                                        .compact()
-                                        .icon(ComponentIconName::Close)
+                                    zql_icon_button(("res-cf-rm", ix), ComponentIconName::Close)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.remove_column_filter_rule(ix, window, cx);
                                         })),
@@ -5517,8 +5274,10 @@ impl Render for ResultGridView {
                         })),
                 );
             }
-            row
-        });
+            Some(row)
+        } else {
+            None
+        };
 
         div()
             .id("res-grid-root")
@@ -5592,6 +5351,16 @@ impl Render for ResultGridView {
                         .is_focused(window)
                     || this
                         .draft_filter_val_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || this
+                        .draft_filter_col_select
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || this
+                        .draft_filter_op_select
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)
