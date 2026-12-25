@@ -1,11 +1,13 @@
 use crate::i18n::{
     CommonMsg, EditableTableMsg,
     editable_table::{
-        format_batch_selected_count, format_cell_json_err, format_cell_modal_title,
-        format_col_bool_err, format_col_bool_parse_err, format_col_date_err,
-        format_col_datetime_err, format_col_int_err, format_col_int_parse_err, format_col_json_err,
-        format_col_not_null_err, format_col_num_err, format_col_num_parse_err,
-        format_csv_header_err, format_csv_row_err, format_fk_jump_menu,
+        format_batch_limit_exceeded, format_batch_selected_count, format_cell_json_err,
+        format_cell_modal_title, format_col_bool_err, format_col_bool_parse_err,
+        format_col_date_err, format_col_datetime_err, format_col_int_err, format_col_int_parse_err,
+        format_col_json_err, format_col_non_char_empty_err, format_col_not_null_err,
+        format_col_num_err, format_col_num_parse_err, format_col_uint_err,
+        format_col_uint_parse_err, format_csv_header_err, format_csv_row_err,
+        format_default_value_placeholder, format_fk_jump_menu,
         format_insert_row_col_validation_err, format_json_parse_err, format_row_col_validation_err,
         format_update_row_col_validation_err, format_validation_banner,
     },
@@ -31,9 +33,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 use zql_core::{
-    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, SortDirection,
-    TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
+    CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo, ResultColumn,
+    SortDirection, TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
     i18n::{Locale, current_locale},
+    sql_export::format_sql_inserts_quoted,
 };
 use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
 use zql_ui_shell::{
@@ -49,8 +52,18 @@ use zql_ui_shell::{
 
 /// Maximum local file size (10 MiB) staged directly as pending inserts for CSV/JSON import.
 pub const SMALL_IMPORT_STAGE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum number of cells allowed in a single batch column update (UI-14 safety guardrail).
+pub const MAX_BATCH_EDIT_CELLS: usize = 1000;
 const MAX_UNDO_STEPS: usize = 100;
 const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
+fn lookup_map_ci<'a>(map: &'a HashMap<String, CellValue>, col_name: &str) -> Option<&'a CellValue> {
+    map.get(col_name).or_else(|| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+            .map(|(_, v)| v)
+    })
+}
 
 fn cell_heap_bytes(val: &CellValue) -> usize {
     match val {
@@ -142,7 +155,8 @@ impl MenuRow {
                 .map(|cell| format_cell_copy(cell).replace(['\r', '\n'], " "))
                 .collect::<Vec<_>>()
                 .join("|"),
-            row_insert: format_row_insert_sql(
+            row_insert: format_row_insert_sql_for_db(
+                Some(store.db_type),
                 store.schema_name.as_deref(),
                 &store.table_name,
                 &store.columns,
@@ -182,8 +196,8 @@ pub struct StagedEditStore {
     pub updates: HashMap<usize, HashMap<String, CellValue>>,
     pub deletes: HashSet<usize>,
     pub selected_rows: HashSet<RowKey>,
-    /// Client-side type / NOT NULL validation errors keyed by visual `(row_ix, col_idx)`.
-    pub validation_errors: HashMap<(usize, usize), String>,
+    /// Client-side type / NOT NULL validation errors keyed by stable `(RowKey, col_idx)`.
+    pub validation_errors: HashMap<(RowKey, usize), String>,
 
     page_version: u64,
     undo_stack: Vec<EditHistory>,
@@ -266,6 +280,81 @@ impl StagedEditStore {
         }
     }
 
+    pub fn visual_row_for_key(&self, key: &RowKey) -> Option<usize> {
+        match key {
+            RowKey::Inserted(id) => self.inserts.iter().position(|r| &r.client_id == id),
+            RowKey::Existing(idx) if *idx < self.rows.len() => Some(self.inserts.len() + idx),
+            RowKey::Existing(_) => None,
+        }
+    }
+
+    pub fn is_primary_key_column(&self, col_name: &str) -> bool {
+        self.primary_keys
+            .iter()
+            .any(|pk| pk.eq_ignore_ascii_case(col_name))
+            || self
+                .columns
+                .iter()
+                .any(|c| c.primary_key && c.name.eq_ignore_ascii_case(col_name))
+    }
+
+    pub fn validation_error_at(&self, visual_row: usize, col_idx: usize) -> Option<&str> {
+        let key = self.row_key_at(visual_row)?;
+        self.validation_errors
+            .get(&(key, col_idx))
+            .map(String::as_str)
+    }
+
+    pub fn set_validation_error(&mut self, visual_row: usize, col_idx: usize, msg: String) {
+        if let Some(key) = self.row_key_at(visual_row) {
+            self.validation_errors.insert((key, col_idx), msg);
+        }
+    }
+
+    pub fn clear_validation_error(&mut self, visual_row: usize, col_idx: usize) {
+        if let Some(key) = self.row_key_at(visual_row) {
+            self.validation_errors.remove(&(key, col_idx));
+        }
+    }
+
+    /// Drop validation errors whose rows were removed/deleted or whose current values are now valid.
+    pub fn prune_validation_errors(&mut self) {
+        if self.validation_errors.is_empty() {
+            return;
+        }
+        let keys: Vec<(RowKey, usize)> = self.validation_errors.keys().cloned().collect();
+        for (key, col_idx) in keys {
+            let Some(visual_row) = self.visual_row_for_key(&key) else {
+                self.validation_errors.remove(&(key, col_idx));
+                continue;
+            };
+            if self.is_row_deleted(visual_row) {
+                self.validation_errors.remove(&(key, col_idx));
+                continue;
+            }
+            let Some(col) = self.columns.get(col_idx) else {
+                self.validation_errors.remove(&(key, col_idx));
+                continue;
+            };
+            let val = self.cell_value(visual_row, col_idx);
+            let is_insert = matches!(key, RowKey::Inserted(_));
+            if validate_cell_value(col, &val, self.db_type, is_insert).is_ok() {
+                self.validation_errors.remove(&(key, col_idx));
+            }
+        }
+    }
+
+    /// Return the first validation error sorted deterministically by visual `(row_ix, col_idx)`.
+    pub fn first_validation_error_visual(&self) -> Option<(usize, usize, String)> {
+        self.validation_errors
+            .iter()
+            .filter_map(|((key, col_idx), msg)| {
+                let row_ix = self.visual_row_for_key(key)?;
+                Some((row_ix, *col_idx, msg.clone()))
+            })
+            .min_by_key(|(r, c, _)| (*r, *c))
+    }
+
     fn menu_row(&self, visual_row: usize) -> Option<MenuRow> {
         Some(MenuRow {
             page_version: self.page_version,
@@ -307,10 +396,23 @@ impl StagedEditStore {
     }
 
     /// 仅确认已写入的批次，刷新失败或迟到均不能恢复已提交的新增行。
+    /// 同步从本地 `rows` 移除已提交删除行、重映射索引，并失效修改过主键行的旧 `row_locators`（P2-02）。
     pub(crate) fn acknowledge_commit(&mut self, sent: &StagedSnapshot) {
         self.page_version = self.page_version.wrapping_add(1);
         let inserted: HashSet<_> = sent.inserts.iter().map(|r| &r.client_id).collect();
         self.inserts.retain(|r| !inserted.contains(&r.client_id));
+
+        let pk_modified_indices: Vec<usize> = sent
+            .updates
+            .iter()
+            .filter_map(|(idx, changes)| {
+                changes
+                    .keys()
+                    .any(|k| self.is_primary_key_column(k))
+                    .then_some(*idx)
+            })
+            .collect();
+
         for (idx, changes) in &sent.updates {
             if let Some(row) = self.rows.get_mut(*idx) {
                 for (col, cell) in self.columns.iter().zip(row) {
@@ -323,13 +425,68 @@ impl StagedEditStore {
                 live.retain(|name, value| changes.get(name) != Some(value));
             }
         }
-        self.updates.retain(|_, cells| !cells.is_empty());
-        for idx in &sent.deletes {
-            self.deletes.remove(idx);
-            if let Some(locator) = self.row_locators.get_mut(*idx) {
+        for idx in pk_modified_indices {
+            if let Some(locator) = self.row_locators.get_mut(idx) {
                 *locator = None;
             }
         }
+        self.updates.retain(|_, cells| !cells.is_empty());
+
+        // Physically remove committed deleted rows from `self.rows` & `self.row_locators`
+        // and remap surviving `Existing(idx)` indices across `updates`, `deletes`, `selected_rows`.
+        if !sent.deletes.is_empty() {
+            let old_len = self.rows.len();
+            if self.row_locators.len() < old_len {
+                self.row_locators.resize(old_len, None);
+            }
+            let mut old_to_new: Vec<Option<usize>> = vec![None; old_len];
+            let mut new_rows = Vec::with_capacity(old_len);
+            let mut new_locators = Vec::with_capacity(old_len);
+            let old_rows = std::mem::take(&mut self.rows);
+            let old_locators = std::mem::take(&mut self.row_locators);
+            for (old_idx, (row, loc)) in old_rows.into_iter().zip(old_locators).enumerate() {
+                if sent.deletes.contains(&old_idx) {
+                    continue;
+                }
+                let new_idx = new_rows.len();
+                old_to_new[old_idx] = Some(new_idx);
+                new_rows.push(row);
+                new_locators.push(loc);
+            }
+            self.rows = new_rows;
+            self.row_locators = new_locators;
+
+            let old_updates = std::mem::take(&mut self.updates);
+            for (old_idx, cells) in old_updates {
+                if let Some(Some(new_idx)) = old_to_new.get(old_idx) {
+                    self.updates.insert(*new_idx, cells);
+                }
+            }
+
+            let old_deletes = std::mem::take(&mut self.deletes);
+            for old_idx in old_deletes {
+                if !sent.deletes.contains(&old_idx)
+                    && let Some(Some(new_idx)) = old_to_new.get(old_idx)
+                {
+                    self.deletes.insert(*new_idx);
+                }
+            }
+
+            let old_selected = std::mem::take(&mut self.selected_rows);
+            for key in old_selected {
+                match key {
+                    RowKey::Inserted(id) => {
+                        self.selected_rows.insert(RowKey::Inserted(id));
+                    }
+                    RowKey::Existing(old_idx) => {
+                        if let Some(Some(new_idx)) = old_to_new.get(old_idx) {
+                            self.selected_rows.insert(RowKey::Existing(*new_idx));
+                        }
+                    }
+                }
+            }
+        }
+
         self.validation_errors.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -433,6 +590,7 @@ impl StagedEditStore {
             .saturating_sub(history_estimated_bytes(&prev));
         let next = self.swap_history(prev);
         self.redo_stack.push(next);
+        self.prune_validation_errors();
         true
     }
 
@@ -445,6 +603,7 @@ impl StagedEditStore {
             .undo_bytes
             .saturating_add(history_estimated_bytes(&prev));
         self.undo_stack.push(prev);
+        self.prune_validation_errors();
         true
     }
 
@@ -466,9 +625,7 @@ impl StagedEditStore {
             return CellValue::Null;
         };
         if visual_row < self.inserts.len() {
-            return self.inserts[visual_row]
-                .values
-                .get(&col.name)
+            return lookup_map_ci(&self.inserts[visual_row].values, &col.name)
                 .cloned()
                 .unwrap_or(CellValue::Null);
         }
@@ -574,34 +731,26 @@ impl StagedEditStore {
         true
     }
 
-    /// Insert a new blank row initialized with column defaults or NULL.
+    /// Insert a new blank row leaving `DEFAULT` / auto-increment columns unset so the database
+    /// evaluates real `DEFAULT` expressions instead of pre-filling raw SQL text as literals (P1-02).
     pub fn insert_blank_row(&mut self) -> Option<String> {
         if !self.editable {
             return None;
         }
         self.push_undo();
-        let mut values = HashMap::new();
-        for col in &self.columns {
-            if let Some(def) = &col.default_value
-                && !col.auto_increment
-            {
-                values.insert(col.name.clone(), CellValue::String(def.clone()));
-            } else {
-                values.insert(col.name.clone(), CellValue::Null);
-            }
-        }
         let id = Uuid::new_v4().to_string();
         self.inserts.insert(
             0,
             PendingInsertRow {
                 client_id: id.clone(),
-                values,
+                values: HashMap::new(),
             },
         );
         Some(id)
     }
 
-    /// Stage parsed rows from a small (<=10MB) CSV or JSON import as pending inserts.
+    /// Stage parsed rows from a small (<=10MB) CSV or JSON import as pending inserts,
+    /// normalizing column names case-insensitively against table metadata (P2-01).
     pub fn stage_import_rows(&mut self, rows: Vec<HashMap<String, CellValue>>) -> usize {
         if !self.editable || rows.is_empty() {
             return 0;
@@ -609,9 +758,26 @@ impl StagedEditStore {
         self.push_undo();
         let count = rows.len();
         for map in rows {
+            let normalized = if self.columns.is_empty() {
+                map
+            } else {
+                let mut norm = HashMap::with_capacity(map.len());
+                for (raw_key, val) in map {
+                    if let Some(col) = self
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(&raw_key))
+                    {
+                        norm.insert(col.name.clone(), val);
+                    } else {
+                        norm.insert(raw_key, val);
+                    }
+                }
+                norm
+            };
             self.inserts.push(PendingInsertRow {
                 client_id: Uuid::new_v4().to_string(),
-                values: map,
+                values: normalized,
             });
         }
         count
@@ -627,6 +793,7 @@ impl StagedEditStore {
             let removed = self.inserts.remove(visual_row);
             self.selected_rows
                 .remove(&RowKey::Inserted(removed.client_id));
+            self.prune_validation_errors();
             return true;
         }
         let existing_idx = visual_row - self.inserts.len();
@@ -636,6 +803,7 @@ impl StagedEditStore {
         if !self.deletes.remove(&existing_idx) {
             self.deletes.insert(existing_idx);
         }
+        self.prune_validation_errors();
         true
     }
 
@@ -665,7 +833,71 @@ impl StagedEditStore {
         self.selected_rows.clear();
     }
 
-    /// Batch-update a single column across all currently selected rows.
+    fn eligible_batch_targets(&self) -> (Vec<usize>, HashSet<String>) {
+        let mut existing = Vec::new();
+        let mut inserts = HashSet::new();
+        for key in &self.selected_rows {
+            match key {
+                RowKey::Inserted(id) => {
+                    if self.inserts.iter().any(|r| &r.client_id == id) {
+                        inserts.insert(id.clone());
+                    }
+                }
+                RowKey::Existing(idx) => {
+                    if *idx < self.rows.len() && !self.deletes.contains(idx) {
+                        existing.push(*idx);
+                    }
+                }
+            }
+        }
+        (existing, inserts)
+    }
+
+    fn apply_batch_value_unchecked(
+        &mut self,
+        col_idx: usize,
+        canonical: &str,
+        value: CellValue,
+        existing_targets: &[usize],
+        insert_targets: &HashSet<String>,
+    ) -> usize {
+        self.push_undo();
+        let mut changed = 0;
+        for &idx in existing_targets {
+            let Some(row) = self.rows.get(idx) else {
+                continue;
+            };
+            if row.get(col_idx).unwrap_or(&CellValue::Null) == &value {
+                if let Some(entry) = self.updates.get_mut(&idx) {
+                    entry.remove(canonical);
+                    if entry.is_empty() {
+                        self.updates.remove(&idx);
+                    }
+                }
+            } else {
+                self.updates
+                    .entry(idx)
+                    .or_default()
+                    .insert(canonical.to_string(), value.clone());
+            }
+            self.validation_errors
+                .remove(&(RowKey::Existing(idx), col_idx));
+            changed += 1;
+        }
+        if !insert_targets.is_empty() {
+            for row in &mut self.inserts {
+                if insert_targets.contains(&row.client_id) {
+                    row.values.insert(canonical.to_string(), value.clone());
+                    self.validation_errors
+                        .remove(&(RowKey::Inserted(row.client_id.clone()), col_idx));
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Batch-update a single non-PK column across all non-deleted selected rows (capped at 1000 cells).
     pub fn batch_update_column(&mut self, col_name: &str, value: CellValue) -> usize {
         if !self.editable || self.selected_rows.is_empty() {
             return 0;
@@ -678,46 +910,116 @@ impl StagedEditStore {
             return 0;
         };
         let canonical = self.columns[col_idx].name.clone();
-        self.push_undo();
+        if self.is_primary_key_column(&canonical) {
+            return 0;
+        }
+        let (existing_targets, insert_targets) = self.eligible_batch_targets();
+        let total = existing_targets.len() + insert_targets.len();
+        if total == 0 || total > MAX_BATCH_EDIT_CELLS {
+            return 0;
+        }
+        self.apply_batch_value_unchecked(
+            col_idx,
+            &canonical,
+            value,
+            &existing_targets,
+            &insert_targets,
+        )
+    }
 
-        let mut selected_inserts = HashSet::new();
-        let mut changed = 0;
-        for key in &self.selected_rows {
-            match key {
-                RowKey::Inserted(id) => {
-                    selected_inserts.insert(id.as_str());
-                }
-                RowKey::Existing(idx) => {
-                    let idx = *idx;
-                    let Some(row) = self.rows.get(idx) else {
-                        continue;
-                    };
-                    if row.get(col_idx).unwrap_or(&CellValue::Null) == &value {
-                        if let Some(entry) = self.updates.get_mut(&idx) {
-                            entry.remove(&canonical);
-                            if entry.is_empty() {
-                                self.updates.remove(&idx);
-                            }
-                        }
-                    } else {
-                        self.updates
-                            .entry(idx)
-                            .or_default()
-                            .insert(canonical.clone(), value.clone());
-                    }
-                    changed += 1;
-                }
-            }
+    /// Strictly parse & validate a batch-bar raw text input against column metadata and guardrails
+    /// (forbids PK columns, skips deleted rows, enforces 1000-cell cap, parses typed values).
+    pub fn batch_update_column_from_input(
+        &mut self,
+        col_name: &str,
+        raw: &str,
+    ) -> Result<usize, String> {
+        let locale = current_locale();
+        if !self.editable || self.selected_rows.is_empty() {
+            return Ok(0);
         }
-        if !selected_inserts.is_empty() {
-            for row in &mut self.inserts {
-                if selected_inserts.contains(row.client_id.as_str()) {
-                    row.values.insert(canonical.clone(), value.clone());
-                    changed += 1;
-                }
-            }
+        let Some(col_idx) = self
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(col_name))
+        else {
+            return Ok(0);
+        };
+        let col = self.columns[col_idx].clone();
+        if self.is_primary_key_column(&col.name) {
+            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
         }
-        changed
+        let (existing_targets, insert_targets) = self.eligible_batch_targets();
+        let total = existing_targets.len() + insert_targets.len();
+        if total == 0 {
+            return Err(EditableTableMsg::BatchErrNoEligibleRows.get(locale).into());
+        }
+        if total > MAX_BATCH_EDIT_CELLS {
+            return Err(format_batch_limit_exceeded(
+                total,
+                MAX_BATCH_EDIT_CELLS,
+                locale,
+            ));
+        }
+        // Validate against the stricter constraint (existing rows cannot fall back to DEFAULT/AI).
+        let is_insert_only = existing_targets.is_empty();
+        let typed = parse_typed_cell_input(raw, &col, self.db_type, is_insert_only)?;
+        Ok(self.apply_batch_value_unchecked(
+            col_idx,
+            &col.name,
+            typed,
+            &existing_targets,
+            &insert_targets,
+        ))
+    }
+
+    /// Strictly validate and apply an explicit `CellValue` (e.g. `NULL` or `""`) in batch mode.
+    pub fn batch_set_column_value(
+        &mut self,
+        col_name: &str,
+        value: CellValue,
+    ) -> Result<usize, String> {
+        let locale = current_locale();
+        if !self.editable || self.selected_rows.is_empty() {
+            return Ok(0);
+        }
+        let Some(col_idx) = self
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(col_name))
+        else {
+            return Ok(0);
+        };
+        let col = self.columns[col_idx].clone();
+        if self.is_primary_key_column(&col.name) {
+            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
+        }
+        let (existing_targets, insert_targets) = self.eligible_batch_targets();
+        let total = existing_targets.len() + insert_targets.len();
+        if total == 0 {
+            return Err(EditableTableMsg::BatchErrNoEligibleRows.get(locale).into());
+        }
+        if total > MAX_BATCH_EDIT_CELLS {
+            return Err(format_batch_limit_exceeded(
+                total,
+                MAX_BATCH_EDIT_CELLS,
+                locale,
+            ));
+        }
+        if matches!(&value, CellValue::String(s) if s.is_empty())
+            && !supports_empty_string_value(&col.type_name)
+        {
+            return Err(EditableTableMsg::BatchErrEmptyStringForbidden.get(locale).into());
+        }
+        let is_insert_only = existing_targets.is_empty();
+        validate_cell_value(&col, &value, self.db_type, is_insert_only)?;
+        Ok(self.apply_batch_value_unchecked(
+            col_idx,
+            &col.name,
+            value,
+            &existing_targets,
+            &insert_targets,
+        ))
     }
 
     /// Mark all selected existing rows as deleted and drop selected pending inserts.
@@ -747,10 +1049,12 @@ impl StagedEditStore {
             self.inserts
                 .retain(|r| !drop_insert_ids.contains(&r.client_id));
         }
+        self.prune_validation_errors();
         count
     }
 
-    /// Duplicate all selected rows into staged pending inserts (clearing auto-increment PKs).
+    /// Duplicate all selected rows into staged pending inserts (clearing BOTH auto-increment
+    /// and non-auto-increment primary key columns to avoid PK collisions — UI-14).
     pub fn batch_duplicate_selected(&mut self) -> usize {
         if !self.editable || self.selected_rows.is_empty() {
             return 0;
@@ -766,7 +1070,7 @@ impl StagedEditStore {
             }
             let mut map = HashMap::new();
             for (c_idx, col) in self.columns.iter().enumerate() {
-                if col.auto_increment {
+                if col.auto_increment || self.is_primary_key_column(&col.name) {
                     map.insert(col.name.clone(), CellValue::Null);
                 } else {
                     map.insert(col.name.clone(), self.cell_value(visual_row, c_idx));
@@ -797,42 +1101,47 @@ impl StagedEditStore {
     }
 
     /// Validate all staged inserts and updates against column types and `NOT NULL` constraints.
-    /// Populates `self.validation_errors` and returns all violations.
+    /// Populates `self.validation_errors` (keyed by stable `RowKey`) and returns visual violations.
     pub fn validate_staged(&mut self) -> Vec<((usize, usize), String)> {
         self.validation_errors.clear();
         let insert_count = self.inserts.len();
         let db_type = self.db_type;
 
-        for (i_idx, ins) in self.inserts.iter().enumerate() {
+        for ins in &self.inserts {
+            let row_key = RowKey::Inserted(ins.client_id.clone());
             for (c_idx, col) in self.columns.iter().enumerate() {
-                let val = ins.values.get(&col.name).unwrap_or(&CellValue::Null);
-                if col.auto_increment && val.is_null() {
+                let val = lookup_map_ci(&ins.values, &col.name).unwrap_or(&CellValue::Null);
+                if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
                     continue;
                 }
                 if let Err(msg) = validate_cell_value(col, val, db_type, true) {
-                    self.validation_errors.insert((i_idx, c_idx), msg);
+                    self.validation_errors.insert((row_key.clone(), c_idx), msg);
                 }
             }
         }
 
         for (&row_idx, modified) in &self.updates {
-            if self.deletes.contains(&row_idx) {
+            if self.deletes.contains(&row_idx) || row_idx >= self.rows.len() {
                 continue;
             }
-            let visual_row = insert_count + row_idx;
+            let row_key = RowKey::Existing(row_idx);
             for (c_idx, col) in self.columns.iter().enumerate() {
                 if let Some(val) = modified.get(&col.name)
                     && let Err(msg) = validate_cell_value(col, val, db_type, false)
                 {
-                    self.validation_errors.insert((visual_row, c_idx), msg);
+                    self.validation_errors.insert((row_key.clone(), c_idx), msg);
                 }
             }
         }
 
-        let mut list: Vec<_> = self
+        let _ = insert_count;
+        let mut list: Vec<((usize, usize), String)> = self
             .validation_errors
             .iter()
-            .map(|(&k, v)| (k, v.clone()))
+            .filter_map(|((key, c_idx), msg)| {
+                let visual_row = self.visual_row_for_key(key)?;
+                Some(((visual_row, *c_idx), msg.clone()))
+            })
             .collect();
         list.sort_by_key(|(k, _)| *k);
         list
@@ -845,24 +1154,24 @@ impl StagedEditStore {
         production_confirmation: Option<String>,
     ) -> ZqlResult<DataChangeBatch> {
         let locale = current_locale();
-        if let Some(((r, c), msg)) = self.validation_errors.iter().next() {
+        if let Some((r, c, msg)) = self.first_validation_error_visual() {
             let col_name = self
                 .columns
-                .get(*c)
+                .get(c)
                 .map(|col| col.name.as_str())
                 .unwrap_or("?");
             return Err(ZqlError::bad_request(format_row_col_validation_err(
                 r + 1,
                 col_name,
-                msg,
+                &msg,
                 locale,
             )));
         }
         // Also validate staged rows on the fly so invalid NULLs/types can never slip through
         for (i_idx, ins) in self.inserts.iter().enumerate() {
             for col in &self.columns {
-                let val = ins.values.get(&col.name).unwrap_or(&CellValue::Null);
-                if col.auto_increment && val.is_null() {
+                let val = lookup_map_ci(&ins.values, &col.name).unwrap_or(&CellValue::Null);
+                if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
                     continue;
                 }
                 if let Err(msg) = validate_cell_value(col, val, self.db_type, true) {
@@ -896,8 +1205,10 @@ impl StagedEditStore {
         for ins in &self.inserts {
             let mut clean = HashMap::new();
             for col in &self.columns {
-                if let Some(val) = ins.values.get(&col.name) {
-                    if col.auto_increment && val.is_null() {
+                if let Some(val) = lookup_map_ci(&ins.values, &col.name) {
+                    // Omit auto-increment or DEFAULT columns left unset/NULL so the database
+                    // evaluates native DEFAULT expressions (P1-02).
+                    if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
                         continue;
                     }
                     clean.insert(col.name.clone(), val.clone());
@@ -1005,10 +1316,12 @@ impl StagedEditStore {
 
     /// Apply conflict resolution for `row_idx`:
     /// - `keep_mine == true` & `latest == Some(...)`: updates baseline `rows[row_idx]` to `latest`
-    ///   so subsequent optimistic concurrency checks pass while keeping user's staged `updates`.
-    /// - `keep_mine == true` & `latest == None`: target row was deleted in DB; converts the user's
-    ///   merged row into a staged `PendingInsertRow` and drops the stale update/delete so `UPDATE`
-    ///   is never re-attempted on a missing row.
+    ///   so subsequent optimistic concurrency checks pass while keeping user's staged `updates` or `deletes`.
+    /// - `latest == None` & row was marked for `DELETE` (`self.deletes.contains(&row_idx)`):
+    ///   remote deletion already satisfies the user's delete intent — clears pending delete/update
+    ///   and NEVER converts it into a `PendingInsertRow` (P2-03).
+    /// - `keep_mine == true` & `latest == None` (for an edited row): target row was deleted in DB;
+    ///   converts the user's merged row into a staged `PendingInsertRow` and drops the stale update.
     /// - `keep_mine == false`: updates `rows[row_idx]` to `latest` and clears staged update/delete
     ///   for that row ("Take Latest").
     pub fn resolve_conflict(
@@ -1019,6 +1332,7 @@ impl StagedEditStore {
     ) {
         self.page_version = self.page_version.wrapping_add(1);
         self.push_undo();
+        let is_pending_delete = self.deletes.contains(&row_idx);
         if let Some(latest_map) = latest {
             if let Some(row) = self.rows.get_mut(row_idx) {
                 for (c_idx, col) in self.columns.iter().enumerate() {
@@ -1033,6 +1347,10 @@ impl StagedEditStore {
                 self.updates.remove(&row_idx);
                 self.deletes.remove(&row_idx);
             }
+        } else if is_pending_delete {
+            // Row was already deleted remotely and user wanted to delete it: deletion is achieved.
+            self.updates.remove(&row_idx);
+            self.deletes.remove(&row_idx);
         } else if keep_mine {
             // Row was deleted remotely: convert local edits into a new pending insert instead of
             // retrying UPDATE against a nonexistent row.
@@ -1055,6 +1373,7 @@ impl StagedEditStore {
             self.updates.remove(&row_idx);
             self.deletes.remove(&row_idx);
         }
+        self.prune_validation_errors();
     }
 }
 
@@ -1082,12 +1401,53 @@ pub fn validate_cell_value(
     let ty = col.type_name.trim().to_ascii_uppercase();
     let base_ty = ty.split('(').next().unwrap_or(&ty).trim();
 
+    if matches!(val, CellValue::String(s) if s.is_empty())
+        && !supports_empty_string_value(&col.type_name)
+    {
+        return Err(format_col_non_char_empty_err(
+            &col.name,
+            &col.type_name,
+            locale,
+        ));
+    }
+
+    if is_unsigned_integer_column_type(&ty, base_ty) {
+        match val {
+            CellValue::Int(n) if *n >= 0 => return Ok(()),
+            CellValue::String(s) if s.trim().parse::<u64>().is_ok() => return Ok(()),
+            other => {
+                return Err(format_col_uint_err(
+                    &col.name,
+                    &col.type_name,
+                    &other.to_string(),
+                    locale,
+                ));
+            }
+        }
+    }
+
     if is_integer_column_type(base_ty) {
         match val {
             CellValue::Int(_) => return Ok(()),
             CellValue::String(s) if s.trim().parse::<i64>().is_ok() => return Ok(()),
             other => {
                 return Err(format_col_int_err(
+                    &col.name,
+                    &col.type_name,
+                    &other.to_string(),
+                    locale,
+                ));
+            }
+        }
+    }
+
+    if is_decimal_column_type(base_ty) {
+        match val {
+            CellValue::Int(_) => return Ok(()),
+            CellValue::Float(f) if f.is_finite() => return Ok(()),
+            CellValue::String(s) if is_valid_decimal_literal(s.trim()) => return Ok(()),
+            other => {
+                return Err(format_col_num_err(
                     &col.name,
                     &col.type_name,
                     &other.to_string(),
@@ -1161,6 +1521,46 @@ pub fn validate_cell_value(
     Ok(())
 }
 
+/// Validate strict SQL decimal literal syntax (arbitrary precision, no NaN/Inf).
+pub fn is_valid_decimal_literal(s: &str) -> bool {
+    let body = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    let (mantissa, exp) = match body.find(['e', 'E']) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if let Some(e) = exp {
+        let e_digits = e
+            .strip_prefix('+')
+            .or_else(|| e.strip_prefix('-'))
+            .unwrap_or(e);
+        if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_unsigned_integer_column_type(ty_upper: &str, base_ty: &str) -> bool {
+    matches!(base_ty, "UINT8" | "UINT16" | "UINT32" | "UINT64")
+        || (is_integer_column_type(base_ty) && ty_upper.contains("UNSIGNED"))
+}
+
 fn is_integer_column_type(base_ty: &str) -> bool {
     matches!(
         base_ty,
@@ -1186,14 +1586,14 @@ fn is_integer_column_type(base_ty: &str) -> bool {
     ) || (base_ty.contains("INT") && !base_ty.contains("POINT") && !base_ty.contains("INTERVAL"))
 }
 
-fn is_float_column_type(base_ty: &str) -> bool {
-    base_ty.contains("FLOAT")
-        || base_ty.contains("DOUBLE")
-        || base_ty.contains("REAL")
-        || base_ty.contains("DECIMAL")
+fn is_decimal_column_type(base_ty: &str) -> bool {
+    base_ty.contains("DECIMAL")
         || base_ty.contains("NUMERIC")
-        || base_ty == "MONEY"
-        || base_ty == "NUMBER"
+        || matches!(base_ty, "DEC" | "FIXED" | "MONEY" | "SMALLMONEY" | "NUMBER")
+}
+
+fn is_float_column_type(base_ty: &str) -> bool {
+    base_ty.contains("FLOAT") || base_ty.contains("DOUBLE") || base_ty.contains("REAL")
 }
 
 fn is_bool_column_type(base_ty: &str) -> bool {
@@ -1212,6 +1612,32 @@ fn is_datetime_column_type(base_ty: &str) -> bool {
     base_ty.starts_with("DATETIME") || base_ty.starts_with("TIMESTAMP")
 }
 
+fn is_binary_column_type(base_ty: &str) -> bool {
+    base_ty.contains("BLOB")
+        || base_ty == "BYTEA"
+        || base_ty.contains("BINARY")
+        || base_ty == "RAW"
+        || base_ty == "LONG RAW"
+        || base_ty == "IMAGE"
+}
+
+/// Returns `true` when empty string `""` is meaningful for this column type (character/text/json/unknown).
+/// Strict numeric, decimal, boolean, temporal, and binary columns reject `""`.
+pub fn supports_empty_string_value(type_name: &str) -> bool {
+    let ty = type_name.trim().to_ascii_uppercase();
+    let base_ty = ty.split('(').next().unwrap_or(&ty).trim();
+    if base_ty.is_empty() {
+        return true;
+    }
+    !(is_integer_column_type(base_ty)
+        || is_decimal_column_type(base_ty)
+        || is_float_column_type(base_ty)
+        || is_bool_column_type(base_ty)
+        || is_date_column_type(base_ty)
+        || is_datetime_column_type(base_ty)
+        || is_binary_column_type(base_ty))
+}
+
 fn is_valid_sql_date(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
@@ -1225,37 +1651,47 @@ fn is_valid_sql_datetime(s: &str) -> bool {
         || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-/// Strictly parse & validate an edited inline input string against `col` metadata.
-/// Returns `Ok(None)` if unchanged, `Ok(Some(typed))` if valid, or `Err(reason)` if type / NOT NULL fails
-/// (never silently downgrades invalid int/float/bool/json/date to `CellValue::String`).
-pub fn parse_and_validate_inline_edit(
+/// Parse & validate a raw user text string against `col` metadata (shared by inline edit,
+/// cell editor modal, and batch column update). Preserves arbitrary-precision `DECIMAL`/`NUMERIC`/
+/// `NUMBER`/`MONEY` as exact `CellValue::String` (P1-01) and supports full `u64` unsigned range.
+pub fn parse_typed_cell_input(
     raw: &str,
-    initial_text: &str,
-    original_val: &CellValue,
     col: &ColumnInfo,
     db_type: DbType,
     is_insert: bool,
-) -> Result<Option<CellValue>, String> {
-    if raw == initial_text {
-        return Ok(None);
-    }
+) -> Result<CellValue, String> {
     let trimmed = raw.trim();
     let ty_upper = col.type_name.trim().to_ascii_uppercase();
     let base_ty = ty_upper.split('(').next().unwrap_or(&ty_upper).trim();
 
-    if trimmed.is_empty() && (is_integer_column_type(base_ty)
-        || is_float_column_type(base_ty)
-        || is_bool_column_type(base_ty)
-        || is_date_column_type(base_ty)
-        || is_datetime_column_type(base_ty)
-        || is_json_column_type(base_ty))
+    if trimmed.is_empty()
+        && (is_integer_column_type(base_ty)
+            || is_decimal_column_type(base_ty)
+            || is_float_column_type(base_ty)
+            || is_bool_column_type(base_ty)
+            || is_date_column_type(base_ty)
+            || is_datetime_column_type(base_ty)
+            || is_json_column_type(base_ty))
     {
         validate_cell_value(col, &CellValue::Null, db_type, is_insert)?;
-        return Ok(Some(CellValue::Null));
+        return Ok(CellValue::Null);
     }
 
     let locale = current_locale();
-    let val = if is_integer_column_type(base_ty) || matches!(original_val, CellValue::Int(_)) {
+    let val = if is_unsigned_integer_column_type(&ty_upper, base_ty) {
+        match trimmed.parse::<u64>() {
+            Ok(n) if n <= i64::MAX as u64 => CellValue::Int(n as i64),
+            Ok(_) => CellValue::String(trimmed.to_string()),
+            Err(_) => {
+                return Err(format_col_uint_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
+                ));
+            }
+        }
+    } else if is_integer_column_type(base_ty) {
         match trimmed.parse::<i64>() {
             Ok(n) => CellValue::Int(n),
             Err(_) => {
@@ -1267,7 +1703,19 @@ pub fn parse_and_validate_inline_edit(
                 ));
             }
         }
-    } else if is_float_column_type(base_ty) || matches!(original_val, CellValue::Float(_)) {
+    } else if is_decimal_column_type(base_ty) {
+        if is_valid_decimal_literal(trimmed) {
+            // Preserve exact decimal text without IEEE 754 f64 precision loss (P1-01).
+            CellValue::String(trimmed.to_string())
+        } else {
+            return Err(format_col_num_parse_err(
+                &col.name,
+                &col.type_name,
+                raw,
+                locale,
+            ));
+        }
+    } else if is_float_column_type(base_ty) {
         match trimmed.parse::<f64>() {
             Ok(f) if f.is_finite() => CellValue::Float(f),
             _ => {
@@ -1279,7 +1727,7 @@ pub fn parse_and_validate_inline_edit(
                 ));
             }
         }
-    } else if is_bool_column_type(base_ty) || matches!(original_val, CellValue::Bool(_)) {
+    } else if is_bool_column_type(base_ty) {
         match trimmed.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "t" => CellValue::Bool(true),
             "false" | "0" | "no" | "f" => CellValue::Bool(false),
@@ -1297,6 +1745,71 @@ pub fn parse_and_validate_inline_edit(
     };
 
     validate_cell_value(col, &val, db_type, is_insert)?;
+    Ok(val)
+}
+
+/// Strictly parse & validate an edited inline input string against `col` metadata.
+/// Returns `Ok(None)` if unchanged, `Ok(Some(typed))` if valid, or `Err(reason)` if type / NOT NULL fails
+/// (never silently downgrades invalid int/float/bool/json/date to `CellValue::String`).
+pub fn parse_and_validate_inline_edit(
+    raw: &str,
+    initial_text: &str,
+    original_val: &CellValue,
+    col: &ColumnInfo,
+    db_type: DbType,
+    is_insert: bool,
+) -> Result<Option<CellValue>, String> {
+    if raw == initial_text {
+        return Ok(None);
+    }
+    let ty_upper = col.type_name.trim().to_ascii_uppercase();
+    let base_ty = ty_upper.split('(').next().unwrap_or(&ty_upper).trim();
+    if !base_ty.is_empty() {
+        return parse_typed_cell_input(raw, col, db_type, is_insert).map(Some);
+    }
+    let trimmed = raw.trim();
+    let locale = current_locale();
+    let val = if matches!(original_val, CellValue::Int(_)) {
+        match trimmed.parse::<i64>() {
+            Ok(n) => CellValue::Int(n),
+            Err(_) => {
+                return Err(format_col_int_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
+                ));
+            }
+        }
+    } else if matches!(original_val, CellValue::Float(_)) {
+        match trimmed.parse::<f64>() {
+            Ok(f) if f.is_finite() => CellValue::Float(f),
+            _ => {
+                return Err(format_col_num_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
+                ));
+            }
+        }
+    } else if matches!(original_val, CellValue::Bool(_)) {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "t" => CellValue::Bool(true),
+            "false" | "0" | "no" | "f" => CellValue::Bool(false),
+            _ => {
+                return Err(format_col_bool_parse_err(
+                    &col.name,
+                    &col.type_name,
+                    raw,
+                    locale,
+                ));
+            }
+        }
+    } else {
+        CellValue::String(raw.to_string())
+    };
+    validate_cell_value(col, &val, db_type, is_insert)?;
     Ok(Some(val))
 }
 
@@ -1313,23 +1826,31 @@ pub fn parse_inline_edit_value(
         return None;
     }
     let trimmed = raw.trim();
-    let ty_upper = col_type.unwrap_or("").to_ascii_uppercase();
+    let ty_upper = col_type.unwrap_or("").trim().to_ascii_uppercase();
+    let base_ty = ty_upper.split('(').next().unwrap_or(&ty_upper).trim();
+    if is_decimal_column_type(base_ty) {
+        return Some(CellValue::String(trimmed.to_string()));
+    }
+    if is_unsigned_integer_column_type(&ty_upper, base_ty) {
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(if n <= i64::MAX as u64 {
+                CellValue::Int(n as i64)
+            } else {
+                CellValue::String(trimmed.to_string())
+            });
+        }
+        return Some(CellValue::String(raw.to_string()));
+    }
     let is_int_type = matches!(original_val, CellValue::Int(_))
-        || ty_upper.contains("INT")
-        || ty_upper == "SERIAL"
-        || ty_upper == "BIGSERIAL";
+        || is_integer_column_type(base_ty);
     let is_float_type = matches!(original_val, CellValue::Float(_))
-        || ty_upper.contains("FLOAT")
-        || ty_upper.contains("DOUBLE")
-        || ty_upper.contains("REAL")
-        || ty_upper.contains("DECIMAL")
-        || ty_upper.contains("NUMERIC");
-    let is_bool_type = matches!(original_val, CellValue::Bool(_)) || ty_upper.contains("BOOL");
+        || is_float_column_type(base_ty);
+    let is_bool_type = matches!(original_val, CellValue::Bool(_)) || is_bool_column_type(base_ty);
 
     if is_int_type && let Ok(n) = trimmed.parse::<i64>() {
         return Some(CellValue::Int(n));
     }
-    if is_float_type && let Ok(f) = trimmed.parse::<f64>() {
+    if is_float_type && let Ok(f) = trimmed.parse::<f64>() && f.is_finite() {
         return Some(CellValue::Float(f));
     }
     if is_bool_type {
@@ -1367,34 +1888,44 @@ pub fn format_row_text(values: &[CellValue]) -> String {
         .join(" | ")
 }
 
-/// Format a row as a standalone `INSERT INTO ... VALUES (...)` SQL statement.
+/// Format a row as a standalone `INSERT INTO ... VALUES (...)` SQL statement using dialect-safe
+/// identifier quoting and literal escaping (`format_sql_inserts_quoted` — UI-11 / P3-01).
+pub fn format_row_insert_sql_for_db(
+    db_type: Option<DbType>,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[ColumnInfo],
+    values: &[CellValue],
+) -> String {
+    let quote_seg = |seg: &str| format!("\"{}\"", seg.replace('"', "\"\""));
+    let qualified_quoted = match schema.filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{}.{}", quote_seg(sc), quote_seg(table)),
+        None => quote_seg(table),
+    };
+    let result_cols: Vec<ResultColumn> = columns
+        .iter()
+        .map(|c| ResultColumn {
+            key: c.name.clone(),
+            label: c.name.clone(),
+            type_name: Some(c.type_name.clone()),
+            nullable: c.nullable,
+            ..Default::default()
+        })
+        .collect();
+    let row_slice = [values.to_vec()];
+    format_sql_inserts_quoted(db_type, &qualified_quoted, &result_cols, &row_slice)
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+/// Format a row as a standalone `INSERT INTO ... VALUES (...)` SQL statement (ANSI quoting fallback).
 pub fn format_row_insert_sql(
     schema: Option<&str>,
     table: &str,
     columns: &[ColumnInfo],
     values: &[CellValue],
 ) -> String {
-    let target = match schema.filter(|s| !s.is_empty()) {
-        Some(sc) => format!("{sc}.{table}"),
-        None => table.to_string(),
-    };
-    let cols = columns
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let vals = values
-        .iter()
-        .map(|v| match v {
-            CellValue::Null => "NULL".to_string(),
-            CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-            CellValue::Int(n) => n.to_string(),
-            CellValue::Float(n) => n.to_string(),
-            CellValue::String(s) => format!("'{}'", s.replace('\'', "''")),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("INSERT INTO {target} ({cols}) VALUES ({vals});")
+    format_row_insert_sql_for_db(None, schema, table, columns, values)
 }
 
 /// Look up outbound FK metadata matching a column name (case-insensitive).
@@ -1535,6 +2066,9 @@ pub struct CellEditorModalState {
     pub col_idx: usize,
     pub column_name: String,
     pub nullable: bool,
+    pub supports_empty: bool,
+    pub initial_text: String,
+    pub original_val: CellValue,
     pub json_mode: bool,
     pub json_error: Option<String>,
     pub editor: Entity<EditorState>,
@@ -1545,6 +2079,7 @@ pub struct CellEditorModalState {
 pub struct ConflictModalState {
     pub row_idx: usize,
     pub row_locator: String,
+    pub is_delete: bool,
     pub message: String,
     pub columns: Vec<String>,
     pub original: HashMap<String, CellValue>,
@@ -1585,7 +2120,10 @@ fn classify_cell_semantic_style(
     }
     let ty_up = col_type.unwrap_or("").trim().to_ascii_uppercase();
     let base_ty = ty_up.split('(').next().unwrap_or(&ty_up).trim();
-    if is_integer_column_type(base_ty) || is_float_column_type(base_ty) {
+    if is_integer_column_type(base_ty)
+        || is_decimal_column_type(base_ty)
+        || is_float_column_type(base_ty)
+    {
         return (tokens.code_number, true, true);
     }
     if is_date_column_type(base_ty)
@@ -2201,12 +2739,21 @@ impl TableDelegate for EditableTableDelegate {
 
         let val = self.store.cell_value(row_ix, data_idx);
         let dirty = self.store.is_cell_dirty(row_ix, data_idx);
-        let invalid_err = self.store.validation_errors.get(&(row_ix, data_idx)).cloned();
+        let invalid_err = self.store.validation_error_at(row_ix, data_idx).map(ToString::to_string);
         let editable = self.store.editable && !is_deleted;
         let oracle_hint = self.store.is_oracle_empty_string_hint();
         let col_info = self.store.columns.get(data_idx);
         let fk_info = col_info
             .and_then(|c| find_foreign_key_for_column(&self.store.foreign_keys, &c.name).cloned());
+        let default_expr_hint = if is_inserted && val.is_null() {
+            col_info
+                .and_then(|c| c.default_value.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
 
         // Row-level insert/delete tints are painted seamlessly on `render_tr`; cell-level tints
         // emphasize validation errors or individually updated cells on existing rows.
@@ -2222,7 +2769,25 @@ impl TableDelegate for EditableTableDelegate {
 
         let col_type_str = col_info.map(|c| c.type_name.as_str());
         let value_node = match &val {
-            CellValue::Null => null_pill(dirty, &tokens).into_any_element(),
+            CellValue::Null => {
+                if let Some(ref def_expr) = default_expr_hint {
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .px(px(SPACE_XS))
+                        .py(px(1.0))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(ThemeTokens::color(tokens.surface_inset))
+                        .font_family(active_mono_font())
+                        .italic()
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format_default_value_placeholder(def_expr))
+                        .into_any_element()
+                } else {
+                    null_pill(dirty, &tokens).into_any_element()
+                }
+            }
             CellValue::String(s) if s.is_empty() => div()
                 .px(px(SPACE_XS))
                 .py(px(1.0))
@@ -2296,8 +2861,13 @@ impl TableDelegate for EditableTableDelegate {
         let target = self.store.menu_row(row_ix);
         let col_name = col_info.map(|c| c.name.clone()).unwrap_or_default();
         let col_nullable = col_info.map(|c| c.nullable).unwrap_or(true);
+        let col_supports_empty = col_info
+            .map(|c| supports_empty_string_value(&c.type_name))
+            .unwrap_or(true);
+        let col_stride = self.store.columns.len().max(1);
+        let cell_elem_idx = row_ix.saturating_mul(col_stride).saturating_add(data_idx);
         let mut cell = div()
-            .id(("et-cell", row_ix * 1024 + data_idx))
+            .id(("et-cell", cell_elem_idx))
             .relative()
             .w_full()
             .h_full()
@@ -2366,7 +2936,7 @@ impl TableDelegate for EditableTableDelegate {
             let fk_hover_bg = ThemeTokens::color_alpha(tokens.primary, 0.24);
             cell = cell.child(
                 div()
-                    .id(("et-fk-btn", row_ix * 1024 + data_idx))
+                    .id(("et-fk-btn", cell_elem_idx))
                     .h(px(BADGE_HEIGHT))
                     .px(px(SPACE_XS))
                     .rounded(ThemeTokens::radius_xs())
@@ -2501,7 +3071,7 @@ impl TableDelegate for EditableTableDelegate {
                     } else {
                         EditableTableMsg::MenuSetEmpty.get(locale)
                     })
-                    .disabled(!editable)
+                    .disabled(!editable || !col_supports_empty || (oracle_hint && !col_nullable))
                     .on_click(move |_, _, cx| {
                         let _ = p_empty.update(cx, |view, cx| {
                             if let Some(row) = view.with_store(cx, |s| target_empty.resolve(s)) {
@@ -2622,11 +3192,13 @@ impl TableDelegate for EditableTableDelegate {
 /// right-click cell menu, and long-text/JSON cell modal editor.
 pub struct EditableTableView {
     app_state: Entity<AppState>,
+    instance_id: String,
     table_state: Entity<TableState<EditableTableDelegate>>,
     inline_input: Entity<InputState>,
     editing_initial: Option<(String, CellValue, Option<String>)>,
     batch_col: Option<String>,
     batch_value_input: Entity<InputState>,
+    batch_error: Option<String>,
     cell_modal: Option<CellEditorModalState>,
     cell_modal_focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -2724,15 +3296,30 @@ impl EditableTableView {
 
         Self {
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             table_state,
             inline_input,
             editing_initial: None,
             batch_col: None,
             batch_value_input,
+            batch_error: None,
             cell_modal: None,
             cell_modal_focus: cx.focus_handle(),
             _subs: vec![sub_table, sub_input, sub_app_state, sub_lang],
         }
+    }
+
+    fn sync_cell_modal_guard(&self, cx: &mut Context<Self>) {
+        let key = format!("table-cell:{}", self.instance_id);
+        let active = self.cell_modal.is_some();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    pub(crate) fn clear_local_modal_guards(&mut self, cx: &mut Context<Self>) {
+        self.cell_modal = None;
+        self.sync_cell_modal_guard(cx);
     }
 
     pub fn load_page(
@@ -2742,8 +3329,21 @@ impl EditableTableView {
         foreign_keys: Vec<ForeignKeyInfo>,
         cx: &mut Context<Self>,
     ) {
-        self.batch_col = page.columns.first().map(|c| c.name.clone());
+        self.batch_col = page
+            .columns
+            .iter()
+            .find(|c| {
+                !c.primary_key
+                    && !page
+                        .primary_keys
+                        .iter()
+                        .any(|pk| pk.eq_ignore_ascii_case(&c.name))
+            })
+            .or_else(|| page.columns.first())
+            .map(|c| c.name.clone());
+        self.batch_error = None;
         self.cell_modal = None;
+        self.sync_cell_modal_guard(cx);
         self.table_state.update(cx, |state, cx| {
             state.delegate_mut().editing_cell = None;
             state
@@ -2846,8 +3446,7 @@ impl EditableTableView {
                         state
                             .delegate_mut()
                             .store
-                            .validation_errors
-                            .remove(&(row_ix, data_idx));
+                            .clear_validation_error(row_ix, data_idx);
                         changed = state
                             .delegate_mut()
                             .store
@@ -2861,8 +3460,7 @@ impl EditableTableView {
                         state
                             .delegate_mut()
                             .store
-                            .validation_errors
-                            .insert((row_ix, data_idx), err_msg);
+                            .set_validation_error(row_ix, data_idx, err_msg);
                     }
                 }
             } else if let Some((init_text, orig_val, col_type)) = initial
@@ -2897,11 +3495,11 @@ impl EditableTableView {
             if let Some(col) = store.columns.get(data_idx).cloned() {
                 match validate_cell_value(&col, &val, db_type, is_insert) {
                     Ok(()) => {
-                        store.validation_errors.remove(&(row_ix, data_idx));
+                        store.clear_validation_error(row_ix, data_idx);
                         store.set_cell(row_ix, data_idx, val);
                     }
                     Err(err_msg) => {
-                        store.validation_errors.insert((row_ix, data_idx), err_msg);
+                        store.set_validation_error(row_ix, data_idx, err_msg);
                         store.set_cell(row_ix, data_idx, val);
                     }
                 }
@@ -2981,11 +3579,13 @@ impl EditableTableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (col_name, nullable, val) = self.with_store(cx, |s| {
+        let (col_name, nullable, supports_empty, val) = self.with_store(cx, |s| {
             let col = s.columns.get(col_idx);
             (
                 col.map(|c| c.name.clone()).unwrap_or_default(),
                 col.map(|c| c.nullable).unwrap_or(true),
+                col.map(|c| supports_empty_string_value(&c.type_name))
+                    .unwrap_or(true),
                 s.cell_value(visual_row, col_idx),
             )
         });
@@ -2999,17 +3599,22 @@ impl EditableTableView {
                 .language(lang)
                 .line_number(true)
                 .soft_wrap(true)
-                .default_value(initial)
+                .default_value(initial.clone())
         });
         self.cell_modal = Some(CellEditorModalState {
             visual_row,
             col_idx,
             column_name: col_name,
             nullable,
+            supports_empty,
+            initial_text: initial,
+            original_val: val,
             json_mode,
             json_error: None,
             editor,
         });
+        self.sync_cell_modal_guard(cx);
+        window.focus(&self.cell_modal_focus, cx);
         cx.notify();
     }
 
@@ -3020,23 +3625,39 @@ impl EditableTableView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (selected_count, editable, columns, oracle_hint) = self.with_store(cx, |s| {
+            let cols = s
+                .columns
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        s.is_primary_key_column(&c.name),
+                        c.nullable,
+                        supports_empty_string_value(&c.type_name),
+                    )
+                })
+                .collect::<Vec<_>>();
             (
                 s.selected_rows.len(),
                 s.editable,
-                s.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                cols,
                 s.is_oracle_empty_string_hint(),
             )
         });
         if selected_count == 0 {
             return None;
         }
-        let target_col = self
+        let target_col_meta = self
             .batch_col
-            .clone()
-            .or_else(|| columns.first().cloned())
-            .unwrap_or_default();
+            .as_deref()
+            .and_then(|wanted| columns.iter().find(|(n, ..)| n.eq_ignore_ascii_case(wanted)))
+            .or_else(|| columns.iter().find(|(_, is_pk, ..)| !*is_pk))
+            .or_else(|| columns.first())
+            .cloned();
+        let (target_col, target_is_pk, target_nullable, target_supports_empty) = target_col_meta
+            .unwrap_or_else(|| (String::new(), false, false, false));
         let entity = cx.entity().clone();
-        let cols_menu = columns.clone();
+        let cols_menu = columns;
 
         Some(
             div()
@@ -3094,16 +3715,23 @@ impl EditableTableView {
                                     let current_col = target_col.clone();
                                     move |mut menu: PopupMenu, _, _| {
                                         menu =
-                                            menu.min_w(px(160.0)).max_h(px(260.0)).scrollable(true);
-                                        for c in &cols_menu {
+                                            menu.min_w(px(184.0)).max_h(px(260.0)).scrollable(true);
+                                        for (c, is_pk, _, _) in &cols_menu {
                                             let cv = c.clone();
                                             let e = entity.clone();
+                                            let label = if *is_pk {
+                                                format!("{c} (PK)")
+                                            } else {
+                                                c.clone()
+                                            };
                                             menu = menu.item(
-                                                PopupMenuItem::new(c.clone())
+                                                PopupMenuItem::new(label)
                                                     .checked(current_col == *c)
+                                                    .disabled(*is_pk)
                                                     .on_click(move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
                                                             this.batch_col = Some(cv.clone());
+                                                            this.batch_error = None;
                                                             cx.notify();
                                                         });
                                                     }),
@@ -3125,15 +3753,32 @@ impl EditableTableView {
                                 .secondary()
                                 .small()
                                 .label(EditableTableMsg::BatchApply.get(locale))
-                                .disabled(!editable || target_col.is_empty())
+                                .disabled(!editable || target_col.is_empty() || target_is_pk)
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
                                         let val =
                                             this.batch_value_input.read(cx).value().to_string();
-                                        this.update_store(cx, |s| {
-                                            s.batch_update_column(&col, CellValue::String(val));
+                                        let mut outcome = Ok(0);
+                                        this.table_state.update(cx, |state, cx| {
+                                            outcome = state
+                                                .delegate_mut()
+                                                .store
+                                                .batch_update_column_from_input(&col, &val);
+                                            if outcome.is_ok() {
+                                                state.refresh(cx);
+                                            }
                                         });
+                                        match outcome {
+                                            Ok(_) => {
+                                                this.batch_error = None;
+                                                cx.emit(EditableTableEvent::StagedChanged);
+                                            }
+                                            Err(msg) => {
+                                                this.batch_error = Some(msg);
+                                            }
+                                        }
+                                        cx.notify();
                                     }
                                 })),
                         )
@@ -3142,13 +3787,35 @@ impl EditableTableView {
                                 .ghost()
                                 .small()
                                 .label(EditableTableMsg::BatchSetNull.get(locale))
-                                .disabled(!editable || target_col.is_empty())
+                                .disabled(
+                                    !editable
+                                        || target_col.is_empty()
+                                        || target_is_pk
+                                        || !target_nullable,
+                                )
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
-                                        this.update_store(cx, |s| {
-                                            s.batch_update_column(&col, CellValue::Null);
+                                        let mut outcome = Ok(0);
+                                        this.table_state.update(cx, |state, cx| {
+                                            outcome = state
+                                                .delegate_mut()
+                                                .store
+                                                .batch_set_column_value(&col, CellValue::Null);
+                                            if outcome.is_ok() {
+                                                state.refresh(cx);
+                                            }
                                         });
+                                        match outcome {
+                                            Ok(_) => {
+                                                this.batch_error = None;
+                                                cx.emit(EditableTableEvent::StagedChanged);
+                                            }
+                                            Err(msg) => {
+                                                this.batch_error = Some(msg);
+                                            }
+                                        }
+                                        cx.notify();
                                     }
                                 })),
                         )
@@ -3161,16 +3828,39 @@ impl EditableTableView {
                                 } else {
                                     EditableTableMsg::BatchSetEmpty.get(locale)
                                 })
-                                .disabled(!editable || target_col.is_empty())
+                                .disabled(
+                                    !editable
+                                        || target_col.is_empty()
+                                        || target_is_pk
+                                        || !target_supports_empty
+                                        || (oracle_hint && !target_nullable),
+                                )
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
-                                        this.update_store(cx, |s| {
-                                            s.batch_update_column(
-                                                &col,
-                                                CellValue::String(String::new()),
-                                            );
+                                        let mut outcome = Ok(0);
+                                        this.table_state.update(cx, |state, cx| {
+                                            outcome = state
+                                                .delegate_mut()
+                                                .store
+                                                .batch_set_column_value(
+                                                    &col,
+                                                    CellValue::String(String::new()),
+                                                );
+                                            if outcome.is_ok() {
+                                                state.refresh(cx);
+                                            }
                                         });
+                                        match outcome {
+                                            Ok(_) => {
+                                                this.batch_error = None;
+                                                cx.emit(EditableTableEvent::StagedChanged);
+                                            }
+                                            Err(msg) => {
+                                                this.batch_error = Some(msg);
+                                            }
+                                        }
+                                        cx.notify();
                                     }
                                 })),
                         ),
@@ -3239,6 +3929,7 @@ impl EditableTableView {
         let row_ix = modal.visual_row;
         let col_idx = modal.col_idx;
         let nullable = modal.nullable;
+        let supports_empty = modal.supports_empty;
         let json_mode = modal.json_mode;
         let json_error = modal.json_error.clone();
         let editor = modal.editor.clone();
@@ -3326,6 +4017,7 @@ impl EditableTableView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_cell_value(row_ix, col_idx, CellValue::Null, cx);
                         this.cell_modal = None;
+                        this.sync_cell_modal_guard(cx);
                         cx.notify();
                     })),
             )
@@ -3333,10 +4025,11 @@ impl EditableTableView {
                 Button::new("cell-modal-set-empty")
                     .ghost()
                     .label(EditableTableMsg::MenuSetEmpty.get(locale))
-                    .disabled(!editable)
+                    .disabled(!editable || !supports_empty || (oracle_hint && !nullable))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_cell_value(row_ix, col_idx, CellValue::String(String::new()), cx);
                         this.cell_modal = None;
+                        this.sync_cell_modal_guard(cx);
                         cx.notify();
                     })),
             )
@@ -3359,6 +4052,7 @@ impl EditableTableView {
                     .label(CommonMsg::Cancel.get(locale))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cell_modal = None;
+                        this.sync_cell_modal_guard(cx);
                         cx.notify();
                     })),
             )
@@ -3369,8 +4063,49 @@ impl EditableTableView {
                     .label(EditableTableMsg::BtnApplyCellEdit.get(locale))
                     .disabled(!editable)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(m) = this.cell_modal.take() {
-                            let text = m.editor.read(cx).value().to_string();
+                        let Some(ref m) = this.cell_modal else {
+                            return;
+                        };
+                        let text = m.editor.read(cx).value().to_string();
+                        let initial_text = m.initial_text.clone();
+                        let original_val = m.original_val.clone();
+                        let (col_opt, db_type, is_insert) = this.with_store(cx, |s| {
+                            (
+                                s.columns.get(col_idx).cloned(),
+                                s.db_type,
+                                s.is_row_inserted(row_ix),
+                            )
+                        });
+                        if let Some(col) = col_opt {
+                            match parse_and_validate_inline_edit(
+                                &text,
+                                &initial_text,
+                                &original_val,
+                                &col,
+                                db_type,
+                                is_insert,
+                            ) {
+                                Ok(Some(typed)) => {
+                                    this.cell_modal = None;
+                                    this.sync_cell_modal_guard(cx);
+                                    this.set_cell_value(row_ix, col_idx, typed, cx);
+                                }
+                                Ok(None) => {
+                                    // Unchanged: close cleanly without corrupting typed cells.
+                                    this.cell_modal = None;
+                                    this.sync_cell_modal_guard(cx);
+                                    cx.notify();
+                                }
+                                Err(err_msg) => {
+                                    if let Some(ref mut modal) = this.cell_modal {
+                                        modal.json_error = Some(err_msg);
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        } else {
+                            this.cell_modal = None;
+                            this.sync_cell_modal_guard(cx);
                             this.set_cell_value(row_ix, col_idx, CellValue::String(text), cx);
                         }
                     })),
@@ -3394,6 +4129,7 @@ impl EditableTableView {
             .on_close(Rc::new(move |_, cx| {
                 let _ = weak_close.update(cx, |this, cx| {
                     this.cell_modal = None;
+                    this.sync_cell_modal_guard(cx);
                     cx.notify();
                 });
             }))
@@ -3415,12 +4151,54 @@ impl Render for EditableTableView {
 
         let batch_bar = self.render_batch_bar(&tokens, locale, cx);
         let cell_modal = self.render_cell_modal(window, &tokens, locale, cx);
+        let batch_error_banner = self.batch_error.clone().map(|msg| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(SPACE_LG))
+                .py(px(SPACE_SM))
+                .bg(ThemeTokens::color_alpha(tokens.danger, 0.10))
+                .border_b_1()
+                .border_color(ThemeTokens::color_alpha(tokens.danger, 0.35))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_MD))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(tokens.danger)),
+                        )
+                        .child(div().min_w_0().flex_1().truncate().child(msg)),
+                )
+                .child(
+                    Button::new("et-clear-batch-err")
+                        .ghost()
+                        .small()
+                        .label(EditableTableMsg::BtnClearValidationErrs.get(locale))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.batch_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
         let first_validation_err = self.with_store(cx, |s| {
             let count = s.validation_errors.len();
-            s.validation_errors
-                .iter()
-                .next()
-                .map(|((r, _), msg)| (count, *r + 1, msg.clone()))
+            s.first_validation_error_visual()
+                .map(|(r, _, msg)| (count, r + 1, msg))
         });
         let validation_banner = first_validation_err.map(|(count, row_num, msg)| {
             div()
@@ -3533,6 +4311,7 @@ impl Render for EditableTableView {
                 this.redo(cx);
             }))
             .when_some(validation_banner, |d, banner| d.child(banner))
+            .when_some(batch_error_banner, |d, banner| d.child(banner))
             .when_some(batch_bar, |d, bar| d.child(bar))
             .child(grid_pane)
             .when_some(cell_modal, |d, modal| d.child(modal))
@@ -3580,6 +4359,68 @@ pub fn render_conflict_resolution_modal_for(
     on_cancel: ModalCancelCallback,
 ) -> impl IntoElement {
     let deleted_remotely = conflict.latest.is_none();
+    let is_delete = conflict.is_delete;
+    let display_message = if is_delete && deleted_remotely {
+        format!(
+            "{} {}",
+            EditableTableMsg::ConflictDeleteRemoteDeleted.get(locale),
+            conflict.message
+        )
+    } else if is_delete {
+        format!(
+            "{} {}",
+            EditableTableMsg::ConflictDeleteRemoteModified.get(locale),
+            conflict.message
+        )
+    } else {
+        conflict.message.clone()
+    };
+    let footer_actions = if is_delete && deleted_remotely {
+        // Remote row is already deleted and user intended DELETE: only accept already-deleted,
+        // NEVER offer to re-insert the row (P2-03).
+        vec![
+            Button::new("conflict-accept-deleted")
+                .primary()
+                .icon(IconName::Check)
+                .label(EditableTableMsg::ConflictAcceptDeleted.get(locale))
+                .on_click(on_take_latest)
+                .into_any_element(),
+        ]
+    } else if is_delete {
+        vec![
+            Button::new("conflict-take-latest")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(EditableTableMsg::ConflictTakeLatest.get(locale))
+                .on_click(on_take_latest)
+                .into_any_element(),
+            Button::new("conflict-keep-mine")
+                .danger()
+                .icon(IconName::Trash)
+                .label(EditableTableMsg::ConflictKeepDelete.get(locale))
+                .on_click(on_keep_mine)
+                .into_any_element(),
+        ]
+    } else {
+        vec![
+            Button::new("conflict-take-latest")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(EditableTableMsg::ConflictTakeLatest.get(locale))
+                .on_click(on_take_latest)
+                .into_any_element(),
+            Button::new("conflict-keep-mine")
+                .primary()
+                .icon(IconName::Save)
+                .label(if deleted_remotely {
+                    EditableTableMsg::ConflictKeepMineReinsert.get(locale)
+                } else {
+                    EditableTableMsg::ConflictKeepMine.get(locale)
+                })
+                .on_click(on_keep_mine)
+                .into_any_element(),
+        ]
+    };
     let rows = conflict
         .columns
         .iter()
@@ -3614,29 +4455,12 @@ pub fn render_conflict_resolution_modal_for(
         ConflictModalSpec {
             id: SharedString::from("conflict-resolution"),
             title: SharedString::from(EditableTableMsg::ConflictTitle.get(locale)),
-            message: SharedString::from(conflict.message.clone()),
+            message: SharedString::from(display_message),
             deleted_remotely,
             rows,
             focus_handle: focus_handle.clone(),
             on_cancel,
-            footer_actions: vec![
-                Button::new("conflict-take-latest")
-                    .outline()
-                    .icon(IconName::RefreshCw)
-                    .label(EditableTableMsg::ConflictTakeLatest.get(locale))
-                    .on_click(on_take_latest)
-                    .into_any_element(),
-                Button::new("conflict-keep-mine")
-                    .primary()
-                    .icon(IconName::Save)
-                    .label(if deleted_remotely {
-                        EditableTableMsg::ConflictKeepMineReinsert.get(locale)
-                    } else {
-                        EditableTableMsg::ConflictKeepMine.get(locale)
-                    })
-                    .on_click(on_keep_mine)
-                    .into_any_element(),
-            ],
+            footer_actions,
         },
         locale,
         window,
@@ -4177,5 +5001,321 @@ mod tests {
         assert!(tip.contains("INTEGER"));
         assert!(tip.contains("FK → customers.id"));
         assert!(tip.contains("NOT NULL"));
+    }
+
+    #[test]
+    fn p1_01_decimal_preserves_exact_string_and_uint64_accepts_large_unsigned() {
+        let mk_col = |name: &str, ty: &str, nullable: bool| ColumnInfo {
+            name: name.into(),
+            type_name: ty.into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        };
+
+        for ty in ["DECIMAL(20,4)", "NUMERIC(19,0)", "NUMBER(20,2)", "MONEY"] {
+            let col = mk_col("amount", ty, false);
+            let exact = "9007199254740993.1234";
+            let parsed = parse_and_validate_inline_edit(
+                exact,
+                "0.00",
+                &CellValue::String("0.00".into()),
+                &col,
+                DbType::PostgreSql,
+                false,
+            )
+            .expect("valid decimal must pass");
+            assert_eq!(
+                parsed,
+                Some(CellValue::String(exact.into())),
+                "exact decimal must stay CellValue::String for {ty}"
+            );
+            // Invalid decimal strings rejected
+            assert!(
+                parse_and_validate_inline_edit(
+                    "NaN",
+                    "0.00",
+                    &CellValue::String("0.00".into()),
+                    &col,
+                    DbType::PostgreSql,
+                    false,
+                )
+                .is_err()
+            );
+            assert!(
+                parse_and_validate_inline_edit(
+                    "inf",
+                    "0.00",
+                    &CellValue::String("0.00".into()),
+                    &col,
+                    DbType::PostgreSql,
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // UINT64 & BIGINT UNSIGNED support values > i64::MAX and reject negative values
+        for ty in ["UINT64", "BIGINT UNSIGNED", "BIGINT(20) UNSIGNED"] {
+            let col = mk_col("snowflake_id", ty, false);
+            let big = "18446744073709551615"; // u64::MAX
+            let parsed_big = parse_and_validate_inline_edit(
+                big,
+                "1",
+                &CellValue::Int(1),
+                &col,
+                DbType::MySql,
+                false,
+            )
+            .expect("u64::MAX must be accepted");
+            assert_eq!(parsed_big, Some(CellValue::String(big.into())));
+
+            let parsed_small = parse_and_validate_inline_edit(
+                "42",
+                "1",
+                &CellValue::Int(1),
+                &col,
+                DbType::MySql,
+                false,
+            )
+            .expect("small unsigned fits in i64");
+            assert_eq!(parsed_small, Some(CellValue::Int(42)));
+
+            assert!(
+                parse_and_validate_inline_edit(
+                    "-1",
+                    "1",
+                    &CellValue::Int(1),
+                    &col,
+                    DbType::MySql,
+                    false,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn p1_02_insert_blank_row_does_not_prefill_default_expr_and_omits_default_columns_on_commit() {
+        let mut page = sample_page();
+        page.columns.push(ColumnInfo {
+            name: "created_at".into(),
+            type_name: "TIMESTAMP".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: Some("CURRENT_TIMESTAMP".into()),
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        });
+        page.columns.push(ColumnInfo {
+            name: "status".into(),
+            type_name: "VARCHAR(32)".into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: false,
+            default_value: Some("'active'::character varying".into()),
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+        });
+        for row in &mut page.rows {
+            row.push(CellValue::String("2026-01-01 00:00:00".into()));
+            row.push(CellValue::String("active".into()));
+        }
+
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, page, vec![]);
+        store.insert_blank_row().expect("insert blank row");
+        // Must NOT prefill raw SQL default expressions as String literals
+        assert_eq!(store.cell_value(0, 3), CellValue::Null);
+        assert_eq!(store.cell_value(0, 4), CellValue::Null);
+
+        // Set required non-default column user_id
+        assert!(store.set_cell(0, 1, CellValue::Int(99)));
+        assert!(store.validate_staged().is_empty());
+
+        let batch = store.to_change_batch(1, None).expect("change batch succeeds");
+        assert_eq!(batch.inserts.len(), 1);
+        assert_eq!(batch.inserts[0].get("user_id"), Some(&CellValue::Int(99)));
+        // Default / auto-increment columns left NULL are omitted so DB evaluates DEFAULT
+        assert!(!batch.inserts[0].contains_key("id"));
+        assert!(!batch.inserts[0].contains_key("created_at"));
+        assert!(!batch.inserts[0].contains_key("status"));
+
+        // Explicit override on a DEFAULT column IS sent
+        assert!(store.set_cell(0, 4, CellValue::String("pending".into())));
+        let batch2 = store.to_change_batch(1, None).expect("override succeeds");
+        assert_eq!(
+            batch2.inserts[0].get("status"),
+            Some(&CellValue::String("pending".into()))
+        );
+    }
+
+    #[test]
+    fn p2_01_and_ui_14_stable_validation_keys_batch_guardrails_duplicate_pk_and_ci_import() {
+        let mut page = sample_page();
+        // Add a non-auto-increment composite PK column to test UI-14 duplicate PK clearing
+        page.columns[0].auto_increment = false;
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, page, vec![]);
+
+        // Validation error stays pinned to Existing(0) even when new blank rows are inserted at index 0
+        store.set_validation_error(0, 1, "bad int".into());
+        assert_eq!(store.validation_error_at(0, 1), Some("bad int"));
+        store.insert_blank_row();
+        assert_eq!(store.validation_error_at(0, 1), None);
+        assert_eq!(store.validation_error_at(1, 1), Some("bad int"));
+
+        // Undo clears stale validation error when the cell value is valid again
+        assert!(store.undo());
+        assert!(store.validation_errors.is_empty());
+
+        // Batch guardrails: PK forbidden, deleted rows skipped, type parsed, non-char "" rejected
+        store.toggle_select_row(0);
+        store.toggle_select_row(1);
+        store.toggle_delete_row(1); // mark row 1 deleted
+
+        assert!(store.batch_update_column_from_input("id", "999").is_err());
+        assert_eq!(store.batch_update_column("id", CellValue::Int(999)), 0);
+        assert!(store.batch_update_column_from_input("user_id", "not_int").is_err());
+        assert!(
+            store
+                .batch_set_column_value("user_id", CellValue::String(String::new()))
+                .is_err()
+        );
+        assert!(store.batch_set_column_value("user_id", CellValue::Null).is_err());
+
+        // Valid batch int update applies ONLY to non-deleted row 0 with typed CellValue::Int
+        assert_eq!(
+            store.batch_update_column_from_input("user_id", "777"),
+            Ok(1)
+        );
+        assert_eq!(store.cell_value(0, 1), CellValue::Int(777));
+        assert_eq!(store.cell_value(1, 1), CellValue::Int(20)); // deleted row untouched
+
+        // Duplicate clears non-auto-increment PK as well
+        store.clear_selection();
+        store.toggle_select_row(0);
+        assert_eq!(store.batch_duplicate_selected(), 1);
+        assert_eq!(store.inserts[0].values.get("id"), Some(&CellValue::Null));
+        assert_eq!(store.inserts[0].values.get("user_id"), Some(&CellValue::Int(777)));
+
+        // Case-insensitive import column matching
+        let mut ci_row = HashMap::new();
+        ci_row.insert("ID".into(), CellValue::Int(55));
+        ci_row.insert("USER_ID".into(), CellValue::Int(88));
+        ci_row.insert("Note".into(), CellValue::String("hello".into()));
+        store.discard_all();
+        assert_eq!(store.stage_import_rows(vec![ci_row]), 1);
+        assert_eq!(store.cell_value(0, 0), CellValue::Int(55));
+        assert_eq!(store.cell_value(0, 1), CellValue::Int(88));
+        let batch = store.to_change_batch(1, None).expect("ci import batch");
+        assert_eq!(batch.inserts[0].get("user_id"), Some(&CellValue::Int(88)));
+        assert_eq!(
+            batch.inserts[0].get("note"),
+            Some(&CellValue::String("hello".into()))
+        );
+
+        // Enforce MAX_BATCH_EDIT_CELLS = 1000 cap
+        let mut huge_store = StagedEditStore::default();
+        let mut huge_page = sample_page();
+        huge_page.rows = (0..1005)
+            .map(|i| vec![CellValue::Int(i), CellValue::Int(i), CellValue::Null])
+            .collect();
+        huge_page.row_locators = vec![Some("loc".into()); 1005];
+        huge_store.load_page(DbType::PostgreSql, huge_page, vec![]);
+        huge_store.toggle_select_all();
+        assert!(
+            huge_store
+                .batch_update_column_from_input("note", "x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ui_11_format_row_insert_sql_quotes_identifiers_and_escapes_by_dialect() {
+        let cols = vec![
+            ColumnInfo {
+                name: "order id".into(),
+                type_name: "INTEGER".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: false,
+                default_value: None,
+                primary_key: true,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "path".into(),
+                type_name: "VARCHAR(100)".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+        ];
+        let vals = vec![CellValue::Int(7), CellValue::String("C:\\temp\\a'b".into())];
+
+        let mysql_sql = format_row_insert_sql_for_db(
+            Some(DbType::MySql),
+            Some("shop"),
+            "order items",
+            &cols,
+            &vals,
+        );
+        assert!(mysql_sql.starts_with("INSERT INTO `shop`.`order items` (`order id`, `path`) VALUES (7, "));
+        assert!(mysql_sql.contains("_utf8mb4 X'"));
+
+        let mssql_sql = format_row_insert_sql_for_db(
+            Some(DbType::SqlServer),
+            Some("dbo"),
+            "select",
+            &cols,
+            &[CellValue::Int(7), CellValue::String("中文".into())],
+        );
+        assert!(mssql_sql.starts_with("INSERT INTO [dbo].[select] ([order id], [path]) VALUES (7, N'中文');"));
+    }
+
+    #[test]
+    fn p2_02_and_p2_03_acknowledge_commit_removes_deleted_rows_invalidates_pk_locator_and_delete_conflict_never_reinserts() {
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::PostgreSql, sample_page(), vec![]);
+
+        // Update PK on row 0 and delete row 1
+        assert!(store.set_cell(0, 0, CellValue::Int(100)));
+        assert!(store.toggle_delete_row(1));
+        let sent = store.snapshot();
+
+        // Acknowledge commit removes deleted row 1 from `rows` and invalidates PK-changed row 0 locator
+        store.acknowledge_commit(&sent);
+        assert_eq!(store.rows.len(), 1);
+        assert_eq!(store.rows[0][0], CellValue::Int(100));
+        assert_eq!(store.row_locators.len(), 1);
+        assert_eq!(store.row_locators[0], None);
+
+        // P2-03: Pending DELETE conflict where remote row is already gone (latest == None)
+        // must NEVER convert into a PendingInsertRow even when keep_mine == true!
+        let mut store2 = StagedEditStore::default();
+        store2.load_page(DbType::PostgreSql, sample_page(), vec![]);
+        assert!(store2.toggle_delete_row(0));
+        store2.resolve_conflict(0, None, true);
+        assert!(store2.inserts.is_empty());
+        assert!(store2.deletes.is_empty());
+        assert!(!store2.has_pending_changes());
     }
 }

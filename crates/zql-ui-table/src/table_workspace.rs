@@ -2,7 +2,7 @@ use crate::{
     editable_table::{
         ConflictModalState, EditableTableEvent, EditableTableView, SMALL_IMPORT_STAGE_LIMIT_BYTES,
         StagedSnapshot, parse_small_csv_for_staging, parse_small_json_for_staging,
-        render_conflict_resolution_modal_for,
+        parse_typed_cell_input, render_conflict_resolution_modal_for,
     },
     i18n::{
         CommonMsg, TableWorkspaceMsg,
@@ -13,17 +13,23 @@ use crate::{
             format_commit_count, format_commit_error_source, format_commit_refresh_failed,
             format_committed_status, format_count_recalc_label, format_discard_prompt_title,
             format_dock_filter_count, format_export_modal_title, format_export_success,
-            format_export_truncated, format_import_modal_title, format_import_preview_ok,
+            format_export_truncated, format_filter_invalid_val, format_filter_unknown_col,
+            format_filtered_count_recalc_label, format_filtered_rows_status,
+            format_import_file_too_large, format_import_modal_title, format_import_preview_ok,
             format_import_staged_status, format_import_stream_done, format_loaded_page_status,
             format_page_size_label, format_page_summary, format_prod_commit_action,
-            format_prod_commit_detail, format_prod_export_action, format_prod_export_detail,
-            format_prod_import_action, format_prod_import_detail, format_read_file_err,
-            format_short_filter_count, format_table_data_error_source, format_total_rows_status,
+            format_prod_commit_detail, format_prod_count_action, format_prod_count_detail,
+            format_prod_export_action, format_prod_export_detail, format_prod_import_action,
+            format_prod_import_detail, format_read_file_err, format_short_filter_count,
+            format_table_data_error_source, format_total_rows_status,
             format_validation_blocked_status,
         },
     },
     query_builder::TableQueryBuilderDrawer,
-    runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
+    runtime::{
+        ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
+        update_weak,
+    },
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -48,13 +54,15 @@ use gpui_kit::{
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use uuid::Uuid;
 use zql_core::{
-    CellValue, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterOperator,
-    ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus, i18n::Locale,
+    CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterLogic,
+    FilterOperator, ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus,
+    ZqlError, ZqlResult, i18n::Locale, sql_export::quote_sql_identifier_for_db,
 };
 use zql_engine::{
-    DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, TableDataRequest,
-    TableExportRequest,
+    DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, SqlExecuteRequest,
+    TableDataRequest, TableExportRequest,
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
@@ -69,6 +77,8 @@ use zql_ui_shell::{
 };
 
 pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
+/// Hard upper bound (100 MiB) on local files loaded into memory by the interactive table import modal (P2-05).
+pub const MAX_IMPORT_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 pub const ALL_EXPORT_FORMATS: &[(ExportFormat, &str)] = &[
     (ExportFormat::Csv, "CSV (.csv)"),
@@ -181,6 +191,7 @@ pub fn take_pending_table_query(
 struct ConflictCandidate {
     row_idx: usize,
     row_locator: String,
+    is_delete: bool,
     columns: Vec<String>,
     original: HashMap<String, CellValue>,
     mine: HashMap<String, CellValue>,
@@ -295,6 +306,335 @@ struct ExportModalState {
     _format_sub: Subscription,
 }
 
+fn is_unquoted_numeric_literal(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let body = t.strip_prefix('-').unwrap_or(t);
+    if body.is_empty() {
+        return false;
+    }
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((a, b)) => {
+            if b.is_empty() || !b.bytes().all(|ch| ch.is_ascii_digit()) {
+                return false;
+            }
+            (a, Some(b))
+        }
+        None => (body, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return false;
+    }
+    let _ = frac_part;
+    t.parse::<f64>().is_ok_and(|f| f.is_finite())
+}
+
+/// Strictly parse optional export `max_rows`: empty -> `Ok(None)`, positive integer -> `Ok(Some(n))`,
+/// invalid/zero/negative text -> explicit `Err` (P2-05).
+pub fn parse_export_max_rows(raw: &str, locale: Locale) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(TableWorkspaceMsg::ErrExportMaxRowsInvalid.get(locale).into()),
+    }
+}
+
+fn dialect_cast_to_text_expr(db_type: DbType, quoted_col: &str) -> String {
+    match db_type {
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+            format!("CAST({quoted_col} AS CHAR)")
+        }
+        DbType::Oracle | DbType::Dameng | DbType::OceanBaseOracle => {
+            format!("TO_CHAR({quoted_col})")
+        }
+        DbType::SqlServer => format!("CAST({quoted_col} AS NVARCHAR(MAX))"),
+        DbType::ClickHouse => format!("toString({quoted_col})"),
+        _ => format!("CAST({quoted_col} AS TEXT)"),
+    }
+}
+
+fn dialect_like_escape(db_type: DbType) -> (char, &'static str) {
+    match db_type {
+        DbType::ClickHouse => ('\\', ""),
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => ('!', " ESCAPE '!'"),
+        _ => ('\\', " ESCAPE '\\'"),
+    }
+}
+
+fn escape_like_pattern(db_type: DbType, raw: &str) -> String {
+    let (esc, _) = dialect_like_escape(db_type);
+    let escape_brackets = db_type == DbType::SqlServer;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == esc || ch == '%' || ch == '_' || (escape_brackets && ch == '[') {
+            out.push(esc);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Build a dialect-aware parameterized `SELECT COUNT(*) FROM ... WHERE ...` query carrying all
+/// active `TableQuery.filters` so `run_on_demand_count` respects active filters (P2-04 / P-11).
+pub fn build_filtered_count_sql(
+    db_type: DbType,
+    schema: Option<&str>,
+    table: &str,
+    query: &TableQuery,
+    columns: &[ColumnInfo],
+    locale: Locale,
+) -> ZqlResult<(String, HashMap<String, CellValue>)> {
+    let qualified = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!(
+            "{}.{}",
+            quote_sql_identifier_for_db(Some(db_type), sc),
+            quote_sql_identifier_for_db(Some(db_type), table)
+        ),
+        None => quote_sql_identifier_for_db(Some(db_type), table),
+    };
+    if query.filters.is_empty() {
+        return Ok((format!("SELECT COUNT(*) FROM {qualified}"), HashMap::new()));
+    }
+
+    let empty_is_null = db_type.is_oracle_family();
+    let (_, like_escape_clause) = dialect_like_escape(db_type);
+    let mut params: HashMap<String, CellValue> = HashMap::new();
+    let mut next_param = |val: CellValue| -> String {
+        let name = format!("p_{}", params.len());
+        params.insert(name.clone(), val);
+        format!(":{name}")
+    };
+
+    let parse_filter_typed = |col_opt: Option<&ColumnInfo>, col_name: &str, raw: &str| -> ZqlResult<Option<CellValue>> {
+        let Some(col) = col_opt else {
+            return Ok(None);
+        };
+        let ty = col.type_name.trim().to_ascii_uppercase();
+        let base = ty.split('(').next().unwrap_or(&ty).trim();
+        let is_typed = (base.contains("INT") && !base.contains("POINT") && !base.contains("INTERVAL"))
+            || base.contains("SERIAL")
+            || base.contains("FLOAT")
+            || base.contains("DOUBLE")
+            || base.contains("REAL")
+            || base.contains("DECIMAL")
+            || base.contains("NUMERIC")
+            || matches!(base, "DEC" | "FIXED" | "NUMBER" | "MONEY" | "SMALLMONEY" | "BIT" | "DATE")
+            || base.contains("BOOL")
+            || base.starts_with("DATETIME")
+            || base.starts_with("TIMESTAMP");
+        if is_typed {
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            let mut nullable_col = col.clone();
+            nullable_col.nullable = true;
+            return parse_typed_cell_input(raw, &nullable_col, db_type, false)
+                .map(Some)
+                .map_err(|_| {
+                    ZqlError::bad_request(format_filter_invalid_val(col_name, raw, locale))
+                });
+        }
+        let is_textual = base.contains("CHAR")
+            || base.contains("TEXT")
+            || base.contains("CLOB")
+            || base.contains("STRING");
+        if is_textual {
+            return Ok(Some(CellValue::String(raw.to_string())));
+        }
+        // Exotic / non-text types (INTERVAL, POINT, UUID, JSONB, INET, etc.) fall back to CAST(... AS TEXT)
+        Ok(None)
+    };
+
+    let mut clauses = Vec::with_capacity(query.filters.len());
+    for rule in &query.filters {
+        let raw_col = rule.column.trim();
+        if raw_col.is_empty() {
+            return Err(ZqlError::bad_request(
+                TableWorkspaceMsg::ErrFilterEmptyColumn.get(locale),
+            ));
+        }
+        let col_opt = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(raw_col));
+        if !columns.is_empty() && col_opt.is_none() {
+            return Err(ZqlError::bad_request(format_filter_unknown_col(
+                raw_col, locale,
+            )));
+        }
+        let canonical_col = col_opt.map(|c| c.name.as_str()).unwrap_or(raw_col);
+        let col_q = quote_sql_identifier_for_db(Some(db_type), canonical_col);
+        let text_expr = dialect_cast_to_text_expr(db_type, &col_q);
+        let lower_expr = format!("LOWER({text_expr})");
+        let is_strict_non_text = col_opt
+            .is_some_and(|c| !crate::editable_table::supports_empty_string_value(&c.type_name));
+        let val = rule.value.as_deref().unwrap_or("");
+
+        let clause = match rule.operator {
+            FilterOperator::IsNull => {
+                if empty_is_null || is_strict_non_text {
+                    format!("{col_q} IS NULL")
+                } else {
+                    format!("({col_q} IS NULL OR {text_expr} = '')")
+                }
+            }
+            FilterOperator::IsNotNull => {
+                if empty_is_null || is_strict_non_text {
+                    format!("{col_q} IS NOT NULL")
+                } else {
+                    format!("({col_q} IS NOT NULL AND {text_expr} <> '')")
+                }
+            }
+            FilterOperator::Contains => {
+                let pat = format!("%{}%", escape_like_pattern(db_type, &val.to_lowercase()));
+                let p = next_param(CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::NotContains => {
+                let pat = format!("%{}%", escape_like_pattern(db_type, &val.to_lowercase()));
+                let p = next_param(CellValue::String(pat));
+                format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})")
+            }
+            FilterOperator::StartsWith => {
+                let pat = format!("{}%", escape_like_pattern(db_type, &val.to_lowercase()));
+                let p = next_param(CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::EndsWith => {
+                let pat = format!("%{}", escape_like_pattern(db_type, &val.to_lowercase()));
+                let p = next_param(CellValue::String(pat));
+                format!("{lower_expr} LIKE {p}{like_escape_clause}")
+            }
+            FilterOperator::Eq => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("{col_q} = {p}")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("{text_expr} = {p}")
+                }
+            }
+            FilterOperator::Ne => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("({col_q} IS NULL OR {col_q} <> {p})")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("({col_q} IS NULL OR {text_expr} <> {p})")
+                }
+            }
+            FilterOperator::Gt => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("{col_q} > {p}")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("{text_expr} > {p}")
+                }
+            }
+            FilterOperator::Gte => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("{col_q} >= {p}")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("{text_expr} >= {p}")
+                }
+            }
+            FilterOperator::Lt => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("{col_q} < {p}")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("{text_expr} < {p}")
+                }
+            }
+            FilterOperator::Lte => {
+                if let Some(typed) = parse_filter_typed(col_opt, canonical_col, val)? {
+                    let p = next_param(typed);
+                    format!("{col_q} <= {p}")
+                } else {
+                    let p = next_param(CellValue::String(val.to_string()));
+                    format!("{text_expr} <= {p}")
+                }
+            }
+            FilterOperator::Between => {
+                let v2 = rule.second_value.as_deref().unwrap_or("");
+                let t1 = parse_filter_typed(col_opt, canonical_col, val)?;
+                let t2 = parse_filter_typed(col_opt, canonical_col, v2)?;
+                match (t1, t2) {
+                    (Some(b1), Some(b2)) => {
+                        let p1 = next_param(b1);
+                        let p2 = next_param(b2);
+                        format!("{col_q} BETWEEN {p1} AND {p2}")
+                    }
+                    _ => {
+                        let p1 = next_param(CellValue::String(val.to_string()));
+                        let p2 = next_param(CellValue::String(v2.to_string()));
+                        format!("{text_expr} BETWEEN {p1} AND {p2}")
+                    }
+                }
+            }
+            FilterOperator::In => {
+                let items: Vec<&str> = if !rule.values.is_empty() {
+                    rule.values.iter().map(String::as_str).collect()
+                } else {
+                    val.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                if items.is_empty() {
+                    return Err(ZqlError::bad_request(format_filter_invalid_val(
+                        canonical_col,
+                        val,
+                        locale,
+                    )));
+                }
+                let mut typed_items = Vec::with_capacity(items.len());
+                let mut all_typed = true;
+                for item in &items {
+                    match parse_filter_typed(col_opt, canonical_col, item)? {
+                        Some(tv) => typed_items.push(tv),
+                        None => {
+                            all_typed = false;
+                            break;
+                        }
+                    }
+                }
+                if all_typed {
+                    let ps: Vec<String> = typed_items.into_iter().map(&mut next_param).collect();
+                    format!("{col_q} IN ({})", ps.join(", "))
+                } else {
+                    let ps: Vec<String> = items
+                        .into_iter()
+                        .map(|item| next_param(CellValue::String(item.to_string())))
+                        .collect();
+                    format!("{text_expr} IN ({})", ps.join(", "))
+                }
+            }
+        };
+        clauses.push(clause);
+    }
+
+    let joiner = match query.filter_logic {
+        FilterLogic::And => " AND ",
+        FilterLogic::Or => " OR ",
+    };
+    Ok((
+        format!("SELECT COUNT(*) FROM {qualified} WHERE {}", clauses.join(joiner)),
+        params,
+    ))
+}
+
 fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(String, bool)>) {
     let op_str = match rule.operator {
         FilterOperator::Eq => "=",
@@ -312,16 +652,12 @@ fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(St
         FilterOperator::IsNull => "IS NULL",
         FilterOperator::IsNotNull => "IS NOT NULL",
     };
-    let is_num = |s: &str| {
-        let t = s.trim();
-        !t.is_empty() && (t.parse::<i64>().is_ok() || t.parse::<f64>().is_ok())
-    };
     let literal = match rule.operator {
         FilterOperator::IsNull | FilterOperator::IsNotNull => None,
         FilterOperator::Between => {
             let a = rule.value.as_deref().unwrap_or("");
             let b = rule.second_value.as_deref().unwrap_or("");
-            let both_num = is_num(a) && is_num(b);
+            let both_num = is_unquoted_numeric_literal(a) && is_unquoted_numeric_literal(b);
             if both_num {
                 Some((format!("{a} .. {b}"), true))
             } else {
@@ -329,11 +665,12 @@ fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(St
             }
         }
         FilterOperator::In => {
-            let all_num = !rule.values.is_empty() && rule.values.iter().all(|v| is_num(v));
+            let all_num = !rule.values.is_empty()
+                && rule.values.iter().all(|v| is_unquoted_numeric_literal(v));
             Some((format!("({})", rule.values.join(", ")), all_num))
         }
         _ => rule.value.as_deref().map(|v| {
-            if is_num(v) {
+            if is_unquoted_numeric_literal(v) {
                 (v.trim().to_string(), true)
             } else {
                 (format!("'{v}'"), false)
@@ -348,13 +685,61 @@ enum ImportSource {
     Inline(Vec<u8>),
 }
 
-async fn load_import_source(source: ImportSource, locale: Locale) -> zql_core::ZqlResult<Vec<u8>> {
+async fn load_import_source_with_limit(
+    source: ImportSource,
+    max_bytes: u64,
+    locale: Locale,
+) -> zql_core::ZqlResult<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let limit_mb = max_bytes.div_ceil(1024 * 1024).max(1);
     match source {
-        ImportSource::Inline(bytes) => Ok(bytes),
-        ImportSource::FilePath(path) => tokio::fs::read(&path).await.map_err(|e| {
-            zql_core::ZqlError::bad_request(format_read_file_err(&path, &e.to_string(), locale))
-        }),
+        ImportSource::Inline(bytes) => {
+            if bytes.len() as u64 > max_bytes {
+                let size_mb = (bytes.len() as u64).div_ceil(1024 * 1024).max(1);
+                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
+                    "<inline>", size_mb, limit_mb, locale,
+                )));
+            }
+            Ok(bytes)
+        }
+        ImportSource::FilePath(path) => {
+            if let Ok(meta) = tokio::fs::metadata(&path).await
+                && meta.is_file()
+                && meta.len() > max_bytes
+            {
+                let size_mb = meta.len().div_ceil(1024 * 1024).max(1);
+                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
+                    &path, size_mb, limit_mb, locale,
+                )));
+            }
+            let file = tokio::fs::File::open(&path).await.map_err(|e| {
+                zql_core::ZqlError::bad_request(format_read_file_err(&path, &e.to_string(), locale))
+            })?;
+            // Hard-cap memory read via `take(max_bytes + 1)` to defend against FIFO/device/growing files (P2-05).
+            let mut buf = Vec::new();
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| {
+                    zql_core::ZqlError::bad_request(format_read_file_err(
+                        &path,
+                        &e.to_string(),
+                        locale,
+                    ))
+                })?;
+            if buf.len() as u64 > max_bytes {
+                let size_mb = (buf.len() as u64).div_ceil(1024 * 1024).max(1);
+                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
+                    &path, size_mb, limit_mb, locale,
+                )));
+            }
+            Ok(buf)
+        }
     }
+}
+
+async fn load_import_source(source: ImportSource, locale: Locale) -> zql_core::ZqlResult<Vec<u8>> {
+    load_import_source_with_limit(source, MAX_IMPORT_FILE_BYTES, locale).await
 }
 
 struct ImportModalState {
@@ -366,6 +751,8 @@ struct ImportModalState {
     file_path_input: Entity<InputState>,
     inline_text_editor: Entity<EditorState>,
     preview_statements: Vec<String>,
+    previewing: bool,
+    preview_revision: u64,
     importing: bool,
     status_message: Option<String>,
     error: Option<String>,
@@ -379,6 +766,7 @@ struct ImportModalState {
 pub struct TableWorkspaceView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    instance_id: String,
     connection_id: i64,
     schema_name: Option<String>,
     table_name: String,
@@ -402,9 +790,12 @@ pub struct TableWorkspaceView {
     load_error: Option<String>,
 
     counting_rows: bool,
+    count_generation: u64,
+    count_is_filtered: bool,
     exact_row_count: Option<i64>,
     row_count_error: Option<String>,
 
+    previewing_commit: bool,
     commit_modal: Option<CommitPreviewModalState>,
     conflict_modal: Option<ConflictModalState>,
     export_modal: Option<ExportModalState>,
@@ -536,6 +927,16 @@ impl TableWorkspaceView {
                         this.apply_query(q, window, cx);
                     }
                 }
+                WorkbenchEvent::CloseTab(id) if *id == this.tab_id() => {
+                    let prefix = format!("table-ws:{}:", this.instance_id);
+                    this.app_state.update(cx, |s, _| {
+                        s.clear_local_modals_with_prefix(&prefix);
+                    });
+                    this.editable_table
+                        .update(cx, |et, cx| et.clear_local_modal_guards(cx));
+                    this.query_builder
+                        .update(cx, |qb, cx| qb.clear_local_modal_guard(cx));
+                }
                 WorkbenchEvent::LanguageChanged(locale) => {
                     if let Some(ref modal) = this.export_modal {
                         modal.max_rows_input.update(cx, |inp, cx| {
@@ -613,6 +1014,7 @@ impl TableWorkspaceView {
         let mut view = Self {
             engine,
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             connection_id,
             schema_name,
             table_name,
@@ -632,8 +1034,11 @@ impl TableWorkspaceView {
             page_revision: 0,
             load_error: None,
             counting_rows: false,
+            count_generation: 0,
+            count_is_filtered: false,
             exact_row_count: None,
             row_count_error: None,
+            previewing_commit: false,
             commit_modal: None,
             conflict_modal: None,
             export_modal: None,
@@ -757,7 +1162,7 @@ impl TableWorkspaceView {
                 shortcut: Some("⌘S".into()),
                 primary: true,
                 danger: false,
-                disabled: !editable,
+                disabled: !editable || self.previewing_commit,
             });
         }
 
@@ -791,10 +1196,34 @@ impl TableWorkspaceView {
         self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
     }
 
+    fn sync_local_modals(&self, cx: &mut Context<Self>) {
+        let prefix = format!("table-ws:{}", self.instance_id);
+        let commit_open = self.commit_modal.is_some();
+        let conflict_open = self.conflict_modal.is_some();
+        let export_open = self.export_modal.is_some();
+        let import_open = self.import_modal.is_some();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(format!("{prefix}:commit"), commit_open);
+            s.set_local_modal_active(format!("{prefix}:conflict"), conflict_open);
+            s.set_local_modal_active(format!("{prefix}:export"), export_open);
+            s.set_local_modal_active(format!("{prefix}:import"), import_open);
+        });
+    }
+
+    fn invalidate_row_count(&mut self) {
+        self.count_generation = self.count_generation.wrapping_add(1);
+        self.counting_rows = false;
+        self.exact_row_count = None;
+        self.count_is_filtered = false;
+        self.row_count_error = None;
+    }
+
     fn set_status(&self, kind: StatusKind, text: impl Into<String>, cx: &mut Context<Self>) {
         let msg = text.into();
+        let tab_id = self.tab_id();
         self.app_state.update(cx, |s, cx| {
-            s.set_status(
+            s.set_tab_status(
+                &tab_id,
                 WorkspaceStatus {
                     kind,
                     text: msg,
@@ -901,7 +1330,7 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let page = engine
                     .data_edit
                     .browse_table_lazy(&TableDataRequest {
@@ -943,9 +1372,8 @@ impl TableWorkspaceView {
                         );
                     }
                     Ok((page, fks)) => {
-                        if this.query != next_query {
-                            this.exact_row_count = None;
-                            this.row_count_error = None;
+                        if this.query != next_query || after_commit {
+                            this.invalidate_row_count();
                         }
                         this.query = next_query;
                         this.current_cursor = next_cursor;
@@ -997,45 +1425,151 @@ impl TableWorkspaceView {
         .detach();
     }
 
-    /// On-demand `COUNT(*)` — NEVER auto-runs on page navigation; handles `RowCountTimeout`.
+    /// On-demand `COUNT(*)` — NEVER auto-runs on page navigation; carries active `filters`,
+    /// guards against stale responses with `count_generation`, and handles `RowCountTimeout` (P2-04 / P-11).
     fn run_on_demand_count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.counting_rows {
             return;
         }
+        self.count_generation = self.count_generation.wrapping_add(1);
+        let generation = self.count_generation;
         self.counting_rows = true;
         self.row_count_error = None;
         cx.notify();
 
         let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let profile = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .cloned();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let table = self.table_name.clone();
+        let query = self.query.clone();
+        let has_filters = !query.filters.is_empty();
+        let columns = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.columns.clone());
+        let db_type = self.db_type(cx);
+        let req_locale = self.app_state.read(cx).locale();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                engine
-                    .data_edit
-                    .count_rows(conn_id, schema.as_deref(), &table, 15)
+            let prod_confirm = if has_filters {
+                match ensure_production_confirmation(
+                    app_state,
+                    profile,
+                    format_prod_count_action(&table, req_locale),
+                    Some(format_prod_count_detail(&table, req_locale)),
+                    cx,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        update_weak(&weak, cx, |this, _, cx| {
+                            if this.count_generation == generation {
+                                this.counting_rows = false;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let res = run_on_tokio_result(async move {
+                if !has_filters {
+                    return engine
+                        .data_edit
+                        .count_rows(conn_id, schema.as_deref(), &table, 15)
+                        .await;
+                }
+                let (sql, params) = build_filtered_count_sql(
+                    db_type,
+                    schema.as_deref(),
+                    &table,
+                    &query,
+                    &columns,
+                    req_locale,
+                )?;
+                let exec_res = engine
+                    .sql
+                    .execute(
+                        &SqlExecuteRequest {
+                            connection_id: conn_id,
+                            schema_name: schema,
+                            sql,
+                            execution_id: None,
+                            max_rows: Some(1),
+                            timeout_secs: Some(15),
+                            params: Some(params),
+                            production_confirmation: prod_confirm,
+                            unscoped_mutation_confirmed: false,
+                            actor: Some("desktop".into()),
+                        },
+                        true,
+                    )
                     .await
+                    .map_err(|e| {
+                        if e.code == ErrorCode::SqlTimeout {
+                            ZqlError::new(408, ErrorCode::RowCountTimeout, e.message)
+                        } else {
+                            e
+                        }
+                    })?;
+                let count = exec_res
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| match v {
+                        CellValue::Int(n) => Some(*n),
+                        CellValue::Float(f) if f.is_finite() => Some(*f as i64),
+                        CellValue::String(s) => s
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .or_else(|| {
+                                s.trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|f| f.is_finite())
+                                    .map(|f| f as i64)
+                            }),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                Ok(count)
             })
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                if this.count_generation != generation {
+                    return;
+                }
                 this.counting_rows = false;
                 let status_locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(cnt) => {
                         this.exact_row_count = Some(cnt);
+                        this.count_is_filtered = has_filters;
                         this.row_count_error = None;
-                        this.set_status(
-                            StatusKind::Info,
-                            format_total_rows_status(&this.table_name, cnt, status_locale),
-                            cx,
-                        );
+                        let msg = if has_filters {
+                            format_filtered_rows_status(&this.table_name, cnt, status_locale)
+                        } else {
+                            format_total_rows_status(&this.table_name, cnt, status_locale)
+                        };
+                        this.set_status(StatusKind::Info, msg, cx);
                     }
                     Err(err) => {
-                        let msg = if err.code == ErrorCode::RowCountTimeout {
+                        let msg = if err.code == ErrorCode::RowCountTimeout
+                            || err.code == ErrorCode::SqlTimeout
+                        {
                             TableWorkspaceMsg::RowCountTimeoutErr
                                 .get(status_locale)
                                 .to_string()
@@ -1111,8 +1645,20 @@ impl TableWorkspaceView {
     }
 
     /// Preview staged changes (`Cmd/Ctrl+S`) via `EngineHub::data_edit.preview_changes`.
+    /// First commits any active inline cell edit and guards against re-entrant preview spawns (P2-04).
     pub fn open_commit_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading || self.commit_modal.is_some() {
+        if self.loading || self.previewing_commit || self.commit_modal.is_some() {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        self.editable_table
+            .update(cx, |et, cx| et.commit_inline_edit(cx));
+        if self.editable_table.read(cx).editing_cell(cx) {
+            self.set_status(
+                StatusKind::Info,
+                TableWorkspaceMsg::StatusFinishInlineEditFirst.get(locale),
+                cx,
+            );
             return;
         }
         let conn_id_loc = self.connection_id;
@@ -1160,39 +1706,63 @@ impl TableWorkspaceView {
 
         let snapshot = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
         let revision = self.page_revision;
+        self.previewing_commit = true;
+        self.sync_header_dock(cx);
+        cx.notify();
+
         let engine = self.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { engine.data_edit.preview_changes(&batch).await }).await;
-            update_weak(&weak, cx, |this, window, cx| match res {
-                Ok(preview) => {
-                    if revision != this.page_revision || this.commit_modal.is_some() {
-                        return;
-                    }
-                    let sql_text = preview.statements.join("\n");
-                    let db_type = this
-                        .app_state
-                        .read(cx)
-                        .connection_by_id(this.connection_id)
-                        .map(|c| c.db_type);
-                    let editor = cx.new(|cx| {
-                        zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
+            let res = run_on_tokio_result(async move {
+                engine.data_edit.preview_changes(&batch).await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                this.previewing_commit = false;
+                this.sync_header_dock(cx);
+                match res {
+                    Ok(preview) => {
+                        let still_same_snapshot = this
+                            .editable_table
+                            .read(cx)
+                            .with_store(cx, |s| s.snapshot() == snapshot);
+                        if revision != this.page_revision
+                            || this.commit_modal.is_some()
+                            || !still_same_snapshot
+                        {
+                            cx.notify();
+                            return;
+                        }
+                        let sql_text = preview.statements.join("\n");
+                        let db_type = this
+                            .app_state
+                            .read(cx)
+                            .connection_by_id(this.connection_id)
+                            .map(|c| c.db_type);
+                        let editor = cx.new(|cx| {
+                            zql_ui_shell::configure_sql_editor(
+                                EditorState::new(window, cx),
+                                db_type,
+                            )
                             .line_number(true)
                             .soft_wrap(true)
                             .default_value(sql_text)
-                    });
-                    this.commit_modal = Some(CommitPreviewModalState {
-                        snapshot,
-                        preview,
-                        editor,
-                        committing: false,
-                        error: None,
-                    });
-                    window.focus(&this.modal_focus, cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    this.set_status(StatusKind::Error, err.message, cx);
+                        });
+                        this.commit_modal = Some(CommitPreviewModalState {
+                            snapshot,
+                            preview,
+                            editor,
+                            committing: false,
+                            error: None,
+                        });
+                        this.sync_local_modals(cx);
+                        window.focus(&this.modal_focus, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.set_status(StatusKind::Error, err.message, cx);
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1263,6 +1833,7 @@ impl TableWorkspaceView {
                         ConflictCandidate {
                             row_idx,
                             row_locator: loc,
+                            is_delete: s.deletes.contains(&row_idx),
                             columns: cols.clone(),
                             original: orig,
                             mine,
@@ -1320,15 +1891,19 @@ impl TableWorkspaceView {
                 .collect();
 
             let engine_commit = engine.clone();
-            let commit_res =
-                run_on_tokio(async move { engine_commit.data_edit.commit_changes(&batch).await })
-                    .await;
+            let commit_res = run_on_tokio_result(async move {
+                engine_commit.data_edit.commit_changes(&batch).await
+            })
+            .await;
 
             match commit_res {
                 Ok(resp) => {
                     update_weak(&weak, cx, |this, window, cx| {
                         this.commit_modal = None;
                         this.conflict_modal = None;
+                        this.sync_local_modals(cx);
+                        // Reset exact row count immediately after inserts/deletes/updates (P-11).
+                        this.invalidate_row_count();
                         this.editable_table.update(cx, |et, cx| {
                             et.update_store(cx, |s| s.acknowledge_commit(&submitted));
                         });
@@ -1413,13 +1988,16 @@ impl TableWorkspaceView {
                         }
                         fallback
                     })
-                    .await;
+                    .await
+                    .ok()
+                    .flatten();
                     update_weak(&weak, cx, |this, window, cx| {
                         this.commit_modal = None;
                         if let Some((cand, latest_row)) = probed {
                             this.conflict_modal = Some(ConflictModalState {
                                 row_idx: cand.row_idx,
                                 row_locator: cand.row_locator,
+                                is_delete: cand.is_delete,
                                 message: err.message,
                                 columns: cand.columns,
                                 original: cand.original,
@@ -1430,6 +2008,7 @@ impl TableWorkspaceView {
                         } else {
                             this.load_error = Some(err.message);
                         }
+                        this.sync_local_modals(cx);
                         cx.notify();
                     });
                 }
@@ -1462,13 +2041,32 @@ impl TableWorkspaceView {
         let Some(conflict) = self.conflict_modal.take() else {
             return;
         };
+        self.sync_local_modals(cx);
         let locale = self.app_state.read(cx).locale();
+        let delete_already_gone = conflict.is_delete && conflict.latest.is_none();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
                 s.resolve_conflict(conflict.row_idx, conflict.latest.as_ref(), keep_mine);
             });
         });
-        if keep_mine {
+        if delete_already_gone {
+            self.set_status(
+                StatusKind::Info,
+                TableWorkspaceMsg::StatusConflictAlreadyDeleted.get(locale),
+                cx,
+            );
+            let has_more_pending = self
+                .editable_table
+                .read(cx)
+                .with_store(cx, |s| s.has_pending_changes());
+            if has_more_pending {
+                self.open_commit_preview(window, cx);
+            } else {
+                let cur = self.current_cursor.clone();
+                let idx = self.page_index;
+                self.load_page(cur, idx, window, cx);
+            }
+        } else if keep_mine {
             self.set_status(
                 StatusKind::Info,
                 TableWorkspaceMsg::StatusConflictRebaseMine.get(locale),
@@ -1526,6 +2124,7 @@ impl TableWorkspaceView {
             error: None,
             _format_sub: format_sub,
         });
+        self.sync_local_modals(cx);
         window.focus(&self.modal_focus, cx);
         cx.notify();
     }
@@ -1538,23 +2137,39 @@ impl TableWorkspaceView {
     }
 
     fn run_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ref modal) = self.export_modal else {
-            return;
-        };
-        if modal.exporting {
-            return;
-        }
-        let format = modal.format;
-        let csv_bom = modal.csv_bom;
-        let max_rows = modal
-            .max_rows_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<usize>()
-            .ok();
-
         let locale = self.app_state.read(cx).locale();
+        let (format, csv_bom, max_rows_raw) = {
+            let Some(ref modal) = self.export_modal else {
+                return;
+            };
+            if modal.exporting {
+                return;
+            }
+            (
+                modal.format,
+                modal.csv_bom,
+                modal.max_rows_input.read(cx).value().to_string(),
+            )
+        };
+        let max_rows = match parse_export_max_rows(&max_rows_raw, locale) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                if let Some(ref mut m) = self.export_modal {
+                    m.error = Some(err_msg);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        // Acquire re-entry lock BEFORE opening the native Save dialog (P2-05).
+        if let Some(ref mut m) = self.export_modal {
+            m.exporting = true;
+            m.error = None;
+            m.status_message = None;
+        }
+        cx.notify();
+
         let default_dir = self.app_state.read(cx).default_export_dir();
         let suggested = format!("{}.{}", self.table_name, format.extension());
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
@@ -1566,6 +2181,7 @@ impl TableWorkspaceView {
             .cloned();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        let app_state_notify = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let table = self.table_name.clone();
@@ -1574,18 +2190,15 @@ impl TableWorkspaceView {
 
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(output_path))) = rx.await else {
+                update_weak(&weak, cx, |this, _, cx| {
+                    if let Some(ref mut m) = this.export_modal {
+                        m.exporting = false;
+                    }
+                    cx.notify();
+                });
                 return;
             };
-            update_weak(&weak, cx, |this, _, cx| {
-                this.app_state
-                    .update(cx, |s, cx| s.remember_export_dir(&output_path, cx));
-                if let Some(ref mut m) = this.export_modal {
-                    m.exporting = true;
-                    m.error = None;
-                    m.status_message = None;
-                }
-                cx.notify();
-            });
+            app_state_notify.update(cx, |s, cx| s.remember_export_dir(&output_path, cx));
 
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
@@ -1608,7 +2221,7 @@ impl TableWorkspaceView {
                 }
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let summary = engine
                     .data_edit
                     .export_table_to_file(
@@ -1636,49 +2249,75 @@ impl TableWorkspaceView {
             })
             .await;
 
-            update_weak(&weak, cx, |this, _, cx| {
-                let status_locale = this.app_state.read(cx).locale();
-                if let Some(ref mut m) = this.export_modal {
-                    m.exporting = false;
-                    match res {
-                        Ok((rows, _, path, true, limit)) => {
-                            let msg = format_export_truncated(
-                                rows,
-                                limit.unwrap_or(rows),
-                                &path,
-                                status_locale,
-                            );
+            // Always emit global notification via `app_state_notify`, even if the modal OR
+            // the entire table tab was closed while the background export was in flight (P2-05).
+            let status_locale = app_state_notify.read_with(cx, |s, _| s.locale());
+            match res {
+                Ok((rows, _, path, true, limit)) => {
+                    let msg = format_export_truncated(
+                        rows,
+                        limit.unwrap_or(rows),
+                        &path,
+                        status_locale,
+                    );
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
                             m.error = Some(msg.clone());
-                            this.app_state.update(cx, |s, cx| {
-                                s.push_notification(
-                                    zql_ui_shell::NotificationKind::Warning,
-                                    TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
-                                    msg,
-                                    Some(path),
-                                    cx,
-                                );
-                            });
                         }
-                        Ok((rows, bytes, path, false, _)) => {
-                            let msg = format_export_success(rows, bytes, &path, status_locale);
-                            m.status_message = Some(msg.clone());
-                            this.app_state.update(cx, |s, cx| {
-                                s.push_notification(
-                                    zql_ui_shell::NotificationKind::Success,
-                                    TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
-                                    msg,
-                                    Some(path),
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(err) => {
-                            m.error = Some(err.message);
-                        }
-                    }
+                        this.set_status(StatusKind::Info, msg.clone(), cx);
+                        cx.notify();
+                    });
+                    app_state_notify.update(cx, |s, cx| {
+                        s.push_notification(
+                            zql_ui_shell::NotificationKind::Warning,
+                            TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
+                            msg,
+                            Some(path),
+                            cx,
+                        );
+                    });
                 }
-                cx.notify();
-            });
+                Ok((rows, bytes, path, false, _)) => {
+                    let msg = format_export_success(rows, bytes, &path, status_locale);
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                            m.status_message = Some(msg.clone());
+                        }
+                        this.set_status(StatusKind::Success, msg.clone(), cx);
+                        cx.notify();
+                    });
+                    app_state_notify.update(cx, |s, cx| {
+                        s.push_notification(
+                            zql_ui_shell::NotificationKind::Success,
+                            TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
+                            msg,
+                            Some(path),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let err_msg = err.message.clone();
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                            m.error = Some(err_msg.clone());
+                        }
+                        this.set_status(StatusKind::Error, err_msg.clone(), cx);
+                        cx.notify();
+                    });
+                    app_state_notify.update(cx, |s, cx| {
+                        s.push_error(
+                            TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
+                            Some(format!("{:?}", err.code)),
+                            err_msg,
+                            cx,
+                        );
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -1750,12 +2389,15 @@ impl TableWorkspaceView {
             file_path_input,
             inline_text_editor,
             preview_statements: Vec::new(),
+            previewing: false,
+            preview_revision: 0,
             importing: false,
             status_message: None,
             error: None,
             _format_sub: format_sub,
             _conflict_sub: conflict_sub,
         });
+        self.sync_local_modals(cx);
         window.focus(&self.modal_focus, cx);
         cx.notify();
     }
@@ -1794,21 +2436,34 @@ impl TableWorkspaceView {
 
     fn preview_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
-        let Some(ref modal) = self.import_modal else {
-            return;
-        };
-        let source = match self.collect_import_source(modal, cx) {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(ref mut m) = self.import_modal {
-                    m.error = Some(e);
-                }
-                cx.notify();
+        let (source, format, conflict_mode) = {
+            let Some(ref modal) = self.import_modal else {
+                return;
+            };
+            if modal.importing || modal.previewing {
                 return;
             }
+            match self.collect_import_source(modal, cx) {
+                Ok(s) => (s, modal.format, modal.conflict_mode),
+                Err(e) => {
+                    if let Some(ref mut m) = self.import_modal {
+                        m.error = Some(e);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
         };
-        let format = modal.format;
-        let conflict_mode = modal.conflict_mode;
+        let rev = if let Some(ref mut m) = self.import_modal {
+            m.previewing = true;
+            m.preview_revision = m.preview_revision.wrapping_add(1);
+            m.error = None;
+            m.preview_revision
+        } else {
+            return;
+        };
+        cx.notify();
+
         let engine = self.engine.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
@@ -1816,7 +2471,7 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let payload = load_import_source(source, locale).await?;
                 engine
                     .import
@@ -1836,7 +2491,10 @@ impl TableWorkspaceView {
 
             update_weak(&weak, cx, |this, _, cx| {
                 let status_locale = this.app_state.read(cx).locale();
-                if let Some(ref mut m) = this.import_modal {
+                if let Some(ref mut m) = this.import_modal
+                    && m.preview_revision == rev
+                {
+                    m.previewing = false;
                     match res {
                         Ok((stmts, rows)) => {
                             m.error = None;
@@ -1854,22 +2512,29 @@ impl TableWorkspaceView {
 
     fn run_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
-        let Some(ref modal) = self.import_modal else {
-            return;
-        };
-        let source = match self.collect_import_source(modal, cx) {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(ref mut m) = self.import_modal {
-                    m.error = Some(e);
-                }
-                cx.notify();
+        let (source, format, conflict_mode, stage_small) = {
+            let Some(ref modal) = self.import_modal else {
+                return;
+            };
+            if modal.importing || modal.previewing {
                 return;
             }
+            match self.collect_import_source(modal, cx) {
+                Ok(s) => (
+                    s,
+                    modal.format,
+                    modal.conflict_mode,
+                    modal.stage_small_locally,
+                ),
+                Err(e) => {
+                    if let Some(ref mut m) = self.import_modal {
+                        m.error = Some(e);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
         };
-        let format = modal.format;
-        let conflict_mode = modal.conflict_mode;
-        let stage_small = modal.stage_small_locally;
         let table_editable = self.editable_table.read(cx).with_store(cx, |s| s.editable);
 
         if let Some(ref mut m) = self.import_modal {
@@ -1892,7 +2557,7 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let payload = match run_on_tokio(load_import_source(source, locale)).await {
+            let payload = match run_on_tokio_result(load_import_source(source, locale)).await {
                 Ok(p) => p,
                 Err(err) => {
                     update_weak(&weak, cx, |this, _, cx| {
@@ -1912,7 +2577,7 @@ impl TableWorkspaceView {
                 && can_stage_import(format, conflict_mode)
                 && payload.len() <= SMALL_IMPORT_STAGE_LIMIT_BYTES
             {
-                let parsed = run_on_tokio(async move {
+                let parsed = run_on_tokio_result(async move {
                     match format {
                         ImportFormat::Csv => parse_small_csv_for_staging(&payload),
                         ImportFormat::Json => parse_small_json_for_staging(&payload),
@@ -1931,6 +2596,7 @@ impl TableWorkspaceView {
                                 });
                             });
                             this.import_modal = None;
+                            this.sync_local_modals(cx);
                             this.set_status(
                                 StatusKind::Success,
                                 format_import_staged_status(count, status_locale),
@@ -1975,7 +2641,7 @@ impl TableWorkspaceView {
                 }
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .import
                     .execute_import(&ImportRequest {
@@ -1996,20 +2662,25 @@ impl TableWorkspaceView {
                 let status_locale = this.app_state.read(cx).locale();
                 if let Some(ref mut m) = this.import_modal {
                     m.importing = false;
-                    match res {
-                        Ok(result) => {
-                            let msg = format_import_stream_done(
-                                result.rows_imported,
-                                result.statements_executed,
-                                status_locale,
-                            );
-                            this.import_modal = None;
-                            this.set_status(StatusKind::Success, msg, cx);
-                            this.load_page(None, 1, window, cx);
+                }
+                match res {
+                    Ok(result) => {
+                        let msg = format_import_stream_done(
+                            result.rows_imported,
+                            result.statements_executed,
+                            status_locale,
+                        );
+                        this.import_modal = None;
+                        this.sync_local_modals(cx);
+                        this.invalidate_row_count();
+                        this.set_status(StatusKind::Success, msg, cx);
+                        this.load_page(None, 1, window, cx);
+                    }
+                    Err(err) => {
+                        if let Some(ref mut m) = this.import_modal {
+                            m.error = Some(err.message.clone());
                         }
-                        Err(err) => {
-                            m.error = Some(err.message);
-                        }
+                        this.set_status(StatusKind::Error, err.message, cx);
                     }
                 }
                 cx.notify();
@@ -2106,6 +2777,7 @@ impl TableWorkspaceView {
                     .disabled(committing)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.commit_modal = None;
+                        this.sync_local_modals(cx);
                         cx.notify();
                     })),
             )
@@ -2143,6 +2815,7 @@ impl TableWorkspaceView {
                         && this.commit_modal.as_ref().is_some_and(|m| !m.committing)
                     {
                         this.commit_modal = None;
+                        this.sync_local_modals(cx);
                         cx.notify();
                     }
                 });
@@ -2215,6 +2888,7 @@ impl TableWorkspaceView {
                             && this.export_modal.as_ref().is_some_and(|m| !m.exporting)
                         {
                             this.export_modal = None;
+                            this.sync_local_modals(cx);
                             cx.notify();
                         }
                     });
@@ -2242,21 +2916,23 @@ impl TableWorkspaceView {
         let format = modal.format;
         let conflict = modal.conflict_mode;
         let stage_small = modal.stage_small_locally;
+        let previewing = modal.previewing;
         let importing = modal.importing;
+        let busy = importing || previewing;
         let file_inp = modal.file_path_input.clone();
         let text_ed = modal.inline_text_editor.clone();
         let previews = modal.preview_statements.clone();
         let status_msg = modal.status_message.clone();
         let err = modal.error.clone();
-        let dismissible = !importing && self.app_state.read(cx).pending_confirmation.is_none();
+        let dismissible = !busy && self.app_state.read(cx).pending_confirmation.is_none();
 
         let format_select = styled_form_select(&modal.format_select, tokens, false)
             .id("imp-format-select")
-            .disabled(importing);
+            .disabled(busy);
 
         let conflict_select = styled_form_select(&modal.conflict_select, tokens, false)
             .id("imp-conflict-select")
-            .disabled(importing);
+            .disabled(busy);
 
         let file_picker_row = div()
             .w_full()
@@ -2264,13 +2940,13 @@ impl TableWorkspaceView {
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
-            .child(div().flex_1().min_w_0().child(Input::new(&file_inp)))
+            .child(div().flex_1().min_w_0().child(Input::new(&file_inp).disabled(busy)))
             .child(
                 Button::new("imp-browse-file")
                     .outline()
                     .icon(IconName::FolderOpen)
                     .label(TableWorkspaceMsg::BtnBrowseFile.get(locale))
-                    .disabled(importing)
+                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let loc = this.app_state.read(cx).locale();
                         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -2357,9 +3033,13 @@ impl TableWorkspaceView {
                         d.child(
                             Switch::new("imp-stage-toggle")
                                 .checked(stage_small)
+                                .disabled(busy)
                                 .label(TableWorkspaceMsg::ImportStageSwitchLabel.get(locale))
                                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Some(ref mut m) = this.import_modal {
+                                    if let Some(ref mut m) = this.import_modal
+                                        && !m.importing
+                                        && !m.previewing
+                                    {
                                         m.stage_small_locally = *checked;
                                         cx.notify();
                                     }
@@ -2379,7 +3059,8 @@ impl TableWorkspaceView {
                                 Editor::new(&text_ed)
                                     .h_full()
                                     .appearance(false)
-                                    .bordered(false),
+                                    .bordered(false)
+                                    .readonly(busy),
                             )
                             .into_any_element(),
                         None,
@@ -2425,7 +3106,8 @@ impl TableWorkspaceView {
             .outline()
             .icon(IconName::Eye)
             .label(TableWorkspaceMsg::BtnPreviewImportSql.get(locale))
-            .disabled(importing)
+            .loading(previewing)
+            .disabled(busy)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.preview_import(window, cx);
             }))
@@ -2439,9 +3121,10 @@ impl TableWorkspaceView {
                 Button::new("imp-cancel")
                     .ghost()
                     .label(CommonMsg::Cancel.get(locale))
-                    .disabled(importing)
+                    .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.import_modal = None;
+                        this.sync_local_modals(cx);
                         cx.notify();
                     })),
             )
@@ -2451,7 +3134,7 @@ impl TableWorkspaceView {
                     .icon(IconName::Upload)
                     .label(TableWorkspaceMsg::BtnRunImport.get(locale))
                     .loading(importing)
-                    .disabled(importing)
+                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_import(window, cx);
                     })),
@@ -2475,9 +3158,13 @@ impl TableWorkspaceView {
             .on_close(Rc::new(move |_, cx| {
                 let _ = weak_close.update(cx, |this, cx| {
                     if this.app_state.read(cx).pending_confirmation.is_none()
-                        && this.import_modal.as_ref().is_some_and(|m| !m.importing)
+                        && this
+                            .import_modal
+                            .as_ref()
+                            .is_some_and(|m| !m.importing && !m.previewing)
                     {
                         this.import_modal = None;
+                        this.sync_local_modals(cx);
                         cx.notify();
                     }
                 });
@@ -2672,10 +3359,17 @@ impl Render for TableWorkspaceView {
         });
 
         // Pagination + on-demand COUNT(*) footer bar
+        let has_active_filters = !self.query.filters.is_empty();
         let count_label: SharedString = if self.counting_rows {
             TableWorkspaceMsg::CountingRows.get(locale).into()
         } else if let Some(cnt) = self.exact_row_count {
-            format_count_recalc_label(cnt, locale).into()
+            if self.count_is_filtered {
+                format_filtered_count_recalc_label(cnt, locale).into()
+            } else {
+                format_count_recalc_label(cnt, locale).into()
+            }
+        } else if has_active_filters {
+            TableWorkspaceMsg::BtnCountFilteredRows.get(locale).into()
         } else {
             TableWorkspaceMsg::BtnCountRows.get(locale).into()
         };
@@ -3189,6 +3883,7 @@ impl Render for TableWorkspaceView {
                 Rc::new(move |_, cx| {
                     let _ = weak_cancel.update(cx, |this, cx| {
                         this.conflict_modal = None;
+                        this.sync_local_modals(cx);
                         cx.notify();
                     });
                 }),
@@ -3220,17 +3915,25 @@ impl Render for TableWorkspaceView {
             .on_action(cx.listener(|this, _: &CloseModal, _, cx| {
                 if this.app_state.read(cx).pending_confirmation.is_some() {
                     cx.propagate();
-                } else if this.import_modal.as_ref().is_some_and(|m| !m.importing) {
+                } else if this
+                    .import_modal
+                    .as_ref()
+                    .is_some_and(|m| !m.importing && !m.previewing)
+                {
                     this.import_modal = None;
+                    this.sync_local_modals(cx);
                     cx.notify();
                 } else if this.export_modal.as_ref().is_some_and(|m| !m.exporting) {
                     this.export_modal = None;
+                    this.sync_local_modals(cx);
                     cx.notify();
                 } else if this.conflict_modal.is_some() {
                     this.conflict_modal = None;
+                    this.sync_local_modals(cx);
                     cx.notify();
                 } else if this.commit_modal.as_ref().is_some_and(|m| !m.committing) {
                     this.commit_modal = None;
+                    this.sync_local_modals(cx);
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -3389,5 +4092,247 @@ mod tests {
         );
 
         assert_eq!(resolve_conflict_locator(1, &updates, &deletes, None), None);
+    }
+
+    #[test]
+    fn p2_05_parse_export_max_rows_rejects_invalid_and_zero_inputs() {
+        assert_eq!(parse_export_max_rows("", Locale::En), Ok(None));
+        assert_eq!(parse_export_max_rows("   ", Locale::En), Ok(None));
+        assert_eq!(parse_export_max_rows("5000", Locale::En), Ok(Some(5000)));
+        assert!(parse_export_max_rows("0", Locale::En).is_err());
+        assert!(parse_export_max_rows("-10", Locale::En).is_err());
+        assert!(parse_export_max_rows("10,000", Locale::En).is_err());
+        assert!(parse_export_max_rows("abc", Locale::En).is_err());
+    }
+
+    #[test]
+    fn p2_04_build_filtered_count_sql_carries_typed_filters_and_escapes_like() {
+        let cols = vec![
+            ColumnInfo {
+                name: "age".into(),
+                type_name: "INTEGER".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: false,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "name".into(),
+                type_name: "VARCHAR(100)".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "duration".into(),
+                type_name: "INTERVAL".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "location".into(),
+                type_name: "POINT".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+        ];
+        let query = TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![
+                TableFilterRule {
+                    column: "AGE".into(), // case-insensitive -> canonical "age"
+                    operator: FilterOperator::Gte,
+                    value: Some("18".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "name".into(),
+                    operator: FilterOperator::Contains,
+                    value: Some("a_b%".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "duration".into(),
+                    operator: FilterOperator::Eq,
+                    value: Some("1 day".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+                TableFilterRule {
+                    column: "location".into(),
+                    operator: FilterOperator::Eq,
+                    value: Some("(1,2)".into()),
+                    second_value: None,
+                    values: vec![],
+                },
+            ],
+            sorts: vec![],
+        };
+        let (sql, params) = build_filtered_count_sql(
+            DbType::PostgreSql,
+            Some("public"),
+            "users",
+            &query,
+            &cols,
+            Locale::En,
+        )
+        .expect("filtered count sql");
+        assert!(sql.starts_with("SELECT COUNT(*) FROM \"public\".\"users\" WHERE "));
+        assert!(sql.contains("\"age\" >= :p_0"));
+        assert!(sql.contains("LIKE :p_1 ESCAPE '\\'"));
+        // INTERVAL and POINT must NOT be classified as INT; they must cast to TEXT on PostgreSQL
+        assert!(sql.contains("CAST(\"duration\" AS TEXT) = :p_2"), "sql={sql}");
+        assert!(sql.contains("CAST(\"location\" AS TEXT) = :p_3"), "sql={sql}");
+        assert_eq!(params.get("p_0"), Some(&CellValue::Int(18)));
+        assert_eq!(
+            params.get("p_1"),
+            Some(&CellValue::String("%a\\_b\\%%".into()))
+        );
+        assert_eq!(params.get("p_2"), Some(&CellValue::String("1 day".into())));
+        assert_eq!(params.get("p_3"), Some(&CellValue::String("(1,2)".into())));
+
+        // Empty column name and unknown column name must return BadRequest
+        let empty_col_q = TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![TableFilterRule {
+                column: "   ".into(),
+                operator: FilterOperator::Eq,
+                value: Some("1".into()),
+                second_value: None,
+                values: vec![],
+            }],
+            sorts: vec![],
+        };
+        assert!(
+            build_filtered_count_sql(
+                DbType::PostgreSql,
+                Some("public"),
+                "users",
+                &empty_col_q,
+                &cols,
+                Locale::En,
+            )
+            .is_err()
+        );
+        let unknown_col_q = TableQuery {
+            filter_logic: FilterLogic::And,
+            filters: vec![TableFilterRule {
+                column: "nonexistent_col".into(),
+                operator: FilterOperator::Eq,
+                value: Some("1".into()),
+                second_value: None,
+                values: vec![],
+            }],
+            sorts: vec![],
+        };
+        assert!(
+            build_filtered_count_sql(
+                DbType::PostgreSql,
+                Some("public"),
+                "users",
+                &unknown_col_q,
+                &cols,
+                Locale::En,
+            )
+            .is_err()
+        );
+
+        // Leading-zero and NaN/inf filter pills are quoted as strings, not bare numbers
+        let (_, lit_zip) = filter_rule_syntax_parts(&TableFilterRule {
+            column: "zip".into(),
+            operator: FilterOperator::Eq,
+            value: Some("00123".into()),
+            second_value: None,
+            values: vec![],
+        });
+        assert_eq!(lit_zip, Some(("'00123'".into(), false)));
+        let (_, lit_nan) = filter_rule_syntax_parts(&TableFilterRule {
+            column: "tag".into(),
+            operator: FilterOperator::Eq,
+            value: Some("NaN".into()),
+            second_value: None,
+            values: vec![],
+        });
+        assert_eq!(lit_nan, Some(("'NaN'".into(), false)));
+    }
+
+    #[test]
+    fn p2_05_load_import_source_rejects_oversized_inline_and_file_payloads() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        // Inline within limit succeeds; exceeding limit fails
+        let small = rt
+            .block_on(load_import_source_with_limit(
+                ImportSource::Inline(b"id,name\n1,a\n".to_vec()),
+                16,
+                Locale::En,
+            ))
+            .expect("small inline payload");
+        assert_eq!(small, b"id,name\n1,a\n");
+
+        let huge_inline = rt.block_on(load_import_source_with_limit(
+            ImportSource::Inline(vec![b'x'; 17]),
+            16,
+            Locale::En,
+        ));
+        assert!(huge_inline.is_err(), "oversized inline payload must error");
+
+        // Real temp files: within limit succeeds, exceeding limit fails
+        let tmp_dir = std::env::temp_dir().join(format!("zql-imp-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let small_path = tmp_dir.join("small.csv");
+        let big_path = tmp_dir.join("big.csv");
+        std::fs::write(&small_path, b"a,b\n1,2\n").expect("write small file");
+        std::fs::write(&big_path, vec![b'z'; 32]).expect("write big file");
+
+        let ok_file = rt
+            .block_on(load_import_source_with_limit(
+                ImportSource::FilePath(small_path.to_string_lossy().to_string()),
+                16,
+                Locale::En,
+            ))
+            .expect("small file within limit");
+        assert_eq!(ok_file, b"a,b\n1,2\n");
+
+        let err_file = rt.block_on(load_import_source_with_limit(
+            ImportSource::FilePath(big_path.to_string_lossy().to_string()),
+            16,
+            Locale::En,
+        ));
+        assert!(err_file.is_err(), "oversized file must be rejected");
+
+        let missing = rt.block_on(load_import_source(
+            ImportSource::FilePath(tmp_dir.join("missing.csv").to_string_lossy().to_string()),
+            Locale::En,
+        ));
+        assert!(missing.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

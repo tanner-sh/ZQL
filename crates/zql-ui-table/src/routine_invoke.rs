@@ -1,14 +1,16 @@
 use crate::{
+    editable_table::is_valid_decimal_literal,
     i18n::{
         CommonMsg, RoutineInvokeMsg,
         routine_invoke::{
             format_cmd_window_title, format_console_output_heading, format_dispatched_bg_status,
             format_invoke_done_badge, format_invoke_done_status, format_modal_title,
-            format_param_list_heading, format_prod_invoke_action, format_result_set_tab,
+            format_param_list_heading, format_param_type_err, format_prod_invoke_action,
+            format_result_set_tab, format_result_set_truncated, format_timeout_bg_hint,
             format_warnings_heading,
         },
     },
-    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    runtime::{ensure_production_confirmation, run_on_tokio, run_on_tokio_result, update_weak},
     style::{accent_sub_tab_pill, constraint_toggle_pill},
 };
 use gpui_kit::{
@@ -19,7 +21,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
     div,
@@ -30,8 +32,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
 use zql_core::{
-    CellValue, DbType, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, SqlResult,
-    StatusKind, WorkspaceStatus, i18n::Locale,
+    CellValue, DbType, ErrorCode, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
+    SqlResult, StatusKind, WorkspaceStatus, i18n::Locale,
 };
 use zql_engine::{
     EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
@@ -205,6 +207,98 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Maximum number of rows rendered inline in `RoutineInvokeModal` before showing a truncation notice.
+pub const ROUTINE_RESULT_PREVIEW_LIMIT: usize = 200;
+
+/// Convert a routine parameter's text input into a typed `CellValue` according to its declared SQL
+/// `type_hint` (P2-13). Preserves exact decimals with fractional parts / >i64 as `CellValue::String`.
+pub fn parse_routine_param_cell_value(
+    param_name: &str,
+    raw: &str,
+    type_hint: &str,
+    locale: Locale,
+) -> Result<CellValue, String> {
+    let trimmed = raw.trim();
+    let ty_up = type_hint.trim().to_ascii_uppercase();
+    let base_ty = ty_up.split('(').next().unwrap_or(&ty_up).trim();
+    if base_ty.is_empty() {
+        return Ok(CellValue::String(raw.to_string()));
+    }
+
+    let is_unsigned_int = matches!(base_ty, "UINT8" | "UINT16" | "UINT32" | "UINT64")
+        || (base_ty.contains("INT")
+            && !base_ty.contains("POINT")
+            && !base_ty.contains("INTERVAL")
+            && ty_up.contains("UNSIGNED"));
+    let is_int = matches!(
+        base_ty,
+        "INT"
+            | "INTEGER"
+            | "BIGINT"
+            | "SMALLINT"
+            | "TINYINT"
+            | "MEDIUMINT"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "SERIAL"
+            | "BIGSERIAL"
+            | "SMALLSERIAL"
+            | "INT16"
+            | "INT32"
+            | "INT64"
+    ) || (base_ty.contains("INT") && !base_ty.contains("POINT") && !base_ty.contains("INTERVAL"));
+    let is_decimal = base_ty.contains("DECIMAL")
+        || base_ty.contains("NUMERIC")
+        || matches!(base_ty, "DEC" | "FIXED" | "NUMBER" | "MONEY" | "SMALLMONEY");
+    let is_float =
+        base_ty.contains("FLOAT") || base_ty.contains("DOUBLE") || base_ty.contains("REAL");
+    let is_bool = base_ty.contains("BOOL") || base_ty == "BIT";
+
+    if trimmed.is_empty() && (is_unsigned_int || is_int || is_decimal || is_float || is_bool) {
+        return Ok(CellValue::Null);
+    }
+
+    if is_unsigned_int {
+        return match trimmed.parse::<u64>() {
+            Ok(n) if n <= i64::MAX as u64 => Ok(CellValue::Int(n as i64)),
+            Ok(_) => Ok(CellValue::String(trimmed.to_string())),
+            Err(_) => Err(format_param_type_err(param_name, type_hint, raw, locale)),
+        };
+    }
+    if is_int {
+        return match trimmed.parse::<i64>() {
+            Ok(n) => Ok(CellValue::Int(n)),
+            Err(_) => Err(format_param_type_err(param_name, type_hint, raw, locale)),
+        };
+    }
+    if is_decimal {
+        if !is_valid_decimal_literal(trimmed) {
+            return Err(format_param_type_err(param_name, type_hint, raw, locale));
+        }
+        if !trimmed.contains(['.', 'e', 'E'])
+            && let Ok(n) = trimmed.parse::<i64>()
+        {
+            return Ok(CellValue::Int(n));
+        }
+        return Ok(CellValue::String(trimmed.to_string()));
+    }
+    if is_float {
+        return match trimmed.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(CellValue::Float(f)),
+            _ => Err(format_param_type_err(param_name, type_hint, raw, locale)),
+        };
+    }
+    if is_bool {
+        return match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "t" => Ok(CellValue::Bool(true)),
+            "false" | "0" | "no" | "f" => Ok(CellValue::Bool(false)),
+            _ => Err(format_param_type_err(param_name, type_hint, raw, locale)),
+        };
+    }
+    Ok(CellValue::String(raw.to_string()))
+}
+
 /// Build an invocation SQL script for dispatching a long-running routine to Command Window.
 pub fn build_background_call_sql(
     db_type: DbType,
@@ -222,18 +316,24 @@ pub fn build_background_call_sql(
         .enumerate()
         .map(|(idx, p)| {
             if p.mode == RoutineParamMode::Out {
+                let clean: String = p
+                    .name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let var = if clean.is_empty() {
+                    format!("out_{idx}")
+                } else {
+                    clean
+                };
                 if db_type.is_mysql_compatible() {
-                    let clean: String = p
-                        .name
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    let var = if clean.is_empty() {
-                        format!("out_{idx}")
-                    } else {
-                        clean
-                    };
                     return format!("@_zql_out_{var}");
+                }
+                if db_type == DbType::SqlServer {
+                    return format!("@{var} OUTPUT");
+                }
+                if db_type.is_oracle_family() {
+                    return format!(":{var} /* OUT */");
                 }
                 return "NULL".to_string();
             }
@@ -270,6 +370,7 @@ struct ParamRowState {
     type_hint: String,
     value_input: Entity<InputState>,
     is_null: bool,
+    _subs: Vec<Subscription>,
 }
 
 /// Modal for invoking stored procedures and functions with `IN`/`OUT`/`INOUT` parameters,
@@ -278,6 +379,7 @@ struct ParamRowState {
 pub struct RoutineInvokeModal {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    instance_id: String,
     focus_handle: Option<FocusHandle>,
     was_open: bool,
     connection_id: i64,
@@ -292,6 +394,8 @@ pub struct RoutineInvokeModal {
     active_execution_id: Option<String>,
     running: bool,
     error: Option<String>,
+    notice: Option<String>,
+    suggest_background: bool,
     response: Option<RoutineInvokeResponse>,
     active_result_tab: usize,
     _app_state_sub: Option<Subscription>,
@@ -307,6 +411,7 @@ impl RoutineInvokeModal {
         Self {
             engine,
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             focus_handle: None,
             was_open: false,
             connection_id,
@@ -320,10 +425,43 @@ impl RoutineInvokeModal {
             active_execution_id: None,
             running: false,
             error: None,
+            notice: None,
+            suggest_background: false,
             response: None,
             active_result_tab: 0,
             _app_state_sub: None,
             _lang_sub: None,
+        }
+    }
+
+    fn running_guard_key(&self) -> String {
+        format!("routine-invoke:{}", self.instance_id)
+    }
+
+    fn modal_guard_key(&self) -> String {
+        format!("routine-modal:{}", self.instance_id)
+    }
+
+    fn sync_local_modal_guard(&self, cx: &mut Context<Self>) {
+        let key = self.modal_guard_key();
+        let active = self.open;
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    fn set_running_guard(&self, running: bool, cx: &mut Context<Self>) {
+        let key = self.running_guard_key();
+        self.app_state.update(cx, |s, _| {
+            s.set_global_running_guard(key, running);
+        });
+    }
+
+    pub(crate) fn clear_guards(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.sync_local_modal_guard(cx);
+        if !self.running {
+            self.set_running_guard(false, cx);
         }
     }
 
@@ -401,6 +539,8 @@ impl RoutineInvokeModal {
         self.running = false;
         self.active_execution_id = None;
         self.error = None;
+        self.notice = None;
+        self.suggest_background = false;
         self.response = None;
         self.active_result_tab = 0;
         self.params.clear();
@@ -423,6 +563,16 @@ impl RoutineInvokeModal {
                 }
                 st
             });
+            let sub_name = cx.subscribe_in(&name_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            let sub_val = cx.subscribe_in(&value_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
             self.params.push(ParamRowState {
                 id,
                 name_input,
@@ -430,13 +580,19 @@ impl RoutineInvokeModal {
                 type_hint: parsed.type_hint,
                 value_input,
                 is_null: false,
+                _subs: vec![sub_name, sub_val],
             });
         }
+        self.sync_local_modal_guard(cx);
         cx.notify();
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         self.open = false;
+        self.sync_local_modal_guard(cx);
         cx.notify();
     }
 
@@ -459,6 +615,16 @@ impl RoutineInvokeModal {
             InputState::new(window, cx)
                 .placeholder(RoutineInvokeMsg::ParamValuePlaceholder.get(locale))
         });
+        let sub_name = cx.subscribe_in(&name_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_val = cx.subscribe_in(&value_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         self.params.push(ParamRowState {
             id,
             name_input,
@@ -466,11 +632,14 @@ impl RoutineInvokeModal {
             type_hint: String::new(),
             value_input,
             is_null: false,
+            _subs: vec![sub_name, sub_val],
         });
         cx.notify();
     }
 
-    fn collect_params(&self, cx: &gpui_kit::App) -> Vec<RoutineParamInput> {
+    /// Collect typed `RoutineParamInput` for live SQL preview (falling back to String on partial typing).
+    fn collect_params_for_preview(&self, cx: &gpui_kit::App) -> Vec<RoutineParamInput> {
+        let locale = self.app_state.read(cx).locale();
         self.params
             .iter()
             .map(|p| {
@@ -478,7 +647,9 @@ impl RoutineInvokeModal {
                 let value = if p.is_null || p.mode == RoutineParamMode::Out {
                     CellValue::Null
                 } else {
-                    CellValue::String(p.value_input.read(cx).value().to_string())
+                    let raw = p.value_input.read(cx).value().to_string();
+                    parse_routine_param_cell_value(&name, &raw, &p.type_hint, locale)
+                        .unwrap_or(CellValue::String(raw))
                 };
                 RoutineParamInput {
                     name,
@@ -489,20 +660,57 @@ impl RoutineInvokeModal {
             .collect()
     }
 
+    /// Strictly collect and validate typed `RoutineParamInput` before invocation (P2-13).
+    fn collect_params_checked(
+        &self,
+        cx: &gpui_kit::App,
+        locale: Locale,
+    ) -> Result<Vec<RoutineParamInput>, String> {
+        let mut out = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let name = p.name_input.read(cx).value().trim().to_string();
+            let value = if p.is_null || p.mode == RoutineParamMode::Out {
+                CellValue::Null
+            } else {
+                let raw = p.value_input.read(cx).value().to_string();
+                parse_routine_param_cell_value(&name, &raw, &p.type_hint, locale)?
+            };
+            out.push(RoutineParamInput {
+                name,
+                mode: p.mode,
+                value,
+            });
+        }
+        Ok(out)
+    }
+
     fn invoke_foreground(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
+        let params = match self.collect_params_checked(cx, locale) {
+            Ok(p) => p,
+            Err(err_msg) => {
+                self.error = Some(err_msg);
+                self.notice = None;
+                self.suggest_background = false;
+                cx.notify();
+                return;
+            }
+        };
         let exec_id = Uuid::new_v4().to_string();
-        let params = self.collect_params(cx);
         self.running = true;
         self.active_execution_id = Some(exec_id.clone());
         self.error = None;
+        self.notice = None;
+        self.suggest_background = false;
         self.response = None;
         self.active_result_tab = 0;
+        // UI-16: Register global running guard so window close/quit warns while routine runs.
+        self.set_running_guard(true, cx);
         cx.notify();
 
-        let locale = self.app_state.read(cx).locale();
         let profile = self
             .app_state
             .read(cx)
@@ -510,6 +718,8 @@ impl RoutineInvokeModal {
             .cloned();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        let app_state_guard = self.app_state.clone();
+        let guard_key = self.running_guard_key();
         let conn_id = self.connection_id;
         let kind = self.kind;
         let schema = self.schema_name.clone();
@@ -528,6 +738,9 @@ impl RoutineInvokeModal {
             {
                 Ok(c) => c,
                 Err(_) => {
+                    app_state_guard.update(cx, |s, _| {
+                        s.set_global_running_guard(guard_key, false);
+                    });
                     update_weak(&weak, cx, |this, _, cx| {
                         this.running = false;
                         this.active_execution_id = None;
@@ -537,7 +750,7 @@ impl RoutineInvokeModal {
                 }
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .routines
                     .invoke(&RoutineInvokeRequest {
@@ -555,12 +768,16 @@ impl RoutineInvokeModal {
             })
             .await;
 
+            // Always release global running guard even if the modal entity was already dropped.
+            app_state_guard.update(cx, |s, _| {
+                s.set_global_running_guard(guard_key, false);
+            });
             update_weak(&weak, cx, |this, _, cx| {
                 this.running = false;
                 this.active_execution_id = None;
+                let status_locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(resp) => {
-                        let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
                                 WorkspaceStatus {
@@ -577,8 +794,35 @@ impl RoutineInvokeModal {
                         });
                         this.response = Some(resp);
                     }
+                    Err(err) if err.code == ErrorCode::SqlCancelled => {
+                        // UI-04: User-initiated cancel is neutral status, never a red error.
+                        let msg = RoutineInvokeMsg::StatusCancelled
+                            .get(status_locale)
+                            .to_string();
+                        this.error = None;
+                        this.notice = Some(msg.clone());
+                        this.suggest_background = false;
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: msg,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) if err.code == ErrorCode::SqlTimeout => {
+                        // P-12: Guide user to run long-running routines asynchronously in Command Console.
+                        this.error = Some(format_timeout_bg_hint(&err.message, status_locale));
+                        this.notice = None;
+                        this.suggest_background = true;
+                    }
                     Err(err) => {
                         this.error = Some(err.message);
+                        this.notice = None;
+                        this.suggest_background = false;
                     }
                 }
                 cx.notify();
@@ -593,7 +837,7 @@ impl RoutineInvokeModal {
         };
         let engine = self.engine.clone();
         cx.spawn_in(window, async move |_, _| {
-            run_on_tokio(async move {
+            let _ = run_on_tokio(async move {
                 let _ = engine.executions.cancel(&exec_id).await;
             })
             .await;
@@ -603,13 +847,22 @@ impl RoutineInvokeModal {
 
     /// Dispatch a routine invocation to a Command Window tab for background execution.
     fn invoke_background(&mut self, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
+        let params = match self.collect_params_checked(cx, locale) {
+            Ok(p) => p,
+            Err(err_msg) => {
+                self.error = Some(err_msg);
+                self.notice = None;
+                cx.notify();
+                return;
+            }
+        };
         let db_type = self
             .app_state
             .read(cx)
             .connection_by_id(self.connection_id)
             .map(|c| c.db_type)
             .unwrap_or(DbType::Sqlite);
-        let params = self.collect_params(cx);
         let call_sql = build_background_call_sql(
             db_type,
             self.kind,
@@ -617,7 +870,6 @@ impl RoutineInvokeModal {
             &self.routine_name,
             &params,
         );
-        let locale = self.app_state.read(cx).locale();
         let tab = DocumentTab {
             id: DocumentTabId::CommandWindow(format!("cmd-routine-{}", Uuid::new_v4().simple())),
             title: format_cmd_window_title(&self.routine_name, locale),
@@ -638,10 +890,18 @@ impl RoutineInvokeModal {
             );
         });
         self.open = false;
+        self.sync_local_modal_guard(cx);
         cx.notify();
     }
 
-    fn render_result_set(rs: &SqlResult, tokens: &ThemeTokens) -> impl IntoElement {
+    fn render_result_set(rs: &SqlResult, locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
+        let total_rows = rs.rows.len();
+        let truncated = total_rows > ROUTINE_RESULT_PREVIEW_LIMIT;
+        let min_table_w = 36.0
+            + (rs.columns.len() as f32) * 144.0
+            + ((rs.columns.len() + 1) as f32) * SPACE_MD
+            + SPACE_MD * 2.0;
+
         let header = div()
             .h(px(ROW_GRID))
             .px(px(SPACE_MD))
@@ -677,88 +937,100 @@ impl RoutineInvokeModal {
                 col_el
             }));
 
-        let body_rows = rs.rows.iter().take(200).enumerate().map(|(r_idx, row)| {
-            let row_bg = if r_idx % 2 == 1 {
-                tokens.table_stripe
-            } else {
-                tokens.surface
-            };
-            div()
-                .h(px(ROW_GRID))
-                .px(px(SPACE_MD))
-                .bg(ThemeTokens::color(row_bg))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .text_size(px(FONT_GRID))
-                .child(
-                    div()
-                        .w(px(36.0))
-                        .flex_shrink_0()
-                        .font_family(active_mono_font())
-                        .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
-                        .child(format!("{}", r_idx + 1)),
-                )
-                .children(row.iter().enumerate().map(|(c_idx, v)| {
-                    let col_ty = rs
-                        .columns
-                        .get(c_idx)
-                        .and_then(|c| c.type_name.as_deref())
-                        .unwrap_or("");
-                    if v.is_null() {
+        let body_rows = rs
+            .rows
+            .iter()
+            .take(ROUTINE_RESULT_PREVIEW_LIMIT)
+            .enumerate()
+            .map(|(r_idx, row)| {
+                let row_bg = if r_idx % 2 == 1 {
+                    tokens.table_stripe
+                } else {
+                    tokens.surface
+                };
+                div()
+                    .h(px(ROW_GRID))
+                    .px(px(SPACE_MD))
+                    .bg(ThemeTokens::color(row_bg))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_MD))
+                    .text_size(px(FONT_GRID))
+                    .child(
                         div()
-                            .w(px(144.0))
+                            .w(px(36.0))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(null_pill(false, tokens))
-                            .into_any_element()
-                    } else if let CellValue::Bool(b) = v {
-                        let accent = if *b {
-                            tokens.success
-                        } else {
-                            tokens.text_muted
-                        };
-                        div()
-                            .w(px(144.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(tinted_badge(if *b { "true" } else { "false" }, accent, tokens))
-                            .into_any_element()
-                    } else {
-                        let is_num = matches!(v, CellValue::Int(_) | CellValue::Float(_));
-                        let fg = if is_num {
-                            tokens.code_number
-                        } else if !col_ty.is_empty() {
-                            let acc = tokens.sql_type_accent(col_ty);
-                            if acc == tokens.code_string || acc == tokens.code_type {
-                                tokens.text
+                            .font_family(active_mono_font())
+                            .text_size(px(FONT_XS))
+                            .text_color(ThemeTokens::color(tokens.text_disabled))
+                            .child(format!("{}", r_idx + 1)),
+                    )
+                    .children(row.iter().enumerate().map(|(c_idx, v)| {
+                        let col_ty = rs
+                            .columns
+                            .get(c_idx)
+                            .and_then(|c| c.type_name.as_deref())
+                            .unwrap_or("");
+                        if v.is_null() {
+                            div()
+                                .w(px(144.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(null_pill(false, tokens))
+                                .into_any_element()
+                        } else if let CellValue::Bool(b) = v {
+                            let accent = if *b {
+                                tokens.success
                             } else {
-                                acc
-                            }
+                                tokens.text_muted
+                            };
+                            div()
+                                .w(px(144.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(tinted_badge(
+                                    if *b { "true" } else { "false" },
+                                    accent,
+                                    tokens,
+                                ))
+                                .into_any_element()
                         } else {
-                            tokens.text
-                        };
-                        let mut cell_el = div()
-                            .w(px(144.0))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_color(ThemeTokens::color(fg));
-                        if is_num || fg != tokens.text {
-                            cell_el = cell_el.font_family(active_mono_font());
+                            let is_num = matches!(v, CellValue::Int(_) | CellValue::Float(_));
+                            let fg = if is_num {
+                                tokens.code_number
+                            } else if !col_ty.is_empty() {
+                                let acc = tokens.sql_type_accent(col_ty);
+                                if acc == tokens.code_string || acc == tokens.code_type {
+                                    tokens.text
+                                } else {
+                                    acc
+                                }
+                            } else {
+                                tokens.text
+                            };
+                            let mut cell_el = div()
+                                .w(px(144.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_color(ThemeTokens::color(fg));
+                            if is_num || fg != tokens.text {
+                                cell_el = cell_el.font_family(active_mono_font());
+                            }
+                            if is_num {
+                                cell_el = cell_el.text_right();
+                            }
+                            cell_el.child(v.as_display_string()).into_any_element()
                         }
-                        if is_num {
-                            cell_el = cell_el.text_right();
-                        }
-                        cell_el.child(v.as_display_string()).into_any_element()
-                    }
-                }))
-        });
+                    }))
+            });
 
+        // P2-13: Place header AND body rows inside the same horizontal/vertical scroll container
+        // so wide result sets scroll in lockstep with zero column misalignment, and show an
+        // explicit truncation banner when rows exceed ROUTINE_RESULT_PREVIEW_LIMIT (200).
         div()
             .w_full()
             .border_y_1()
@@ -766,14 +1038,48 @@ impl RoutineInvokeModal {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(header)
             .child(
                 div()
                     .id("routine-rs-scroll")
-                    .max_h(px(180.0))
+                    .w_full()
+                    .max_h(px(210.0))
                     .overflow_scrollbar()
-                    .child(div().flex().flex_col().children(body_rows)),
+                    .child(
+                        div()
+                            .min_w(px(min_table_w))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .children(body_rows),
+                    ),
             )
+            .when(truncated, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .bg(ThemeTokens::color_alpha(tokens.warning, 0.10))
+                        .border_t_1()
+                        .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .text_size(px(FONT_XS))
+                        .text_color(ThemeTokens::color(tokens.warning))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(ICON_SM))
+                                .flex_shrink_0(),
+                        )
+                        .child(format_result_set_truncated(
+                            ROUTINE_RESULT_PREVIEW_LIMIT,
+                            total_rows,
+                            locale,
+                        )),
+                )
+            })
     }
 }
 
@@ -803,7 +1109,7 @@ impl Render for RoutineInvokeModal {
             .connection_by_id(self.connection_id)
             .map(|c| c.db_type)
             .unwrap_or(DbType::Sqlite);
-        let live_params = self.collect_params(cx);
+        let live_params = self.collect_params_for_preview(cx);
         let live_call_sql = build_background_call_sql(
             db_type,
             self.kind,
@@ -910,7 +1216,10 @@ impl Render for RoutineInvokeModal {
                     )
                     .into_any_element()
             } else {
-                Input::new(&p.value_input).small().into_any_element()
+                Input::new(&p.value_input)
+                    .small()
+                    .disabled(self.running)
+                    .into_any_element()
             };
 
             div()
@@ -939,7 +1248,7 @@ impl Render for RoutineInvokeModal {
                     div()
                         .w(px(140.0))
                         .flex_shrink_0()
-                        .child(Input::new(&p.name_input).small()),
+                        .child(Input::new(&p.name_input).small().disabled(self.running)),
                 )
                 .child(
                     div().w(px(120.0)).flex_shrink_0().child({
@@ -949,6 +1258,7 @@ impl Render for RoutineInvokeModal {
                         DropdownSelect::new(("ri-mode-select", pid))
                             .sm()
                             .full_width()
+                            .disabled(self.running)
                             .locale(locale)
                             .item(
                                 DropdownOption::new("ri-m-in", "→ IN")
@@ -1022,11 +1332,14 @@ impl Render for RoutineInvokeModal {
                             None,
                             "NULL",
                             is_null,
-                            is_out_only,
+                            is_out_only || self.running,
                             tokens.warning,
                             &tokens,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.running {
+                                return;
+                            }
                             if let Some(row) = this.params.iter_mut().find(|r| r.id == pid)
                                 && row.mode != RoutineParamMode::Out
                             {
@@ -1040,7 +1353,11 @@ impl Render for RoutineInvokeModal {
                     div().w(px(28.0)).flex_shrink_0().child(
                         zql_icon_button(("ri-del", pid), IconName::Trash)
                             .tooltip(RoutineInvokeMsg::RemoveParamTooltip.get(locale))
+                            .disabled(self.running)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.running {
+                                    return;
+                                }
                                 this.params.retain(|r| r.id != pid);
                                 cx.notify();
                             })),
@@ -1286,7 +1603,7 @@ impl Render for RoutineInvokeModal {
                         box_el = box_el.child(tab_bar);
                     }
                     if let Some(rs) = active_rs {
-                        box_el = box_el.child(Self::render_result_set(rs, &tokens));
+                        box_el = box_el.child(Self::render_result_set(rs, locale, &tokens));
                     }
                     d.child(box_el)
                 })
@@ -1415,8 +1732,35 @@ impl Render for RoutineInvokeModal {
                             .children(param_rows),
                     )
                     .child(call_sql_preview_bar)
+                    .when_some(self.notice.clone(), |d, msg| {
+                        d.child(inline_feedback_banner(true, msg, &tokens))
+                    })
                     .when_some(self.error.clone(), |d, err| {
-                        d.child(inline_feedback_banner(false, err, &tokens))
+                        let suggest_bg = self.suggest_background;
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_SM))
+                                .child(inline_feedback_banner(false, err, &tokens))
+                                .when(suggest_bg && !self.running, |d2| {
+                                    d2.child(
+                                        div().flex().justify_end().child(
+                                            Button::new("ri-timeout-bg-switch")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::Terminal)
+                                                .label(
+                                                    RoutineInvokeMsg::BtnSwitchBgAfterTimeout
+                                                        .get(locale),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.invoke_background(cx);
+                                                })),
+                                        ),
+                                    )
+                                }),
+                        )
                     })
                     .when_some(response_section, |d, sec| d.child(sec)),
             );
@@ -1625,5 +1969,99 @@ mod tests {
         assert_eq!(fallback.len(), 2);
         assert_eq!(fallback[0].name, "a");
         assert_eq!(fallback[1].mode, RoutineParamMode::Out);
+    }
+
+    #[test]
+    fn p2_13_parse_routine_param_cell_value_respects_declared_types() {
+        assert_eq!(
+            parse_routine_param_cell_value("p_id", "42", "BIGINT", Locale::En).unwrap(),
+            CellValue::Int(42)
+        );
+        assert_eq!(
+            parse_routine_param_cell_value(
+                "p_uid",
+                "18446744073709551615",
+                "BIGINT UNSIGNED",
+                Locale::En
+            )
+            .unwrap(),
+            CellValue::String("18446744073709551615".into())
+        );
+        assert!(
+            parse_routine_param_cell_value("p_uid", "-1", "BIGINT UNSIGNED", Locale::En).is_err()
+        );
+
+        // Exact DECIMAL preserves precision as String rather than lossy Float
+        assert_eq!(
+            parse_routine_param_cell_value(
+                "p_amt",
+                "12345678901234567890.123456",
+                "DECIMAL(30,6)",
+                Locale::En
+            )
+            .unwrap(),
+            CellValue::String("12345678901234567890.123456".into())
+        );
+        assert!(
+            parse_routine_param_cell_value("p_amt", "not_a_num", "DECIMAL(10,2)", Locale::En)
+                .is_err()
+        );
+
+        assert_eq!(
+            parse_routine_param_cell_value("p_rate", "3.25", "DOUBLE", Locale::En).unwrap(),
+            CellValue::Float(3.25)
+        );
+        assert!(parse_routine_param_cell_value("p_rate", "NaN", "DOUBLE", Locale::En).is_err());
+
+        assert_eq!(
+            parse_routine_param_cell_value("p_flag", "true", "BOOLEAN", Locale::En).unwrap(),
+            CellValue::Bool(true)
+        );
+        assert_eq!(
+            parse_routine_param_cell_value("p_flag", "0", "BOOL", Locale::En).unwrap(),
+            CellValue::Bool(false)
+        );
+        assert!(
+            parse_routine_param_cell_value("p_flag", "maybe", "BOOLEAN", Locale::En).is_err()
+        );
+
+        assert_eq!(
+            parse_routine_param_cell_value("p_code", "00123", "VARCHAR(16)", Locale::En).unwrap(),
+            CellValue::String("00123".into())
+        );
+        assert!(parse_routine_param_cell_value("p_id", "abc", "INTEGER", Locale::En).is_err());
+    }
+
+    #[test]
+    fn builds_mssql_and_oracle_background_call_sql_for_out_params() {
+        let params = vec![
+            RoutineParamInput {
+                name: "p_id".into(),
+                mode: RoutineParamMode::In,
+                value: CellValue::Int(9),
+            },
+            RoutineParamInput {
+                name: "p_total".into(),
+                mode: RoutineParamMode::Out,
+                value: CellValue::Null,
+            },
+        ];
+        let mssql = build_background_call_sql(
+            DbType::SqlServer,
+            SchemaObjectKind::Procedure,
+            Some("dbo"),
+            "sp_summary",
+            &params,
+        );
+        assert_eq!(mssql, "EXEC dbo.sp_summary 9, @p_total OUTPUT;");
+
+        let oracle = build_background_call_sql(
+            DbType::Oracle,
+            SchemaObjectKind::Procedure,
+            Some("HR"),
+            "sp_summary",
+            &params,
+        );
+        assert_eq!(oracle, "CALL HR.sp_summary(9, :p_total /* OUT */);");
     }
 }

@@ -12,5 +12,10 @@ zql_core::define_messages! {
             "已取消正式環境操作。",
             "Production operation cancelled."
         ),
+        ErrBackgroundTaskFailed => (
+            "后台引擎任务异常终止，请重试。",
+            "背景引擎任務異常終止，請重試。",
+            "Background engine task terminated unexpectedly. Please retry."
+        ),
     }
 }

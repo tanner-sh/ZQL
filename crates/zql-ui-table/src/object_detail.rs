@@ -9,7 +9,9 @@ use crate::{
         },
     },
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
-    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    runtime::{
+        ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
+    },
     style::accent_sub_tab_pill,
     table_designer::{TableDefinitionEditor, TableDesignerEvent},
 };
@@ -37,13 +39,13 @@ use zql_engine::{
     EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_SM, DockBadgeTone, DocumentTab, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM,
-    FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty, PanelLoading, ROW_GRID,
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens, WIDE_DOCK_BREAKPOINT,
-    WorkbenchEvent, action_bar, active_mono_font, db_type_badge_for, form_row, group_header,
-    hairline_v, inline_feedback_banner, key_badge, labeled_field, metadata_row, object_type_badge,
-    pill_badge, sub_toolbar, table_head_strip, tinted_badge, type_chip, workspace_toolbar,
-    zql_icon_button, zql_tool_button,
+    AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab, DocumentTabId,
+    ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty,
+    PanelLoading, ROW_GRID, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, action_bar, active_mono_font, db_type_badge_for,
+    form_row, group_header, hairline_v, inline_feedback_banner, key_badge, labeled_field,
+    metadata_row, object_type_badge, pill_badge, sub_toolbar, table_head_strip, tinted_badge,
+    type_chip, workspace_toolbar, zql_icon_button, zql_tool_button,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,9 @@ pub fn visible_detail_tabs(db_type: DbType) -> Vec<ObjectDetailTab> {
 }
 
 struct MySqlPropsForm {
+    baseline: MySqlTableProperties,
+    loaded_ok: bool,
+    load_error: Option<String>,
     engine: Entity<InputState>,
     charset: Entity<InputState>,
     collation: Entity<InputState>,
@@ -146,6 +151,71 @@ struct MySqlPropsForm {
     preview_editor: Option<Entity<EditorState>>,
     busy: bool,
     error: Option<String>,
+}
+
+/// Strictly validate & diff MySQL table properties against loaded baseline (P2-08):
+/// - Rejects non-positive / malformed `AUTO_INCREMENT` instead of silently ignoring it.
+/// - Emits only fields that changed from `baseline` so untouched comments/options are never overwritten.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mysql_props_change_checked(
+    schema_name: Option<String>,
+    table_name: String,
+    baseline: &MySqlTableProperties,
+    engine_raw: &str,
+    charset_raw: &str,
+    collation_raw: &str,
+    auto_inc_raw: &str,
+    comment_raw: &str,
+    locale: Locale,
+) -> Result<MySqlTablePropertiesChange, String> {
+    let diff_opt_str = |raw: &str, base: Option<&str>| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let base_trimmed = base.map(str::trim).unwrap_or("");
+        if trimmed == base_trimmed {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let auto_inc_trimmed = auto_inc_raw.trim();
+    let auto_increment = if auto_inc_trimmed.is_empty() {
+        None
+    } else {
+        match auto_inc_trimmed.parse::<i64>() {
+            Ok(n) if n >= 1 => {
+                if baseline.auto_increment == Some(n) {
+                    None
+                } else {
+                    Some(n)
+                }
+            }
+            _ => {
+                return Err(ObjectDetailMsg::MysqlAutoIncInvalidErr.get(locale).into());
+            }
+        }
+    };
+
+    let base_comment = baseline.table_comment.as_deref().unwrap_or("");
+    let table_comment = if comment_raw == base_comment {
+        None
+    } else {
+        Some(comment_raw.to_string())
+    };
+
+    Ok(MySqlTablePropertiesChange {
+        schema_name,
+        table_name,
+        engine: diff_opt_str(engine_raw, baseline.engine.as_deref()),
+        charset: diff_opt_str(charset_raw, baseline.charset.as_deref()),
+        collation: diff_opt_str(collation_raw, baseline.collation.as_deref()),
+        auto_increment,
+        table_comment,
+        production_confirmation: None,
+    })
 }
 
 /// Object Detail Workspace with 7 ZQL tabs: Columns, Indexes, Oracle Storage,
@@ -160,6 +230,7 @@ pub struct ObjectDetailWorkspaceView {
 
     active_tab: ObjectDetailTab,
     loading: bool,
+    reload_revision: u64,
     error: Option<String>,
 
     detail: Option<ObjectDetail>,
@@ -195,6 +266,11 @@ impl ObjectDetailWorkspaceView {
             |this, _, ev: &WorkbenchEvent, window, cx| match ev {
                 WorkbenchEvent::ActivateTab(id) if this.matches_tab_id(id) => {
                     this.sync_header_dock(cx);
+                }
+                WorkbenchEvent::CloseTab(id) if this.matches_tab_id(id) => {
+                    if let Some(ref panel) = this.lifecycle_panel {
+                        panel.update(cx, |p, cx| p.clear_local_modal_guard(cx));
+                    }
                 }
                 WorkbenchEvent::LanguageChanged(locale) => {
                     if let Some(ref form) = this.mysql_props {
@@ -262,6 +338,7 @@ impl ObjectDetailWorkspaceView {
             object_name,
             active_tab: ObjectDetailTab::Columns,
             loading: false,
+            reload_revision: 0,
             error: None,
             detail: None,
             incoming_fks: Vec::new(),
@@ -380,6 +457,34 @@ impl ObjectDetailWorkspaceView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.designer_dirty {
+            self.reload_force(window, cx);
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: ObjectDetailMsg::ReloadDesignerDirtyTitle.get(locale).into(),
+            description: ObjectDetailMsg::ReloadDesignerDirtyDesc.get(locale).into(),
+            confirm_label: ObjectDetailMsg::ReloadDesignerDirtyConfirm
+                .get(locale)
+                .into(),
+            danger: false,
+        };
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            if request_confirmation(app_state, prompt, cx).await.is_some() {
+                update_weak(&weak, cx, |this, window, cx| {
+                    this.reload_force(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reload_force(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_revision = self.reload_revision.wrapping_add(1);
+        let rev = self.reload_revision;
         self.loading = true;
         self.error = None;
         self.sync_header_dock(cx);
@@ -393,7 +498,7 @@ impl ObjectDetailWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let detail = engine
                     .metadata
                     .object_detail(conn_id, schema.as_deref(), &name)
@@ -439,11 +544,13 @@ impl ObjectDetailWorkspaceView {
                 };
 
                 let mysql_props = if db_type.is_mysql_compatible() {
-                    engine
-                        .metadata
-                        .inspect_mysql_table_properties(conn_id, schema.as_deref(), &name)
-                        .await
-                        .ok()
+                    Some(
+                        engine
+                            .metadata
+                            .inspect_mysql_table_properties(conn_id, schema.as_deref(), &name)
+                            .await
+                            .map_err(|e| e.message),
+                    )
                 } else {
                     None
                 };
@@ -453,9 +560,31 @@ impl ObjectDetailWorkspaceView {
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
                 this.loading = false;
                 match res {
                     Ok((detail, ddl, incoming_fks, oracle_storage, mysql_props)) => {
+                        // UI-15: Rekey tab when server returns canonical casing (e.g. Oracle "users" -> "USERS").
+                        if !detail.name.trim().is_empty()
+                            && detail.name != this.object_name
+                            && detail.name.eq_ignore_ascii_case(&this.object_name)
+                        {
+                            let old_name = this.object_name.clone();
+                            let canonical = detail.name.clone();
+                            this.object_name = canonical.clone();
+                            this.app_state.update(cx, |s, cx| {
+                                s.rekey_object_detail_tab(
+                                    this.connection_id,
+                                    this.schema_name.as_deref(),
+                                    &old_name,
+                                    &canonical,
+                                    cx,
+                                );
+                            });
+                        }
+
                         this.ddl_text = ddl.clone();
                         this.ddl_editor = Some(cx.new(|cx| {
                             zql_ui_shell::configure_sql_editor(
@@ -469,20 +598,27 @@ impl ObjectDetailWorkspaceView {
                         this.incoming_fks = incoming_fks;
                         this.oracle_storage = oracle_storage;
 
-                        if let Some(props) = mysql_props {
-                            this.init_mysql_props_form(props, window, cx);
-                        } else if db_type.is_mysql_compatible() && this.mysql_props.is_none() {
-                            this.init_mysql_props_form(
-                                MySqlTableProperties {
-                                    engine: None,
-                                    charset: None,
-                                    collation: None,
-                                    auto_increment: None,
-                                    table_comment: None,
-                                },
-                                window,
-                                cx,
-                            );
+                        match mysql_props {
+                            Some(Ok(props)) => {
+                                this.init_mysql_props_form(props, true, None, window, cx);
+                            }
+                            Some(Err(err_msg)) => {
+                                // P2-08: Load failed -> keep Save disabled so existing comments/options are never wiped.
+                                this.init_mysql_props_form(
+                                    MySqlTableProperties {
+                                        engine: None,
+                                        charset: None,
+                                        collation: None,
+                                        auto_increment: None,
+                                        table_comment: None,
+                                    },
+                                    false,
+                                    Some(err_msg),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            None => {}
                         }
 
                         if let Some(ref designer) = this.designer {
@@ -510,8 +646,12 @@ impl ObjectDetailWorkspaceView {
                                         this.sync_tab_dirty(*dirty, cx);
                                         cx.notify();
                                     }
-                                    TableDesignerEvent::DesignExecuted
-                                    | TableDesignerEvent::ReloadRequested => {
+                                    TableDesignerEvent::DesignExecuted => {
+                                        this.designer_dirty = false;
+                                        this.sync_tab_dirty(false, cx);
+                                        this.reload_force(window, cx);
+                                    }
+                                    TableDesignerEvent::ReloadRequested => {
                                         this.reload(window, cx);
                                     }
                                 },
@@ -520,6 +660,27 @@ impl ObjectDetailWorkspaceView {
                             this.designer = Some(designer);
                         }
 
+                        let cc = detail.columns.len();
+                        let ic = detail.indexes.len();
+                        let fkc = detail.foreign_keys.len() + this.incoming_fks.len();
+                        let locale = this.app_state.read(cx).locale();
+                        let summary = format!(
+                            "{} · {}",
+                            detail.name,
+                            format_summary_counts(cc, ic, fkc, locale)
+                        );
+                        let tab_id = this.tab_id();
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_tab_status(
+                                &tab_id,
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: summary,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
                         this.detail = Some(detail);
                     }
                     Err(err) => {
@@ -536,10 +697,13 @@ impl ObjectDetailWorkspaceView {
     fn init_mysql_props_form(
         &mut self,
         props: MySqlTableProperties,
+        loaded_ok: bool,
+        load_error: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let locale = self.app_state.read(cx).locale();
+        let baseline = props.clone();
         let engine = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(ObjectDetailMsg::MysqlEnginePlaceholder.get(locale))
@@ -571,6 +735,9 @@ impl ObjectDetailWorkspaceView {
                 .default_value(props.table_comment.unwrap_or_default())
         });
         self.mysql_props = Some(MySqlPropsForm {
+            baseline,
+            loaded_ok,
+            load_error,
             engine,
             charset,
             collation,
@@ -582,35 +749,48 @@ impl ObjectDetailWorkspaceView {
         });
     }
 
-    fn build_mysql_props_change(&self, cx: &Context<Self>) -> Option<MySqlTablePropertiesChange> {
+    fn build_mysql_props_change(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<Result<MySqlTablePropertiesChange, String>> {
         let form = self.mysql_props.as_ref()?;
-        let opt_str = |e: &Entity<InputState>| {
-            let v = e.read(cx).value().trim().to_string();
-            if v.is_empty() { None } else { Some(v) }
-        };
-        let auto_increment = form
-            .auto_increment
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<i64>()
-            .ok();
-        let comment = form.table_comment.read(cx).value().to_string();
-        Some(MySqlTablePropertiesChange {
-            schema_name: self.schema_name.clone(),
-            table_name: self.object_name.clone(),
-            engine: opt_str(&form.engine),
-            charset: opt_str(&form.charset),
-            collation: opt_str(&form.collation),
-            auto_increment,
-            table_comment: Some(comment),
-            production_confirmation: None,
-        })
+        let locale = self.app_state.read(cx).locale();
+        if !form.loaded_ok {
+            return Some(Err(
+                ObjectDetailMsg::MysqlPropsLoadFailedHint.get(locale).into()
+            ));
+        }
+        Some(build_mysql_props_change_checked(
+            self.schema_name.clone(),
+            self.object_name.clone(),
+            &form.baseline,
+            form.engine.read(cx).value().as_ref(),
+            form.charset.read(cx).value().as_ref(),
+            form.collation.read(cx).value().as_ref(),
+            form.auto_increment.read(cx).value().as_ref(),
+            form.table_comment.read(cx).value().as_ref(),
+            locale,
+        ))
     }
 
     fn preview_mysql_props(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(change) = self.build_mysql_props_change(cx) else {
+        if self
+            .mysql_props
+            .as_ref()
+            .is_none_or(|f| !f.loaded_ok || f.busy)
+        {
             return;
+        }
+        let change = match self.build_mysql_props_change(cx) {
+            Some(Ok(c)) => c,
+            Some(Err(err_msg)) => {
+                if let Some(ref mut form) = self.mysql_props {
+                    form.error = Some(err_msg);
+                }
+                cx.notify();
+                return;
+            }
+            None => return,
         };
         let locale = self.app_state.read(cx).locale();
         match self
@@ -648,8 +828,23 @@ impl ObjectDetailWorkspaceView {
     }
 
     fn execute_mysql_props(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut change) = self.build_mysql_props_change(cx) else {
+        if self
+            .mysql_props
+            .as_ref()
+            .is_none_or(|f| !f.loaded_ok || f.busy)
+        {
             return;
+        }
+        let mut change = match self.build_mysql_props_change(cx) {
+            Some(Ok(c)) => c,
+            Some(Err(err_msg)) => {
+                if let Some(ref mut form) = self.mysql_props {
+                    form.error = Some(err_msg);
+                }
+                cx.notify();
+                return;
+            }
+            None => return,
         };
         if let Some(ref mut form) = self.mysql_props {
             form.busy = true;
@@ -692,7 +887,7 @@ impl ObjectDetailWorkspaceView {
             };
             change.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .design
                     .execute_mysql_properties(conn_id, &change, "desktop")
@@ -707,8 +902,10 @@ impl ObjectDetailWorkspaceView {
                 match res {
                     Ok(_) => {
                         let status_locale = this.app_state.read(cx).locale();
+                        let tab_id = this.tab_id();
                         this.app_state.update(cx, |s, cx| {
-                            s.set_status(
+                            s.set_tab_status(
+                                &tab_id,
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
                                     text: format_mysql_props_updated_status(&table, status_locale),
@@ -717,7 +914,7 @@ impl ObjectDetailWorkspaceView {
                                 cx,
                             );
                         });
-                        this.reload(window, cx);
+                        this.reload_force(window, cx);
                     }
                     Err(err) => {
                         if let Some(ref mut f) = this.mysql_props {
@@ -759,8 +956,20 @@ impl ObjectDetailWorkspaceView {
                 |this, _, ev: &TableLifecycleEvent, window, cx| match ev {
                     TableLifecycleEvent::Completed { mode, table_name } => {
                         if *mode == TableLifecycleMode::Rename {
+                            // P1-04 / UI-15: Synchronize AppState tab key, title, active_tab_id,
+                            // dirty flag, status summary, and running guards on table rename.
+                            let old_name = this.object_name.clone();
                             this.object_name = table_name.clone();
-                            this.reload(window, cx);
+                            this.app_state.update(cx, |s, cx| {
+                                s.rename_object_detail_tab(
+                                    this.connection_id,
+                                    this.schema_name.as_deref(),
+                                    &old_name,
+                                    table_name,
+                                    cx,
+                                );
+                            });
+                            this.reload_force(window, cx);
                         } else if *mode == TableLifecycleMode::Drop {
                             let id = this.tab_id();
                             this.app_state.update(cx, |s, cx| s.close_tab(&id, cx));
@@ -814,12 +1023,12 @@ impl ObjectDetailWorkspaceView {
     }
 
     fn open_ddl_in_sql(&self, cx: &mut Context<Self>) {
+        // P2-07: Emit ONLY `OpenSqlWithScript` (workbench handles opening the single SQL tab).
         let sql = self.ddl_text.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let title = format!("{} DDL", self.object_name);
-        self.app_state.update(cx, |s, cx| {
-            s.open_new_sql_tab(conn_id, schema.clone(), Some(title.clone()), Some(sql.clone()), cx);
+        self.app_state.update(cx, |_, cx| {
             cx.emit(WorkbenchEvent::OpenSqlWithScript {
                 connection_id: conn_id,
                 schema,
@@ -1536,6 +1745,18 @@ impl ObjectDetailWorkspaceView {
                                 None,
                                 tokens,
                             ))
+                            .when(!form.loaded_ok, |d| {
+                                let msg = match &form.load_error {
+                                    Some(detail) => format!(
+                                        "{} ({detail})",
+                                        ObjectDetailMsg::MysqlPropsLoadFailedHint.get(locale)
+                                    ),
+                                    None => ObjectDetailMsg::MysqlPropsLoadFailedHint
+                                        .get(locale)
+                                        .to_string(),
+                                };
+                                d.child(inline_feedback_banner(false, msg, tokens))
+                            })
                             .child(
                                 form_row()
                                     .child(labeled_field(
@@ -1602,7 +1823,7 @@ impl ObjectDetailWorkspaceView {
                             .outline()
                             .icon(IconName::Eye)
                             .label(ObjectDetailMsg::BtnPreviewAlterTable.get(locale))
-                            .disabled(form.busy)
+                            .disabled(form.busy || !form.loaded_ok)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.preview_mysql_props(window, cx);
                             })),
@@ -1613,7 +1834,7 @@ impl ObjectDetailWorkspaceView {
                             .icon(IconName::Save)
                             .label(ObjectDetailMsg::BtnExecPropsChange.get(locale))
                             .loading(form.busy)
-                            .disabled(form.busy)
+                            .disabled(form.busy || !form.loaded_ok)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.execute_mysql_props(window, cx);
                             })),
@@ -1892,11 +2113,13 @@ impl ObjectDetailWorkspaceView {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                         let loc = this.app_state.read(cx).locale();
+                                        let tab_id = this.tab_id();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             this.ddl_text.clone(),
                                         ));
                                         this.app_state.update(cx, |s, cx| {
-                                            s.set_status(
+                                            s.set_tab_status(
+                                                &tab_id,
                                                 WorkspaceStatus {
                                                     kind: StatusKind::Success,
                                                     text: ObjectDetailMsg::StatusCopiedDdl
@@ -2396,6 +2619,71 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn p2_08_mysql_props_diff_preserves_untouched_comment_and_validates_auto_increment() {
+        let baseline = MySqlTableProperties {
+            engine: Some("InnoDB".into()),
+            charset: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_unicode_ci".into()),
+            auto_increment: Some(100),
+            table_comment: Some("Original comment".into()),
+        };
+
+        // Modifying only ENGINE must NOT re-send table_comment
+        let change = build_mysql_props_change_checked(
+            Some("shop".into()),
+            "orders".into(),
+            &baseline,
+            "MyISAM",
+            "utf8mb4",
+            "utf8mb4_unicode_ci",
+            "100",
+            "Original comment",
+            Locale::En,
+        )
+        .expect("valid engine change");
+        assert_eq!(change.engine.as_deref(), Some("MyISAM"));
+        assert_eq!(change.charset, None);
+        assert_eq!(change.collation, None);
+        assert_eq!(change.auto_increment, None);
+        assert_eq!(change.table_comment, None);
+
+        // Explicitly changing comment emits Some(...)
+        let change_cmt = build_mysql_props_change_checked(
+            None,
+            "orders".into(),
+            &baseline,
+            "InnoDB",
+            "utf8mb4",
+            "utf8mb4_unicode_ci",
+            "200",
+            "",
+            Locale::En,
+        )
+        .expect("valid comment clear + auto_increment update");
+        assert_eq!(change_cmt.auto_increment, Some(200));
+        assert_eq!(change_cmt.table_comment.as_deref(), Some(""));
+
+        // Invalid or non-positive auto_increment MUST return Err instead of silently ignoring
+        for bad in ["0", "-5", "abc", "12.5"] {
+            assert!(
+                build_mysql_props_change_checked(
+                    None,
+                    "orders".into(),
+                    &baseline,
+                    "InnoDB",
+                    "utf8mb4",
+                    "utf8mb4_unicode_ci",
+                    bad,
+                    "Original comment",
+                    Locale::En,
+                )
+                .is_err(),
+                "expected invalid auto_increment '{bad}' to fail"
+            );
         }
     }
 

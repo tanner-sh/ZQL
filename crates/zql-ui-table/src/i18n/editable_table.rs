@@ -99,6 +99,37 @@ zql_core::define_messages! {
             "Keep Mine (Re-insert Row)"
         ),
         ConflictKeepMine => ("保留我的修改", "保留我的修改", "Keep Mine"),
+        ConflictKeepDelete => ("仍删除该行", "仍刪除此列", "Keep Delete"),
+        ConflictAcceptDeleted => (
+            "确认已删除（清除待删标记）",
+            "確認已刪除（清除待刪標記）",
+            "Accept Already Deleted"
+        ),
+        ConflictDeleteRemoteModified => (
+            "你标记删除该行，但数据库中该行已被其他会话修改。",
+            "你標記刪除此列，但資料庫中該列已被其他工作階段修改。",
+            "You marked this row for deletion, but it was modified by another session."
+        ),
+        ConflictDeleteRemoteDeleted => (
+            "你标记删除该行，且该行已在数据库中被其他会话删除。",
+            "你標記刪除此列，且該列已在資料庫中被其他工作階段刪除。",
+            "You marked this row for deletion, and it was already deleted by another session."
+        ),
+        BatchErrPrimaryKeyForbidden => (
+            "不允许批量修改主键列。",
+            "不允許批次修改主鍵欄位。",
+            "Batch editing primary key columns is not allowed."
+        ),
+        BatchErrEmptyStringForbidden => (
+            "该列为非字符类型，不允许设为空字符串 \"\"。",
+            "此欄位為非字元類型，不允許設為空字串 \"\"。",
+            "Empty string \"\" is not allowed for non-character columns."
+        ),
+        BatchErrNoEligibleRows => (
+            "当前选中行均已标记删除或无有效目标行。",
+            "目前選取的資料列均已標記刪除或無有效目標列。",
+            "No eligible non-deleted selected rows to update."
+        ),
     }
 }
 
@@ -327,5 +358,64 @@ pub fn format_validation_banner(
             "Validation failed ({count} {}, commit blocked) · Row {row_1based}: {msg}",
             en_plural(count, "error", "errors")
         ),
+    }
+}
+
+pub fn format_col_uint_err(col_name: &str, type_name: &str, val: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要非负整数，当前值 \"{val}\" 无效"),
+        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要非負整數，目前值 \"{val}\" 無效"),
+        Locale::En => format!(
+            "Column \"{col_name}\" ({type_name}) expects a non-negative integer; \"{val}\" is invalid"
+        ),
+    }
+}
+
+pub fn format_col_uint_parse_err(
+    col_name: &str,
+    type_name: &str,
+    raw: &str,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要非负 64 位整数，无法解析 \"{raw}\""),
+        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要非負 64 位元整數，無法解析 \"{raw}\""),
+        Locale::En => format!(
+            "Column \"{col_name}\" ({type_name}) expects an unsigned 64-bit integer; cannot parse \"{raw}\""
+        ),
+    }
+}
+
+pub fn format_col_non_char_empty_err(col_name: &str, type_name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("列「{col_name}」({type_name}) 为非字符类型，不允许设为空字符串 \"\""),
+        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 為非字元類型，不允許設為空字串 \"\""),
+        Locale::En => format!(
+            "Column \"{col_name}\" ({type_name}) is not a character type and cannot be set to empty string \"\""
+        ),
+    }
+}
+
+pub fn format_batch_limit_exceeded(selected: usize, limit: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => {
+            format!("单次批量修改上限为 {limit} 格（当前已选中 {selected} 行），请缩小选择范围。")
+        }
+        Locale::ZhTw => {
+            format!("單次批次修改上限為 {limit} 格（目前已選取 {selected} 列），請縮小選取範圍。")
+        }
+        Locale::En => format!(
+            "Batch edit is limited to {limit} cells at once ({selected} selected); narrow your selection."
+        ),
+    }
+}
+
+pub fn format_default_value_placeholder(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if trimmed.chars().count() > 24 {
+        let short: String = trimmed.chars().take(24).collect();
+        format!("DEFAULT ({short}…)")
+    } else {
+        format!("DEFAULT ({trimmed})")
     }
 }
