@@ -1,19 +1,21 @@
 use crate::i18n::ops::{
     OpsMsg, format_csv_header_parse_failed, format_csv_row_column_mismatch,
     format_csv_row_parse_failed, format_import_conflict_unsupported,
-    format_import_duplicate_header, format_import_empty_header, format_import_row_column_mismatch,
-    format_import_unknown_columns, format_json_element_not_object, format_json_import_parse_failed,
+    format_import_duplicate_header, format_import_empty_header, format_import_integer_out_of_range,
+    format_import_row_column_mismatch, format_import_unknown_columns,
+    format_json_element_not_object, format_json_import_parse_failed,
     format_json_record_field_mismatch, format_xlsx_row_column_mismatch,
 };
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zql_core::xlsx::read_xlsx;
 use zql_core::{
-    CellValue, ColumnInfo, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
+    CellValue, ColumnInfo, DbType, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError,
+    ZqlResult,
 };
 use zql_dialects::{
     DatabaseDialect, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter,
@@ -154,7 +156,7 @@ impl DataImportService {
             .metadata
             .object_detail(profile.id, req.schema_name.as_deref(), &req.table_name)
             .await?;
-        validate_import_headers_and_rows(&headers, &rows, &detail.columns)?;
+        validate_import_headers_and_rows(&headers, &rows, &detail.columns, profile.db_type)?;
 
         let conflict = dialect
             .import_conflict_style(req.conflict_mode, &headers, &detail.primary_keys)
@@ -383,7 +385,7 @@ impl DataImportService {
             .metadata
             .object_detail_shared(profile.id, req.schema_name.as_deref(), &req.table_name)
             .await?;
-        validate_import_headers_and_rows(&headers, &rows, &detail.columns)?;
+        validate_import_headers_and_rows(&headers, &rows, &detail.columns, profile.db_type)?;
 
         let conflict = dialect
             .import_conflict_style(req.conflict_mode, &headers, &detail.primary_keys)
@@ -526,10 +528,109 @@ pub fn join_import_script(dialect: &dyn DatabaseDialect, statements: &[String]) 
     script
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportIntRange {
+    Signed64,
+    Unsigned64,
+}
+
+fn unwrap_clickhouse_type_wrapper(upper: &str) -> &str {
+    let mut cur = upper.trim();
+    loop {
+        if let Some(inner) = cur
+            .strip_prefix("NULLABLE(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            cur = inner.trim();
+            continue;
+        }
+        if let Some(inner) = cur
+            .strip_prefix("LOWCARDINALITY(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            cur = inner.trim();
+            continue;
+        }
+        return cur;
+    }
+}
+
+fn classify_import_int_range(db_type: DbType, type_name: &str) -> Option<ImportIntRange> {
+    let upper = type_name.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    match db_type {
+        DbType::Sqlite => {
+            // SQLite 3.1 type affinity rule 1: any declared type containing "INT" has INTEGER
+            // affinity and stores integers strictly as signed i64 (values outside i64 silently
+            // turn into lossy REAL in non-PK columns).
+            if upper.contains("INT") {
+                Some(ImportIntRange::Signed64)
+            } else {
+                None
+            }
+        }
+        DbType::ClickHouse => match unwrap_clickhouse_type_wrapper(&upper) {
+            "UINT8" | "UINT16" | "UINT32" | "UINT64" => Some(ImportIntRange::Unsigned64),
+            "INT8" | "INT16" | "INT32" | "INT64" => Some(ImportIntRange::Signed64),
+            _ => None,
+        },
+        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+            let base = upper.split(['(', ' ']).next().unwrap_or("").trim();
+            if matches!(
+                base,
+                "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
+            ) {
+                if upper.contains("UNSIGNED") {
+                    Some(ImportIntRange::Unsigned64)
+                } else {
+                    Some(ImportIntRange::Signed64)
+                }
+            } else {
+                None
+            }
+        }
+        _ => {
+            let base = upper.split(['(', ' ']).next().unwrap_or("").trim();
+            if matches!(
+                base,
+                "TINYINT"
+                    | "SMALLINT"
+                    | "MEDIUMINT"
+                    | "INT"
+                    | "INTEGER"
+                    | "BIGINT"
+                    | "INT2"
+                    | "INT4"
+                    | "INT8"
+                    | "SERIAL"
+                    | "SMALLSERIAL"
+                    | "BIGSERIAL"
+                    | "BINARY_INTEGER"
+                    | "PLS_INTEGER"
+            ) {
+                Some(ImportIntRange::Signed64)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_ascii_integer_literal(s: &str) -> bool {
+    let digits = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn validate_import_headers_and_rows(
     headers: &[String],
     rows: &[Vec<CellValue>],
     table_columns: &[ColumnInfo],
+    db_type: DbType,
 ) -> ZqlResult<()> {
     let mut seen = HashSet::with_capacity(headers.len());
     for (idx, h) in headers.iter().enumerate() {
@@ -544,15 +645,15 @@ fn validate_import_headers_and_rows(
         }
     }
 
+    let col_map: HashMap<String, &ColumnInfo> = table_columns
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c))
+        .collect();
     if !table_columns.is_empty() {
-        let valid_cols: HashSet<String> = table_columns
-            .iter()
-            .map(|c| c.name.to_ascii_lowercase())
-            .collect();
         let unknown: Vec<&str> = headers
             .iter()
             .map(String::as_str)
-            .filter(|h| !valid_cols.contains(&h.trim().to_ascii_lowercase()))
+            .filter(|h| !col_map.contains_key(&h.trim().to_ascii_lowercase()))
             .collect();
         if !unknown.is_empty() {
             return Err(ZqlError::bad_request(format_import_unknown_columns(
@@ -561,6 +662,15 @@ fn validate_import_headers_and_rows(
         }
     }
 
+    let header_int_guards: Vec<Option<(&ColumnInfo, ImportIntRange)>> = headers
+        .iter()
+        .map(|h| {
+            let meta = col_map.get(&h.trim().to_ascii_lowercase()).copied()?;
+            let range = classify_import_int_range(db_type, &meta.type_name)?;
+            Some((meta, range))
+        })
+        .collect();
+
     for (row_idx, row) in rows.iter().enumerate() {
         if row.len() != headers.len() {
             return Err(ZqlError::bad_request(format_import_row_column_mismatch(
@@ -568,6 +678,43 @@ fn validate_import_headers_and_rows(
                 row.len(),
                 headers.len(),
             )));
+        }
+        for (col_idx, guard) in header_int_guards.iter().enumerate() {
+            let Some((meta, range)) = guard else {
+                continue;
+            };
+            match &row[col_idx] {
+                CellValue::Int(n) => {
+                    if *range == ImportIntRange::Unsigned64 && *n < 0 {
+                        return Err(ZqlError::bad_request(format_import_integer_out_of_range(
+                            row_idx + 1,
+                            &meta.name,
+                            &meta.type_name,
+                            &n.to_string(),
+                            db_type,
+                        )));
+                    }
+                }
+                CellValue::String(s) => {
+                    let trimmed = s.trim();
+                    if is_ascii_integer_literal(trimmed) {
+                        let out_of_range = match range {
+                            ImportIntRange::Signed64 => trimmed.parse::<i64>().is_err(),
+                            ImportIntRange::Unsigned64 => trimmed.parse::<u64>().is_err(),
+                        };
+                        if out_of_range {
+                            return Err(ZqlError::bad_request(format_import_integer_out_of_range(
+                                row_idx + 1,
+                                &meta.name,
+                                &meta.type_name,
+                                trimmed,
+                                db_type,
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -610,8 +757,39 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
     Ok((headers, rows))
 }
 
+/// Compact an already-validated JSON document by removing insignificant whitespace outside
+/// strings while preserving every numeric literal (including integers exceeding `u64::MAX`) verbatim.
+pub fn compact_validated_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            ' ' | '\t' | '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Convert a validated raw JSON token into [`CellValue`] without losing precision on integers
-/// exceeding `i64::MAX` (e.g. `u64::MAX` / arbitrary-length integers stay exact decimal text).
+/// exceeding `i64::MAX` (e.g. `u64::MAX` / arbitrary-length integers stay exact decimal text,
+/// including inside nested JSON objects/arrays).
 pub fn json_raw_value_to_cell(raw: &serde_json::value::RawValue) -> ZqlResult<CellValue> {
     let s = raw.get().trim();
     if s == "null" {
@@ -629,9 +807,9 @@ pub fn json_raw_value_to_cell(raw: &serde_json::value::RawValue) -> ZqlResult<Ce
         return Ok(CellValue::from(decoded));
     }
     if s.starts_with('{') || s.starts_with('[') {
-        let val: serde_json::Value = serde_json::from_str(s)
+        let validated: Box<serde_json::value::RawValue> = serde_json::from_str(s)
             .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
-        return Ok(CellValue::from(val.to_string()));
+        return Ok(CellValue::from(compact_validated_json(validated.get())));
     }
     // JSON number: parse signed i64 first; preserve unsigned u64 / out-of-range integers as exact
     // decimal text rather than lossy IEEE-754 f64; only convert decimals/exponents to f64.
@@ -996,6 +1174,209 @@ mod tests {
         assert_eq!(skip_csv.rows_imported, 1);
         assert_eq!(skip_csv.rows_skipped, 2);
 
+        // #09 (a): nested JSON objects & arrays preserve arbitrary-precision integers verbatim
+        {
+            let pooled = pools.borrow(conn.id).await.unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE TABLE json_nested (id INTEGER PRIMARY KEY, doc TEXT, arr TEXT)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE TABLE int_limits (id INTEGER PRIMARY KEY, val INTEGER)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let nested_payload = br#"[{"id":1,"doc":{"big": 18446744073709551615123, "neg": -922337203685477580999, "label": "a : b \"c\""},"arr":[18446744073709551615123, 2]}]"#.to_vec();
+        let nested_res = svc
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                table_name: "json_nested".into(),
+                format: ImportFormat::Json,
+                conflict_mode: ImportConflictMode::Insert,
+                payload: nested_payload,
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(nested_res.rows_imported, 1);
+        {
+            let pooled = pools.borrow(conn.id).await.unwrap();
+            let q = pooled
+                .session()
+                .execute_query(
+                    "SELECT doc, arr FROM json_nested WHERE id = 1",
+                    &[],
+                    10,
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                q.rows[0][0],
+                CellValue::from(
+                    r#"{"big":18446744073709551615123,"neg":-922337203685477580999,"label":"a : b \"c\""}"#
+                )
+            );
+            assert_eq!(q.rows[0][1], CellValue::from("[18446744073709551615123,2]"));
+        }
+
+        // #09 (b): SQLite non-PK INTEGER column rejects > i64::MAX before transaction (0 rows written)
+        let overflow_err = svc
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                table_name: "int_limits".into(),
+                format: ImportFormat::Json,
+                conflict_mode: ImportConflictMode::Insert,
+                payload: br#"[{"id":1,"val":42},{"id":2,"val":18446744073709551615}]"#.to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(overflow_err.code, zql_core::ErrorCode::BadRequest);
+        {
+            let pooled = pools.borrow(conn.id).await.unwrap();
+            let q = pooled
+                .session()
+                .execute_query(
+                    "SELECT COUNT(*) FROM int_limits",
+                    &[],
+                    10,
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(q.rows[0][0], CellValue::Int(0));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_integer_range_validation_respects_dialect_signed_unsigned_and_decimal_columns() {
+        let mk_col = |name: &str, ty: &str| ColumnInfo {
+            name: name.into(),
+            type_name: ty.into(),
+            column_size: None,
+            decimal_digits: None,
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            auto_increment: false,
+            remarks: None,
+            extra: None,
+            generated_expression: None,
+        };
+
+        // MySQL BIGINT UNSIGNED accepts u64::MAX, rejects u64::MAX + 1 and negative values
+        let mysql_cols = vec![
+            mk_col("u_id", "BIGINT(20) UNSIGNED"),
+            mk_col("s_id", "BIGINT"),
+            mk_col("dec_val", "DECIMAL(30,0)"),
+        ];
+        let headers = vec!["u_id".into(), "s_id".into(), "dec_val".into()];
+        assert!(
+            validate_import_headers_and_rows(
+                &headers,
+                &[vec![
+                    CellValue::from("18446744073709551615"),
+                    CellValue::Int(i64::MAX),
+                    CellValue::from("18446744073709551615123"),
+                ]],
+                &mysql_cols,
+                DbType::MySql,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_import_headers_and_rows(
+                &headers,
+                &[vec![
+                    CellValue::Int(-1),
+                    CellValue::Int(1),
+                    CellValue::from("1"),
+                ]],
+                &mysql_cols,
+                DbType::MySql,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_import_headers_and_rows(
+                &headers,
+                &[vec![
+                    CellValue::from("18446744073709551616"),
+                    CellValue::Int(1),
+                    CellValue::from("1"),
+                ]],
+                &mysql_cols,
+                DbType::MySql,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_import_headers_and_rows(
+                &headers,
+                &[vec![
+                    CellValue::Int(1),
+                    CellValue::from("18446744073709551615"),
+                    CellValue::from("1"),
+                ]],
+                &mysql_cols,
+                DbType::MySql,
+            )
+            .is_err()
+        );
+
+        // ClickHouse Nullable(UInt64) vs Int64 vs UInt128
+        let ch_cols = vec![
+            mk_col("u64_col", "Nullable(UInt64)"),
+            mk_col("i64_col", "Int64"),
+            mk_col("u128_col", "UInt128"),
+        ];
+        let ch_headers = vec!["u64_col".into(), "i64_col".into(), "u128_col".into()];
+        assert!(
+            validate_import_headers_and_rows(
+                &ch_headers,
+                &[vec![
+                    CellValue::from("18446744073709551615"),
+                    CellValue::Int(-5),
+                    CellValue::from("18446744073709551615999"),
+                ]],
+                &ch_cols,
+                DbType::ClickHouse,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_import_headers_and_rows(
+                &ch_headers,
+                &[vec![
+                    CellValue::Int(1),
+                    CellValue::from("18446744073709551615"),
+                    CellValue::from("1"),
+                ]],
+                &ch_cols,
+                DbType::ClickHouse,
+            )
+            .is_err()
+        );
     }
 }

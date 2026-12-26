@@ -1,6 +1,6 @@
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
-    sanitize_jdbc_url_for_display,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_mssql_exec_failed, format_mssql_parse_url_failed, format_mssql_tcp_failed,
@@ -671,6 +671,19 @@ impl DbSession for MsSqlSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_query_typed(sql, &typed, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
         let translated = if params.is_empty() {
             sql.to_string()
         } else {
@@ -684,11 +697,12 @@ impl DbSession for MsSqlSession {
                 let mut q = Query::new(&translated);
                 for p in params {
                     match p {
-                        CellValue::Null => q.bind(None::<&str>),
-                        CellValue::Bool(b) => q.bind(*b),
-                        CellValue::Int(n) => q.bind(*n),
-                        CellValue::Float(f) => q.bind(*f),
-                        CellValue::String(s) => q.bind(&**s),
+                        DbParam::Cell(CellValue::Null) => q.bind(None::<&str>),
+                        DbParam::Cell(CellValue::Bool(b)) => q.bind(*b),
+                        DbParam::Cell(CellValue::Int(n)) => q.bind(*n),
+                        DbParam::Cell(CellValue::Float(f)) => q.bind(*f),
+                        DbParam::Cell(CellValue::String(s)) => q.bind(&**s),
+                        DbParam::Bytes(b) => q.bind(b.as_slice()),
                     }
                 }
                 q.query(&mut *client).await?
@@ -696,6 +710,7 @@ impl DbSession for MsSqlSession {
             let mut order: Vec<usize> = Vec::new();
             let mut sets_cols: HashMap<usize, Vec<ResultColumn>> = HashMap::new();
             let mut sets_rows: HashMap<usize, zql_core::CellRows> = HashMap::new();
+            let mut sets_bin: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
             let mut sets_more: HashMap<usize, bool> = HashMap::new();
 
             while let Some(item) = stream.try_next().await? {
@@ -732,8 +747,17 @@ impl DbSession for MsSqlSession {
                         if max_rows > 0 && bucket.len() >= max_rows {
                             sets_more.insert(ridx, true);
                         } else {
+                            let row_idx = bucket.len();
+                            let col_count =
+                                sets_cols.get(&ridx).map_or(row.columns().len(), Vec::len);
+                            let bin_entry = sets_bin.entry(ridx).or_insert(None);
                             bucket.push_row_with(|out| {
-                                for c in row {
+                                for (c_idx, c) in row.into_iter().enumerate() {
+                                    if matches!(c, ColumnData::Binary(Some(_))) {
+                                        zql_core::binary_cell_bit_set(
+                                            bin_entry, col_count, row_idx, c_idx,
+                                        );
+                                    }
                                     out.push(from_tds_col(&c));
                                 }
                             });
@@ -741,13 +765,14 @@ impl DbSession for MsSqlSession {
                     }
                 }
             }
-            let mut collected: Vec<(Vec<ResultColumn>, zql_core::CellRows, bool)> =
+            let mut collected: Vec<(Vec<ResultColumn>, zql_core::CellRows, Option<Vec<u8>>, bool)> =
                 Vec::with_capacity(order.len());
             for ridx in order {
                 let cols = sets_cols.remove(&ridx).unwrap_or_default();
                 let rows = sets_rows.remove(&ridx).unwrap_or_default();
+                let bin = sets_bin.remove(&ridx).flatten();
                 let has_more = sets_more.remove(&ridx).unwrap_or(false);
-                collected.push((cols, rows, has_more));
+                collected.push((cols, rows, bin, has_more));
             }
             Ok::<_, tiberius::error::Error>(collected)
         };
@@ -766,15 +791,15 @@ impl DbSession for MsSqlSession {
             }
         };
 
-        let (columns, rows, has_more) = if collected.is_empty() {
-            (Vec::new(), zql_core::CellRows::new(), false)
+        let (columns, rows, binary_cells, has_more) = if collected.is_empty() {
+            (Vec::new(), zql_core::CellRows::new(), None, false)
         } else {
             collected.remove(0)
         };
         let extra_result_sets: Vec<ExtraResultSet> = collected
             .into_iter()
             .enumerate()
-            .map(|(idx, (cols, erows, e_more))| ExtraResultSet {
+            .map(|(idx, (cols, erows, _bin, e_more))| ExtraResultSet {
                 name: Some(format!("ResultSet #{}", idx + 2)),
                 columns: cols,
                 rows: erows,
@@ -789,6 +814,7 @@ impl DbSession for MsSqlSession {
             has_more,
             warnings: vec![],
             extra_result_sets,
+            binary_cells,
         })
     }
 
@@ -833,6 +859,7 @@ impl DbSession for MsSqlSession {
             let mut primary_ridx: Option<usize> = None;
             let mut columns: Option<Arc<Vec<ResultColumn>>> = None;
             let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+            let mut batch_binary: Option<Vec<u8>> = None;
             let mut total_rows = 0u64;
             let mut has_more = false;
             let mut aborted_early = false;
@@ -858,8 +885,23 @@ impl DbSession for MsSqlSession {
                             has_more = true;
                             continue;
                         }
-                        let vals: Vec<CellValue> =
-                            row.into_iter().map(|c| from_tds_col(&c)).collect();
+                        let batch_row_idx = batch.len();
+                        let col_count = columns.as_ref().map_or(row.columns().len(), |c| c.len());
+                        let vals: Vec<CellValue> = row
+                            .into_iter()
+                            .enumerate()
+                            .map(|(c_idx, c)| {
+                                if matches!(c, ColumnData::Binary(Some(_))) {
+                                    zql_core::binary_cell_bit_set(
+                                        &mut batch_binary,
+                                        col_count,
+                                        batch_row_idx,
+                                        c_idx,
+                                    );
+                                }
+                                from_tds_col(&c)
+                            })
+                            .collect();
                         batch.push(vals);
                         total_rows += 1;
 
@@ -867,10 +909,12 @@ impl DbSession for MsSqlSession {
                             let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
                             let out =
                                 std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                            let out_bin = batch_binary.take();
                             if tx
                                 .send(super::QueryBatch {
                                     columns: cols_arc,
                                     rows: out,
+                                    binary_cells: out_bin,
                                 })
                                 .await
                                 .is_err()
@@ -889,6 +933,7 @@ impl DbSession for MsSqlSession {
                     .send(super::QueryBatch {
                         columns: cols_arc,
                         rows: batch,
+                        binary_cells: batch_binary.take(),
                     })
                     .await;
             }
@@ -934,6 +979,18 @@ impl DbSession for MsSqlSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_update_typed(sql, &typed, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
         let translated = if params.is_empty() {
             sql.to_string()
         } else {
@@ -953,11 +1010,12 @@ impl DbSession for MsSqlSession {
             let mut q = Query::new(&translated);
             for p in params {
                 match p {
-                    CellValue::Null => q.bind(None::<&str>),
-                    CellValue::Bool(b) => q.bind(*b),
-                    CellValue::Int(n) => q.bind(*n),
-                    CellValue::Float(f) => q.bind(*f),
-                    CellValue::String(s) => q.bind(&**s),
+                    DbParam::Cell(CellValue::Null) => q.bind(None::<&str>),
+                    DbParam::Cell(CellValue::Bool(b)) => q.bind(*b),
+                    DbParam::Cell(CellValue::Int(n)) => q.bind(*n),
+                    DbParam::Cell(CellValue::Float(f)) => q.bind(*f),
+                    DbParam::Cell(CellValue::String(s)) => q.bind(&**s),
+                    DbParam::Bytes(b) => q.bind(b.as_slice()),
                 }
             }
             let res = q.execute(&mut *client).await?;
@@ -1212,6 +1270,7 @@ impl DbSession for MsSqlSession {
                         .map(|v| v.as_display_string())
                         .filter(|s| !s.is_empty()),
                     extra: None,
+                    generated_expression: None,
                 })
             })
             .collect())
@@ -1273,6 +1332,9 @@ impl DbSession for MsSqlSession {
                         columns: vec![col],
                         index_type: ty,
                         primary_key_backing: is_pk,
+                        filter_condition: None,
+                        has_expressions: false,
+                        definition_sql: None,
                     },
                 );
             }
@@ -1420,6 +1482,7 @@ impl DbSession for MsSqlSession {
                         .map(|v| v.as_display_string())
                         .filter(|s| !s.is_empty()),
                     extra: None,
+                    generated_expression: None,
                 });
         }
 

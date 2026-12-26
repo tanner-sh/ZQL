@@ -160,7 +160,11 @@ pub struct OpenSessionRequest {
     pub default_schema: Option<String>,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
-    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_locale",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub locale: Option<String>,
 }
 
@@ -263,7 +267,11 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
-    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_locale",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub locale: Option<String>,
 }
 
@@ -386,4 +394,103 @@ pub fn success_response(id: Option<Value>, result: Value) -> Value {
         "id": id.unwrap_or(Value::Null),
         "result": result,
     })
+}
+
+/// Decode standard Base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`) without external dependencies.
+fn decode_standard_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = decode_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let b = decode_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("invalid base64 padding".into());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else {
+            let c = decode_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+            out.push((a << 2) | (b >> 4));
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("invalid base64 padding".into());
+                }
+                out.push((b << 4) | (c >> 2));
+            } else {
+                let d =
+                    decode_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?;
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Deserialize JSON-RPC bind parameters, supporting both flat [`CellValue`] items and
+/// binary parameter objects `{"$zqlBytes": "<standard base64>"}`.
+pub fn decode_bind_params(val: Value) -> Result<Vec<CellValue>, String> {
+    let arr = match val {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(items) => items,
+        _ => return Err("params must be a JSON array".into()),
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Value::Object(ref map) = item
+            && map.len() == 1
+            && let Some(b64) = map.get("$zqlBytes").and_then(Value::as_str)
+        {
+            let raw = decode_standard_base64(b64)?;
+            let mut hex = String::with_capacity(2 + raw.len() * 2);
+            hex.push_str("0x");
+            const LUT: &[u8; 16] = b"0123456789abcdef";
+            for byte in raw {
+                hex.push(LUT[(byte >> 4) as usize] as char);
+                hex.push(LUT[(byte & 0x0f) as usize] as char);
+            }
+            out.push(CellValue::String(hex));
+            continue;
+        }
+        let cell: CellValue = serde_json::from_value(item).map_err(|e| e.to_string())?;
+        out.push(cell);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_bind_params_accepts_zql_bytes_and_standard_cells() {
+        let parsed =
+            decode_bind_params(json!([1, {"$zqlBytes": "q80="}, {"$zqlBytes": ""}, "hi"])).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                CellValue::Int(1),
+                CellValue::String("0xabcd".into()),
+                CellValue::String("0x".into()),
+                CellValue::String("hi".into()),
+            ]
+        );
+    }
 }

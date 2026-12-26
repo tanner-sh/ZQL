@@ -46,6 +46,30 @@ pub struct RawObjectSummary {
     pub remarks: Option<String>,
 }
 
+/// Typed query/update parameter supporting native binary byte binding alongside [`CellValue`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DbParam {
+    Cell(CellValue),
+    Bytes(Vec<u8>),
+}
+
+impl DbParam {
+    /// Convert back to a display [`CellValue`] for fallback paths that only accept [`CellValue`].
+    pub fn to_fallback_cell(&self) -> CellValue {
+        match self {
+            Self::Cell(c) => c.clone(),
+            Self::Bytes(b) => CellValue::from(encode_hex_prefixed("0x", b)),
+        }
+    }
+}
+
+impl From<CellValue> for DbParam {
+    #[inline]
+    fn from(value: CellValue) -> Self {
+        Self::Cell(value)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RawQueryResult {
     pub columns: Vec<ResultColumn>,
@@ -54,6 +78,62 @@ pub struct RawQueryResult {
     pub has_more: bool,
     pub warnings: Vec<String>,
     pub extra_result_sets: Vec<ExtraResultSet>,
+    /// Optional row-major bitset marking cells whose underlying driver storage value is real
+    /// binary/BLOB (distinguishing e.g. SQLite `X'ABCD'` from `TEXT '0xABCD'`). `None` when
+    /// no binary cell was observed (zero allocation for ordinary queries).
+    pub binary_cells: Option<Vec<u8>>,
+}
+
+impl RawQueryResult {
+    #[inline]
+    pub fn is_binary_cell(&self, row_idx: usize, col_idx: usize) -> bool {
+        zql_core::binary_cell_bit_get(
+            self.binary_cells.as_deref(),
+            self.columns.len(),
+            row_idx,
+            col_idx,
+        )
+    }
+
+    #[inline]
+    pub fn set_binary_cell(&mut self, col_count: usize, row_idx: usize, col_idx: usize) {
+        zql_core::binary_cell_bit_set(&mut self.binary_cells, col_count, row_idx, col_idx);
+    }
+
+    /// Remove `col_idx` from `columns`, `rows`, and `binary_cells` in lockstep.
+    pub fn remove_column(&mut self, col_idx: usize) {
+        let old_cols = self.columns.len();
+        if col_idx >= old_cols {
+            return;
+        }
+        let row_count = self.rows.len();
+        self.columns.remove(col_idx);
+        self.rows.remove_column(col_idx);
+        zql_core::binary_cell_bits_remove_column(
+            &mut self.binary_cells,
+            row_count,
+            old_cols,
+            col_idx,
+        );
+    }
+
+    /// Truncate `rows` and `binary_cells` to at most `max_rows`.
+    pub fn truncate_rows(&mut self, max_rows: usize) {
+        self.rows.truncate(max_rows);
+        zql_core::binary_cell_bits_truncate_rows(
+            &mut self.binary_cells,
+            self.rows.len(),
+            self.columns.len(),
+        );
+    }
+
+    /// Reverse row order in both `rows` and `binary_cells`.
+    pub fn reverse_rows(&mut self) {
+        let row_count = self.rows.len();
+        let col_count = self.columns.len();
+        self.rows.reverse();
+        zql_core::binary_cell_bits_reverse_rows(&mut self.binary_cells, row_count, col_count);
+    }
 }
 
 /// Result of a sessionless `session.ping` capability probe against a Tier 2/3 external agent.
@@ -755,6 +835,25 @@ fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
 pub struct QueryBatch {
     pub columns: Arc<Vec<ResultColumn>>,
     pub rows: Vec<Vec<CellValue>>,
+    /// Optional row-major bitset (width = `columns.len()`) marking real binary/BLOB cells in this batch.
+    pub binary_cells: Option<Vec<u8>>,
+}
+
+impl QueryBatch {
+    #[inline]
+    pub fn is_binary_cell(&self, row_idx: usize, col_idx: usize) -> bool {
+        zql_core::binary_cell_bit_get(
+            self.binary_cells.as_deref(),
+            self.columns.len(),
+            row_idx,
+            col_idx,
+        )
+    }
+
+    #[inline]
+    pub fn set_binary_cell(&mut self, row_idx: usize, col_idx: usize) {
+        zql_core::binary_cell_bit_set(&mut self.binary_cells, self.columns.len(), row_idx, col_idx);
+    }
 }
 
 /// Summary returned when [`DbSession::query_batches`] completes.
@@ -810,18 +909,37 @@ pub trait DbSession: Send + Sync {
             .execute_query(sql, params, max_rows, timeout_secs, cancel)
             .await?;
         let cols_arc = Arc::new(raw.columns.clone());
+        let col_count = cols_arc.len();
+        let raw_bits = raw.binary_cells;
         let total_rows = raw.rows.len() as u64;
         let step = batch_size.max(1);
         let mut iter = raw.rows.into_iter();
+        let mut base_row = 0usize;
         loop {
             let chunk: Vec<Vec<CellValue>> = iter.by_ref().take(step).collect();
             if chunk.is_empty() {
                 break;
             }
+            let chunk_len = chunk.len();
+            let mut batch_bits: Option<Vec<u8>> = None;
+            if let Some(src_bits) = raw_bits.as_deref()
+                && col_count > 0
+            {
+                for r in 0..chunk_len {
+                    for c in 0..col_count {
+                        if zql_core::binary_cell_bit_get(Some(src_bits), col_count, base_row + r, c)
+                        {
+                            zql_core::binary_cell_bit_set(&mut batch_bits, col_count, r, c);
+                        }
+                    }
+                }
+            }
+            base_row += chunk_len;
             if tx
                 .send(QueryBatch {
                     columns: cols_arc.clone(),
                     rows: chunk,
+                    binary_cells: batch_bits,
                 })
                 .await
                 .is_err()
@@ -835,6 +953,46 @@ pub trait DbSession: Send + Sync {
             has_more: raw.has_more,
             warnings: raw.warnings,
         })
+    }
+
+    /// Execute a parameterized query with explicit binary byte bindings ([`DbParam`]).
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
+        let cells: Vec<CellValue> = params.iter().map(DbParam::to_fallback_cell).collect();
+        self.execute_query(sql, &cells, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    /// Execute a parameterized mutation with explicit binary byte bindings ([`DbParam`]).
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
+        let cells: Vec<CellValue> = params.iter().map(DbParam::to_fallback_cell).collect();
+        self.execute_update(sql, &cells, timeout_secs, cancel).await
+    }
+
+    /// Describe the output columns of `sql` without wrapping it as a subquery (and without
+    /// fetching rows when the driver supports statement preparation, e.g. SQLite/PostgreSQL).
+    async fn describe_query_columns(
+        &self,
+        sql: &str,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<Vec<ResultColumn>> {
+        let raw = self
+            .execute_query(sql, &[], 1, timeout_secs, cancel)
+            .await?;
+        Ok(raw.columns)
     }
 
     /// Execute a query/procedure call that may return multiple result sets.

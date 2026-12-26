@@ -7,7 +7,7 @@ use crate::protocol::{
     CellValue, ColumnInfo, DatabaseServerInfo, ForeignKeyInfo, IndexInfo, JsonRpcRequest,
     OpenSessionRequest, PROTOCOL_VERSION, QueryResponsePayload, RawObjectSummary,
     RoutineInvokeParams, RoutineInvokeResult, RoutineParameterInfo, RpcError, RpcResult,
-    UpdateResponsePayload, success_response,
+    UpdateResponsePayload, decode_bind_params, success_response,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -99,7 +99,8 @@ pub trait AgentBackend: Send + Sync {
     fn agent_name(&self) -> &'static str;
     fn supported_db_types(&self) -> &'static [&'static str];
     fn runtime_capabilities(&self) -> Value;
-    async fn open_session(&self, req: OpenSessionRequest) -> RpcResult<Arc<dyn AgentSessionHandle>>;
+    async fn open_session(&self, req: OpenSessionRequest)
+    -> RpcResult<Arc<dyn AgentSessionHandle>>;
 }
 
 pub struct AgentDispatcher {
@@ -205,8 +206,8 @@ impl AgentDispatcher {
     }
 
     async fn resolve_request_locale(&self, params: &Value, top_locale: Option<&str>) -> Locale {
-        if let Some(loc) = extract_locale_from_params(params)
-            .or_else(|| Locale::parse_optional(top_locale))
+        if let Some(loc) =
+            extract_locale_from_params(params).or_else(|| Locale::parse_optional(top_locale))
         {
             return loc;
         }
@@ -306,13 +307,15 @@ impl AgentDispatcher {
             .await
             .get(&session_id)
             .cloned()
-            .ok_or_else(|| {
-                RpcError::bad_gateway(i18n::session_not_found(locale, &session_id))
-            })?;
+            .ok_or_else(|| RpcError::bad_gateway(i18n::session_not_found(locale, &session_id)))?;
         Ok((session_id, sess))
     }
 
-    fn register_cancel(&self, session_id: &str, request_id: &str) -> (CancellationToken, CancelRegistrationGuard) {
+    fn register_cancel(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> (CancellationToken, CancelRegistrationGuard) {
         let token = CancellationToken::new();
         let key = (session_id.to_string(), request_id.to_string());
         if let Ok(mut guard) = self.active_cancels.lock() {
@@ -358,9 +361,7 @@ impl AgentDispatcher {
                         .filter(|(sid, _)| sid == session_id)
                         .cloned()
                         .collect();
-                    keys.into_iter()
-                        .filter_map(|k| guard.remove(&k))
-                        .collect()
+                    keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
                 })
                 .unwrap_or_default();
             for tok in tokens {
@@ -410,14 +411,11 @@ impl AgentDispatcher {
         let bind_params: Vec<CellValue> = params
             .get("params")
             .cloned()
-            .map(serde_json::from_value)
+            .map(decode_bind_params)
             .transpose()
             .map_err(|e| RpcError::bad_request(i18n::invalid_bind_params(locale, &e)))?
             .unwrap_or_default();
-        let max_rows = params
-            .get("maxRows")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let max_rows = params.get("maxRows").and_then(Value::as_u64).unwrap_or(0) as usize;
         let timeout_secs = params
             .get("timeoutSecs")
             .and_then(Value::as_u64)
@@ -446,7 +444,7 @@ impl AgentDispatcher {
         let bind_params: Vec<CellValue> = params
             .get("params")
             .cloned()
-            .map(serde_json::from_value)
+            .map(decode_bind_params)
             .transpose()
             .map_err(|e| RpcError::bad_request(i18n::invalid_bind_params(locale, &e)))?
             .unwrap_or_default();
@@ -570,11 +568,7 @@ impl AgentDispatcher {
         Ok(json!({ "indexes": indexes }))
     }
 
-    async fn handle_inspect_foreign_keys(
-        &self,
-        params: Value,
-        locale: Locale,
-    ) -> RpcResult<Value> {
+    async fn handle_inspect_foreign_keys(&self, params: Value, locale: Locale) -> RpcResult<Value> {
         let (_, sess) = self.require_session(&params, locale).await?;
         let ns = params
             .get("namespace")

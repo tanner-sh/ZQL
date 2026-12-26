@@ -1325,6 +1325,169 @@ impl TableQuery {
     }
 }
 
+/// Read bit `(row_idx * col_count + col_idx)` from a row-major compact bitset.
+#[inline]
+pub fn binary_cell_bit_get(
+    bitset: Option<&[u8]>,
+    col_count: usize,
+    row_idx: usize,
+    col_idx: usize,
+) -> bool {
+    let Some(bits) = bitset else {
+        return false;
+    };
+    if col_count == 0 || col_idx >= col_count {
+        return false;
+    }
+    let Some(cell_idx) = row_idx
+        .checked_mul(col_count)
+        .and_then(|v| v.checked_add(col_idx))
+    else {
+        return false;
+    };
+    let byte_idx = cell_idx >> 3;
+    let mask = 1u8 << (cell_idx & 7);
+    bits.get(byte_idx).is_some_and(|b| (b & mask) != 0)
+}
+
+/// Set bit `(row_idx * col_count + col_idx)` in an on-demand row-major bitset.
+#[inline]
+pub fn binary_cell_bit_set(
+    bitset: &mut Option<Vec<u8>>,
+    col_count: usize,
+    row_idx: usize,
+    col_idx: usize,
+) {
+    if col_count == 0 || col_idx >= col_count {
+        return;
+    }
+    let Some(cell_idx) = row_idx
+        .checked_mul(col_count)
+        .and_then(|v| v.checked_add(col_idx))
+    else {
+        return;
+    };
+    let byte_idx = cell_idx >> 3;
+    let mask = 1u8 << (cell_idx & 7);
+    let bits = bitset.get_or_insert_with(Vec::new);
+    if bits.len() <= byte_idx {
+        bits.resize(byte_idx + 1, 0);
+    }
+    bits[byte_idx] |= mask;
+}
+
+/// Clear bit `(row_idx * col_count + col_idx)` in a row-major compact bitset if present.
+#[inline]
+pub fn binary_cell_bit_clear(
+    bitset: &mut Option<Vec<u8>>,
+    col_count: usize,
+    row_idx: usize,
+    col_idx: usize,
+) {
+    let Some(bits) = bitset.as_mut() else {
+        return;
+    };
+    if col_count == 0 || col_idx >= col_count {
+        return;
+    }
+    let Some(cell_idx) = row_idx
+        .checked_mul(col_count)
+        .and_then(|v| v.checked_add(col_idx))
+    else {
+        return;
+    };
+    let byte_idx = cell_idx >> 3;
+    let mask = 1u8 << (cell_idx & 7);
+    if let Some(byte) = bits.get_mut(byte_idx) {
+        *byte &= !mask;
+    }
+}
+
+/// Remove column `col_idx` from a row-major bitset covering `row_count` rows of `col_count` columns.
+pub fn binary_cell_bits_remove_column(
+    bitset: &mut Option<Vec<u8>>,
+    row_count: usize,
+    col_count: usize,
+    col_idx: usize,
+) {
+    let Some(old_bits) = bitset.as_deref() else {
+        return;
+    };
+    if col_count == 0 || col_idx >= col_count || row_count == 0 {
+        return;
+    }
+    let new_col_count = col_count - 1;
+    let mut rebuilt: Option<Vec<u8>> = None;
+    if new_col_count > 0 {
+        for r in 0..row_count {
+            let mut dst_c = 0usize;
+            for c in 0..col_count {
+                if c == col_idx {
+                    continue;
+                }
+                if binary_cell_bit_get(Some(old_bits), col_count, r, c) {
+                    binary_cell_bit_set(&mut rebuilt, new_col_count, r, dst_c);
+                }
+                dst_c += 1;
+            }
+        }
+    }
+    *bitset = rebuilt;
+}
+
+/// Truncate a row-major bitset to `new_row_count` rows of `col_count` columns.
+pub fn binary_cell_bits_truncate_rows(
+    bitset: &mut Option<Vec<u8>>,
+    new_row_count: usize,
+    col_count: usize,
+) {
+    let Some(bits) = bitset.as_mut() else {
+        return;
+    };
+    let keep_bits = new_row_count.saturating_mul(col_count);
+    if keep_bits == 0 {
+        *bitset = None;
+        return;
+    }
+    let keep_bytes = keep_bits.div_ceil(8);
+    if bits.len() > keep_bytes {
+        bits.truncate(keep_bytes);
+    }
+    let rem = keep_bits & 7;
+    if rem != 0
+        && let Some(last) = bits.get_mut(keep_bytes - 1)
+    {
+        *last &= (1u8 << rem) - 1;
+    }
+    if bits.iter().all(|&b| b == 0) {
+        *bitset = None;
+    }
+}
+
+/// Reverse row order in a row-major bitset covering `row_count` rows of `col_count` columns.
+pub fn binary_cell_bits_reverse_rows(
+    bitset: &mut Option<Vec<u8>>,
+    row_count: usize,
+    col_count: usize,
+) {
+    let Some(old_bits) = bitset.as_deref() else {
+        return;
+    };
+    if row_count <= 1 || col_count == 0 {
+        return;
+    }
+    let mut rebuilt: Option<Vec<u8>> = None;
+    for r in 0..row_count {
+        let dst_r = row_count - 1 - r;
+        for c in 0..col_count {
+            if binary_cell_bit_get(Some(old_bits), col_count, r, c) {
+                binary_cell_bit_set(&mut rebuilt, col_count, dst_r, c);
+            }
+        }
+    }
+    *bitset = rebuilt;
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
@@ -1338,6 +1501,8 @@ pub struct ColumnInfo {
     pub auto_increment: bool,
     pub remarks: Option<String>,
     pub extra: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_expression: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1348,6 +1513,12 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     pub index_type: Option<String>,
     pub primary_key_backing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_condition: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_expressions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sql: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1390,6 +1561,20 @@ pub struct TablePage {
     pub prev_cursor: Option<String>,
     pub has_more: bool,
     pub elapsed_ms: u64,
+    #[serde(skip)]
+    pub binary_cells: Option<Vec<u8>>,
+}
+
+impl TablePage {
+    #[inline]
+    pub fn is_binary_cell(&self, row_idx: usize, col_idx: usize) -> bool {
+        binary_cell_bit_get(
+            self.binary_cells.as_deref(),
+            self.columns.len(),
+            row_idx,
+            col_idx,
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, QueryBatch, QueryBatchSummary, RawObjectSummary,
-    RawQueryResult,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, QueryBatch, QueryBatchSummary,
+    RawObjectSummary, RawQueryResult,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_sql_timeout, format_sqlite_exec_failed, format_sqlite_open_failed,
@@ -26,13 +26,17 @@ enum SqliteCmd {
     ServerInfo(oneshot::Sender<ZqlResult<DatabaseServerInfo>>),
     Query {
         sql: String,
-        params: Vec<CellValue>,
+        params: Vec<DbParam>,
         max_rows: usize,
         reply: oneshot::Sender<ZqlResult<RawQueryResult>>,
     },
+    DescribeColumns {
+        sql: String,
+        reply: oneshot::Sender<ZqlResult<Vec<ResultColumn>>>,
+    },
     QueryBatches {
         sql: String,
-        params: Vec<CellValue>,
+        params: Vec<DbParam>,
         max_rows: usize,
         batch_size: usize,
         cancel: CancellationToken,
@@ -41,7 +45,7 @@ enum SqliteCmd {
     },
     Update {
         sql: String,
-        params: Vec<CellValue>,
+        params: Vec<DbParam>,
         reply: oneshot::Sender<ZqlResult<i64>>,
     },
     ExecRaw {
@@ -187,26 +191,33 @@ fn resolve_sqlite_path(jdbc_url: &str) -> String {
     }
 }
 
-fn to_sqlite_params(params: &[CellValue]) -> Vec<SqliteValue> {
+fn to_sqlite_params(params: &[DbParam]) -> Vec<SqliteValue> {
     params
         .iter()
         .map(|v| match v {
-            CellValue::Null => SqliteValue::Null,
-            CellValue::Bool(b) => SqliteValue::Integer(if *b { 1 } else { 0 }),
-            CellValue::Int(n) => SqliteValue::Integer(*n),
-            CellValue::Float(f) => SqliteValue::Real(*f),
-            CellValue::String(s) => SqliteValue::Text(s.to_string()),
+            DbParam::Cell(CellValue::Null) => SqliteValue::Null,
+            DbParam::Cell(CellValue::Bool(b)) => SqliteValue::Integer(if *b { 1 } else { 0 }),
+            DbParam::Cell(CellValue::Int(n)) => SqliteValue::Integer(*n),
+            DbParam::Cell(CellValue::Float(f)) => SqliteValue::Real(*f),
+            DbParam::Cell(CellValue::String(s)) => SqliteValue::Text(s.to_string()),
+            DbParam::Bytes(bytes) => SqliteValue::Blob(bytes.clone()),
         })
         .collect()
 }
 
-fn from_value_ref(v: ValueRef<'_>) -> CellValue {
+fn from_value_ref(v: ValueRef<'_>) -> (CellValue, bool) {
     match v {
-        ValueRef::Null => CellValue::Null,
-        ValueRef::Integer(n) => CellValue::Int(n),
-        ValueRef::Real(f) => CellValue::Float(f),
-        ValueRef::Text(bytes) => CellValue::from(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => CellValue::from(super::encode_hex_prefixed("0x", bytes)),
+        ValueRef::Null => (CellValue::Null, false),
+        ValueRef::Integer(n) => (CellValue::Int(n), false),
+        ValueRef::Real(f) => (CellValue::Float(f), false),
+        ValueRef::Text(bytes) => (
+            CellValue::from(String::from_utf8_lossy(bytes).into_owned()),
+            false,
+        ),
+        ValueRef::Blob(bytes) => (
+            CellValue::from(super::encode_hex_prefixed("0x", bytes)),
+            true,
+        ),
     }
 }
 
@@ -258,6 +269,13 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             reply,
         } => {
             let res = run_query(conn, &sql, &params, max_rows);
+            let _ = reply.send(res);
+        }
+        SqliteCmd::DescribeColumns { sql, reply } => {
+            let res = conn
+                .prepare(&sql)
+                .map(|stmt| build_sqlite_columns(&stmt))
+                .map_err(map_sqlite_error);
             let _ = reply.send(res);
         }
         SqliteCmd::QueryBatches {
@@ -338,33 +356,84 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let res = (|| {
                 let sql = sqlite_pragma_sql(ns.as_deref(), "index_list", &table);
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
-                let list: Vec<(String, bool, String)> = stmt
+                let list: Vec<(String, bool, String, bool)> = stmt
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, String>(1)?,
                             r.get::<_, i32>(2)? != 0,
                             r.get::<_, String>(3).unwrap_or_default(),
+                            r.get::<_, i32>(4).unwrap_or(0) != 0,
                         ))
                     })
                     .map_err(map_sqlite_error)?
                     .collect::<Result<_, _>>()
                     .map_err(map_sqlite_error)?;
 
+                // Batch-read explicit CREATE [UNIQUE] INDEX statements for this table from sqlite_master
+                // so expression indexes and partial-index WHERE predicates survive inspection (#05).
+                let master = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(sc) => format!("\"{}\".sqlite_master", sc.replace('"', "\"\"")),
+                    None => "sqlite_master".to_string(),
+                };
+                let ddl_query = format!(
+                    "SELECT name, sql FROM {master} \
+                     WHERE type = 'index' AND lower(tbl_name) = lower(?1) AND sql IS NOT NULL"
+                );
+                let mut ddl_stmt = conn.prepare(&ddl_query).map_err(map_sqlite_error)?;
+                let ddl_map: HashMap<String, String> = ddl_stmt
+                    .query_map([table.as_str()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(map_sqlite_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_error)?
+                    .into_iter()
+                    .map(|(n, s)| {
+                        (
+                            n.to_ascii_lowercase(),
+                            s.trim().trim_end_matches(';').trim().to_string(),
+                        )
+                    })
+                    .collect();
+
                 let mut out = Vec::new();
-                for (name, unique, origin) in list {
+                for (name, unique, origin, partial) in list {
                     let info_sql = sqlite_pragma_sql(ns.as_deref(), "index_info", &name);
                     let mut is = conn.prepare(&info_sql).map_err(map_sqlite_error)?;
-                    let cols: Vec<String> = is
-                        .query_map([], |r| r.get::<_, Option<String>>(2))
+                    let info_rows: Vec<(i32, Option<String>)> = is
+                        .query_map([], |r| {
+                            Ok((r.get::<_, i32>(1)?, r.get::<_, Option<String>>(2)?))
+                        })
                         .map_err(map_sqlite_error)?
-                        .filter_map(|r| r.ok().flatten())
-                        .collect();
+                        .collect::<Result<_, _>>()
+                        .map_err(map_sqlite_error)?;
+                    let mut has_expressions = false;
+                    let mut cols = Vec::with_capacity(info_rows.len());
+                    for (cid, col_name) in info_rows {
+                        if cid == -2 {
+                            has_expressions = true;
+                        }
+                        if let Some(c) = col_name {
+                            cols.push(c);
+                        }
+                    }
+                    let definition_sql = ddl_map.get(&name.to_ascii_lowercase()).cloned();
+                    let filter_condition = if partial {
+                        definition_sql.as_deref().and_then(|s| {
+                            zql_dialects::extract_index_where_predicate(s, DbType::Sqlite)
+                        })
+                    } else {
+                        None
+                    };
                     out.push(IndexInfo {
                         name,
                         unique,
                         columns: cols,
                         index_type: Some("BTREE".into()),
                         primary_key_backing: origin == "pk",
+                        filter_condition,
+                        has_expressions,
+                        definition_sql,
                     });
                 }
                 Ok(out)
@@ -514,13 +583,38 @@ fn inspect_sqlite_table_columns(
                 auto_increment: false,
                 remarks: None,
                 extra,
+                generated_expression: None,
             }))
         })
         .map_err(map_sqlite_error)?;
     let mut out = Vec::new();
+    let mut has_generated = false;
     for item in rows {
         if let Some(col) = item.map_err(map_sqlite_error)? {
+            if col.extra.is_some() {
+                has_generated = true;
+            }
             out.push(col);
+        }
+    }
+    // Extract exact `GENERATED ALWAYS AS (<expr>)` definitions from sqlite_master only when
+    // generated columns are present (zero extra query overhead for ordinary tables) (#07).
+    if has_generated {
+        let master = match ns.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sc) => format!("\"{}\".sqlite_master", sc.replace('"', "\"\"")),
+            None => "sqlite_master".to_string(),
+        };
+        let ddl_sql = format!(
+            "SELECT sql FROM {master} \
+             WHERE type = 'table' AND lower(name) = lower(?1) AND sql IS NOT NULL LIMIT 1"
+        );
+        if let Ok(raw_ddl) = conn.query_row(&ddl_sql, [table], |r| r.get::<_, String>(0)) {
+            let exprs = zql_dialects::extract_sqlite_generated_column_expressions(&raw_ddl);
+            for col in &mut out {
+                if col.extra.is_some() {
+                    col.generated_expression = exprs.get(&col.name.to_ascii_lowercase()).cloned();
+                }
+            }
         }
     }
     Ok(out)
@@ -592,7 +686,7 @@ fn build_sqlite_columns(stmt: &rusqlite::Statement<'_>) -> Vec<ResultColumn> {
 fn run_query(
     conn: &Connection,
     sql: &str,
-    params: &[CellValue],
+    params: &[DbParam],
     max_rows: usize,
 ) -> ZqlResult<RawQueryResult> {
     let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
@@ -611,6 +705,7 @@ fn run_query(
             has_more: false,
             warnings: vec![],
             extra_result_sets: vec![],
+            binary_cells: None,
         });
     }
 
@@ -621,16 +716,22 @@ fn run_query(
         if max_rows > 0 { max_rows.min(4096) } else { 0 },
         col_count,
     );
+    let mut binary_cells: Option<Vec<u8>> = None;
     let mut has_more = false;
     while let Some(row) = rows_cursor.next().map_err(map_sqlite_error)? {
         if max_rows > 0 && rows.len() >= max_rows {
             has_more = true;
             break;
         }
+        let row_idx = rows.len();
         rows.try_push_row_with(|out| -> ZqlResult<()> {
             for idx in 0..col_count {
                 let v = row.get_ref(idx).map_err(map_sqlite_error)?;
-                out.push(from_value_ref(v));
+                let (cell, is_bin) = from_value_ref(v);
+                if is_bin {
+                    zql_core::binary_cell_bit_set(&mut binary_cells, col_count, row_idx, idx);
+                }
+                out.push(cell);
             }
             Ok(())
         })?;
@@ -643,13 +744,14 @@ fn run_query(
         has_more,
         warnings: vec![],
         extra_result_sets: vec![],
+        binary_cells,
     })
 }
 
 fn run_query_batches(
     conn: &Connection,
     sql: &str,
-    params: &[CellValue],
+    params: &[DbParam],
     max_rows: usize,
     batch_size: usize,
     cancel: &CancellationToken,
@@ -676,6 +778,7 @@ fn run_query_batches(
         .query(rusqlite::params_from_iter(bound.iter()))
         .map_err(map_sqlite_error)?;
     let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+    let mut batch_binary: Option<Vec<u8>> = None;
     let mut total_rows = 0u64;
     let mut has_more = false;
 
@@ -691,20 +794,27 @@ fn run_query_batches(
             has_more = true;
             break;
         }
+        let batch_row_idx = batch.len();
         let mut r = Vec::with_capacity(col_count);
         for idx in 0..col_count {
             let v = row.get_ref(idx).map_err(map_sqlite_error)?;
-            r.push(from_value_ref(v));
+            let (cell, is_bin) = from_value_ref(v);
+            if is_bin {
+                zql_core::binary_cell_bit_set(&mut batch_binary, col_count, batch_row_idx, idx);
+            }
+            r.push(cell);
         }
         batch.push(r);
         total_rows += 1;
 
         if batch.len() >= step {
             let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+            let out_bin = batch_binary.take();
             if tx
                 .blocking_send(QueryBatch {
                     columns: cols_arc.clone(),
                     rows: out,
+                    binary_cells: out_bin,
                 })
                 .is_err()
             {
@@ -717,6 +827,7 @@ fn run_query_batches(
         let _ = tx.blocking_send(QueryBatch {
             columns: cols_arc,
             rows: batch,
+            binary_cells: batch_binary.take(),
         });
     }
 
@@ -728,7 +839,7 @@ fn run_query_batches(
     })
 }
 
-fn run_update(conn: &Connection, sql: &str, params: &[CellValue]) -> ZqlResult<i64> {
+fn run_update(conn: &Connection, sql: &str, params: &[DbParam]) -> ZqlResult<i64> {
     let bound = to_sqlite_params(params);
     let affected = conn
         .execute(sql, rusqlite::params_from_iter(bound.iter()))
@@ -760,6 +871,19 @@ impl DbSession for SqliteSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_query_typed(sql, &typed, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
         if cancel.is_cancelled() {
             return Err(ZqlError::new(
                 409,
@@ -775,6 +899,43 @@ impl DbSession for SqliteSession {
             reply: tx,
         })?;
 
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
+        tokio::select! {
+            res = rx => res.map_err(|_| {
+                self.broken.store(true, Ordering::Release);
+                ZqlError::internal(DriverMsg::SqliteQueryChannelClosed.text())
+            })?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.interrupt.interrupt();
+                Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()))
+            }
+            _ = timeout => {
+                self.broken.store(true, Ordering::Release);
+                self.interrupt.interrupt();
+                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)))
+            }
+        }
+    }
+
+    async fn describe_query_columns(
+        &self,
+        sql: &str,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<Vec<ResultColumn>> {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(SqliteCmd::DescribeColumns {
+            sql: sql.to_string(),
+            reply: tx,
+        })?;
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
         tokio::select! {
             res = rx => res.map_err(|_| {
@@ -818,7 +979,7 @@ impl DbSession for SqliteSession {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(SqliteCmd::QueryBatches {
             sql: sql.to_string(),
-            params: params.to_vec(),
+            params: params.iter().cloned().map(DbParam::Cell).collect(),
             max_rows,
             batch_size: batch_size.max(1),
             cancel: cancel.clone(),
@@ -849,6 +1010,18 @@ impl DbSession for SqliteSession {
         &self,
         sql: &str,
         params: &[CellValue],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_update_typed(sql, &typed, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
@@ -1473,9 +1646,171 @@ mod tests {
         let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["calc_v", "id", "calc_s", "val"]);
         assert_eq!(cols[0].extra.as_deref(), Some("VIRTUAL GENERATED"));
+        assert_eq!(cols[0].generated_expression.as_deref(), Some("val + 10"));
         assert_eq!(cols[1].extra, None);
+        assert_eq!(cols[1].generated_expression, None);
         assert!(cols[1].primary_key);
         assert_eq!(cols[2].extra.as_deref(), Some("STORED GENERATED"));
+        assert_eq!(cols[2].generated_expression.as_deref(), Some("val * 2"));
         assert_eq!(cols[3].extra, None);
+        assert_eq!(cols[3].generated_expression, None);
+    }
+
+    #[tokio::test]
+    async fn sqlite_inspect_indexes_captures_partial_expression_and_definition_sql() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+            readonly: false,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        sess.execute_update(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, code TEXT, active INTEGER)",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        sess.execute_update(
+            "CREATE UNIQUE INDEX idx_email_active ON accounts (email) WHERE active = 1",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        sess.execute_update(
+            "CREATE INDEX idx_lower_code ON accounts (lower(code)) WHERE id > 0",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let idxs = sess
+            .inspect_indexes(Some("main"), "accounts")
+            .await
+            .unwrap();
+        let partial = idxs
+            .iter()
+            .find(|i| i.name == "idx_email_active")
+            .expect("partial index present");
+        assert!(partial.unique);
+        assert!(!partial.has_expressions);
+        assert_eq!(partial.filter_condition.as_deref(), Some("active = 1"));
+        assert!(
+            partial
+                .definition_sql
+                .as_deref()
+                .is_some_and(|s| s.contains("WHERE active = 1"))
+        );
+
+        let expr = idxs
+            .iter()
+            .find(|i| i.name == "idx_lower_code")
+            .expect("expression index present");
+        assert!(!expr.unique);
+        assert!(expr.has_expressions);
+        assert_eq!(expr.filter_condition.as_deref(), Some("id > 0"));
+        assert!(
+            expr.definition_sql
+                .as_deref()
+                .is_some_and(|s| s.contains("lower(code)"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_describe_query_columns_and_binary_cells_tracking() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+            readonly: false,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        sess.execute_update(
+            "CREATE TABLE items (a INTEGER, b INTEGER, payload BLOB)",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        sess.execute_update(
+            "INSERT INTO items VALUES (1, 2, '0xABCD'), (3, 4, X'ABCD')",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // #08: describe_query_columns inspects original labels without executing rows (works with LIMIT & duplicate aliases)
+        let cols = sess
+            .describe_query_columns(
+                "SELECT a AS id, b AS id FROM items LIMIT 1",
+                5,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].label, "id");
+        assert_eq!(cols[1].label, "id");
+
+        // #20/#22: binary_cells distinguishes true BLOB X'ABCD' from TEXT '0xABCD' & DbParam::Bytes binds natively
+        let raw = sess
+            .execute_query(
+                "SELECT a, payload FROM items ORDER BY a",
+                &[],
+                10,
+                5,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.rows[0][1], CellValue::from("0xABCD"));
+        assert_eq!(raw.rows[1][1], CellValue::from("0xabcd"));
+        assert!(!raw.is_binary_cell(0, 1));
+        assert!(raw.is_binary_cell(1, 1));
+
+        let by_blob = sess
+            .execute_query_typed(
+                "SELECT a FROM items WHERE payload = ?",
+                &[DbParam::Bytes(vec![0xAB, 0xCD])],
+                10,
+                5,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_blob.rows.into_vec_rows(), vec![vec![CellValue::Int(3)]]);
+
+        let by_text = sess
+            .execute_query_typed(
+                "SELECT a FROM items WHERE payload = ?",
+                &[DbParam::Cell(CellValue::from("0xABCD"))],
+                10,
+                5,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_text.rows.into_vec_rows(), vec![vec![CellValue::Int(1)]]);
     }
 }

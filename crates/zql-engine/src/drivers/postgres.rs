@@ -1,6 +1,6 @@
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
-    sanitize_jdbc_url_for_display,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_init_tls_config_failed, format_pg_cancelled_or_timeout,
@@ -1356,6 +1356,17 @@ fn to_pg_binds(params: &[CellValue], param_types: &[Type]) -> ZqlResult<Vec<PgBi
         .collect()
 }
 
+fn to_pg_binds_typed(params: &[DbParam], param_types: &[Type]) -> ZqlResult<Vec<PgBind>> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| match p {
+            DbParam::Cell(v) => adapt_pg_param(v, param_types.get(idx), idx),
+            DbParam::Bytes(b) => Ok(PgBind::Bytes(b.clone())),
+        })
+        .collect()
+}
+
 fn as_sql_refs(binds: &[PgBind]) -> Vec<&(dyn ToSql + Sync)> {
     binds
         .iter()
@@ -1523,6 +1534,19 @@ impl DbSession for PostgresSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_query_typed(sql, &typed, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
         let _ = self.drain_notices();
         let cancel_tok = self.client.cancel_token();
         let deadline =
@@ -1543,7 +1567,7 @@ impl DbSession for PostgresSession {
             }
         };
 
-        let binds = to_pg_binds(params, stmt.params())?;
+        let binds = to_pg_binds_typed(params, stmt.params())?;
         let refs = as_sql_refs(&binds);
         let stmt_columns = if !stmt.columns().is_empty() {
             Some(build_result_columns(stmt.columns()))
@@ -1562,6 +1586,7 @@ impl DbSession for PostgresSession {
                 if max_rows > 0 { max_rows.min(4096) } else { 0 },
                 initial_cols,
             );
+            let mut binary_cells: Option<Vec<u8>> = None;
             let mut has_more = false;
             while let Some(row) = stream.try_next().await? {
                 if columns.is_none() {
@@ -1571,16 +1596,32 @@ impl DbSession for PostgresSession {
                     has_more = true;
                     break;
                 }
+                let row_idx = rows.len();
+                let col_count = row.columns().len();
                 rows.push_row_with(|out| {
                     for (idx, col) in row.columns().iter().enumerate() {
-                        out.push(extract_pg_cell(&row, idx, col.type_()));
+                        let cell = extract_pg_cell(&row, idx, col.type_());
+                        if *col.type_() == Type::BYTEA && !cell.is_null() {
+                            zql_core::binary_cell_bit_set(
+                                &mut binary_cells,
+                                col_count,
+                                row_idx,
+                                idx,
+                            );
+                        }
+                        out.push(cell);
                     }
                 });
             }
-            Ok::<_, tokio_postgres::Error>((columns.unwrap_or_default(), rows, has_more))
+            Ok::<_, tokio_postgres::Error>((
+                columns.unwrap_or_default(),
+                rows,
+                binary_cells,
+                has_more,
+            ))
         };
 
-        let (columns, rows, has_more) = tokio::select! {
+        let (columns, rows, binary_cells, has_more) = tokio::select! {
             res = fut => res.map_err(|e| self.handle_pg_err(e))?,
             _ = cancel.cancelled() => {
                 self.broken.store(true, Ordering::Release);
@@ -1603,7 +1644,33 @@ impl DbSession for PostgresSession {
             has_more,
             warnings,
             extra_result_sets: vec![],
+            binary_cells,
         })
+    }
+
+    async fn describe_query_columns(
+        &self,
+        sql: &str,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<Vec<ResultColumn>> {
+        let cancel_tok = self.client.cancel_token();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+        let stmt = tokio::select! {
+            res = self.client.prepare(sql) => res.map_err(|e| self.handle_pg_err(e))?,
+            _ = cancel.cancelled() => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(409, ErrorCode::SqlCancelled, DriverMsg::SqlCancelled.text()));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                self.broken.store(true, Ordering::Release);
+                self.send_cancel(cancel_tok).await;
+                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(timeout_secs)));
+            }
+        };
+        Ok(build_result_columns(stmt.columns()))
     }
 
     fn supports_streaming_batches(&self) -> bool {
@@ -1652,6 +1719,7 @@ impl DbSession for PostgresSession {
             let stream = self.client.query_raw(&stmt, refs.iter().copied()).await?;
             futures::pin_mut!(stream);
             let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+            let mut batch_binary: Option<Vec<u8>> = None;
             let mut total_rows = 0u64;
             let mut has_more = false;
 
@@ -1663,9 +1731,20 @@ impl DbSession for PostgresSession {
                     has_more = true;
                     break;
                 }
-                let mut vals = Vec::with_capacity(row.columns().len());
+                let batch_row_idx = batch.len();
+                let col_count = row.columns().len();
+                let mut vals = Vec::with_capacity(col_count);
                 for (idx, col) in row.columns().iter().enumerate() {
-                    vals.push(extract_pg_cell(&row, idx, col.type_()));
+                    let cell = extract_pg_cell(&row, idx, col.type_());
+                    if *col.type_() == Type::BYTEA && !cell.is_null() {
+                        zql_core::binary_cell_bit_set(
+                            &mut batch_binary,
+                            col_count,
+                            batch_row_idx,
+                            idx,
+                        );
+                    }
+                    vals.push(cell);
                 }
                 batch.push(vals);
                 total_rows += 1;
@@ -1673,10 +1752,12 @@ impl DbSession for PostgresSession {
                 if batch.len() >= step {
                     let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
                     let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                    let out_bin = batch_binary.take();
                     if tx
                         .send(super::QueryBatch {
                             columns: cols_arc,
                             rows: out,
+                            binary_cells: out_bin,
                         })
                         .await
                         .is_err()
@@ -1692,6 +1773,7 @@ impl DbSession for PostgresSession {
                     .send(super::QueryBatch {
                         columns: cols_arc,
                         rows: batch,
+                        binary_cells: batch_binary.take(),
                     })
                     .await;
             }
@@ -1732,6 +1814,18 @@ impl DbSession for PostgresSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_update_typed(sql, &typed, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
         let cancel_tok = self.client.cancel_token();
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
@@ -1752,7 +1846,7 @@ impl DbSession for PostgresSession {
             }
         };
 
-        let binds = to_pg_binds(params, stmt.params())?;
+        let binds = to_pg_binds_typed(params, stmt.params())?;
         let refs = as_sql_refs(&binds);
         let fut = self.client.execute(&stmt, &refs);
         let affected = tokio::select! {
@@ -1912,6 +2006,7 @@ impl DbSession for PostgresSession {
                     (_, Some("s")) => Some("GENERATED ALWAYS AS STORED".into()),
                     _ => None,
                 };
+                let generated_expression = if is_generated { dflt.clone() } else { None };
                 ColumnInfo {
                     name: r.get(0),
                     type_name: r.get(1),
@@ -1923,6 +2018,7 @@ impl DbSession for PostgresSession {
                     auto_increment: auto_inc,
                     remarks: r.get(5),
                     extra,
+                    generated_expression,
                 }
             })
             .collect())
@@ -1941,7 +2037,10 @@ impl DbSession for PostgresSession {
                        FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
                        LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
                        ORDER BY k.ord), \
-                 UPPER(am.amname) \
+                 UPPER(am.amname), \
+                 pg_get_expr(i.indpred, i.indrelid), \
+                 EXISTS(SELECT 1 FROM unnest(i.indkey) AS k(attnum) WHERE k.attnum = 0), \
+                 pg_get_indexdef(i.indexrelid) \
                  FROM pg_index i \
                  JOIN pg_class t ON t.oid = i.indrelid \
                  JOIN pg_class ic ON ic.oid = i.indexrelid \
@@ -1956,6 +2055,9 @@ impl DbSession for PostgresSession {
             .into_iter()
             .map(|r| {
                 let am_name: Option<String> = r.get(4);
+                let filter_condition: Option<String> = r.get(5);
+                let has_expressions: bool = r.get(6);
+                let definition_sql: Option<String> = r.get(7);
                 IndexInfo {
                     name: r.get(0),
                     unique: r.get(1),
@@ -1964,6 +2066,9 @@ impl DbSession for PostgresSession {
                     index_type: am_name
                         .filter(|s| !s.is_empty())
                         .or_else(|| Some("BTREE".into())),
+                    filter_condition: filter_condition.filter(|s| !s.trim().is_empty()),
+                    has_expressions,
+                    definition_sql: definition_sql.filter(|s| !s.trim().is_empty()),
                 }
             })
             .collect())
@@ -2013,7 +2118,8 @@ impl DbSession for PostgresSession {
                 "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
                  pg_get_expr(ad.adbin, ad.adrelid), \
                  EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)), \
-                 col_description(c.oid, a.attnum) \
+                 col_description(c.oid, a.attnum), \
+                 a.attidentity::text, a.attgenerated::text \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -2031,7 +2137,18 @@ impl DbSession for PostgresSession {
         for r in col_rows {
             let table_name: String = r.get(0);
             let dflt: Option<String> = r.get(4);
-            let auto_inc = dflt.as_deref().is_some_and(|d| d.starts_with("nextval("));
+            let identity: Option<String> = r.get(7);
+            let generated: Option<String> = r.get(8);
+            let is_generated = generated.as_deref() == Some("s");
+            let auto_inc = matches!(identity.as_deref(), Some("a" | "d"))
+                || (!is_generated && dflt.as_deref().is_some_and(|d| d.starts_with("nextval(")));
+            let extra = match (identity.as_deref(), generated.as_deref()) {
+                (Some("a"), _) => Some("GENERATED ALWAYS AS IDENTITY".into()),
+                (Some("d"), _) => Some("GENERATED BY DEFAULT AS IDENTITY".into()),
+                (_, Some("s")) => Some("GENERATED ALWAYS AS STORED".into()),
+                _ => None,
+            };
+            let generated_expression = if is_generated { dflt.clone() } else { None };
             cols_by_table
                 .entry(table_name)
                 .or_default()
@@ -2041,11 +2158,12 @@ impl DbSession for PostgresSession {
                     column_size: None,
                     decimal_digits: None,
                     nullable: r.get(3),
-                    default_value: dflt,
+                    default_value: if is_generated { None } else { dflt },
                     primary_key: r.get(5),
                     auto_increment: auto_inc,
                     remarks: r.get(6),
-                    extra: None,
+                    extra,
+                    generated_expression,
                 });
         }
 

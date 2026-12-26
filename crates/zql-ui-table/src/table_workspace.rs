@@ -1695,9 +1695,14 @@ impl TableWorkspaceView {
         let mut validation_violations = Vec::new();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
-                s.materialize_missing_locators(conn_id_loc, |cid, sc, tbl, row, pks| {
-                    eng_loc.data_edit.encode_row_locator(cid, sc, tbl, row, pks)
-                });
+                s.materialize_missing_locators_with_types(
+                    conn_id_loc,
+                    |db_type, cid, sc, tbl, cols, row, row_idx, bin_cells, pks| {
+                        eng_loc.data_edit.encode_row_locator_with_types(
+                            db_type, cid, sc, tbl, cols, row, row_idx, bin_cells, pks,
+                        )
+                    },
+                );
                 validation_violations = s.validate_staged();
             });
         });
@@ -4177,6 +4182,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "name".into(),
@@ -4189,6 +4195,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "duration".into(),
@@ -4201,6 +4208,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "location".into(),
@@ -4213,6 +4221,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
         ];
         let query = TableQuery {

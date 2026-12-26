@@ -1,6 +1,6 @@
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
-    sanitize_jdbc_url_for_display,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, RawObjectSummary, RawQueryResult,
+    parse_endpoint, sanitize_jdbc_url_for_display,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_mysql_connect_failed, format_mysql_exec_failed,
@@ -260,6 +260,24 @@ fn to_mysql_params(params: &[CellValue]) -> Params {
     Params::Positional(vals)
 }
 
+fn to_mysql_params_typed(params: &[DbParam]) -> Params {
+    if params.is_empty() {
+        return Params::Empty;
+    }
+    let vals: Vec<MysqlValue> = params
+        .iter()
+        .map(|v| match v {
+            DbParam::Cell(CellValue::Null) => MysqlValue::NULL,
+            DbParam::Cell(CellValue::Bool(b)) => MysqlValue::Int(if *b { 1 } else { 0 }),
+            DbParam::Cell(CellValue::Int(n)) => MysqlValue::Int(*n),
+            DbParam::Cell(CellValue::Float(f)) => MysqlValue::Double(*f),
+            DbParam::Cell(CellValue::String(s)) => MysqlValue::Bytes(s.as_bytes().to_vec()),
+            DbParam::Bytes(b) => MysqlValue::Bytes(b.clone()),
+        })
+        .collect();
+    Params::Positional(vals)
+}
+
 fn is_mysql_binary_column(
     col_type: Option<ColumnType>,
     charset: Option<u16>,
@@ -297,13 +315,13 @@ fn format_mysql_fractional_us(us: u32, decimals: Option<u8>) -> String {
     }
 }
 
-fn from_mysql_bytes_typed(
+fn from_mysql_bytes_typed_flag(
     bytes: Vec<u8>,
     col_type: Option<ColumnType>,
     col_len: Option<u32>,
     charset: Option<u16>,
     flags: Option<ColumnFlags>,
-) -> CellValue {
+) -> (CellValue, bool) {
     match col_type {
         Some(
             ColumnType::MYSQL_TYPE_TINY
@@ -316,9 +334,9 @@ fn from_mysql_bytes_typed(
             if let Ok(s) = std::str::from_utf8(&bytes) {
                 let trimmed = s.trim();
                 if let Ok(n) = trimmed.parse::<i64>() {
-                    return CellValue::Int(n);
+                    return (CellValue::Int(n), false);
                 }
-                return CellValue::from(trimmed);
+                return (CellValue::from(trimmed), false);
             }
         }
         Some(ColumnType::MYSQL_TYPE_FLOAT | ColumnType::MYSQL_TYPE_DOUBLE) => {
@@ -327,23 +345,26 @@ fn from_mysql_bytes_typed(
                 if let Ok(f) = trimmed.parse::<f64>()
                     && f.is_finite()
                 {
-                    return CellValue::Float(f);
+                    return (CellValue::Float(f), false);
                 }
-                return CellValue::from(trimmed);
+                return (CellValue::from(trimmed), false);
             }
         }
         Some(ColumnType::MYSQL_TYPE_BIT) => {
             if bytes.len() == 1 && col_len == Some(1) {
-                return CellValue::Bool(bytes[0] != 0);
+                return (CellValue::Bool(bytes[0] != 0), false);
             }
             if !bytes.is_empty() && bytes.len() <= 8 {
                 let mut acc = 0u64;
                 for &b in &bytes {
                     acc = (acc << 8) | u64::from(b);
                 }
-                return i64::try_from(acc)
-                    .map(CellValue::Int)
-                    .unwrap_or_else(|_| CellValue::from(acc.to_string()));
+                return (
+                    i64::try_from(acc)
+                        .map(CellValue::Int)
+                        .unwrap_or_else(|_| CellValue::from(acc.to_string())),
+                    false,
+                );
             }
         }
         _ => {}
@@ -351,39 +372,56 @@ fn from_mysql_bytes_typed(
 
     // Never turn BLOB / BINARY / VARBINARY (charset 63) into plain text even when bytes happen to be UTF-8 (P1-12)
     if is_mysql_binary_column(col_type, charset, flags) {
-        return CellValue::from(super::encode_hex_prefixed("0x", &bytes));
+        return (
+            CellValue::from(super::encode_hex_prefixed("0x", &bytes)),
+            true,
+        );
     }
 
     match String::from_utf8(bytes) {
-        Ok(s) => CellValue::from(s),
+        Ok(s) => (CellValue::from(s), false),
         Err(err) => {
             let raw = err.into_bytes();
-            CellValue::from(super::encode_hex_prefixed("0x", &raw))
+            (
+                CellValue::from(super::encode_hex_prefixed("0x", &raw)),
+                true,
+            )
         }
     }
 }
 
-fn from_mysql_value_with_meta(
+#[cfg(test)]
+fn from_mysql_bytes_typed(
+    bytes: Vec<u8>,
+    col_type: Option<ColumnType>,
+    col_len: Option<u32>,
+    charset: Option<u16>,
+    flags: Option<ColumnFlags>,
+) -> CellValue {
+    from_mysql_bytes_typed_flag(bytes, col_type, col_len, charset, flags).0
+}
+
+fn from_mysql_value_with_meta_flag(
     val: MysqlValue,
     col_type: Option<ColumnType>,
     col_len: Option<u32>,
     charset: Option<u16>,
     flags: Option<ColumnFlags>,
     decimals: Option<u8>,
-) -> CellValue {
+) -> (CellValue, bool) {
     match val {
-        MysqlValue::NULL => CellValue::Null,
-        MysqlValue::Int(n) => CellValue::Int(n),
+        MysqlValue::NULL => (CellValue::Null, false),
+        MysqlValue::Int(n) => (CellValue::Int(n), false),
         MysqlValue::UInt(u) => {
             if let Ok(n) = i64::try_from(u) {
-                CellValue::Int(n)
+                (CellValue::Int(n), false)
             } else {
-                CellValue::from(u.to_string())
+                (CellValue::from(u.to_string()), false)
             }
         }
-        MysqlValue::Float(f) => CellValue::Float(f as f64),
-        MysqlValue::Double(d) => CellValue::Float(d),
-        MysqlValue::Bytes(b) => from_mysql_bytes_typed(b, col_type, col_len, charset, flags),
+        MysqlValue::Float(f) => (CellValue::Float(f as f64), false),
+        MysqlValue::Double(d) => (CellValue::Float(d), false),
+        MysqlValue::Bytes(b) => from_mysql_bytes_typed_flag(b, col_type, col_len, charset, flags),
         MysqlValue::Date(y, m, d, h, mi, s, us) => {
             let is_pure_date = matches!(
                 col_type,
@@ -398,24 +436,41 @@ fn from_mysql_value_with_meta(
                         | ColumnType::MYSQL_TYPE_TIMESTAMP2
                 )
             );
-            if is_pure_date || (!is_datetime_or_ts && h == 0 && mi == 0 && s == 0 && us == 0) {
-                CellValue::from(format!("{y:04}-{m:02}-{d:02}"))
-            } else {
-                let frac = format_mysql_fractional_us(us, decimals);
-                CellValue::from(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}{frac}"))
-            }
+            let cell =
+                if is_pure_date || (!is_datetime_or_ts && h == 0 && mi == 0 && s == 0 && us == 0) {
+                    CellValue::from(format!("{y:04}-{m:02}-{d:02}"))
+                } else {
+                    let frac = format_mysql_fractional_us(us, decimals);
+                    CellValue::from(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}{frac}"))
+                };
+            (cell, false)
         }
         MysqlValue::Time(neg, d, h, m, s, us) => {
             let sign = if neg { "-" } else { "" };
             let total_h = d.saturating_mul(24).saturating_add(u32::from(h));
             let frac = format_mysql_fractional_us(us, decimals);
-            CellValue::from(format!("{sign}{total_h:02}:{m:02}:{s:02}{frac}"))
+            (
+                CellValue::from(format!("{sign}{total_h:02}:{m:02}:{s:02}{frac}")),
+                false,
+            )
         }
     }
 }
 
-fn from_mysql_value(val: MysqlValue, col: Option<&Column>) -> CellValue {
-    from_mysql_value_with_meta(
+#[cfg(test)]
+fn from_mysql_value_with_meta(
+    val: MysqlValue,
+    col_type: Option<ColumnType>,
+    col_len: Option<u32>,
+    charset: Option<u16>,
+    flags: Option<ColumnFlags>,
+    decimals: Option<u8>,
+) -> CellValue {
+    from_mysql_value_with_meta_flag(val, col_type, col_len, charset, flags, decimals).0
+}
+
+fn from_mysql_value_flag(val: MysqlValue, col: Option<&Column>) -> (CellValue, bool) {
+    from_mysql_value_with_meta_flag(
         val,
         col.map(Column::column_type),
         col.map(Column::column_length),
@@ -581,6 +636,7 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
     let mut columns: Option<Arc<Vec<ResultColumn>>> =
         (!col_defs.is_empty()).then(|| Arc::new(build_mysql_columns(&col_defs)));
     let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
+    let mut batch_binary: Option<Vec<u8>> = None;
     let mut total_rows = 0u64;
     let mut has_more = false;
 
@@ -592,16 +648,26 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
             has_more = true;
             break;
         }
-        batch.push(decode_mysql_row(row, &col_defs));
+        let batch_row_idx = batch.len();
+        let col_count = columns.as_ref().map_or(col_defs.len(), |c| c.len());
+        batch.push(decode_mysql_row(
+            row,
+            &col_defs,
+            batch_row_idx,
+            col_count,
+            &mut batch_binary,
+        ));
         total_rows += 1;
 
         if batch.len() >= step {
             let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
             let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+            let out_bin = batch_binary.take();
             if tx
                 .send(super::QueryBatch {
                     columns: cols_arc,
                     rows: out,
+                    binary_cells: out_bin,
                 })
                 .await
                 .is_err()
@@ -617,6 +683,7 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
             .send(super::QueryBatch {
                 columns: cols_arc,
                 rows: batch,
+                binary_cells: batch_binary.take(),
             })
             .await;
     }
@@ -629,12 +696,25 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
     ))
 }
 
-fn decode_mysql_row(row: Row, col_defs: &[Column]) -> Vec<CellValue> {
+fn decode_mysql_row(
+    row: Row,
+    col_defs: &[Column],
+    row_idx: usize,
+    col_count: usize,
+    binary_cells: &mut Option<Vec<u8>>,
+) -> Vec<CellValue> {
     let row_cols = row.columns();
     let vals: Vec<MysqlValue> = row.unwrap();
     vals.into_iter()
         .enumerate()
-        .map(|(idx, v)| from_mysql_value(v, row_cols.get(idx).or_else(|| col_defs.get(idx))))
+        .map(|(idx, v)| {
+            let (cell, is_bin) =
+                from_mysql_value_flag(v, row_cols.get(idx).or_else(|| col_defs.get(idx)));
+            if is_bin {
+                zql_core::binary_cell_bit_set(binary_cells, col_count, row_idx, idx);
+            }
+            cell
+        })
         .collect()
 }
 
@@ -697,12 +777,31 @@ impl DbSession for MySqlSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_query_typed(sql, &typed, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
         let mut conn = self.conn.lock().await;
         if let Ok(mut guard) = self.last_warnings.lock() {
             guard.clear();
         }
-        let mp = to_mysql_params(params);
-        type DecodedSet = (Vec<ResultColumn>, zql_core::CellRows, i64, bool);
+        let mp = to_mysql_params_typed(params);
+        type DecodedSet = (
+            Vec<ResultColumn>,
+            zql_core::CellRows,
+            Option<Vec<u8>>,
+            i64,
+            bool,
+        );
 
         // Stream and decode each `Row` directly into contiguous `CellRows` without retaining raw
         // `Vec<Row>` or per-row `Vec<CellValue>`, stopping once `max_rows + 1` is seen.
@@ -718,6 +817,7 @@ impl DbSession for MySqlSession {
                         if max_rows > 0 { max_rows.min(4096) } else { 0 },
                         col_defs.len(),
                     );
+                    let mut binary_cells: Option<Vec<u8>> = None;
                     let mut has_more = false;
                     result
                         .for_each(|row: Row| {
@@ -728,10 +828,22 @@ impl DbSession for MySqlSession {
                                 has_more = true;
                                 return;
                             }
+                            let row_idx = decoded_rows.len();
+                            let col_count = columns.as_ref().map_or(col_defs.len(), Vec::len);
                             decoded_rows.push_row_with(|out| {
                                 let raw_vals = row.unwrap();
                                 for (idx, val) in raw_vals.into_iter().enumerate() {
-                                    out.push(from_mysql_value(val, col_defs.get(idx)));
+                                    let (cell, is_bin) =
+                                        from_mysql_value_flag(val, col_defs.get(idx));
+                                    if is_bin {
+                                        zql_core::binary_cell_bit_set(
+                                            &mut binary_cells,
+                                            col_count,
+                                            row_idx,
+                                            idx,
+                                        );
+                                    }
+                                    out.push(cell);
                                 }
                             });
                         })
@@ -739,7 +851,7 @@ impl DbSession for MySqlSession {
                     let affected = result.affected_rows() as i64;
                     let cols = columns.unwrap_or_default();
                     if !cols.is_empty() || !decoded_rows.is_empty() || sets.is_empty() {
-                        sets.push((cols, decoded_rows, affected, has_more));
+                        sets.push((cols, decoded_rows, binary_cells, affected, has_more));
                     }
                     if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
                         let _ = result.drop_result().await;
@@ -756,6 +868,7 @@ impl DbSession for MySqlSession {
                         if max_rows > 0 { max_rows.min(4096) } else { 0 },
                         col_defs.len(),
                     );
+                    let mut binary_cells: Option<Vec<u8>> = None;
                     let mut has_more = false;
                     result
                         .for_each(|row: Row| {
@@ -766,10 +879,22 @@ impl DbSession for MySqlSession {
                                 has_more = true;
                                 return;
                             }
+                            let row_idx = decoded_rows.len();
+                            let col_count = columns.as_ref().map_or(col_defs.len(), Vec::len);
                             decoded_rows.push_row_with(|out| {
                                 let raw_vals = row.unwrap();
                                 for (idx, val) in raw_vals.into_iter().enumerate() {
-                                    out.push(from_mysql_value(val, col_defs.get(idx)));
+                                    let (cell, is_bin) =
+                                        from_mysql_value_flag(val, col_defs.get(idx));
+                                    if is_bin {
+                                        zql_core::binary_cell_bit_set(
+                                            &mut binary_cells,
+                                            col_count,
+                                            row_idx,
+                                            idx,
+                                        );
+                                    }
+                                    out.push(cell);
                                 }
                             });
                         })
@@ -777,7 +902,7 @@ impl DbSession for MySqlSession {
                     let affected = result.affected_rows() as i64;
                     let cols = columns.unwrap_or_default();
                     if !cols.is_empty() || !decoded_rows.is_empty() || sets.is_empty() {
-                        sets.push((cols, decoded_rows, affected, has_more));
+                        sets.push((cols, decoded_rows, binary_cells, affected, has_more));
                     }
                     if result.is_empty() || sets.len() > MAX_EXTRA_RESULT_SETS {
                         let _ = result.drop_result().await;
@@ -805,14 +930,14 @@ impl DbSession for MySqlSession {
         let warnings = collect_mysql_warnings(&mut conn, sql).await;
         drop(conn);
 
-        let (columns, rows, primary_affected, has_more) = if sets.is_empty() {
-            (Vec::new(), zql_core::CellRows::new(), 0, false)
+        let (columns, rows, binary_cells, primary_affected, has_more) = if sets.is_empty() {
+            (Vec::new(), zql_core::CellRows::new(), None, 0, false)
         } else {
             sets.remove(0)
         };
 
         let mut extra_result_sets = Vec::new();
-        for (idx, (cols, decoded_rows, eaff, e_more)) in sets.into_iter().enumerate() {
+        for (idx, (cols, decoded_rows, _bin, eaff, e_more)) in sets.into_iter().enumerate() {
             if cols.is_empty() && decoded_rows.is_empty() {
                 continue;
             }
@@ -832,6 +957,7 @@ impl DbSession for MySqlSession {
             has_more,
             warnings,
             extra_result_sets,
+            binary_cells,
         })
     }
 
@@ -898,11 +1024,23 @@ impl DbSession for MySqlSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_update_typed(sql, &typed, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
         let mut conn = self.conn.lock().await;
         if let Ok(mut guard) = self.last_warnings.lock() {
             guard.clear();
         }
-        let mp = to_mysql_params(params);
+        let mp = to_mysql_params_typed(params);
         let fut = async {
             if matches!(mp, Params::Empty) {
                 conn.query_drop(sql).await?;
@@ -1072,32 +1210,81 @@ impl DbSession for MySqlSession {
         table: &str,
     ) -> ZqlResult<Vec<ColumnInfo>> {
         let mut conn = self.conn.lock().await;
-        let rows: Vec<(String, String, String, Option<String>, String, String, Option<String>)> = conn
+        type MySqlColRowGen = (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let with_gen: Result<Vec<MySqlColRowGen>, mysql_async::Error> = conn
             .exec(
-                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT \
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, GENERATION_EXPRESSION \
                  FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
                  ORDER BY ORDINAL_POSITION",
                 (namespace, table),
             )
-            .await
-            .map_err(mysql_err)?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(name, ty, nullable, dflt, key, extra, comment)| ColumnInfo {
-                    name,
-                    type_name: ty,
-                    column_size: None,
-                    decimal_digits: None,
-                    nullable: nullable.eq_ignore_ascii_case("YES"),
-                    default_value: dflt,
-                    primary_key: key.eq_ignore_ascii_case("PRI"),
-                    auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
-                    remarks: comment.filter(|c| !c.is_empty()),
-                    extra: if extra.is_empty() { None } else { Some(extra) },
-                },
-            )
-            .collect())
+            .await;
+        match with_gen {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .map(
+                    |(name, ty, nullable, dflt, key, extra, comment, gen_expr)| ColumnInfo {
+                        name,
+                        type_name: ty,
+                        column_size: None,
+                        decimal_digits: None,
+                        nullable: nullable.eq_ignore_ascii_case("YES"),
+                        default_value: dflt,
+                        primary_key: key.eq_ignore_ascii_case("PRI"),
+                        auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
+                        remarks: comment.filter(|c| !c.is_empty()),
+                        extra: if extra.is_empty() { None } else { Some(extra) },
+                        generated_expression: gen_expr.filter(|e| !e.trim().is_empty()),
+                    },
+                )
+                .collect()),
+            Err(_) => {
+                let rows: Vec<(
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                )> = conn
+                    .exec(
+                        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT \
+                         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+                         ORDER BY ORDINAL_POSITION",
+                        (namespace, table),
+                    )
+                    .await
+                    .map_err(mysql_err)?;
+                Ok(rows
+                    .into_iter()
+                    .map(
+                        |(name, ty, nullable, dflt, key, extra, comment)| ColumnInfo {
+                            name,
+                            type_name: ty,
+                            column_size: None,
+                            decimal_digits: None,
+                            nullable: nullable.eq_ignore_ascii_case("YES"),
+                            default_value: dflt,
+                            primary_key: key.eq_ignore_ascii_case("PRI"),
+                            auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
+                            remarks: comment.filter(|c| !c.is_empty()),
+                            extra: if extra.is_empty() { None } else { Some(extra) },
+                            generated_expression: None,
+                        },
+                    )
+                    .collect())
+            }
+        }
     }
 
     async fn inspect_indexes(
@@ -1129,6 +1316,9 @@ impl DbSession for MySqlSession {
                         unique: non_unique == 0,
                         columns: vec![col],
                         index_type: Some(ty),
+                        filter_condition: None,
+                        has_expressions: false,
+                        definition_sql: None,
                     },
                 );
             }
@@ -1204,6 +1394,7 @@ impl DbSession for MySqlSession {
                     auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
                     remarks: comment.filter(|c| !c.is_empty()),
                     extra: if extra.is_empty() { None } else { Some(extra) },
+                    generated_expression: None,
                 });
         }
 

@@ -248,6 +248,8 @@ pub struct StagedEditStore {
     pub col_meta: Vec<EditableColMeta>,
     pub rows: CellRows,
     pub row_locators: Vec<Option<String>>,
+    /// 按需记录真实二进制单元格位图（来自 `TablePage::binary_cells`），供懒加载签发 `RowLocator` 使用。
+    pub binary_cells: Option<Vec<u8>>,
     pub primary_keys: Vec<String>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
     pub editable: bool,
@@ -276,6 +278,7 @@ impl Default for StagedEditStore {
             col_meta: Vec::new(),
             rows: CellRows::new(),
             row_locators: Vec::new(),
+            binary_cells: None,
             primary_keys: Vec::new(),
             foreign_keys: Vec::new(),
             editable: false,
@@ -308,6 +311,7 @@ impl StagedEditStore {
         self.columns = page.columns;
         self.rows = page.rows;
         self.row_locators = page.row_locators;
+        self.binary_cells = page.binary_cells;
         self.primary_keys = page.primary_keys;
         self.foreign_keys = foreign_keys;
         self.editable = page.editable;
@@ -478,11 +482,18 @@ impl StagedEditStore {
             })
             .collect();
 
+        let col_count = self.columns.len();
         for (idx, changes) in &sent.updates {
             if let Some(row) = self.rows.get_mut(*idx) {
-                for (col, cell) in self.columns.iter().zip(row) {
+                for (col_idx, (col, cell)) in self.columns.iter().zip(row).enumerate() {
                     if let Some(value) = changes.get(&col.name) {
                         *cell = value.clone();
+                        zql_core::binary_cell_bit_clear(
+                            &mut self.binary_cells,
+                            col_count,
+                            *idx,
+                            col_idx,
+                        );
                     }
                 }
             }
@@ -509,6 +520,7 @@ impl StagedEditStore {
             let mut new_locators = Vec::with_capacity(old_len);
             let old_rows = std::mem::take(&mut self.rows);
             let old_locators = std::mem::take(&mut self.row_locators);
+            let old_binary = self.binary_cells.take();
             for (old_idx, (row, loc)) in old_rows.into_iter().zip(old_locators).enumerate() {
                 if sent.deletes.contains(&old_idx) {
                     continue;
@@ -517,6 +529,30 @@ impl StagedEditStore {
                 old_to_new[old_idx] = Some(new_idx);
                 new_rows.push_row(row);
                 new_locators.push(loc);
+            }
+            if let Some(old_bits) = old_binary {
+                let mut new_bits: Option<Vec<u8>> = None;
+                for (old_idx, new_idx_opt) in old_to_new.iter().enumerate() {
+                    let Some(new_idx) = new_idx_opt else {
+                        continue;
+                    };
+                    for col_idx in 0..col_count {
+                        if zql_core::binary_cell_bit_get(
+                            Some(&old_bits),
+                            col_count,
+                            old_idx,
+                            col_idx,
+                        ) {
+                            zql_core::binary_cell_bit_set(
+                                &mut new_bits,
+                                col_count,
+                                *new_idx,
+                                col_idx,
+                            );
+                        }
+                    }
+                }
+                self.binary_cells = new_bits;
             }
             self.rows = new_rows;
             self.row_locators = new_locators;
@@ -590,6 +626,31 @@ impl StagedEditStore {
             &[(String, usize)],
         ) -> Option<String>,
     ) {
+        self.materialize_missing_locators_with_types(
+            connection_id,
+            |_db_type, cid, sc, tbl, _cols, row, _row_idx, _bin_cells, pks| {
+                encode(cid, sc, tbl, row, pks)
+            },
+        );
+    }
+
+    /// 按需为即将提交的修改/删除行补齐缺失的带真实二进制/文本存储类标记的 HMAC `RowLocator`。
+    #[allow(clippy::type_complexity)]
+    pub fn materialize_missing_locators_with_types(
+        &mut self,
+        connection_id: i64,
+        mut encode: impl FnMut(
+            DbType,
+            i64,
+            Option<&str>,
+            &str,
+            &[ColumnInfo],
+            &[CellValue],
+            usize,
+            Option<&[u8]>,
+            &[(String, usize)],
+        ) -> Option<String>,
+    ) {
         if !self.editable || self.primary_keys.is_empty() {
             return;
         }
@@ -617,6 +678,11 @@ impl StagedEditStore {
             .collect();
         target_indices.sort_unstable();
         target_indices.dedup();
+        let db_type = self.db_type;
+        let schema_name = self.schema_name.as_deref();
+        let table_name = self.table_name.as_str();
+        let columns = &self.columns;
+        let binary_cells = self.binary_cells.as_deref();
         for idx in target_indices {
             if self
                 .row_locators
@@ -625,10 +691,14 @@ impl StagedEditStore {
                 .is_none()
                 && let Some(row) = self.rows.get(idx)
                 && let Some(loc) = encode(
+                    db_type,
                     connection_id,
-                    self.schema_name.as_deref(),
-                    &self.table_name,
+                    schema_name,
+                    table_name,
+                    columns,
                     row,
+                    idx,
+                    binary_cells,
                     &pk_indices,
                 )
             {
@@ -1609,7 +1679,7 @@ pub fn validate_cell_value(
 
     if is_json_column_type(base_ty)
         && let CellValue::String(s) = val
-        && serde_json::from_str::<serde_json::Value>(s.trim()).is_err()
+        && serde_json::from_str::<Box<serde_json::value::RawValue>>(s.trim()).is_err()
     {
         return Err(format_col_json_err(&col.name, &col.type_name, locale));
     }
@@ -4106,9 +4176,7 @@ impl EditableTableView {
             let loc = this.app_state.read(cx).locale();
             if let Some(ref mut m) = this.cell_modal {
                 let raw = m.editor.read(cx).value().to_string();
-                match serde_json::from_str::<serde_json::Value>(&raw)
-                    .and_then(|v| serde_json::to_string_pretty(&v))
-                {
+                match format_json_preserving_numbers(&raw) {
                     Ok(pretty) => {
                         m.json_mode = true;
                         m.json_error = None;
@@ -4631,6 +4699,93 @@ pub fn render_conflict_resolution_modal_for(
     )
 }
 
+/// Validate JSON syntax via `serde_json::value::RawValue` and pretty-print lexically with
+/// 2-space indentation so arbitrary-precision integers (e.g. `> u64::MAX`) are never rounded
+/// through `f64`.
+fn format_json_preserving_numbers(raw: &str) -> Result<String, serde_json::Error> {
+    let validated: Box<serde_json::value::RawValue> = serde_json::from_str(raw)?;
+    let s = validated.get();
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    let push_indent = |buf: &mut String, lvl: usize| {
+        for _ in 0..lvl {
+            buf.push_str("  ");
+        }
+    };
+
+    while i < len {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+                i += 1;
+            }
+            ' ' | '\t' | '\r' | '\n' => {
+                i += 1;
+            }
+            '{' | '[' => {
+                let closer = if ch == '{' { '}' } else { ']' };
+                let mut j = i + 1;
+                while j < len && matches!(chars[j], ' ' | '\t' | '\r' | '\n') {
+                    j += 1;
+                }
+                if j < len && chars[j] == closer {
+                    out.push(ch);
+                    out.push(closer);
+                    i = j + 1;
+                } else {
+                    out.push(ch);
+                    depth += 1;
+                    out.push('\n');
+                    push_indent(&mut out, depth);
+                    i += 1;
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                out.push('\n');
+                push_indent(&mut out, depth);
+                out.push(ch);
+                i += 1;
+            }
+            ',' => {
+                out.push(',');
+                out.push('\n');
+                push_indent(&mut out, depth);
+                i += 1;
+            }
+            ':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4651,6 +4806,7 @@ mod tests {
                     auto_increment: true,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "user_id".into(),
@@ -4663,6 +4819,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "note".into(),
@@ -4675,6 +4832,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             rows: CellRows::from(vec![
@@ -4693,6 +4851,7 @@ mod tests {
             prev_cursor: None,
             has_more: false,
             elapsed_ms: 5,
+            binary_cells: None,
         }
     }
 
@@ -4975,6 +5134,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
 
         let int_col = mk_col("age", "INTEGER", false);
@@ -5132,6 +5292,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
         let amount_col = ColumnInfo {
             name: "amount_usd".into(),
@@ -5144,6 +5305,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
         let id_col = ColumnInfo {
             name: "id".into(),
@@ -5156,6 +5318,7 @@ mod tests {
             auto_increment: true,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
 
         assert!(estimate_grid_column_width(&customer_col, true) >= 210.0);
@@ -5191,6 +5354,7 @@ mod tests {
                     auto_increment: true,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "customer_id".into(),
@@ -5203,6 +5367,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "payload".into(),
@@ -5215,6 +5380,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             rows: CellRows::from(vec![vec![
@@ -5230,6 +5396,7 @@ mod tests {
             prev_cursor: None,
             has_more: false,
             elapsed_ms: 2,
+            binary_cells: None,
         };
         let fks = vec![ForeignKeyInfo {
             name: Some("fk_orders_customer".into()),
@@ -5278,6 +5445,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
 
         for ty in ["DECIMAL(20,4)", "NUMERIC(19,0)", "NUMBER(20,2)", "MONEY"] {
@@ -5376,6 +5544,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         });
         page.columns.push(ColumnInfo {
             name: "status".into(),
@@ -5388,6 +5557,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         });
         let expanded: Vec<Vec<CellValue>> = page
             .rows
@@ -5536,6 +5706,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "path".into(),
@@ -5548,6 +5719,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
         ];
         let vals = vec![CellValue::Int(7), CellValue::String("C:\\temp\\a'b".into())];
@@ -5643,6 +5815,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: Some("VIRTUAL GENERATED".into()),
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "id".into(),
@@ -5655,6 +5828,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "calc_s".into(),
@@ -5667,6 +5841,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: Some("STORED GENERATED".into()),
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "val".into(),
@@ -5679,6 +5854,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             rows: CellRows::from_rows(vec![vec![
@@ -5695,6 +5871,7 @@ mod tests {
             prev_cursor: None,
             has_more: false,
             elapsed_ms: 1,
+            binary_cells: None,
         };
         let mut store = StagedEditStore::default();
         store.load_page(DbType::Sqlite, page, vec![]);
@@ -5741,5 +5918,84 @@ mod tests {
             batch.updates[0].original_values.get("val"),
             Some(&CellValue::Int(92))
         );
+
+        // #09: lexical JSON formatter preserves > u64::MAX numbers inside nested objects & arrays
+        let formatted = format_json_preserving_numbers(
+            r#"{"big":18446744073709551615123,"empty":{},"arr":[18446744073709551615123,{"k":"a:b,c"}]}"#,
+        )
+        .unwrap();
+        assert!(formatted.contains("18446744073709551615123"));
+        assert!(formatted.contains("\"empty\": {}"));
+        assert!(format_json_preserving_numbers("{bad").is_err());
+
+        // #20: StagedEditStore preserves & remaps `binary_cells` across lazy locator encoding & row deletes
+        let mut bin_bits = None;
+        zql_core::binary_cell_bit_set(&mut bin_bits, 2, 1, 1);
+        let bin_page = TablePage {
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                    generated_expression: None,
+                },
+                ColumnInfo {
+                    name: "data".into(),
+                    type_name: "BLOB".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                    generated_expression: None,
+                },
+            ],
+            rows: CellRows::from_rows(vec![
+                vec![CellValue::Int(1), CellValue::from("0xABCD")],
+                vec![CellValue::Int(2), CellValue::from("0xABCD")],
+            ]),
+            row_locators: Vec::new(),
+            primary_keys: vec!["id".into()],
+            editable: true,
+            edit_disabled_reason: None,
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+            elapsed_ms: 1,
+            binary_cells: bin_bits,
+        };
+        let mut bin_store = StagedEditStore::default();
+        bin_store.load_page(DbType::Sqlite, bin_page, vec![]);
+        assert!(bin_store.toggle_delete_row(0));
+        let mut observed_flags = Vec::new();
+        bin_store.materialize_missing_locators_with_types(
+            9,
+            |_db, _cid, _sc, _tbl, cols, _row, row_idx, bits, _pks| {
+                observed_flags.push(zql_core::binary_cell_bit_get(bits, cols.len(), row_idx, 1));
+                Some(format!("loc-{row_idx}"))
+            },
+        );
+        assert_eq!(observed_flags, vec![false]);
+        let snap = bin_store.snapshot();
+        bin_store.acknowledge_commit(&snap);
+        assert_eq!(bin_store.rows.len(), 1);
+        assert!(zql_core::binary_cell_bit_get(
+            bin_store.binary_cells.as_deref(),
+            2,
+            0,
+            1
+        ));
     }
 }

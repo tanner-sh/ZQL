@@ -23,8 +23,8 @@ pub use design::{
 };
 pub use drivers::{
     AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, AgentRoutineParam,
-    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, QueryBatch, QueryBatchSummary,
-    RawObjectSummary, RawQueryResult,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, ParsedEndpoint, QueryBatch,
+    QueryBatchSummary, RawObjectSummary, RawQueryResult,
     agent::AgentSession,
     open_session, parse_endpoint,
     registry::{

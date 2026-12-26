@@ -11715,6 +11715,7 @@ name = "zql-engine"
 version = "1.0.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "csv",
  "flate2",

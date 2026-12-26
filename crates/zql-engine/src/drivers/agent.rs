@@ -6,7 +6,7 @@
 
 use super::{
     AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
-    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    DatabaseServerInfo, DbParam, DbSession, RawObjectSummary, RawQueryResult,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_agent_build_open_params_failed, format_agent_channel_closed,
@@ -17,6 +17,7 @@ use crate::i18n::drivers::{
     format_agent_unexpected_exit, format_sql_timeout,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::HashMap;
@@ -640,6 +641,9 @@ struct QueryResponsePayload {
     warnings: Vec<String>,
     #[serde(default)]
     extra_result_sets: Vec<ResultSetPayload>,
+    /// Flat 0-based cell indices (`row_idx * col_count + col_idx`) whose driver value is real binary/BLOB.
+    #[serde(default)]
+    binary_cells: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -728,6 +732,18 @@ fn routine_kind_str(kind: SchemaObjectKind) -> &'static str {
     }
 }
 
+fn encode_agent_params(params: &[DbParam]) -> Vec<Value> {
+    params
+        .iter()
+        .map(|p| match p {
+            DbParam::Cell(c) => serde_json::to_value(c).unwrap_or(Value::Null),
+            DbParam::Bytes(b) => json!({
+                "$zqlBytes": base64::engine::general_purpose::STANDARD.encode(b),
+            }),
+        })
+        .collect()
+}
+
 fn convert_query_payload(resp: QueryResponsePayload) -> RawQueryResult {
     let mut warnings = resp.warnings;
     let mut extra_result_sets = Vec::with_capacity(resp.extra_result_sets.len());
@@ -745,6 +761,21 @@ fn convert_query_payload(resp: QueryResponsePayload) -> RawQueryResult {
             has_more: rs.has_more,
         });
     }
+    let col_count = resp.columns.len();
+    let total_cells = resp.rows.len().saturating_mul(col_count);
+    let mut binary_cells: Option<Vec<u8>> = None;
+    if col_count > 0 && !resp.binary_cells.is_empty() {
+        for flat_idx in resp.binary_cells {
+            if flat_idx < total_cells {
+                zql_core::binary_cell_bit_set(
+                    &mut binary_cells,
+                    col_count,
+                    flat_idx / col_count,
+                    flat_idx % col_count,
+                );
+            }
+        }
+    }
     RawQueryResult {
         columns: resp.columns,
         rows: resp.rows,
@@ -752,6 +783,7 @@ fn convert_query_payload(resp: QueryResponsePayload) -> RawQueryResult {
         has_more: resp.has_more,
         warnings,
         extra_result_sets,
+        binary_cells,
     }
 }
 
@@ -1085,6 +1117,32 @@ impl DbSession for AgentSession {
         Ok(convert_query_payload(resp))
     }
 
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
+        let wire_params = encode_agent_params(params);
+        let resp: QueryResponsePayload = self
+            .call(
+                "session.query",
+                json!({
+                    "sessionId": self.session_id,
+                    "sql": sql,
+                    "params": wire_params,
+                    "maxRows": max_rows,
+                    "timeoutSecs": timeout_secs.max(1),
+                }),
+                timeout_secs.max(1),
+                Some(cancel),
+            )
+            .await?;
+        Ok(convert_query_payload(resp))
+    }
+
     async fn execute_multi_query(
         &self,
         sql: &str,
@@ -1124,6 +1182,35 @@ impl DbSession for AgentSession {
                     "sessionId": self.session_id,
                     "sql": sql,
                     "params": params,
+                    "timeoutSecs": timeout_secs.max(1),
+                }),
+                timeout_secs.max(1),
+                Some(cancel),
+            )
+            .await?;
+        if !resp.warnings.is_empty()
+            && let Ok(mut guard) = self.last_warnings.lock()
+        {
+            guard.extend(resp.warnings);
+        }
+        Ok(resp.affected_rows)
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
+        let wire_params = encode_agent_params(params);
+        let resp: UpdateResponsePayload = self
+            .call(
+                "session.update",
+                json!({
+                    "sessionId": self.session_id,
+                    "sql": sql,
+                    "params": wire_params,
                     "timeoutSecs": timeout_secs.max(1),
                 }),
                 timeout_secs.max(1),
@@ -2107,5 +2194,55 @@ for raw in sys.stdin:
         proc_arc.shutdown().await;
         evict_dead_process(&proc_arc).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_binary_protocol_encodes_zql_bytes_and_decodes_binary_cells_bitmap() {
+        let encoded = encode_agent_params(&[
+            DbParam::Cell(CellValue::Int(7)),
+            DbParam::Bytes(vec![0xAB, 0xCD]),
+            DbParam::Bytes(Vec::new()),
+            DbParam::Cell(CellValue::from("0xABCD")),
+        ]);
+        assert_eq!(encoded[0], json!(7));
+        assert_eq!(encoded[1], json!({"$zqlBytes": "q80="}));
+        assert_eq!(encoded[2], json!({"$zqlBytes": ""}));
+        assert_eq!(encoded[3], json!("0xABCD"));
+
+        let payload: QueryResponsePayload = serde_json::from_value(json!({
+            "columns": [
+                {"key": "id", "label": "id", "typeName": "INTEGER", "nullable": false, "sourceTable": null, "sourceColumn": null, "editable": false},
+                {"key": "data", "label": "data", "typeName": "BLOB", "nullable": true, "sourceTable": null, "sourceColumn": null, "editable": false}
+            ],
+            "rows": [
+                [1, "0xABCD"],
+                [2, "0x"]
+            ],
+            "affectedRows": 0,
+            "hasMore": false,
+            "warnings": [],
+            "binaryCells": [1, 3]
+        }))
+        .unwrap();
+        let raw = convert_query_payload(payload);
+        assert!(!raw.is_binary_cell(0, 0));
+        assert!(raw.is_binary_cell(0, 1));
+        assert!(!raw.is_binary_cell(1, 0));
+        assert!(raw.is_binary_cell(1, 1));
+
+        // Omitting binaryCells stays backward-compatible with zero allocation
+        let legacy_payload: QueryResponsePayload = serde_json::from_value(json!({
+            "columns": [
+                {"key": "id", "label": "id", "typeName": "INTEGER", "nullable": false, "sourceTable": null, "sourceColumn": null, "editable": false}
+            ],
+            "rows": [[1]],
+            "affectedRows": 0,
+            "hasMore": false,
+            "warnings": []
+        }))
+        .unwrap();
+        let legacy_raw = convert_query_payload(legacy_payload);
+        assert!(legacy_raw.binary_cells.is_none());
+        assert!(!legacy_raw.is_binary_cell(0, 0));
     }
 }

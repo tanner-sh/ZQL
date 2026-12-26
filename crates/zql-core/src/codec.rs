@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::BTreeMap;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -59,6 +60,10 @@ pub struct RowLocatorPayload {
     pub schema_name: Option<String>,
     pub table_name: String,
     pub keys: Vec<(String, CellValue)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_is_binary: Vec<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub original_binary_cols: BTreeMap<String, bool>,
 }
 
 /// HMAC-SHA256 signed opaque row locator token so UI clients never forge primary key updates.
@@ -84,6 +89,8 @@ pub struct TableCursorPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_hash: Option<String>,
     pub boundary_values: Vec<(String, CellValue)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_is_binary: Vec<bool>,
     pub offset: Option<usize>,
 }
 
@@ -124,10 +131,22 @@ mod tests {
                 ("id".into(), CellValue::Int(1234567890123456789)),
                 ("tenant".into(), CellValue::String("cn".into())),
             ],
+            key_is_binary: vec![false, false],
+            original_binary_cols: BTreeMap::from([
+                ("raw_blob".into(), true),
+                ("raw_text".into(), false),
+            ]),
         };
         let token = RowLocatorCodec::encode(&payload, &KEY).unwrap();
         let decoded = RowLocatorCodec::decode(&token, &KEY).unwrap();
         assert_eq!(decoded, payload);
+
+        // Legacy payload JSON without new optional fields deserializes cleanly.
+        let legacy_json =
+            r#"{"connectionId":7,"schemaName":"public","tableName":"orders","keys":[["id",1]]}"#;
+        let legacy: RowLocatorPayload = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.key_is_binary.is_empty());
+        assert!(legacy.original_binary_cols.is_empty());
 
         // Wrong key rejected
         assert_eq!(
@@ -150,6 +169,7 @@ mod tests {
             direction: CursorDirection::Next,
             query_hash: None,
             boundary_values: vec![("id".into(), CellValue::Int(500))],
+            boundary_is_binary: vec![true],
             offset: None,
         };
         let token = TableCursorCodec::encode(&cursor, &KEY).unwrap();

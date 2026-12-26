@@ -673,3 +673,51 @@ pub(crate) fn format_empty_string_non_char_column(col_name: &str, type_name: &st
         ),
     }
 }
+
+pub(crate) fn format_binary_storage_type_ambiguous(col_name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            format!("列「{col_name}」缺少二进制/文本存储类型快照，请刷新表数据后重试。")
+        }
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」缺少二進位/文字儲存類型快照，請重新整理資料表後重試。")
+        }
+        Locale::En => format!(
+            "Column \"{col_name}\" is missing binary/text storage-type metadata; refresh the table data and retry."
+        ),
+    }
+}
+
+pub(crate) fn format_invalid_binary_snapshot_value(col_name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("列「{col_name}」的二进制快照值格式无效，请刷新表数据后重试。"),
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」的二進位快照值格式無效，請重新整理資料表後重試。")
+        }
+        Locale::En => format!(
+            "Column \"{col_name}\" has an invalid binary snapshot value; refresh the table data and retry."
+        ),
+    }
+}
+
+pub(crate) fn format_import_integer_out_of_range(
+    row_1based: usize,
+    col_name: &str,
+    type_name: &str,
+    value: &str,
+    db_type: DbType,
+) -> String {
+    let loc = current_locale();
+    let db = db_type.label_for(loc);
+    match loc {
+        Locale::ZhCn => format!(
+            "导入第 {row_1based} 行列「{col_name}」（{db} {type_name}）的值「{value}」超出整数范围。"
+        ),
+        Locale::ZhTw => format!(
+            "匯入第 {row_1based} 列欄位「{col_name}」（{db} {type_name}）的值「{value}」超出整數範圍。"
+        ),
+        Locale::En => format!(
+            "Import row {row_1based} column \"{col_name}\" ({db} {type_name}) value \"{value}\" is out of integer range."
+        ),
+    }
+}

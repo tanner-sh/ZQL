@@ -1385,6 +1385,7 @@ async fn dispatch_mcp_tool(
                                 direction,
                                 query_hash: Some(query_hash.clone()),
                                 boundary_values,
+                                boundary_is_binary: Vec::new(),
                                 offset: Some(offset),
                             },
                             hmac_key,

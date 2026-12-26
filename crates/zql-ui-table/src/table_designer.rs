@@ -2079,6 +2079,7 @@ mod tests {
                     auto_increment: true,
                     remarks: Some("主键ID".into()),
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "email".into(),
@@ -2091,6 +2092,7 @@ mod tests {
                     auto_increment: false,
                     remarks: Some("邮箱".into()),
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             primary_keys: vec!["id".into()],

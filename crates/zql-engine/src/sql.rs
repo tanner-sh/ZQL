@@ -759,6 +759,7 @@ impl SqlService {
                         has_more: false,
                         warnings,
                         extra_result_sets: vec![],
+                        binary_cells: None,
                     })
                 }
                 Err(e) => Err(e),
@@ -836,6 +837,7 @@ impl SqlService {
                             query_ast,
                             &mut raw.columns,
                             &raw.rows,
+                            raw.binary_cells.as_deref(),
                             lazy_locators,
                         )
                         .await
@@ -1013,6 +1015,7 @@ impl SqlService {
                         has_more: false,
                         warnings: vec![],
                         extra_result_sets: vec![],
+                        binary_cells: None,
                     })
             };
 
@@ -1142,6 +1145,7 @@ impl SqlService {
                             stmt_ast,
                             &mut res.columns,
                             &res.rows,
+                            None,
                             lazy_locators,
                         )
                         .await;
@@ -1283,12 +1287,11 @@ impl SqlService {
                 .iter()
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
         {
-            raw.columns.remove(pos);
-            raw.rows.remove_column(pos);
+            raw.remove_column(pos);
         }
 
         let has_more = raw.rows.len() > page_size;
-        raw.rows.truncate(page_size);
+        raw.truncate_rows(page_size);
 
         let page_ast = page_batch.single_ast();
         let (editable, edit_schema, edit_table, row_locators, edit_pk_columns) =
@@ -1300,6 +1303,7 @@ impl SqlService {
                     page_ast,
                     &mut raw.columns,
                     &raw.rows,
+                    raw.binary_cells.as_deref(),
                     lazy_locators,
                 )
                 .await
@@ -1934,6 +1938,7 @@ impl SqlService {
                         has_more: false,
                         warnings: vec![],
                         extra_result_sets: vec![],
+                        binary_cells: None,
                     })
             };
             let s_ms = s_start.elapsed().as_millis() as u64;
@@ -2351,6 +2356,7 @@ impl SqlService {
         ast: Option<&SqlAstStatement>,
         columns: &mut [zql_core::ResultColumn],
         rows: &zql_core::CellRows,
+        binary_cells: Option<&[u8]>,
         lazy_locators: bool,
     ) -> (
         bool,
@@ -2468,9 +2474,25 @@ impl SqlService {
             );
         }
         let hmac_key = self.store.crypto().key_bytes();
+        let col_count = columns.len();
+        let pk_has_binary_col = pk_indices.iter().any(|(name, _)| {
+            detail.columns.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(name)
+                    && crate::data_edit::is_non_editable_binary_type(&c.type_name)
+            })
+        });
+        let col_meta_by_pos: Vec<Option<&zql_core::ColumnInfo>> = columns
+            .iter()
+            .map(|c| {
+                c.source_column
+                    .as_deref()
+                    .and_then(|name| detail.columns.iter().find(|m| m.name == name))
+            })
+            .collect();
         let locators = rows
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(row_idx, r)| {
                 let keys: Vec<(String, CellValue)> = pk_indices
                     .iter()
                     .map(|(k, i)| (k.clone(), r.get(*i).cloned().unwrap_or(CellValue::Null)))
@@ -2478,12 +2500,47 @@ impl SqlService {
                 if keys.iter().any(|(_, value)| value.is_null()) {
                     return None;
                 }
+                let key_is_binary: Vec<bool> = pk_indices
+                    .iter()
+                    .map(|(_, i)| {
+                        zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, *i)
+                    })
+                    .collect();
+                let emit_key_flags = key_is_binary.iter().any(|&b| b)
+                    || (profile.db_type == DbType::Sqlite && pk_has_binary_col);
+                let mut original_binary_cols = std::collections::BTreeMap::new();
+                for (col_idx, meta_opt) in col_meta_by_pos.iter().enumerate() {
+                    if pk_indices.iter().any(|(_, pk_i)| *pk_i == col_idx) {
+                        continue;
+                    }
+                    let Some(meta) = meta_opt else {
+                        continue;
+                    };
+                    if r.get(col_idx).is_none_or(CellValue::is_null) {
+                        continue;
+                    }
+                    let is_bin =
+                        zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, col_idx);
+                    if is_bin {
+                        original_binary_cols.insert(meta.name.to_ascii_lowercase(), true);
+                    } else if profile.db_type == DbType::Sqlite
+                        && crate::data_edit::is_non_editable_binary_type(&meta.type_name)
+                    {
+                        original_binary_cols.insert(meta.name.to_ascii_lowercase(), false);
+                    }
+                }
                 RowLocatorCodec::encode(
                     &RowLocatorPayload {
                         connection_id,
                         schema_name: eff_schema.map(Into::into),
                         table_name: canonical_table.clone(),
                         keys,
+                        key_is_binary: if emit_key_flags {
+                            key_is_binary
+                        } else {
+                            Vec::new()
+                        },
+                        original_binary_cols,
                     },
                     hmac_key,
                 )
@@ -3772,6 +3829,7 @@ mod tests {
             auto_increment: false,
             remarks: Some("实付金额".into()),
             extra: None,
+            generated_expression: None,
         };
         assert_eq!(format_column_info_full_type(&dec_col), "DECIMAL(12,2)");
     }

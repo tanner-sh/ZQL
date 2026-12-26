@@ -1,5 +1,5 @@
 use super::{
-    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    ConnectParams, DatabaseServerInfo, DbParam, DbSession, RawObjectSummary, RawQueryResult,
     clickhouse_endpoint_uses_tls, parse_endpoint, sanitize_jdbc_url_for_display,
 };
 use crate::i18n::drivers::{
@@ -349,6 +349,11 @@ impl ClickHouseSession {
 
 /// Safely bind positional `?` placeholders for ClickHouse HTTP queries outside literals/comments.
 pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<String> {
+    let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+    inline_clickhouse_params_typed(sql, &typed)
+}
+
+fn inline_clickhouse_params_typed(sql: &str, params: &[DbParam]) -> ZqlResult<String> {
     if params.is_empty() || !sql.contains('?') {
         return Ok(sql.to_string());
     }
@@ -444,7 +449,7 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
                 )));
             };
             p_idx += 1;
-            out.push_str(&format_clickhouse_literal(val));
+            out.push_str(&format_clickhouse_param_literal(val));
             i += 1;
             continue;
         }
@@ -460,6 +465,13 @@ pub fn inline_clickhouse_params(sql: &str, params: &[CellValue]) -> ZqlResult<St
 
 fn escape_clickhouse_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn format_clickhouse_param_literal(val: &DbParam) -> String {
+    match val {
+        DbParam::Cell(c) => format_clickhouse_literal(c),
+        DbParam::Bytes(b) => format!("unhex('{}')", zql_core::sql_export::encode_hex_upper(b)),
+    }
 }
 
 fn format_clickhouse_literal(val: &CellValue) -> String {
@@ -796,7 +808,20 @@ impl DbSession for ClickHouseSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<RawQueryResult> {
-        let bound = inline_clickhouse_params(sql, params)?;
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_query_typed(sql, &typed, max_rows, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_query_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        max_rows: usize,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<RawQueryResult> {
+        let bound = inline_clickhouse_params_typed(sql, params)?;
         let wrapped = wrap_clickhouse_json_compact(&bound);
         let server_row_cap = (max_rows > 0).then(|| max_rows.saturating_add(1));
         let body = self
@@ -822,6 +847,7 @@ impl DbSession for ClickHouseSession {
             has_more,
             warnings: vec![],
             extra_result_sets: vec![],
+            binary_cells: None,
         })
     }
 
@@ -832,7 +858,19 @@ impl DbSession for ClickHouseSession {
         timeout_secs: u64,
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
-        let bound = inline_clickhouse_params(sql, params)?;
+        let typed: Vec<DbParam> = params.iter().cloned().map(DbParam::Cell).collect();
+        self.execute_update_typed(sql, &typed, timeout_secs, cancel)
+            .await
+    }
+
+    async fn execute_update_typed(
+        &self,
+        sql: &str,
+        params: &[DbParam],
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<i64> {
+        let bound = inline_clickhouse_params_typed(sql, params)?;
         self.post_sql(&bound, timeout_secs, cancel).await?;
         Ok(0)
     }
@@ -951,6 +989,7 @@ impl DbSession for ClickHouseSession {
                         .map(|v| v.as_display_string())
                         .filter(|s| !s.is_empty()),
                     extra: None,
+                    generated_expression: None,
                 })
             })
             .collect())

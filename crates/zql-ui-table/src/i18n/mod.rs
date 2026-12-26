@@ -250,6 +250,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
 
         for &loc in Locale::ALL {

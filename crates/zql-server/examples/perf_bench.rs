@@ -316,6 +316,8 @@ async fn main() {
         schema_name: Some("public".into()),
         table_name: "bench_orders".into(),
         keys: vec![("id".into(), CellValue::Int(123456))],
+        key_is_binary: Vec::new(),
+        original_binary_cols: Default::default(),
     };
     bench_sync("RowLocatorCodec encode + decode (HMAC)", 100, 5000, || {
         let tok = RowLocatorCodec::encode(&payload, &hmac_key).unwrap();

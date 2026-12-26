@@ -231,6 +231,15 @@ mod tests {
                     ops::format_invalid_routine_identifier("empty"),
                     ops::format_table_design_unsupported(DbType::ClickHouse),
                     ops::format_empty_string_non_char_column("age", "INTEGER"),
+                    ops::format_binary_storage_type_ambiguous("payload"),
+                    ops::format_invalid_binary_snapshot_value("payload"),
+                    ops::format_import_integer_out_of_range(
+                        2,
+                        "big_id",
+                        "INTEGER",
+                        "18446744073709551615",
+                        DbType::Sqlite,
+                    ),
                 ];
 
                 for s in samples {

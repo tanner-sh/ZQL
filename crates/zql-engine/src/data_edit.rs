@@ -1,17 +1,17 @@
-use crate::drivers::{QueryBatch, uses_postgres_wire_protocol};
+use crate::drivers::{DbParam, QueryBatch, uses_postgres_wire_protocol};
 use crate::i18n::ops::{
-    OpsMsg, format_binary_column_not_editable, format_commit_changes_exceeded,
-    format_empty_string_non_char_column, format_filter_between_bounds,
-    format_filter_in_requires_value, format_filter_parse_boolean, format_filter_parse_decimal,
-    format_filter_parse_float, format_filter_parse_integer, format_unknown_column_in_change,
-    format_update_conflict,
+    OpsMsg, format_binary_column_not_editable, format_binary_storage_type_ambiguous,
+    format_commit_changes_exceeded, format_empty_string_non_char_column,
+    format_filter_between_bounds, format_filter_in_requires_value, format_filter_parse_boolean,
+    format_filter_parse_decimal, format_filter_parse_float, format_filter_parse_integer,
+    format_invalid_binary_snapshot_value, format_unknown_column_in_change, format_update_conflict,
 };
 use crate::i18n::sql::SqlMsg;
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -254,6 +254,88 @@ impl DataEditService {
                 schema_name: schema_name.map(Into::into),
                 table_name: table_name.to_string(),
                 keys,
+                key_is_binary: Vec::new(),
+                original_binary_cols: BTreeMap::new(),
+            },
+            self.store.crypto().key_bytes(),
+        )
+        .ok()
+    }
+
+    /// 按需为单行数据签发携带真实二进制/文本存储类标记的 HMAC-SHA256 `RowLocator`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_row_locator_with_types(
+        &self,
+        db_type: DbType,
+        connection_id: i64,
+        schema_name: Option<&str>,
+        table_name: &str,
+        columns: &[ColumnInfo],
+        row: &[CellValue],
+        row_idx: usize,
+        binary_cells: Option<&[u8]>,
+        pk_columns: &[(String, usize)],
+    ) -> Option<String> {
+        if pk_columns.is_empty() {
+            return None;
+        }
+        let col_count = row.len();
+        let mut keys = Vec::with_capacity(pk_columns.len());
+        let mut key_is_binary = Vec::with_capacity(pk_columns.len());
+        let mut pk_has_binary_col = false;
+        for (name, idx) in pk_columns {
+            let val = row.get(*idx)?;
+            if val.is_null() {
+                return None;
+            }
+            keys.push((name.clone(), val.clone()));
+            let is_bin = zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, *idx);
+            key_is_binary.push(is_bin);
+            if columns
+                .get(*idx)
+                .is_some_and(|c| is_non_editable_binary_type(&c.type_name))
+                || columns.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(name) && is_non_editable_binary_type(&c.type_name)
+                })
+            {
+                pk_has_binary_col = true;
+            }
+        }
+        let emit_key_flags =
+            key_is_binary.iter().any(|&b| b) || (db_type == DbType::Sqlite && pk_has_binary_col);
+        let mut original_binary_cols = BTreeMap::new();
+        for (col_idx, col) in columns.iter().enumerate() {
+            if col_idx >= col_count {
+                break;
+            }
+            if pk_columns.iter().any(|(_, pk_i)| *pk_i == col_idx) {
+                continue;
+            }
+            let Some(val) = row.get(col_idx) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let is_bin = zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, col_idx);
+            if is_bin {
+                original_binary_cols.insert(col.name.to_ascii_lowercase(), true);
+            } else if db_type == DbType::Sqlite && is_non_editable_binary_type(&col.type_name) {
+                original_binary_cols.insert(col.name.to_ascii_lowercase(), false);
+            }
+        }
+        RowLocatorCodec::encode(
+            &RowLocatorPayload {
+                connection_id,
+                schema_name: schema_name.map(Into::into),
+                table_name: table_name.to_string(),
+                keys,
+                key_is_binary: if emit_key_flags {
+                    key_is_binary
+                } else {
+                    Vec::new()
+                },
+                original_binary_cols,
             },
             self.store.crypto().key_bytes(),
         )
@@ -340,7 +422,12 @@ impl DataEditService {
         };
         let mut base_sql = format!("SELECT {select_cols} FROM {qualified}");
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-        let mut bind_vals = Vec::new();
+        let col_types: HashMap<String, &str> = detail
+            .columns
+            .iter()
+            .map(|c| (c.name.to_ascii_lowercase(), c.type_name.as_str()))
+            .collect();
+        let mut bind_vals: Vec<DbParam> = Vec::new();
         if let Some(cur) = seek {
             if !by_pk
                 || cur
@@ -366,7 +453,11 @@ impl DataEditService {
                     } else {
                         ">"
                     };
-                    bind_vals.push(val.clone());
+                    let col_ty = col_types.get(&key.to_ascii_lowercase()).copied();
+                    let explicit_bin = cur.boundary_is_binary.get(i).copied();
+                    let param =
+                        resolve_typed_param(profile.db_type, key, col_ty, val, explicit_bin)?;
+                    bind_vals.push(param);
                     let placeholder = if numbered {
                         format!("${}", bind_vals.len())
                     } else {
@@ -389,7 +480,7 @@ impl DataEditService {
             numbered,
             bind_vals.len(),
         )?;
-        bind_vals.extend(typed_binds);
+        bind_vals.extend(typed_binds.into_iter().map(DbParam::Cell));
         let sql_offset = if seek.is_some() { 0 } else { effective_offset };
         let paged_sql = dialect.page_query(&pushed_sql, page_size + 1, sql_offset);
 
@@ -398,7 +489,7 @@ impl DataEditService {
         self.pools.ensure_current(&profile)?;
         let mut raw = pooled
             .session()
-            .execute_query(
+            .execute_query_typed(
                 &paged_sql,
                 &bind_vals,
                 page_size + 1,
@@ -413,14 +504,13 @@ impl DataEditService {
                 .iter()
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
         {
-            raw.columns.remove(pos);
-            raw.rows.remove_column(pos);
+            raw.remove_column(pos);
         }
 
         let extra = raw.rows.len() > page_size;
-        raw.rows.truncate(page_size);
+        raw.truncate_rows(page_size);
         if backwards {
-            raw.rows.reverse();
+            raw.reverse_rows();
         }
         let has_more = if backwards {
             !raw.rows.is_empty()
@@ -463,12 +553,17 @@ impl DataEditService {
         } else if editable && pk_indices.len() == detail.primary_keys.len() {
             raw.rows
                 .iter()
-                .map(|row| {
-                    self.encode_row_locator(
+                .enumerate()
+                .map(|(row_idx, row)| {
+                    self.encode_row_locator_with_types(
+                        profile.db_type,
                         profile.id,
                         req.schema_name.as_deref(),
                         &req.table_name,
+                        &detail.columns,
                         row,
+                        row_idx,
+                        raw.binary_cells.as_deref(),
                         &pk_indices,
                     )
                 })
@@ -484,14 +579,27 @@ impl DataEditService {
                     .iter()
                     .all(|(_, i)| row.get(*i).is_some_and(|v| !v.is_null()))
             });
-        let make_cursor = |direction, row: Option<&[CellValue]>, offset| {
-            let boundary_values = row
+        let pk_has_binary_col = pk_indices.iter().any(|(name, _)| {
+            detail.columns.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(name) && is_non_editable_binary_type(&c.type_name)
+            })
+        });
+        let make_cursor = |direction, row_idx: Option<usize>, offset| {
+            let (boundary_values, boundary_is_binary) = row_idx
                 .filter(|_| keyset)
-                .map(|row| {
-                    pk_indices
+                .and_then(|r_idx| raw.rows.get(r_idx).map(|row| (r_idx, row)))
+                .map(|(r_idx, row)| {
+                    let vals = pk_indices
                         .iter()
                         .map(|(name, i)| (name.clone(), row[*i].clone()))
-                        .collect()
+                        .collect::<Vec<_>>();
+                    let bins = pk_indices
+                        .iter()
+                        .map(|(_, i)| raw.is_binary_cell(r_idx, *i))
+                        .collect::<Vec<_>>();
+                    let emit_bins = bins.iter().any(|&b| b)
+                        || (profile.db_type == DbType::Sqlite && pk_has_binary_col);
+                    (vals, if emit_bins { bins } else { Vec::new() })
                 })
                 .unwrap_or_default();
             TableCursorCodec::encode(
@@ -502,6 +610,7 @@ impl DataEditService {
                     direction,
                     query_hash: Some(query_hash.clone()),
                     boundary_values,
+                    boundary_is_binary,
                     offset: Some(offset),
                 },
                 hmac_key,
@@ -511,7 +620,7 @@ impl DataEditService {
             .then(|| {
                 make_cursor(
                     CursorDirection::Next,
-                    raw.rows.last(),
+                    raw.rows.len().checked_sub(1),
                     effective_offset.saturating_add(page_size),
                 )
             })
@@ -520,7 +629,7 @@ impl DataEditService {
             .then(|| {
                 make_cursor(
                     CursorDirection::Prev,
-                    raw.rows.first(),
+                    (!raw.rows.is_empty()).then_some(0),
                     effective_offset.saturating_sub(page_size),
                 )
             })
@@ -562,6 +671,7 @@ impl DataEditService {
             prev_cursor,
             has_more,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            binary_cells: raw.binary_cells,
         })
     }
 
@@ -629,7 +739,15 @@ impl DataEditService {
             let where_sql = loc
                 .keys
                 .iter()
-                .map(|(k, v)| format!("{} = {}", dialect.quote_identifier(k), dialect.literal(v)))
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let lit = format_preview_key_literal(
+                        dialect.as_ref(),
+                        v,
+                        loc.key_is_binary.get(i).copied(),
+                    );
+                    format!("{} = {lit}", dialect.quote_identifier(k))
+                })
                 .collect::<Vec<_>>()
                 .join(" AND ");
             statements.push(format!(
@@ -642,7 +760,15 @@ impl DataEditService {
             let where_sql = loc
                 .keys
                 .iter()
-                .map(|(k, v)| format!("{} = {}", dialect.quote_identifier(k), dialect.literal(v)))
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let lit = format_preview_key_literal(
+                        dialect.as_ref(),
+                        v,
+                        loc.key_is_binary.get(i).copied(),
+                    );
+                    format!("{} = {lit}", dialect.quote_identifier(k))
+                })
                 .collect::<Vec<_>>()
                 .join(" AND ");
             statements.push(format!("DELETE FROM {qualified} WHERE {where_sql};"));
@@ -680,18 +806,34 @@ impl DataEditService {
             ));
         }
 
+        let detail_cols = self
+            .metadata
+            .object_detail_shared(profile.id, schema_name, table_name)
+            .await
+            .map(|d| d.columns.clone())
+            .unwrap_or_default();
+        let col_types: HashMap<String, &str> = detail_cols
+            .iter()
+            .map(|c| (c.name.to_ascii_lowercase(), c.type_name.as_str()))
+            .collect();
         let qualified = dialect.qualified_name(schema_name, table_name);
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
+        let empty_is_null = profile.db_type.is_oracle_family();
         let mut where_parts = Vec::new();
-        let mut binds = Vec::new();
-        for (k, v) in &loc.keys {
-            binds.push(v.clone());
-            let p = if numbered {
-                format!("${}", binds.len())
-            } else {
-                "?".into()
-            };
-            where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
+        let mut binds: Vec<DbParam> = Vec::new();
+        for (i, (k, v)) in loc.keys.iter().enumerate() {
+            append_column_eq_clause(
+                dialect.as_ref(),
+                profile.db_type,
+                k,
+                col_types.get(&k.to_ascii_lowercase()).copied(),
+                v,
+                loc.key_is_binary.get(i).copied(),
+                numbered,
+                empty_is_null,
+                &mut binds,
+                &mut where_parts,
+            )?;
         }
         let sql = format!(
             "SELECT * FROM {qualified} WHERE {}",
@@ -701,7 +843,7 @@ impl DataEditService {
         self.pools.ensure_current(&profile)?;
         let raw = pooled
             .session()
-            .execute_query(&sql, &binds, 1, 30, CancellationToken::new())
+            .execute_query_typed(&sql, &binds, 1, 30, CancellationToken::new())
             .await?;
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -786,18 +928,24 @@ impl DataEditService {
                 inserted += 1;
             }
 
+            let col_types: HashMap<String, &str> = detail
+                .columns
+                .iter()
+                .map(|c| (c.name.to_ascii_lowercase(), c.type_name.as_str()))
+                .collect();
+
             for (upd_idx, upd) in batch.updates.iter().enumerate() {
                 if upd.updates.is_empty() {
                     continue;
                 }
                 let loc = self.verify_locator(batch, &upd.row_locator, hmac_key)?;
-                let mut binds = Vec::new();
+                let mut binds: Vec<DbParam> = Vec::new();
 
                 let mut upd_cols: Vec<&String> = upd.updates.keys().collect();
                 upd_cols.sort();
                 let mut set_parts = Vec::with_capacity(upd_cols.len());
                 for c in upd_cols {
-                    binds.push(upd.updates[c].clone());
+                    binds.push(DbParam::Cell(upd.updates[c].clone()));
                     let p = if numbered {
                         format!("${}", binds.len())
                     } else {
@@ -807,14 +955,19 @@ impl DataEditService {
                 }
 
                 let mut where_parts = Vec::new();
-                for (k, v) in &loc.keys {
-                    binds.push(v.clone());
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
+                for (i, (k, v)) in loc.keys.iter().enumerate() {
+                    append_column_eq_clause(
+                        dialect.as_ref(),
+                        profile.db_type,
+                        k,
+                        col_types.get(&k.to_ascii_lowercase()).copied(),
+                        v,
+                        loc.key_is_binary.get(i).copied(),
+                        numbered,
+                        empty_is_null,
+                        &mut binds,
+                        &mut where_parts,
+                    )?;
                 }
                 // Optimistic concurrency: verify every original column still matches original_values
                 append_optimistic_where_clauses(
@@ -822,12 +975,13 @@ impl DataEditService {
                     profile.db_type,
                     &detail.columns,
                     &loc.keys,
+                    &loc.original_binary_cols,
                     &upd.original_values,
                     numbered,
                     empty_is_null,
                     &mut binds,
                     &mut where_parts,
-                );
+                )?;
 
                 let sql = format!(
                     "UPDATE {qualified} SET {} WHERE {}",
@@ -835,7 +989,7 @@ impl DataEditService {
                     where_parts.join(" AND ")
                 );
                 let affected = session
-                    .execute_update(&sql, &binds, 30, CancellationToken::new())
+                    .execute_update_typed(&sql, &binds, 30, CancellationToken::new())
                     .await?;
                 if affected != 1 {
                     let change_index = batch.inserts.len() + upd_idx;
@@ -857,16 +1011,21 @@ impl DataEditService {
 
             for (del_idx, del) in batch.deletes.iter().enumerate() {
                 let loc = self.verify_locator(batch, &del.row_locator, hmac_key)?;
-                let mut binds = Vec::new();
+                let mut binds: Vec<DbParam> = Vec::new();
                 let mut where_parts = Vec::new();
-                for (k, v) in &loc.keys {
-                    binds.push(v.clone());
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
+                for (i, (k, v)) in loc.keys.iter().enumerate() {
+                    append_column_eq_clause(
+                        dialect.as_ref(),
+                        profile.db_type,
+                        k,
+                        col_types.get(&k.to_ascii_lowercase()).copied(),
+                        v,
+                        loc.key_is_binary.get(i).copied(),
+                        numbered,
+                        empty_is_null,
+                        &mut binds,
+                        &mut where_parts,
+                    )?;
                 }
                 // Optimistic concurrency on DELETE: verify original_values match before deleting
                 append_optimistic_where_clauses(
@@ -874,18 +1033,19 @@ impl DataEditService {
                     profile.db_type,
                     &detail.columns,
                     &loc.keys,
+                    &loc.original_binary_cols,
                     &del.original_values,
                     numbered,
                     empty_is_null,
                     &mut binds,
                     &mut where_parts,
-                );
+                )?;
                 let sql = format!(
                     "DELETE FROM {qualified} WHERE {}",
                     where_parts.join(" AND ")
                 );
                 let affected = session
-                    .execute_update(&sql, &binds, 30, CancellationToken::new())
+                    .execute_update_typed(&sql, &binds, 30, CancellationToken::new())
                     .await?;
                 if affected != 1 {
                     let change_index = batch.inserts.len() + batch.updates.len() + del_idx;
@@ -2675,6 +2835,15 @@ fn same_schema(left: Option<&str>, right: Option<&str>) -> bool {
     }
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Extract validated even-length uppercase hexadecimal digits from a driver binary display
 /// string (`0x...` or `\x...`). Returns `None` for any non-hex string so plain text values are
 /// never misinterpreted as binary.
@@ -2691,18 +2860,152 @@ fn extract_hex_binary_digits(s: &str) -> Option<String> {
     }
 }
 
+/// Decode a `0x...` / `\x...` driver hex display string into raw bytes.
+fn decode_hex_binary_bytes(s: &str) -> Option<Vec<u8>> {
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .or_else(|| s.strip_prefix("\\x"))
+        .or_else(|| s.strip_prefix("\\X"))?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn format_preview_key_literal(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    val: &CellValue,
+    explicit_is_binary: Option<bool>,
+) -> String {
+    if explicit_is_binary == Some(true)
+        && let CellValue::String(s) = val
+        && let Some(bytes) = decode_hex_binary_bytes(s)
+    {
+        return dialect.script_binary_literal(&bytes);
+    }
+    dialect.literal(val)
+}
+
+fn resolve_typed_param(
+    db_type: DbType,
+    col_name: &str,
+    col_type: Option<&str>,
+    val: &CellValue,
+    explicit_is_binary: Option<bool>,
+) -> ZqlResult<DbParam> {
+    let declared_binary = col_type.is_some_and(is_non_editable_binary_type);
+    let bind_as_binary = match explicit_is_binary {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            if declared_binary {
+                if db_type == DbType::Sqlite {
+                    if matches!(val, CellValue::String(s) if extract_hex_binary_digits(s).is_some())
+                    {
+                        return Err(ZqlError::bad_request(format_binary_storage_type_ambiguous(
+                            col_name,
+                        )));
+                    }
+                    false
+                } else {
+                    matches!(val, CellValue::String(s) if extract_hex_binary_digits(s).is_some())
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if bind_as_binary {
+        let bytes = match val {
+            CellValue::String(s) => decode_hex_binary_bytes(s),
+            _ => None,
+        }
+        .ok_or_else(|| ZqlError::bad_request(format_invalid_binary_snapshot_value(col_name)))?;
+        Ok(DbParam::Bytes(bytes))
+    } else {
+        Ok(DbParam::Cell(val.clone()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_column_eq_clause(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    db_type: DbType,
+    col_name: &str,
+    col_type: Option<&str>,
+    val: &CellValue,
+    explicit_is_binary: Option<bool>,
+    numbered: bool,
+    empty_is_null: bool,
+    binds: &mut Vec<DbParam>,
+    where_parts: &mut Vec<String>,
+) -> ZqlResult<()> {
+    let col_q = dialect.quote_identifier(col_name);
+    let treat_as_null =
+        val.is_null() || (empty_is_null && matches!(val, CellValue::String(s) if s.is_empty()));
+    if treat_as_null {
+        where_parts.push(format!("{col_q} IS NULL"));
+        return Ok(());
+    }
+
+    let param = resolve_typed_param(db_type, col_name, col_type, val, explicit_is_binary)?;
+    let is_binary_param = matches!(&param, DbParam::Bytes(_));
+    binds.push(param);
+    let p = if numbered {
+        format!("${}", binds.len())
+    } else {
+        "?".into()
+    };
+
+    if is_binary_param {
+        let base_ty = col_type
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .split(['(', ' '])
+            .next()
+            .unwrap_or("")
+            .to_string();
+        match db_type {
+            DbType::SqlServer if base_ty == "image" => {
+                where_parts.push(format!("CAST({col_q} AS VARBINARY(MAX)) = {p}"));
+            }
+            DbType::Oracle | DbType::OceanBaseOracle if base_ty == "blob" => {
+                where_parts.push(format!("DBMS_LOB.COMPARE({col_q}, TO_BLOB({p})) = 0"));
+            }
+            DbType::Dameng if base_ty == "blob" => {
+                where_parts.push(format!("DBMS_LOB.COMPARE({col_q}, {p}) = 0"));
+            }
+            _ => {
+                where_parts.push(format!("{col_q} = {p}"));
+            }
+        }
+    } else {
+        where_parts.push(format!("{col_q} = {p}"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_optimistic_where_clauses(
     dialect: &dyn zql_dialects::DatabaseDialect,
     db_type: DbType,
     columns: &[ColumnInfo],
     pk_keys: &[(String, CellValue)],
+    original_binary_cols: &BTreeMap<String, bool>,
     original_values: &HashMap<String, CellValue>,
     numbered: bool,
     empty_is_null: bool,
-    binds: &mut Vec<CellValue>,
+    binds: &mut Vec<DbParam>,
     where_parts: &mut Vec<String>,
-) {
+) -> ZqlResult<()> {
     let col_types: HashMap<String, &str> = columns
         .iter()
         .map(|c| (c.name.to_ascii_lowercase(), c.type_name.as_str()))
@@ -2713,104 +3016,21 @@ fn append_optimistic_where_clauses(
         if pk_keys.iter().any(|(k, _)| k.eq_ignore_ascii_case(col)) {
             continue;
         }
-        let orig_val = &original_values[col];
-        let treat_as_null = orig_val.is_null()
-            || (empty_is_null && matches!(orig_val, CellValue::String(s) if s.is_empty()));
-        let col_q = dialect.quote_identifier(col);
-        if treat_as_null {
-            where_parts.push(format!("{col_q} IS NULL"));
-            continue;
-        }
-
-        let binary_type = col_types
-            .get(&col.to_ascii_lowercase())
-            .copied()
-            .filter(|ty| is_non_editable_binary_type(ty));
-        if let Some(ty) = binary_type
-            && let CellValue::String(s) = orig_val
-            && let Some(hex_digits) = extract_hex_binary_digits(s)
-        {
-            match db_type {
-                // PostgreSQL driver's `adapt_pg_param` natively decodes `\x`/`0x` into `BYTEA` bytes.
-                DbType::PostgreSql => {
-                    binds.push(orig_val.clone());
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{col_q} = {p}"));
-                }
-                DbType::Sqlite => {
-                    binds.push(CellValue::from(hex_digits));
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{col_q} = unhex({p})"));
-                }
-                DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
-                    binds.push(CellValue::from(hex_digits));
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{col_q} = UNHEX({p})"));
-                }
-                DbType::SqlServer => {
-                    binds.push(CellValue::from(hex_digits));
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    let base = ty
-                        .trim()
-                        .to_ascii_lowercase()
-                        .split(['(', ' '])
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    if base == "image" {
-                        where_parts.push(format!(
-                            "CAST({col_q} AS VARBINARY(MAX)) = CONVERT(VARBINARY(MAX), {p}, 2)"
-                        ));
-                    } else {
-                        where_parts.push(format!("{col_q} = CONVERT(VARBINARY(MAX), {p}, 2)"));
-                    }
-                }
-                DbType::H2 | DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
-                    binds.push(CellValue::from(hex_digits));
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{col_q} = HEXTORAW({p})"));
-                }
-                DbType::ClickHouse => {
-                    binds.push(orig_val.clone());
-                    let p = if numbered {
-                        format!("${}", binds.len())
-                    } else {
-                        "?".into()
-                    };
-                    where_parts.push(format!("{col_q} = {p}"));
-                }
-            }
-            continue;
-        }
-
-        binds.push(orig_val.clone());
-        let p = if numbered {
-            format!("${}", binds.len())
-        } else {
-            "?".into()
-        };
-        where_parts.push(format!("{col_q} = {p}"));
+        let col_lower = col.to_ascii_lowercase();
+        append_column_eq_clause(
+            dialect,
+            db_type,
+            col,
+            col_types.get(&col_lower).copied(),
+            &original_values[col],
+            original_binary_cols.get(&col_lower).copied(),
+            numbered,
+            empty_is_null,
+            binds,
+            where_parts,
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2832,15 +3052,20 @@ mod tests {
             DbType::Oracle,
             &[],
             &[("id".into(), CellValue::Int(1))],
+            &BTreeMap::new(),
             &orig,
             false,
             true,
             &mut binds,
             &mut where_parts,
-        );
+        )
+        .unwrap();
         assert!(where_parts.contains(&"\"note\" IS NULL".to_string()));
         assert!(where_parts.contains(&"\"name\" = ?".to_string()));
-        assert_eq!(binds, vec![CellValue::String("alice".into())]);
+        assert_eq!(
+            binds,
+            vec![DbParam::Cell(CellValue::String("alice".into()))]
+        );
 
         assert!(same_schema(None, Some("")));
         assert!(same_schema(Some("public"), Some("PUBLIC")));
@@ -2864,6 +3089,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "active".into(),
@@ -2876,6 +3102,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "created_at".into(),
@@ -2888,6 +3115,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "note".into(),
@@ -2900,6 +3128,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "payload".into(),
@@ -2912,6 +3141,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
         ];
         let query = TableQuery {
@@ -2993,6 +3223,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "amount".into(),
@@ -3005,6 +3236,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "note".into(),
@@ -3017,6 +3249,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
         ];
 
@@ -3072,6 +3305,7 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
             ColumnInfo {
                 name: "note".into(),
@@ -3084,14 +3318,17 @@ mod tests {
                 auto_increment: false,
                 remarks: None,
                 extra: None,
+                generated_expression: None,
             },
         ];
         let mut orig = HashMap::new();
         orig.insert("data".into(), CellValue::from("0xabcd"));
         orig.insert("note".into(), CellValue::from("0xABCD"));
         let pk = vec![("id".to_string(), CellValue::Int(1))];
+        let bin_flags = BTreeMap::from([("data".to_string(), true)]);
+        let text_flags = BTreeMap::from([("data".to_string(), false)]);
 
-        // SQLite: BLOB uses unhex(?), plain TEXT starting with 0x stays plain `= ?`
+        // SQLite with explicit binary flag binds native DbParam::Bytes, plain TEXT stays DbParam::Cell
         let sqlite = reg.dialect_for(DbType::Sqlite, "");
         let (mut binds, mut parts) = (Vec::new(), Vec::new());
         append_optimistic_where_clauses(
@@ -3099,19 +3336,90 @@ mod tests {
             DbType::Sqlite,
             &cols,
             &pk,
+            &bin_flags,
             &orig,
             false,
             false,
             &mut binds,
             &mut parts,
-        );
-        assert_eq!(parts, vec!["\"data\" = unhex(?)", "\"note\" = ?"]);
+        )
+        .unwrap();
+        assert_eq!(parts, vec!["\"data\" = ?", "\"note\" = ?"]);
         assert_eq!(
             binds,
-            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+            vec![
+                DbParam::Bytes(vec![0xAB, 0xCD]),
+                DbParam::Cell(CellValue::from("0xABCD")),
+            ]
         );
 
-        // MySQL: BLOB uses UNHEX(?), plain TEXT stays `= ?`
+        // SQLite with explicit non-binary flag keeps TEXT '0xabcd' as DbParam::Cell
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        append_optimistic_where_clauses(
+            sqlite.as_ref(),
+            DbType::Sqlite,
+            &cols,
+            &pk,
+            &text_flags,
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        )
+        .unwrap();
+        assert_eq!(parts, vec!["\"data\" = ?", "\"note\" = ?"]);
+        assert_eq!(
+            binds,
+            vec![
+                DbParam::Cell(CellValue::from("0xabcd")),
+                DbParam::Cell(CellValue::from("0xABCD")),
+            ]
+        );
+
+        // SQLite legacy untyped token on BLOB column holding 0x... fails closed (BadRequest)
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        let legacy_err = append_optimistic_where_clauses(
+            sqlite.as_ref(),
+            DbType::Sqlite,
+            &cols,
+            &pk,
+            &BTreeMap::new(),
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        )
+        .unwrap_err();
+        assert_eq!(legacy_err.code, ErrorCode::BadRequest);
+
+        // H2 binds native DbParam::Bytes without HEXTORAW(?) (#20)
+        let h2 = reg.dialect_for(DbType::H2, "");
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        append_optimistic_where_clauses(
+            h2.as_ref(),
+            DbType::H2,
+            &cols,
+            &pk,
+            &bin_flags,
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        )
+        .unwrap();
+        assert_eq!(parts, vec!["\"data\" = ?", "\"note\" = ?"]);
+        assert_eq!(
+            binds,
+            vec![
+                DbParam::Bytes(vec![0xAB, 0xCD]),
+                DbParam::Cell(CellValue::from("0xABCD")),
+            ]
+        );
+
+        // MySQL & MSSQL bind native DbParam::Bytes without UNHEX/CONVERT wrapper
         let mysql = reg.dialect_for(DbType::MySql, "");
         let (mut binds, mut parts) = (Vec::new(), Vec::new());
         append_optimistic_where_clauses(
@@ -3119,19 +3427,23 @@ mod tests {
             DbType::MySql,
             &cols,
             &pk,
+            &bin_flags,
             &orig,
             false,
             false,
             &mut binds,
             &mut parts,
-        );
-        assert_eq!(parts, vec!["`data` = UNHEX(?)", "`note` = ?"]);
+        )
+        .unwrap();
+        assert_eq!(parts, vec!["`data` = ?", "`note` = ?"]);
         assert_eq!(
             binds,
-            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+            vec![
+                DbParam::Bytes(vec![0xAB, 0xCD]),
+                DbParam::Cell(CellValue::from("0xABCD")),
+            ]
         );
 
-        // MSSQL: VARBINARY/BLOB uses CONVERT(VARBINARY(MAX), ?, 2), plain TEXT stays `= ?`
         let mssql = reg.dialect_for(DbType::SqlServer, "");
         let (mut binds, mut parts) = (Vec::new(), Vec::new());
         append_optimistic_where_clauses(
@@ -3139,19 +3451,21 @@ mod tests {
             DbType::SqlServer,
             &cols,
             &pk,
+            &bin_flags,
             &orig,
             false,
             false,
             &mut binds,
             &mut parts,
-        );
-        assert_eq!(
-            parts,
-            vec!["[data] = CONVERT(VARBINARY(MAX), ?, 2)", "[note] = ?",]
-        );
+        )
+        .unwrap();
+        assert_eq!(parts, vec!["[data] = ?", "[note] = ?"]);
         assert_eq!(
             binds,
-            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+            vec![
+                DbParam::Bytes(vec![0xAB, 0xCD]),
+                DbParam::Cell(CellValue::from("0xABCD")),
+            ]
         );
     }
 
@@ -3342,6 +3656,177 @@ mod tests {
             svc.commit_changes(&del3).await.unwrap_err().code,
             ErrorCode::DataEditConflict
         );
+
+        // #20 (Stage 1 full SQLite storage-class fidelity):
+        // 1) TEXT '0xABCD' stored in a BLOB column deletes cleanly when unchanged
+        // 2) Concurrent TEXT '0xABCD' -> BLOB X'ABCD' mutation MUST trigger DataEditConflict & keep row
+        // 3) BLOB PRIMARY KEY holding both TEXT '0x1234' and BLOB X'1234' deletes ONLY targeted row
+        exec("CREATE TABLE mixed_blob (id INTEGER PRIMARY KEY, data BLOB)").await;
+        exec("INSERT INTO mixed_blob VALUES (1, '0xABCD'), (2, '0xABCD'), (3, X'ABCD')").await;
+        let mixed_req = TableDataRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            ..Default::default()
+        };
+        let mixed_page = svc.browse_table(&mixed_req).await.unwrap();
+        assert!(!mixed_page.is_binary_cell(0, 1));
+        assert!(!mixed_page.is_binary_cell(1, 1));
+        assert!(mixed_page.is_binary_cell(2, 1));
+        let mixed_map = |idx: usize| -> HashMap<String, CellValue> {
+            mixed_page
+                .columns
+                .iter()
+                .zip(&mixed_page.rows[idx])
+                .map(|(c, v)| (c.name.clone(), v.clone()))
+                .collect()
+        };
+
+        // Row 1 unchanged TEXT '0xABCD' in BLOB column -> delete succeeds
+        let del_text_ok = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: mixed_page.row_locators[0].clone().unwrap(),
+                original_values: mixed_map(0),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(svc.commit_changes(&del_text_ok).await.unwrap().deleted, 1);
+
+        // Row 2 concurrently mutated from TEXT '0xABCD' to BLOB X'ABCD' -> MUST conflict & preserve row
+        exec("UPDATE mixed_blob SET data = X'ABCD' WHERE id = 2").await;
+        let del_text_conflict = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: mixed_page.row_locators[1].clone().unwrap(),
+                original_values: mixed_map(1),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.commit_changes(&del_text_conflict)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::DataEditConflict
+        );
+
+        // Row 3 concurrently mutated from BLOB X'ABCD' to TEXT '0xABCD' -> MUST conflict & preserve row
+        exec("UPDATE mixed_blob SET data = '0xABCD' WHERE id = 3").await;
+        let del_blob_conflict = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: mixed_page.row_locators[2].clone().unwrap(),
+                original_values: mixed_map(2),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.commit_changes(&del_blob_conflict)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::DataEditConflict
+        );
+        {
+            let p = pools.borrow(conn.id).await.unwrap();
+            let q = p
+                .session()
+                .execute_query(
+                    "SELECT id, typeof(data) FROM mixed_blob ORDER BY id",
+                    &[],
+                    10,
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                q.rows.into_vec_rows(),
+                vec![
+                    vec![CellValue::Int(2), CellValue::from("blob")],
+                    vec![CellValue::Int(3), CellValue::from("text")],
+                ]
+            );
+        }
+
+        // BLOB PRIMARY KEY holding both TEXT '0x1234' and BLOB X'1234'
+        exec("CREATE TABLE pk_blob (k BLOB PRIMARY KEY, note TEXT)").await;
+        exec("INSERT INTO pk_blob VALUES ('0x1234', 'text-row'), (X'1234', 'blob-row')").await;
+        let pk_req = TableDataRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "pk_blob".into(),
+            ..Default::default()
+        };
+        let pk_page = svc.browse_table(&pk_req).await.unwrap();
+        assert_eq!(pk_page.rows.len(), 2);
+        let blob_row_idx = (0..pk_page.rows.len())
+            .find(|&i| pk_page.is_binary_cell(i, 0))
+            .expect("must locate true BLOB PK row");
+        let text_row_idx = 1 - blob_row_idx;
+        assert!(!pk_page.is_binary_cell(text_row_idx, 0));
+
+        // fetch_conflict_row on the BLOB PK row must resolve exact BLOB row, not TEXT row
+        let fetched_blob = svc
+            .fetch_conflict_row(
+                conn.id,
+                Some("main"),
+                "pk_blob",
+                pk_page.row_locators[blob_row_idx].as_deref().unwrap(),
+                "tester",
+            )
+            .await
+            .unwrap()
+            .expect("blob row found");
+        assert_eq!(fetched_blob.get("note"), Some(&CellValue::from("blob-row")));
+
+        // Delete ONLY the BLOB PK row -> TEXT PK row must survive intact
+        let blob_orig: HashMap<String, CellValue> = pk_page
+            .columns
+            .iter()
+            .zip(&pk_page.rows[blob_row_idx])
+            .map(|(c, v)| (c.name.clone(), v.clone()))
+            .collect();
+        let del_pk_blob = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "pk_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: pk_page.row_locators[blob_row_idx].clone().unwrap(),
+                original_values: blob_orig,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(svc.commit_changes(&del_pk_blob).await.unwrap().deleted, 1);
+        {
+            let p = pools.borrow(conn.id).await.unwrap();
+            let q = p
+                .session()
+                .execute_query(
+                    "SELECT typeof(k), k, note FROM pk_blob",
+                    &[],
+                    10,
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                q.rows.into_vec_rows(),
+                vec![vec![
+                    CellValue::from("text"),
+                    CellValue::from("0x1234"),
+                    CellValue::from("text-row"),
+                ]]
+            );
+        }
 
         // #29: Streaming XML export preserves distinct Chinese columns & strips illegal control chars
         let xml_path = dir.join("stream.xml");

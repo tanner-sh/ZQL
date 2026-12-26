@@ -41,6 +41,7 @@ fn table(rows: usize, cols: usize, last_bytes: usize) -> StagedEditStore {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         })
         .collect();
     let mut row = vec![CellValue::from_string("x".repeat(16)); cols];

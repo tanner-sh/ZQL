@@ -1,4 +1,5 @@
 pub mod classifier;
+pub mod ddl_rewrite;
 pub mod dialects;
 pub mod formatter;
 pub mod i18n;
@@ -14,6 +15,10 @@ pub mod type_mapping;
 pub use classifier::{
     ClassifiedStatement, DetailedStatementKind, ParsedSqlBatch, ParsedStatement, RoutineHeader,
     SqlClassifier, parse_dialect_ast,
+};
+pub use ddl_rewrite::{
+    extract_index_where_predicate, extract_sqlite_generated_column_expressions,
+    extract_sqlite_generated_expression, rewrite_same_dialect_index_ddl,
 };
 pub use dialects::{
     ClickHouseDialect, DamengDialect, DefaultDialect, DialectRegistry, H2Dialect, MariaDbDialect,
