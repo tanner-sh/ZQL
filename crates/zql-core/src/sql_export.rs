@@ -2,12 +2,12 @@ use crate::enums::{DbType, ExportFormat};
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
 use crate::i18n::{CoreMsg, messages};
 use crate::models::{CellRowSource, CellValue, ResultColumn};
-use crate::xlsx::{write_xlsx, write_xlsx_to_writer};
+use crate::xlsx::{escape_xml_1_0_into, write_xlsx, write_xlsx_to_writer};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -177,6 +177,49 @@ pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<u64> {
+    export_result_to_file_inner(destination, format, columns, rows, options, db_type, None, || {})
+        .map(|opt| opt.unwrap_or(0))
+}
+
+/// Cancellable variant of [`export_result_to_file_with_dialect`].
+///
+/// Checks `cancel` before creating the temporary `.part` file, periodically during row streaming,
+/// and immediately before atomically renaming `.part` onto `destination`. If cancelled before
+/// rename, only the temporary `.part` file is removed and any pre-existing `destination` remains
+/// untouched; once rename completes, `Ok(Some(byte_len))` is returned and `destination` is never
+/// deleted.
+pub fn export_result_to_file_with_cancel<R: CellRowSource + ?Sized>(
+    destination: &Path,
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &R,
+    options: &ExportOptions,
+    db_type: Option<DbType>,
+    cancel: &AtomicBool,
+) -> ZqlResult<Option<u64>> {
+    export_result_to_file_inner(
+        destination,
+        format,
+        columns,
+        rows,
+        options,
+        db_type,
+        Some(cancel),
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_result_to_file_inner<R: CellRowSource + ?Sized, F: FnOnce()>(
+    destination: &Path,
+    format: ExportFormat,
+    columns: &[ResultColumn],
+    rows: &R,
+    options: &ExportOptions,
+    db_type: Option<DbType>,
+    cancel: Option<&AtomicBool>,
+    before_rename: F,
+) -> ZqlResult<Option<u64>> {
     if format == ExportFormat::Sql
         && options
             .target_table
@@ -186,6 +229,9 @@ pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
             .is_none()
     {
         return Err(missing_target_table_error());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
@@ -205,30 +251,49 @@ pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
         ".{stem}.{}.{nanos}.{seq}.part",
         std::process::id()
     ));
-    let write_outcome = (|| -> ZqlResult<u64> {
+    let write_outcome = (|| -> ZqlResult<Option<u64>> {
         let file = File::create(&part_path)
             .map_err(|e| ZqlError::internal(messages::format_export_create_tmp_failed(e)))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        write_export_to_writer(&mut writer, format, columns, rows, options, db_type)?;
+        let completed = write_export_to_writer(
+            &mut writer,
+            format,
+            columns,
+            rows,
+            options,
+            db_type,
+            cancel,
+        )?;
+        if !completed {
+            drop(writer);
+            let _ = std::fs::remove_file(&part_path);
+            return Ok(None);
+        }
         writer
             .flush()
             .map_err(|e| ZqlError::internal(messages::format_export_flush_failed(e)))?;
         let file = writer
             .into_inner()
             .map_err(|e| ZqlError::internal(messages::format_export_finalize_tmp_failed(e)))?;
-        let len = file
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         drop(file);
+        before_rename();
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            let _ = std::fs::remove_file(&part_path);
+            return Ok(None);
+        }
         std::fs::rename(&part_path, destination)
             .map_err(|e| ZqlError::internal(messages::format_export_rename_failed(e)))?;
-        Ok(len)
+        Ok(Some(len))
     })();
     if write_outcome.is_err() {
         let _ = std::fs::remove_file(&part_path);
     }
     write_outcome
+}
+
+fn is_export_cancelled(cancel: Option<&AtomicBool>, row_idx: usize) -> bool {
+    row_idx.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
 fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
@@ -238,7 +303,8 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
     rows: &R,
     options: &ExportOptions,
     db_type: Option<DbType>,
-) -> ZqlResult<()> {
+    cancel: Option<&AtomicBool>,
+) -> ZqlResult<bool> {
     let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_write_data_failed(e));
     match format {
         ExportFormat::Csv => {
@@ -255,6 +321,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
             line.push_str("\r\n");
             writer.write_all(line.as_bytes()).map_err(map_io)?;
             for row_idx in 0..rows.row_len() {
+                if is_export_cancelled(cancel, row_idx) {
+                    return Ok(false);
+                }
                 let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 for i in 0..columns.len() {
@@ -270,9 +339,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
                 line.push_str("\r\n");
                 writer.write_all(line.as_bytes()).map_err(map_io)?;
             }
-            Ok(())
+            Ok(true)
         }
-        ExportFormat::Json => write_json_stream(writer, columns, rows),
+        ExportFormat::Json => write_json_stream(writer, columns, rows, cancel),
         ExportFormat::Sql => {
             let table = options
                 .target_table
@@ -288,6 +357,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
                 .join(", ");
             let mut line = String::with_capacity(256);
             for row_idx in 0..rows.row_len() {
+                if is_export_cancelled(cancel, row_idx) {
+                    return Ok(false);
+                }
                 let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 line.push_str("INSERT INTO ");
@@ -309,45 +381,29 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
                 line.push_str(");\n");
                 writer.write_all(line.as_bytes()).map_err(map_io)?;
             }
-            Ok(())
+            Ok(true)
         }
         ExportFormat::Xml => {
             writer
                 .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")
                 .map_err(map_io)?;
-            let tags: Vec<String> = columns.iter().map(|c| sanitize_xml_tag(&c.label)).collect();
+            let tags = unique_xml_tags(columns);
             let mut line = String::with_capacity(256);
             for row_idx in 0..rows.row_len() {
+                if is_export_cancelled(cancel, row_idx) {
+                    return Ok(false);
+                }
                 let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
-                line.push_str("  <row>\n");
-                for (i, tag) in tags.iter().enumerate() {
-                    match row.get(i).unwrap_or(&CellValue::Null) {
-                        CellValue::Null => {
-                            line.push_str("    <");
-                            line.push_str(tag);
-                            line.push_str(" nil=\"true\"/>\n");
-                        }
-                        val => {
-                            line.push_str("    <");
-                            line.push_str(tag);
-                            line.push('>');
-                            line.push_str(&escape_xml(&val.as_display_string()));
-                            line.push_str("</");
-                            line.push_str(tag);
-                            line.push_str(">\n");
-                        }
-                    }
-                }
-                line.push_str("  </row>\n");
+                write_xml_row_into(&mut line, &tags, columns, row);
                 writer.write_all(line.as_bytes()).map_err(map_io)?;
             }
             writer.write_all(b"</rows>\n").map_err(map_io)?;
-            Ok(())
+            Ok(true)
         }
         ExportFormat::Markdown => {
             if columns.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             let mut line = String::with_capacity(256);
             line.push('|');
@@ -368,6 +424,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
             line.push('\n');
             writer.write_all(line.as_bytes()).map_err(map_io)?;
             for row_idx in 0..rows.row_len() {
+                if is_export_cancelled(cancel, row_idx) {
+                    return Ok(false);
+                }
                 let row = rows.row_at(row_idx).unwrap_or(&[]);
                 line.clear();
                 line.push('|');
@@ -382,11 +441,28 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
                 line.push('\n');
                 writer.write_all(line.as_bytes()).map_err(map_io)?;
             }
-            Ok(())
+            Ok(true)
         }
         ExportFormat::Xlsx => {
             let sheet = options.sheet_name.as_deref().unwrap_or("Result");
-            write_xlsx_to_writer(writer, sheet, columns, rows)
+            if let Some(flag) = cancel {
+                if rows.row_len() + 1 > crate::xlsx::XLSX_MAX_ROWS {
+                    return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+                }
+                let mut stream = crate::xlsx::XlsxStreamWriter::new(writer, sheet, columns)?;
+                for row_idx in 0..rows.row_len() {
+                    if row_idx.is_multiple_of(256) && flag.load(Ordering::SeqCst) {
+                        return Ok(false);
+                    }
+                    let row = rows.row_at(row_idx).unwrap_or(&[]);
+                    stream.write_row(row)?;
+                }
+                let _ = stream.finish()?;
+                Ok(true)
+            } else {
+                write_xlsx_to_writer(writer, sheet, columns, rows)?;
+                Ok(true)
+            }
         }
     }
 }
@@ -395,11 +471,12 @@ fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
     writer: &mut W,
     columns: &[ResultColumn],
     rows: &R,
-) -> ZqlResult<()> {
+    cancel: Option<&AtomicBool>,
+) -> ZqlResult<bool> {
     let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_json_write_failed(e));
     if rows.is_empty_rows() {
         writer.write_all(b"[]").map_err(map_io)?;
-        return Ok(());
+        return Ok(true);
     }
     let keys = unique_json_keys(columns);
     writer.write_all(b"[\n").map_err(map_io)?;
@@ -411,6 +488,9 @@ fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
     }
     let mut row_buf = Vec::with_capacity(256);
     for row_idx in 0..rows.row_len() {
+        if is_export_cancelled(cancel, row_idx) {
+            return Ok(false);
+        }
         let row = rows.row_at(row_idx).unwrap_or(&[]);
         row_buf.clear();
         if row_idx > 0 {
@@ -458,7 +538,7 @@ fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
         writer.write_all(&row_buf).map_err(map_io)?;
     }
     writer.write_all(b"\n]").map_err(map_io)?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn format_csv<R: CellRowSource + ?Sized>(
@@ -556,7 +636,7 @@ pub fn format_json<R: CellRowSource + ?Sized>(
     rows: &R,
 ) -> ZqlResult<Vec<u8>> {
     let mut out = Vec::with_capacity(rows.row_len().saturating_mul(columns.len()).saturating_mul(16));
-    write_json_stream(&mut out, columns, rows)?;
+    let _ = write_json_stream(&mut out, columns, rows, None)?;
     Ok(out)
 }
 
@@ -876,20 +956,10 @@ where
 
 pub fn format_xml<R: CellRowSource + ?Sized>(columns: &[ResultColumn], rows: &R) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n");
+    let tags = unique_xml_tags(columns);
     for row_idx in 0..rows.row_len() {
         let row = rows.row_at(row_idx).unwrap_or(&[]);
-        out.push_str("  <row>\n");
-        for (i, col) in columns.iter().enumerate() {
-            let tag = sanitize_xml_tag(&col.label);
-            match row.get(i).unwrap_or(&CellValue::Null) {
-                CellValue::Null => out.push_str(&format!("    <{tag} nil=\"true\"/>\n")),
-                val => out.push_str(&format!(
-                    "    <{tag}>{}</{tag}>\n",
-                    escape_xml(&val.as_display_string())
-                )),
-            }
-        }
-        out.push_str("  </row>\n");
+        write_xml_row_into(&mut out, &tags, columns, row);
     }
     out.push_str("</rows>\n");
     out
@@ -1003,32 +1073,139 @@ fn escape_md(s: &str) -> String {
         .replace('\n', "<br/>")
 }
 
-fn sanitize_xml_tag(name: &str) -> String {
-    let mut out = String::new();
-    for (idx, ch) in name.chars().enumerate() {
-        let valid = if idx == 0 {
-            ch.is_ascii_alphabetic() || ch == '_'
-        } else {
-            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
-        };
-        out.push(if valid { ch } else { '_' });
-    }
-    if out.is_empty() { "col".into() } else { out }
+/// W3C XML 1.0 (5th ed.) `NameStartChar` without `:` so exported element names never fail
+/// namespace-aware XML parsers while preserving Unicode / CJK column labels.
+fn is_xml_name_start_char(ch: char) -> bool {
+    let cp = ch as u32;
+    ch.is_ascii_alphabetic()
+        || ch == '_'
+        || (0xC0..=0xD6).contains(&cp)
+        || (0xD8..=0xF6).contains(&cp)
+        || (0xF8..=0x2FF).contains(&cp)
+        || (0x370..=0x37D).contains(&cp)
+        || (0x37F..=0x1FFF).contains(&cp)
+        || (0x200C..=0x200D).contains(&cp)
+        || (0x2070..=0x218F).contains(&cp)
+        || (0x2C00..=0x2FEF).contains(&cp)
+        || (0x3001..=0xD7FF).contains(&cp)
+        || (0xF900..=0xFDCF).contains(&cp)
+        || (0xFDF0..=0xFFFD).contains(&cp)
+        || (0x10000..=0xEFFFF).contains(&cp)
 }
 
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+/// W3C XML 1.0 (5th ed.) `NameChar` without `:`.
+fn is_xml_name_char(ch: char) -> bool {
+    let cp = ch as u32;
+    is_xml_name_start_char(ch)
+        || ch == '-'
+        || ch == '.'
+        || ch.is_ascii_digit()
+        || cp == 0xB7
+        || (0x0300..=0x036F).contains(&cp)
+        || (0x203F..=0x2040).contains(&cp)
+}
+
+/// Sanitize a column label into a well-formed XML 1.0 element name, preserving valid Unicode
+/// characters (such as CJK column names) and prefixing `_` when starting with a digit/dash/dot.
+pub fn sanitize_xml_tag(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "col".into();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx == 0 {
+            if is_xml_name_start_char(ch) {
+                out.push(ch);
+            } else if is_xml_name_char(ch) {
+                out.push('_');
+                out.push(ch);
+            } else {
+                out.push('_');
+            }
+        } else if is_xml_name_char(ch) {
+            out.push(ch);
+        } else {
+            out.push('_');
         }
     }
-    out
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        "col".into()
+    } else {
+        out
+    }
+}
+
+/// Build well-formed, deduplicated XML 1.0 element tag names for `columns`, preventing collisions
+/// when multiple columns share the same label or sanitize to the same tag.
+pub fn unique_xml_tags(columns: &[ResultColumn]) -> Vec<String> {
+    let raw_tags: Vec<String> = columns
+        .iter()
+        .map(|col| sanitize_xml_tag(&col.label))
+        .collect();
+    let all_originals: HashSet<&str> = raw_tags.iter().map(String::as_str).collect();
+    let mut used: HashSet<String> = HashSet::with_capacity(columns.len());
+    let mut tags = Vec::with_capacity(columns.len());
+
+    for base in &raw_tags {
+        if used.insert(base.clone()) {
+            tags.push(base.clone());
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base}_{suffix}");
+                if !used.contains(&candidate) && !all_originals.contains(candidate.as_str()) {
+                    used.insert(candidate.clone());
+                    tags.push(candidate);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+    tags
+}
+
+/// Append a single XML `<row>...</row>` block using precomputed [`unique_xml_tags`] and XML 1.0
+/// escaping (stripping illegal XML 1.0 control characters).
+pub fn write_xml_row_into(
+    out: &mut String,
+    tags: &[String],
+    columns: &[ResultColumn],
+    row: &[CellValue],
+) {
+    out.push_str("  <row>\n");
+    for (i, tag) in tags.iter().enumerate() {
+        let orig_label = columns.get(i).map(|c| c.label.as_str());
+        let needs_name_attr = orig_label.is_some_and(|label| label != tag.as_str());
+        match row.get(i).unwrap_or(&CellValue::Null) {
+            CellValue::Null => {
+                out.push_str("    <");
+                out.push_str(tag);
+                if let Some(label) = orig_label.filter(|_| needs_name_attr) {
+                    out.push_str(" name=\"");
+                    escape_xml_1_0_into(out, label);
+                    out.push('"');
+                }
+                out.push_str(" nil=\"true\"/>\n");
+            }
+            val => {
+                out.push_str("    <");
+                out.push_str(tag);
+                if let Some(label) = orig_label.filter(|_| needs_name_attr) {
+                    out.push_str(" name=\"");
+                    escape_xml_1_0_into(out, label);
+                    out.push('"');
+                }
+                out.push('>');
+                escape_xml_1_0_into(out, &val.as_display_string());
+                out.push_str("</");
+                out.push_str(tag);
+                out.push_str(">\n");
+            }
+        }
+    }
+    out.push_str("  </row>\n");
 }
 
 #[cfg(test)]
@@ -1228,5 +1405,127 @@ mod tests {
             &[vec![CellValue::Int(1), CellValue::String("O'Brien".into())]],
         );
         assert_eq!(plain_mysql, "INSERT INTO `users` (`id`, `name`) VALUES (1, 'O''Brien');\n");
+    }
+
+    #[test]
+    fn xml_export_preserves_unicode_distinct_columns_and_strips_illegal_control_chars() {
+        let cols = [
+            "姓名",
+            "地址",
+            "a/b",
+            "a b",
+            "123",
+            "!!!",
+        ]
+        .map(|s| ResultColumn {
+            key: s.into(),
+            label: s.into(),
+            type_name: None,
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+            remarks: None,
+        });
+        let rows = vec![vec![
+            CellValue::from("A\u{0001}\u{0000}\u{000B}B\t\n😀"),
+            CellValue::from("北京"),
+            CellValue::from("v1"),
+            CellValue::from("v2"),
+            CellValue::Int(42),
+            CellValue::Null,
+        ]];
+
+        let xml = format_xml(&cols, &rows);
+        assert!(!xml.contains('\u{0001}'));
+        assert!(!xml.contains('\u{0000}'));
+        assert!(!xml.contains('\u{000B}'));
+        assert!(xml.contains("<姓名>AB\t\n😀</姓名>"), "xml:\n{xml}");
+        assert!(xml.contains("<地址>北京</地址>"), "xml:\n{xml}");
+        assert!(xml.contains("<a_b name=\"a/b\">v1</a_b>"), "xml:\n{xml}");
+        assert!(xml.contains("<a_b_2 name=\"a b\">v2</a_b_2>"), "xml:\n{xml}");
+        assert!(xml.contains("<_123 name=\"123\">42</_123>"), "xml:\n{xml}");
+        assert!(xml.contains("<col name=\"!!!\" nil=\"true\"/>"), "xml:\n{xml}");
+        assert_eq!(xml.matches("<__>").count(), 0);
+
+        // Must parse cleanly under strict quick-xml parser (memory & file export match)
+        let mut reader = quick_xml::Reader::from_str(&xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("invalid XML produced: {e}\n{xml}"),
+            }
+            buf.clear();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-xml-exp-{}-{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("out.xml");
+        let len = export_result_to_file(&file_path, ExportFormat::Xml, &cols, &rows, &ExportOptions::default()).unwrap();
+        let file_xml = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(len as usize, file_xml.len());
+        assert_eq!(file_xml, xml);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellable_overwrite_export_never_loses_both_old_and_new_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "zql-cancel-exp-{}-{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("existing.csv");
+        let cols = sample_cols();
+        let rows = vec![vec![CellValue::Int(1), CellValue::from("new_value")]];
+
+        // 1. Cancel triggered immediately BEFORE rename -> original file stays intact, no .part left
+        std::fs::write(&dest, b"ORIGINAL_CONTENT").unwrap();
+        let flag = AtomicBool::new(false);
+        let outcome = export_result_to_file_inner(
+            &dest,
+            ExportFormat::Csv,
+            &cols,
+            &rows,
+            &ExportOptions::default(),
+            None,
+            Some(&flag),
+            || flag.store(true, Ordering::SeqCst),
+        )
+        .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ORIGINAL_CONTENT");
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty(), "temp .part file leaked");
+
+        // 2. Cancel triggered AFTER publish -> returns completed and new file stays intact
+        let flag_after = AtomicBool::new(false);
+        let written = export_result_to_file_with_cancel(
+            &dest,
+            ExportFormat::Csv,
+            &cols,
+            &rows,
+            &ExportOptions::default(),
+            None,
+            &flag_after,
+        )
+        .unwrap();
+        flag_after.store(true, Ordering::SeqCst);
+        assert!(written.is_some());
+        let content = std::fs::read_to_string(&dest).unwrap();
+        assert!(content.contains("new_value"), "published file lost: {content}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1064,6 +1064,47 @@ public final class JdbcSessionManager {
                 ddl.append("    PRIMARY KEY (").append(String.join(", ", pks)).append(")\n");
             }
             ddl.append(");");
+
+            // Append standalone non-PK indexes so logical backups & DDL inspection retain unique/secondary indexes.
+            try {
+                Map<String, Object> idxRes = inspectIndexes(Map.of(
+                    "sessionId", holder.sessionId,
+                    "namespace", ns == null ? "" : ns,
+                    "table", objectName
+                ), locale);
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> indexes = (List<Map<String, Object>>) idxRes.get("indexes");
+                if (indexes != null) {
+                    for (Map<String, Object> idx : indexes) {
+                        if (Boolean.TRUE.equals(idx.get("primaryKeyBacking"))) {
+                            continue;
+                        }
+                        String idxName = blankToNull(str(idx.get("name")));
+                        @SuppressWarnings("unchecked")
+                        List<String> idxCols = (List<String>) idx.get("columns");
+                        if (idxName == null || idxCols == null || idxCols.isEmpty()) {
+                            continue;
+                        }
+                        boolean unique = Boolean.TRUE.equals(idx.get("unique"));
+                        List<String> quotedCols = new ArrayList<>(idxCols.size());
+                        for (String col : idxCols) {
+                            quotedCols.add("\"" + col.replace("\"", "\"\"") + "\"");
+                        }
+                        ddl.append('\n')
+                            .append(unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ")
+                            .append('"').append(idxName.replace("\"", "\"\"")).append('"')
+                            .append(" ON ");
+                        if (ns != null && !ns.isBlank()) {
+                            ddl.append('"').append(ns.replace("\"", "\"\"")).append("\".");
+                        }
+                        ddl.append('"').append(objectName.replace("\"", "\"\"")).append("\" (")
+                            .append(String.join(", ", quotedCols))
+                            .append(");");
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("ddl", ddl.toString());
             return out;
@@ -1547,17 +1588,104 @@ public final class JdbcSessionManager {
         if ("oracle".equals(db) || "oceanbase-oracle".equals(db) || "dm".equals(db)) {
             String owner = ns != null ? ns : detectCurrentNamespace(holder.conn, holder.dbType);
             // Try exact casing first (preserves quoted mixed/lower-case identifiers), then uppercase fallback.
-            String exact = queryDbmsMetadataDdl(holder.conn, resolvedType, objectName, owner, locale);
-            if (exact != null && !exact.isBlank()) {
-                return exact;
+            String resolvedName = objectName;
+            String resolvedOwner = owner;
+            String nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, objectName, owner, locale);
+            if (nativeDdl == null || nativeDdl.isBlank()) {
+                String upperName = objectName.toUpperCase(Locale.ROOT);
+                String upperOwner = owner != null ? owner.toUpperCase(Locale.ROOT) : null;
+                if (!upperName.equals(objectName) || (owner != null && !owner.equals(upperOwner))) {
+                    nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, upperName, upperOwner, locale);
+                    resolvedName = upperName;
+                    resolvedOwner = upperOwner;
+                }
             }
-            String upperName = objectName.toUpperCase(Locale.ROOT);
-            String upperOwner = owner != null ? owner.toUpperCase(Locale.ROOT) : null;
-            if (!upperName.equals(objectName) || (owner != null && !owner.equals(upperOwner))) {
-                return queryDbmsMetadataDdl(holder.conn, resolvedType, upperName, upperOwner, locale);
+            if (nativeDdl != null && !nativeDdl.isBlank()) {
+                if ("TABLE".equals(resolvedType)) {
+                    List<String> indexDdls = queryOracleStandaloneIndexDdls(
+                        holder.conn,
+                        resolvedOwner,
+                        resolvedName,
+                        locale
+                    );
+                    if (!indexDdls.isEmpty()) {
+                        StringBuilder combined = new StringBuilder(stripTrailingSemicolon(nativeDdl.trim()));
+                        combined.append(';');
+                        for (String idxDdl : indexDdls) {
+                            String cleaned = stripTrailingSemicolon(idxDdl.trim());
+                            if (!cleaned.isEmpty()) {
+                                combined.append('\n').append(cleaned).append(';');
+                            }
+                        }
+                        return combined.toString();
+                    }
+                }
+                return nativeDdl;
             }
         }
         return null;
+    }
+
+    private static String stripTrailingSemicolon(String sql) {
+        int end = sql.length();
+        while (end > 0 && (sql.charAt(end - 1) == ';' || Character.isWhitespace(sql.charAt(end - 1)))) {
+            end--;
+        }
+        return sql.substring(0, end);
+    }
+
+    private static List<String> queryOracleStandaloneIndexDdls(
+        Connection conn,
+        String owner,
+        String tableName,
+        I18n.Locale locale
+    ) throws SQLException {
+        List<String[]> idxRefs = new ArrayList<>();
+        String sql = owner != null
+            ? "SELECT i.OWNER, i.INDEX_NAME FROM ALL_INDEXES i "
+                + "WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? "
+                + "AND i.GENERATED = 'N' "
+                + "AND UPPER(NVL(i.INDEX_TYPE, '')) NOT LIKE 'LOB%' "
+                + "AND NOT EXISTS ("
+                + "  SELECT 1 FROM ALL_CONSTRAINTS c "
+                + "  WHERE c.OWNER = i.TABLE_OWNER AND c.TABLE_NAME = i.TABLE_NAME "
+                + "  AND c.INDEX_NAME = i.INDEX_NAME"
+                + ") ORDER BY i.INDEX_NAME"
+            : "SELECT USER AS OWNER, i.INDEX_NAME FROM USER_INDEXES i "
+                + "WHERE i.TABLE_NAME = ? "
+                + "AND i.GENERATED = 'N' "
+                + "AND UPPER(NVL(i.INDEX_TYPE, '')) NOT LIKE 'LOB%' "
+                + "AND NOT EXISTS ("
+                + "  SELECT 1 FROM USER_CONSTRAINTS c "
+                + "  WHERE c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME"
+                + ") ORDER BY i.INDEX_NAME";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            if (owner != null) {
+                ps.setString(1, owner);
+                ps.setString(2, tableName);
+            } else {
+                ps.setString(1, tableName);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String idxOwner = blankToNull(rs.getString(1));
+                    String idxName = blankToNull(rs.getString(2));
+                    if (idxName != null) {
+                        idxRefs.add(new String[] {idxOwner != null ? idxOwner : owner, idxName});
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            return List.of();
+        }
+        List<String> ddls = new ArrayList<>(idxRefs.size());
+        for (String[] ref : idxRefs) {
+            String idxDdl = queryDbmsMetadataDdl(conn, "INDEX", ref[1], ref[0], locale);
+            if (idxDdl != null && !idxDdl.isBlank()) {
+                ddls.add(idxDdl.trim());
+            }
+        }
+        return ddls;
     }
 
     private static String queryDbmsMetadataDdl(

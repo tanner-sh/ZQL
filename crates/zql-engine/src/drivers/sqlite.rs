@@ -384,20 +384,72 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let _ = reply.send(res);
         }
         SqliteCmd::InspectDdl(ns, object_name, reply) => {
-            let sql = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(sc) => format!(
-                    "SELECT sql FROM \"{}\".sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
-                    sc.replace('"', "\"\"")
-                ),
-                None => "SELECT sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1".to_string(),
-            };
-            let res = conn
-                .query_row(&sql, [object_name], |r| r.get::<_, Option<String>>(0))
-                .map_err(map_sqlite_error)
-                .or(Ok(None));
+            let res = inspect_sqlite_ddl(conn, ns.as_deref(), &object_name);
             let _ = reply.send(res);
         }
     }
+}
+
+fn inspect_sqlite_ddl(
+    conn: &Connection,
+    ns: Option<&str>,
+    object_name: &str,
+) -> ZqlResult<Option<String>> {
+    let master = match ns.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!("\"{}\".sqlite_master", sc.replace('"', "\"\"")),
+        None => "sqlite_master".to_string(),
+    };
+    let obj_sql = format!(
+        "SELECT type, name, sql FROM {master} \
+         WHERE type IN ('table', 'view') AND lower(name) = lower(?1) AND sql IS NOT NULL \
+         ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END \
+         LIMIT 1"
+    );
+    let found: Option<(String, String, String)> = match conn.query_row(&obj_sql, [object_name], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    }) {
+        Ok(row) => Some(row),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(err) => return Err(map_sqlite_error(err)),
+    };
+    let Some((obj_type, actual_name, raw_ddl)) = found else {
+        return Ok(None);
+    };
+    if !obj_type.eq_ignore_ascii_case("table") {
+        return Ok(Some(raw_ddl));
+    }
+
+    // 附加该表的独立索引 DDL（含唯一/复合/部分/表达式索引）；
+    // `sql IS NOT NULL` 自动排除表约束自带的 `sqlite_autoindex_*`，避免恢复时重复建索引。
+    let idx_query = format!(
+        "SELECT sql FROM {master} \
+         WHERE type = 'index' AND lower(tbl_name) = lower(?1) AND sql IS NOT NULL \
+         ORDER BY rowid"
+    );
+    let mut stmt = conn.prepare(&idx_query).map_err(map_sqlite_error)?;
+    let idx_rows = stmt
+        .query_map([actual_name.as_str()], |r| r.get::<_, String>(0))
+        .map_err(map_sqlite_error)?;
+    let mut indexes = Vec::new();
+    for item in idx_rows {
+        let s = item.map_err(map_sqlite_error)?;
+        let trimmed = s.trim().trim_end_matches(';');
+        if !trimmed.is_empty() {
+            indexes.push(trimmed.to_string());
+        }
+    }
+    if indexes.is_empty() {
+        return Ok(Some(raw_ddl));
+    }
+
+    let mut ddl = raw_ddl.trim_end().trim_end_matches(';').to_string();
+    ddl.push(';');
+    for idx_sql in indexes {
+        ddl.push('\n');
+        ddl.push_str(&idx_sql);
+        ddl.push(';');
+    }
+    Ok(Some(ddl))
 }
 
 fn inspect_sqlite_table_columns(
@@ -405,7 +457,9 @@ fn inspect_sqlite_table_columns(
     ns: Option<&str>,
     table: &str,
 ) -> ZqlResult<Vec<ColumnInfo>> {
-    let sql = sqlite_pragma_sql(ns, "table_info", table);
+    // 使用 `table_xinfo` 识别虚拟/存储生成列（`hidden = 2/3`），同时跳过内部隐藏列（`hidden = 1`），
+    // 确保元数据列定义与 `SELECT` 结果投影严格对齐。
+    let sql = sqlite_pragma_sql(ns, "table_xinfo", table);
     let mut stmt = conn.prepare(&sql).map_err(map_sqlite_error)?;
     let rows = stmt
         .query_map([], |r| {
@@ -414,7 +468,16 @@ fn inspect_sqlite_table_columns(
             let notnull: i32 = r.get(3)?;
             let dflt: Option<String> = r.get(4)?;
             let pk: i32 = r.get(5)?;
-            Ok(ColumnInfo {
+            let hidden: i32 = r.get(6)?;
+            if hidden == 1 {
+                return Ok(None);
+            }
+            let extra = match hidden {
+                2 => Some("VIRTUAL GENERATED".to_string()),
+                3 => Some("STORED GENERATED".to_string()),
+                _ => None,
+            };
+            Ok(Some(ColumnInfo {
                 name,
                 type_name,
                 column_size: None,
@@ -424,13 +487,15 @@ fn inspect_sqlite_table_columns(
                 primary_key: pk > 0,
                 auto_increment: false,
                 remarks: None,
-                extra: None,
-            })
+                extra,
+            }))
         })
         .map_err(map_sqlite_error)?;
     let mut out = Vec::new();
     for item in rows {
-        out.push(item.map_err(map_sqlite_error)?);
+        if let Some(col) = item.map_err(map_sqlite_error)? {
+            out.push(col);
+        }
     }
     Ok(out)
 }
@@ -1207,5 +1272,97 @@ mod tests {
 
         drop(sess);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_inspect_ddl_includes_standalone_indexes_without_duplicating_autoindexes() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+            readonly: false,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        for stmt in [
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, code TEXT, active INT)",
+            "CREATE UNIQUE INDEX users_by_code ON users(code)",
+            "CREATE INDEX users_active_lower ON users(lower(code), active) WHERE active = 1",
+            "CREATE VIEW v_users AS SELECT id, code FROM users",
+        ] {
+            sess.execute_update(stmt, &[], 5, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        let ddl = sess.inspect_ddl(Some("main"), "users").await.unwrap().unwrap();
+        assert!(ddl.contains("CREATE TABLE users"), "ddl:\n{ddl}");
+        assert!(ddl.contains("CREATE UNIQUE INDEX users_by_code ON users(code);"), "ddl:\n{ddl}");
+        assert!(
+            ddl.contains("CREATE INDEX users_active_lower ON users(lower(code), active) WHERE active = 1;"),
+            "ddl:\n{ddl}"
+        );
+        assert!(!ddl.contains("sqlite_autoindex"), "ddl:\n{ddl}");
+
+        // View DDL still resolves cleanly without emitting index queries
+        let view_ddl = sess.inspect_ddl(Some("main"), "v_users").await.unwrap().unwrap();
+        assert!(view_ddl.contains("CREATE VIEW v_users"));
+
+        // Replaying returned DDL on a fresh database recreates table & enforces standalone unique index
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(&ddl).unwrap();
+        fresh
+            .execute("INSERT INTO users (id, email, code, active) VALUES (1, 'a@x', 'C1', 1)", [])
+            .unwrap();
+        assert!(
+            fresh
+                .execute("INSERT INTO users (id, email, code, active) VALUES (2, 'b@x', 'C1', 1)", [])
+                .is_err(),
+            "replayed DDL must preserve standalone unique constraint on code"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_inspect_columns_uses_table_xinfo_for_virtual_and_stored_generated_columns() {
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: "jdbc:sqlite::memory:".into(),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+            readonly: false,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        sess.execute_update(
+            "CREATE TABLE items (\
+                calc_v INT GENERATED ALWAYS AS (val + 10) VIRTUAL, \
+                id INTEGER PRIMARY KEY, \
+                calc_s INT GENERATED ALWAYS AS (val * 2) STORED, \
+                val INT NOT NULL\
+            )",
+            &[],
+            5,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let cols = sess.inspect_columns(Some("main"), "items").await.unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["calc_v", "id", "calc_s", "val"]);
+        assert_eq!(cols[0].extra.as_deref(), Some("VIRTUAL GENERATED"));
+        assert_eq!(cols[1].extra, None);
+        assert!(cols[1].primary_key);
+        assert_eq!(cols[2].extra.as_deref(), Some("STORED GENERATED"));
+        assert_eq!(cols[3].extra, None);
     }
 }

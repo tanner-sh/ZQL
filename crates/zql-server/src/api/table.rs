@@ -25,8 +25,15 @@ fn table_response(page: zql_core::TablePage, request: &TableDataRequest) -> Valu
     response["rowKeyTokens"] = json!(page.row_locators);
     response["keyColumns"] = json!(page.primary_keys);
     response["navigationMode"] = json!(if keyset { "KEYSET" } else { "OFFSET" });
-    for col in response["columns"].as_array_mut().into_iter().flatten() {
-        col["editable"] = json!(page.editable);
+    for (col_meta, col) in page
+        .columns
+        .iter()
+        .zip(response["columns"].as_array_mut().into_iter().flatten())
+    {
+        let col_editable = page.editable
+            && !zql_engine::data_edit::is_generated_column(col_meta)
+            && !zql_engine::data_edit::is_non_editable_binary_type(&col_meta.type_name);
+        col["editable"] = json!(col_editable);
         col["truncated"] = json!(false);
     }
     response

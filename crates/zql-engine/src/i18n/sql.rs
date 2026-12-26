@@ -304,3 +304,13 @@ pub(crate) fn format_kill_session_no_effect(session_id: &str) -> String {
         ),
     }
 }
+
+pub(crate) fn format_generated_column_not_editable(col_name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("生成列「{col_name}」为只读计算列，不允许直接写入或修改。"),
+        Locale::ZhTw => format!("產生欄位「{col_name}」為唯讀計算欄位，不允許直接寫入或修改。"),
+        Locale::En => format!(
+            "Generated column '{col_name}' is a read-only computed column and cannot be inserted or modified."
+        ),
+    }
+}

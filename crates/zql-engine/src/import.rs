@@ -48,6 +48,10 @@ pub struct ImportRequest {
 pub struct ImportResult {
     pub statements_executed: usize,
     pub rows_imported: usize,
+    #[serde(default)]
+    pub rows_read: usize,
+    #[serde(default)]
+    pub rows_skipped: usize,
     pub generated_script_preview: Vec<String>,
 }
 
@@ -240,6 +244,8 @@ impl DataImportService {
                 return Ok(ImportResult {
                     statements_executed: 0,
                     rows_imported: 0,
+                    rows_read: 0,
+                    rows_skipped: 0,
                     generated_script_preview: preview,
                 });
             }
@@ -291,6 +297,8 @@ impl DataImportService {
             return Ok(ImportResult {
                 statements_executed: statements.len(),
                 rows_imported: row_count,
+                rows_read: row_count,
+                rows_skipped: 0,
                 generated_script_preview: preview,
             });
         }
@@ -340,6 +348,8 @@ impl DataImportService {
             return Ok(ImportResult {
                 statements_executed: 0,
                 rows_imported: 0,
+                rows_read: 0,
+                rows_skipped: 0,
                 generated_script_preview: Vec::new(),
             });
         }
@@ -371,7 +381,7 @@ impl DataImportService {
             format!(" {}", conflict.conflict_clause)
         };
         let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
-        let row_count = rows.len();
+        let rows_read = rows.len();
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
         self.pools.ensure_current(&profile)?;
@@ -380,6 +390,8 @@ impl DataImportService {
         }
 
         let mut statements_executed = 0usize;
+        let mut rows_imported = 0usize;
+        let mut rows_skipped = 0usize;
         let mut preview = Vec::with_capacity(5);
         let mut stmt_buf = String::with_capacity(4096);
 
@@ -412,19 +424,36 @@ impl DataImportService {
             if preview.len() < 5 {
                 preview.push(stmt_buf.clone());
             }
-            if let Err(e) = session
+            let affected = match session
                 .execute_update(&stmt_buf, &[], 120, CancellationToken::new())
                 .await
             {
-                if use_tx && !session.is_broken() {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        session.rollback_transaction(),
-                    )
-                    .await;
+                Ok(n) => n,
+                Err(e) => {
+                    if use_tx && !session.is_broken() {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            session.rollback_transaction(),
+                        )
+                        .await;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
+            let chunk_len = chunk.len();
+            // ClickHouse HTTP INSERT 恒返 0；JDBC 未知行数返回负值；MySQL UPSERT/REPLACE 更新可能计 2，故按批大小封顶。
+            let batch_imported = if profile.db_type == zql_core::DbType::ClickHouse || affected < 0 {
+                chunk_len
+            } else {
+                (affected as usize).min(chunk_len)
+            };
+            let batch_skipped = if req.conflict_mode == ImportConflictMode::Skip {
+                chunk_len.saturating_sub(batch_imported)
+            } else {
+                0
+            };
+            rows_imported = rows_imported.saturating_add(batch_imported);
+            rows_skipped = rows_skipped.saturating_add(batch_skipped);
             statements_executed += 1;
         }
         if use_tx {
@@ -438,7 +467,7 @@ impl DataImportService {
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
             detail: Some(format!(
-                "format={:?}, conflict={:?}, rows={row_count}",
+                "format={:?}, conflict={:?}, read={rows_read}, imported={rows_imported}, skipped={rows_skipped}",
                 req.format, req.conflict_mode
             )),
             ..Default::default()
@@ -446,7 +475,9 @@ impl DataImportService {
 
         Ok(ImportResult {
             statements_executed,
-            rows_imported: row_count,
+            rows_imported,
+            rows_read,
+            rows_skipped,
             generated_script_preview: preview,
         })
     }
@@ -549,29 +580,78 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
     Ok((headers, rows))
 }
 
+/// Convert a validated raw JSON token into [`CellValue`] without losing precision on integers
+/// exceeding `i64::MAX` (e.g. `u64::MAX` / arbitrary-length integers stay exact decimal text).
+pub fn json_raw_value_to_cell(raw: &serde_json::value::RawValue) -> ZqlResult<CellValue> {
+    let s = raw.get().trim();
+    if s == "null" {
+        return Ok(CellValue::Null);
+    }
+    if s == "true" {
+        return Ok(CellValue::Bool(true));
+    }
+    if s == "false" {
+        return Ok(CellValue::Bool(false));
+    }
+    if s.starts_with('"') {
+        let decoded: String = serde_json::from_str(s)
+            .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
+        return Ok(CellValue::from(decoded));
+    }
+    if s.starts_with('{') || s.starts_with('[') {
+        let val: serde_json::Value = serde_json::from_str(s)
+            .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
+        return Ok(CellValue::from(val.to_string()));
+    }
+    // JSON number: parse signed i64 first; preserve unsigned u64 / out-of-range integers as exact
+    // decimal text rather than lossy IEEE-754 f64; only convert decimals/exponents to f64.
+    if let Ok(i) = s.parse::<i64>() {
+        Ok(CellValue::Int(i))
+    } else if !s.contains(['.', 'e', 'E']) {
+        Ok(CellValue::from(s))
+    } else if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        Ok(CellValue::Float(f))
+    } else {
+        Ok(CellValue::from(s))
+    }
+}
+
 fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
-    let parsed: serde_json::Value = serde_json::from_slice(bytes)
+    let root: Box<serde_json::value::RawValue> = serde_json::from_slice(bytes)
         .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
-    let arr = parsed
-        .as_array()
-        .ok_or_else(|| ZqlError::bad_request(OpsMsg::JsonImportMustBeObjectArray.text()))?;
+    if !root.get().trim_start().starts_with('[') {
+        return Err(ZqlError::bad_request(
+            OpsMsg::JsonImportMustBeObjectArray.text(),
+        ));
+    }
+    let arr: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(root.get())
+        .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
+
+    let mut objects: Vec<std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>> =
+        Vec::with_capacity(arr.len());
     let mut headers = Vec::new();
     let mut seen_headers = std::collections::HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
-        let Some(obj) = item.as_object() else {
+        if !item.get().trim_start().starts_with('{') {
             return Err(ZqlError::bad_request(format_json_element_not_object(
                 idx + 1,
             )));
-        };
+        }
+        let obj: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(item.get())
+                .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
         for k in obj.keys() {
-            if seen_headers.insert(k.as_str()) {
+            if seen_headers.insert(k.clone()) {
                 headers.push(k.clone());
             }
         }
+        objects.push(obj);
     }
-    let mut rows = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let obj = item.as_object().expect("validated above");
+
+    let mut rows = Vec::with_capacity(objects.len());
+    for (idx, obj) in objects.iter().enumerate() {
         if obj.len() != headers.len() {
             return Err(ZqlError::bad_request(format_json_record_field_mismatch(
                 idx + 1,
@@ -579,24 +659,13 @@ fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)
                 headers.len(),
             )));
         }
-        let row = headers
-            .iter()
-            .map(|h| match obj.get(h) {
-                None | Some(serde_json::Value::Null) => CellValue::Null,
-                Some(serde_json::Value::Bool(b)) => CellValue::Bool(*b),
-                Some(serde_json::Value::Number(n)) => {
-                    if let Some(i) = n.as_i64() {
-                        CellValue::Int(i)
-                    } else if let Some(f) = n.as_f64() {
-                        CellValue::Float(f)
-                    } else {
-                        CellValue::from(n.to_string())
-                    }
-                }
-                Some(serde_json::Value::String(s)) => CellValue::from(s.as_str()),
-                Some(other) => CellValue::from(other.to_string()),
-            })
-            .collect();
+        let mut row = Vec::with_capacity(headers.len());
+        for h in &headers {
+            match obj.get(h) {
+                None => row.push(CellValue::Null),
+                Some(raw) => row.push(json_raw_value_to_cell(raw)?),
+            }
+        }
         rows.push(row);
     }
     Ok((headers, rows))
@@ -745,5 +814,160 @@ mod tests {
             }),
             "ClickHouse import must not emit BEGIN/COMMIT/ROLLBACK (P2-15): {reqs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn json_import_preserves_large_unsigned_integers_and_skip_counts_actual_inserts() {
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-import-reg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("import.db");
+
+        let store = Arc::new(Store::open_in_memory("import-reg-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let svc = DataImportService::new(store.clone(), pools.clone(), dialects, metadata);
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "sqlite-import".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        {
+            let pooled = pools.borrow(conn.id).await.unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE TABLE big_ids (id TEXT PRIMARY KEY)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE TABLE skip_items (id INTEGER PRIMARY KEY)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "INSERT INTO skip_items VALUES (1)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // #09: large unsigned integer > i64::MAX stays lossless in preview & readback
+        let big_req = ImportRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "big_ids".into(),
+            format: ImportFormat::Json,
+            conflict_mode: ImportConflictMode::Insert,
+            payload: br#"[{"id":18446744073709551615},{"id":-9223372036854775809}]"#.to_vec(),
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        };
+        let (preview_stmts, preview_rows) = svc.generate_import_statements(&big_req).await.unwrap();
+        assert_eq!(preview_rows, 2);
+        assert!(
+            preview_stmts[0].contains("'18446744073709551615'"),
+            "preview: {:?}",
+            preview_stmts
+        );
+        let big_res = svc.execute_import(&big_req).await.unwrap();
+        assert_eq!(big_res.rows_read, 2);
+        assert_eq!(big_res.rows_imported, 2);
+        assert_eq!(big_res.rows_skipped, 0);
+        {
+            let pooled = pools.borrow(conn.id).await.unwrap();
+            let q = pooled
+                .session()
+                .execute_query(
+                    "SELECT id FROM big_ids ORDER BY id",
+                    &[],
+                    10,
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                q.rows.into_vec_rows(),
+                vec![
+                    vec![CellValue::from("-9223372036854775809")],
+                    vec![CellValue::from("18446744073709551615")],
+                ]
+            );
+        }
+
+        // #18: SKIP conflict mode counts actual inserted rows vs skipped rows (JSON & CSV)
+        let skip_json = svc
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                table_name: "skip_items".into(),
+                format: ImportFormat::Json,
+                conflict_mode: ImportConflictMode::Skip,
+                payload: br#"[{"id":1},{"id":2}]"#.to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(skip_json.rows_read, 2);
+        assert_eq!(skip_json.rows_imported, 1);
+        assert_eq!(skip_json.rows_skipped, 1);
+
+        let skip_csv = svc
+            .execute_import(&ImportRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                table_name: "skip_items".into(),
+                format: ImportFormat::Csv,
+                conflict_mode: ImportConflictMode::Skip,
+                payload: b"id\n1\n2\n3\n".to_vec(),
+                production_confirmation: None,
+                actor: Some("tester".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(skip_csv.rows_read, 3);
+        assert_eq!(skip_csv.rows_imported, 1);
+        assert_eq!(skip_csv.rows_skipped, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

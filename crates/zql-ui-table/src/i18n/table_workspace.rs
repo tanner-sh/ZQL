@@ -404,6 +404,30 @@ pub fn format_import_stream_done(rows: usize, stmts: usize, locale: Locale) -> S
     }
 }
 
+pub fn format_import_stream_done_with_skipped(
+    imported: usize,
+    skipped: usize,
+    stmts: usize,
+    locale: Locale,
+) -> String {
+    if skipped == 0 {
+        return format_import_stream_done(imported, stmts, locale);
+    }
+    match locale {
+        Locale::ZhCn => format!(
+            "流式导入完成：写入 {imported} 行，跳过 {skipped} 行（执行 {stmts} 条语句）"
+        ),
+        Locale::ZhTw => format!(
+            "串流匯入完成：寫入 {imported} 列，略過 {skipped} 列（執行 {stmts} 筆陳述式）"
+        ),
+        Locale::En => format!(
+            "Streaming import complete: {imported} {} imported, {skipped} skipped ({stmts} {})",
+            en_plural(imported, "row", "rows"),
+            en_plural(stmts, "statement", "statements")
+        ),
+    }
+}
+
 pub fn format_badge_insert_count(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("+{count} 新增"),

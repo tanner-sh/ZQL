@@ -4,7 +4,7 @@ use crate::models::{CellRowSource, CellValue, ResultColumn};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -336,7 +336,19 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
         check_zip_entry_size(&mut archive, name)?;
     }
 
-    let sheet_path = resolve_first_sheet_path(&mut archive)?;
+    let workbook_meta = read_zip_text(&mut archive, "xl/workbook.xml")
+        .map(|xml| parse_workbook_meta(&xml))
+        .transpose()?;
+    let use_1904_date_system = workbook_meta
+        .as_ref()
+        .is_some_and(|m| m.use_1904_date_system);
+
+    let sheet_path = resolve_first_sheet_path(
+        &mut archive,
+        workbook_meta
+            .as_ref()
+            .and_then(|m| m.first_sheet_rel_id.as_deref()),
+    )?;
     check_zip_entry_size(&mut archive, &sheet_path)?;
 
     let shared_strings = read_zip_text(&mut archive, "xl/sharedStrings.xml")
@@ -352,7 +364,12 @@ pub fn read_xlsx(bytes: &[u8]) -> ZqlResult<XlsxTable> {
     let sheet_xml = read_zip_text(&mut archive, &sheet_path)
         .ok_or_else(|| ZqlError::bad_request(messages::format_xlsx_missing_sheet(&sheet_path)))?;
 
-    let mut raw_rows = parse_sheet_rows(&sheet_xml, &shared_strings, &date_styles)?;
+    let mut raw_rows = parse_sheet_rows(
+        &sheet_xml,
+        &shared_strings,
+        &date_styles,
+        use_1904_date_system,
+    )?;
     // 跳过末尾全空行
     while raw_rows.last().is_some_and(|r| is_empty_row(r)) {
         raw_rows.pop();
@@ -407,17 +424,24 @@ fn check_zip_entry_size(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> 
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+struct WorkbookMeta {
+    first_sheet_rel_id: Option<String>,
+    use_1904_date_system: bool,
+}
+
 /// 解析 `xl/workbook.xml` 与 `xl/_rels/workbook.xml.rels` 定位首个工作表路径；
 /// 缺失 workbook/rels 时回退到 `xl/worksheets/sheet1.xml` 或首个 `xl/worksheets/*.xml`。
-fn resolve_first_sheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>) -> ZqlResult<String> {
-    if let (Some(workbook_xml), Some(rels_xml)) = (
-        read_zip_text(archive, "xl/workbook.xml"),
+fn resolve_first_sheet_path(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    first_sheet_rel_id: Option<&str>,
+) -> ZqlResult<String> {
+    if let (Some(rel_id), Some(rels_xml)) = (
+        first_sheet_rel_id,
         read_zip_text(archive, "xl/_rels/workbook.xml.rels"),
-    )
-        && let Some(rel_id) = parse_first_sheet_rel_id(&workbook_xml)?
-    {
+    ) {
         let rels = parse_workbook_rels(&rels_xml)?;
-        if let Some(target) = rels.get(&rel_id) {
+        if let Some(target) = rels.get(rel_id) {
             let normalized = normalize_ooxml_target("xl", target)?;
             if archive.by_name(&normalized).is_ok() {
                 return Ok(normalized);
@@ -440,33 +464,48 @@ fn resolve_first_sheet_path(archive: &mut ZipArchive<Cursor<&[u8]>>) -> ZqlResul
         .ok_or_else(|| ZqlError::bad_request(CoreMsg::XlsxNoUsableWorksheet.text()))
 }
 
-fn parse_first_sheet_rel_id(xml: &str) -> ZqlResult<Option<String>> {
+fn parse_workbook_meta(xml: &str) -> ZqlResult<WorkbookMeta> {
     let mut reader = Reader::from_str(xml);
+    let mut meta = WorkbookMeta::default();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == b"sheet" => {
-                let mut rel_id = None;
-                for attr in e.attributes().flatten() {
-                    let key = attr.key.as_ref();
-                    if key == b"r:id" || key.ends_with(b":id") || key == b"id" {
-                        rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
-                        if key == b"r:id" {
-                            break;
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                b"workbookPr" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"date1904"
+                            && let Ok(val) = attr.unescape_value()
+                        {
+                            let trimmed = val.trim();
+                            meta.use_1904_date_system = trimmed == "1"
+                                || trimmed.eq_ignore_ascii_case("true");
                         }
                     }
                 }
-                if rel_id.is_some() {
-                    return Ok(rel_id);
+                b"sheet" if meta.first_sheet_rel_id.is_none() => {
+                    let mut rel_id = None;
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        if key == b"r:id" || key.ends_with(b":id") || key == b"id" {
+                            rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                            if key == b"r:id" {
+                                break;
+                            }
+                        }
+                    }
+                    if rel_id.is_some() {
+                        meta.first_sheet_rel_id = rel_id;
+                    }
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_workbook_failed(e))),
             _ => {}
         }
         buf.clear();
     }
-    Ok(None)
+    Ok(meta)
 }
 
 fn parse_workbook_rels(xml: &str) -> ZqlResult<HashMap<String, String>> {
@@ -585,15 +624,28 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
     Ok(strings)
 }
 
-/// Built-in Excel date/time number format IDs (14–22, 45–47) plus custom formats containing y/m/d/h/s.
-fn is_builtin_date_num_fmt(id: u32) -> bool {
-    matches!(id, 14..=22 | 45..=47)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExcelDateStyle {
+    DateOrDateTime,
+    TimeOnly,
 }
 
-fn is_custom_date_format_code(code: &str) -> bool {
+/// Built-in Excel date/time number format IDs:
+/// - 14–17, 22: date / date+time
+/// - 18–21, 45–47: pure time / elapsed time
+fn builtin_date_style_kind(id: u32) -> Option<ExcelDateStyle> {
+    match id {
+        14..=17 | 22 => Some(ExcelDateStyle::DateOrDateTime),
+        18..=21 | 45..=47 => Some(ExcelDateStyle::TimeOnly),
+        _ => None,
+    }
+}
+
+fn classify_custom_date_format_code(code: &str) -> Option<ExcelDateStyle> {
     let mut chars = code.chars().peekable();
     let mut in_quotes = false;
     let mut cleaned = String::new();
+    let mut has_elapsed_time = false;
 
     while let Some(ch) = chars.next() {
         if ch == '"' {
@@ -626,7 +678,7 @@ fn is_custom_date_format_code(code: &str) -> bool {
                     || bracket.chars().all(|c| c == 'm')
                     || bracket.chars().all(|c| c == 's'))
             {
-                return true;
+                has_elapsed_time = true;
             }
             continue;
         }
@@ -637,15 +689,28 @@ fn is_custom_date_format_code(code: &str) -> bool {
         .replace("general", "")
         .replace("am/pm", "")
         .replace("a/p", "");
-    cleaned
-        .chars()
-        .any(|c| matches!(c, 'y' | 'm' | 'd' | 'h' | 's'))
+    let has_date = cleaned.contains('y') || cleaned.contains('d');
+    let has_time = has_elapsed_time || cleaned.contains('h') || cleaned.contains('s');
+    if has_date {
+        Some(ExcelDateStyle::DateOrDateTime)
+    } else if has_time {
+        Some(ExcelDateStyle::TimeOnly)
+    } else if cleaned.contains('m') {
+        Some(ExcelDateStyle::DateOrDateTime)
+    } else {
+        None
+    }
 }
 
-fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
+#[cfg(test)]
+fn is_custom_date_format_code(code: &str) -> bool {
+    classify_custom_date_format_code(code).is_some()
+}
+
+fn parse_date_style_indices(xml: &str) -> ZqlResult<HashMap<usize, ExcelDateStyle>> {
     let mut reader = Reader::from_str(xml);
-    let mut custom_date_fmts: HashMap<u32, bool> = HashMap::new();
-    let mut date_xf_indices: HashSet<usize> = HashSet::new();
+    let mut custom_date_fmts: HashMap<u32, Option<ExcelDateStyle>> = HashMap::new();
+    let mut date_xf_indices: HashMap<usize, ExcelDateStyle> = HashMap::new();
     let mut in_cell_xfs = false;
     let mut xf_index = 0usize;
     let mut buf = Vec::new();
@@ -668,7 +733,7 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
                         }
                     }
                     if let (Some(id), Some(code)) = (id, code) {
-                        custom_date_fmts.insert(id, is_custom_date_format_code(&code));
+                        custom_date_fmts.insert(id, classify_custom_date_format_code(&code));
                     }
                 }
                 b"cellXfs" => {
@@ -684,12 +749,16 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
                                 .and_then(|v| v.parse::<u32>().ok());
                         }
                     }
-                    if let Some(fid) = num_fmt_id
-                        && (is_builtin_date_num_fmt(fid)
-                            || custom_date_fmts.get(&fid).copied().unwrap_or(false))
-                        {
-                            date_xf_indices.insert(xf_index);
+                    if let Some(fid) = num_fmt_id {
+                        let style = custom_date_fmts
+                            .get(&fid)
+                            .copied()
+                            .flatten()
+                            .or_else(|| builtin_date_style_kind(fid));
+                        if let Some(kind) = style {
+                            date_xf_indices.insert(xf_index, kind);
                         }
+                    }
                     xf_index += 1;
                 }
                 _ => {}
@@ -709,20 +778,39 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashSet<usize>> {
 /// Excel 1900 date system upper bound (9999-12-31 is serial 2_958_465; cap conservatively
 /// well within `chrono::Duration::try_days` and `NaiveDate` range to prevent overflow panics).
 const MAX_EXCEL_SERIAL_DAYS: f64 = 2_958_466.0;
+/// Excel 1904 date system upper bound (9999-12-31 is serial 2_957_003).
+const MAX_EXCEL_1904_SERIAL_DAYS: f64 = 2_957_004.0;
 
 /// Convert Excel 1900-epoch serial date number (accounting for Excel's 1900 leap-year bug
 /// across days 1..=59 and midnight rollover when rounded seconds >= 86400) into ISO text.
 pub fn excel_serial_to_iso(serial: f64) -> Option<String> {
-    if !serial.is_finite() || serial < 0.0 || serial > MAX_EXCEL_SERIAL_DAYS {
+    excel_serial_to_iso_with_date_system(serial, false)
+}
+
+/// Convert Excel serial date number under either the 1900 (`use_1904 = false`) or 1904
+/// (`use_1904 = true`, `workbookPr date1904="1"`) date system into ISO text.
+pub fn excel_serial_to_iso_with_date_system(serial: f64, use_1904: bool) -> Option<String> {
+    let max_days = if use_1904 {
+        MAX_EXCEL_1904_SERIAL_DAYS
+    } else {
+        MAX_EXCEL_SERIAL_DAYS
+    };
+    if !serial.is_finite() || serial < 0.0 || serial > max_days {
         return None;
     }
     let days = serial.floor() as i64;
     let frac = (serial - (days as f64)).clamp(0.0, 1.0);
+    if !use_1904 && days == 0 && frac >= 1e-9 {
+        return excel_serial_to_time_iso(serial);
+    }
     let day_delta = Duration::try_days(days)?;
-    // Excel 1900 日期系统：
-    // - 1..=59 为 1900-01-01 .. 1900-02-28（基准 1899-12-31 + days）
-    // - 60 为 Excel 虚构的 1900-02-29，映射到 1900-02-28；>=61 基准 1899-12-30 + days（61 = 1900-03-01）
-    let base_date = if (1..60).contains(&days) {
+    let base_date = if use_1904 {
+        // Excel 1904 日期系统：序号 0 = 1904-01-01，无 1900 虚构闰日偏移（1904 本身是真实闰年）
+        NaiveDate::from_ymd_opt(1904, 1, 1)?.checked_add_signed(day_delta)?
+    } else if (1..60).contains(&days) {
+        // Excel 1900 日期系统：
+        // - 1..=59 为 1900-01-01 .. 1900-02-28（基准 1899-12-31 + days）
+        // - 60 为 Excel 虚构的 1900-02-29，映射到 1900-02-28；>=61 基准 1899-12-30 + days（61 = 1900-03-01）
         NaiveDate::from_ymd_opt(1899, 12, 31)?.checked_add_signed(day_delta)?
     } else {
         NaiveDate::from_ymd_opt(1899, 12, 30)?.checked_add_signed(day_delta)?
@@ -743,6 +831,31 @@ pub fn excel_serial_to_iso(serial: f64) -> Option<String> {
     let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(rem_secs as u32, 0)?;
     let dt = NaiveDateTime::new(final_date, time);
     Some(dt.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// Convert a pure-time Excel fractional serial (`0.0 <= serial < 1.0`) into `HH:MM:SS`.
+fn excel_serial_to_time_iso(serial: f64) -> Option<String> {
+    if !serial.is_finite() || serial < 0.0 || serial >= 1.0 {
+        return None;
+    }
+    let total_secs = (serial * 86_400.0).round() as i64;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    Some(format!("{hours:02}:{mins:02}:{secs:02}"))
+}
+
+fn decode_excel_date_cell(
+    serial: f64,
+    style: ExcelDateStyle,
+    use_1904: bool,
+) -> Option<String> {
+    match style {
+        ExcelDateStyle::TimeOnly if (0.0..1.0).contains(&serial) => {
+            excel_serial_to_time_iso(serial)
+        }
+        _ => excel_serial_to_iso_with_date_system(serial, use_1904),
+    }
 }
 
 /// 归一化 Excel 数值单元格中的纯整数浮点表示（如 `1.0` -> `1`、`42.00` -> `42`、`-0.0` -> `0`）。
@@ -784,7 +897,8 @@ fn normalize_numeric_cell(raw: &str) -> String {
 fn parse_sheet_rows(
     xml: &str,
     shared_strings: &[String],
-    date_styles: &HashSet<usize>,
+    date_styles: &HashMap<usize, ExcelDateStyle>,
+    use_1904: bool,
 ) -> ZqlResult<Vec<Vec<Option<String>>>> {
     let mut reader = Reader::from_str(xml);
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
@@ -862,12 +976,16 @@ fn parse_sheet_rows(
                         _ => {
                             if cur_val.is_empty() {
                                 None
-                            } else if cur_cell_style.is_some_and(|s| date_styles.contains(&s)) {
+                            } else if let Some(&date_style) =
+                                cur_cell_style.and_then(|s| date_styles.get(&s))
+                            {
                                 cur_val
                                     .trim()
                                     .parse::<f64>()
                                     .ok()
-                                    .and_then(excel_serial_to_iso)
+                                    .and_then(|serial| {
+                                        decode_excel_date_cell(serial, date_style, use_1904)
+                                    })
                                     .or_else(|| Some(cur_val.clone()))
                             } else {
                                 Some(normalize_numeric_cell(&cur_val))
@@ -923,7 +1041,7 @@ mod tests {
     #[test]
     fn oversized_column_reference_is_rejected_before_allocation() {
         let xml = r#"<worksheet><row><c r="ZZZZZZZZZZZZZZZZ1"><v>1</v></c></row></worksheet>"#;
-        assert!(parse_sheet_rows(xml, &[], &HashSet::new()).is_err());
+        assert!(parse_sheet_rows(xml, &[], &HashMap::new(), false).is_err());
     }
 
     #[test]
@@ -1156,10 +1274,10 @@ mod tests {
         assert_eq!(excel_serial_to_iso(2_958_465.0).as_deref(), Some("9999-12-31"));
 
         // Malicious worksheet with date-styled `<v>1e20</v>` gracefully falls back to raw text
-        let mut date_styles = HashSet::new();
-        date_styles.insert(1);
+        let mut date_styles = HashMap::new();
+        date_styles.insert(1, ExcelDateStyle::DateOrDateTime);
         let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>1e20</v></c></row></sheetData></worksheet>"#;
-        let rows = parse_sheet_rows(xml, &[], &date_styles).unwrap();
+        let rows = parse_sheet_rows(xml, &[], &date_styles, false).unwrap();
         assert_eq!(rows[0][0].as_deref(), Some("1e20"));
 
         // i64::MIN must not panic on abs() and must be serialized as inlineStr to preserve exact value
@@ -1179,5 +1297,57 @@ mod tests {
         // Phonetic <rPh><t> runs inside <si> must not pollute shared string values
         let sst = r#"<sst><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si></sst>"#;
         assert_eq!(parse_shared_strings(sst).unwrap(), vec!["東京"]);
+    }
+
+    #[test]
+    fn workbook_date1904_system_datetime_pure_time_and_leap_boundaries() {
+        fn build_date_workbook(date1904_attr: Option<&str>, day_serial: &str, dt_serial: &str, time_serial: &str) -> Vec<u8> {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let wb_pr = match date1904_attr {
+                Some(v) => format!(r#"<workbookPr date1904="{v}"/>"#),
+                None => String::new(),
+            };
+            let workbook_xml = format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{wb_pr}<sheets><sheet name="Sheet" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let entries = [
+                ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
+                ("xl/workbook.xml", workbook_xml),
+                ("xl/styles.xml", r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="22" applyNumberFormat="1"/><xf numFmtId="21" applyNumberFormat="1"/></cellXfs></styleSheet>"#.to_string()),
+                ("xl/worksheets/sheet1.xml", format!(
+                    r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                        <row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>dt</t></is></c><c r="C1" t="inlineStr"><is><t>t</t></is></c></row>
+                        <row r="2"><c r="A2" s="1"><v>{day_serial}</v></c><c r="B2" s="2"><v>{dt_serial}</v></c><c r="C2" s="3"><v>{time_serial}</v></c></row>
+                    </sheetData></worksheet>"#
+                )),
+            ];
+            for (name, body) in entries {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        }
+
+        let wb_1900 = read_xlsx(&build_date_workbook(Some("0"), "45292", "45292.5", "0.25")).unwrap();
+        let wb_1904_num = read_xlsx(&build_date_workbook(Some("1"), "43830", "43830.5", "0.25")).unwrap();
+        let wb_1904_bool = read_xlsx(&build_date_workbook(Some("true"), "43830", "43830.5", "0.25")).unwrap();
+        let wb_default = read_xlsx(&build_date_workbook(None, "45292", "45292.5", "0.25")).unwrap();
+
+        assert_eq!(wb_1900.rows[0][0].as_deref(), Some("2024-01-01"));
+        assert_eq!(wb_1900.rows[0][1].as_deref(), Some("2024-01-01 12:00:00"));
+        assert_eq!(wb_1900.rows[0][2].as_deref(), Some("06:00:00"));
+        assert_eq!(wb_1904_num.rows, wb_1900.rows);
+        assert_eq!(wb_1904_bool.rows, wb_1900.rows);
+        assert_eq!(wb_default.rows, wb_1900.rows);
+
+        // 1904 epoch start & real 1904 leap day vs 1900 boundary
+        assert_eq!(excel_serial_to_iso_with_date_system(0.0, true).as_deref(), Some("1904-01-01"));
+        assert_eq!(excel_serial_to_iso_with_date_system(59.0, true).as_deref(), Some("1904-02-29"));
+        assert_eq!(excel_serial_to_iso_with_date_system(60.0, true).as_deref(), Some("1904-03-01"));
+        assert_eq!(excel_serial_to_iso_with_date_system(43830.999999, true).as_deref(), Some("2024-01-02 00:00:00"));
+        assert_eq!(excel_serial_to_iso_with_date_system(59.0, false).as_deref(), Some("1900-02-28"));
+        assert_eq!(excel_serial_to_iso_with_date_system(61.0, false).as_deref(), Some("1900-03-01"));
+        assert_eq!(excel_serial_to_iso_with_date_system(0.5, false).as_deref(), Some("12:00:00"));
     }
 }

@@ -120,6 +120,11 @@ zql_core::define_messages! {
             "不允許批次修改主鍵欄位。",
             "Batch editing primary key columns is not allowed."
         ),
+        BatchErrGeneratedColumnForbidden => (
+            "不允许修改只读生成列。",
+            "不允許修改唯讀產生欄位。",
+            "Editing read-only generated columns is not allowed."
+        ),
         BatchErrEmptyStringForbidden => (
             "该列为非字符类型，不允许设为空字符串 \"\"。",
             "此欄位為非字元類型，不允許設為空字串 \"\"。",

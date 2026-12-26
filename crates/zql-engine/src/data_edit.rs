@@ -11,7 +11,9 @@ use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
 use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
-use zql_core::sql_export::{export_result_with_dialect, ExportOptions};
+use zql_core::sql_export::{
+    ExportOptions, export_result_with_dialect, unique_xml_tags, write_xml_row_into,
+};
 use zql_core::xlsx::XlsxStreamWriter;
 use zql_core::{
     CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExecutionGuard, ExportFormat,
@@ -297,7 +299,17 @@ impl DataEditService {
             }));
         }
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
-        let mut base_sql = format!("SELECT * FROM {qualified}");
+        let select_cols = if detail.columns.is_empty() {
+            "*".to_string()
+        } else {
+            detail
+                .columns
+                .iter()
+                .map(|c| dialect.quote_identifier(&c.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut base_sql = format!("SELECT {select_cols} FROM {qualified}");
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let mut bind_vals = Vec::new();
         if let Some(cur) = seek {
@@ -675,6 +687,8 @@ impl DataEditService {
                 // Optimistic concurrency: verify every original column still matches original_values
                 append_optimistic_where_clauses(
                     dialect.as_ref(),
+                    profile.db_type,
+                    &detail.columns,
                     &loc.keys,
                     &upd.original_values,
                     numbered,
@@ -721,6 +735,8 @@ impl DataEditService {
                 // Optimistic concurrency on DELETE: verify original_values match before deleting
                 append_optimistic_where_clauses(
                     dialect.as_ref(),
+                    profile.db_type,
+                    &detail.columns,
                     &loc.keys,
                     &del.original_values,
                     numbered,
@@ -1446,6 +1462,7 @@ enum StreamingExportState {
     Xml {
         writer: BufWriter<std::fs::File>,
         tags: Vec<String>,
+        columns: Vec<ResultColumn>,
         line: String,
     },
     Markdown {
@@ -1569,13 +1586,11 @@ impl StreamingExportSink {
                 writer
                     .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")
                     .map_err(Self::map_io)?;
-                let tags = columns
-                    .iter()
-                    .map(|c| stream_sanitize_xml_tag(&c.label))
-                    .collect();
+                let tags = unique_xml_tags(columns);
                 StreamingExportState::Xml {
                     writer,
                     tags,
+                    columns: columns.to_vec(),
                     line: String::with_capacity(256),
                 }
             }
@@ -1744,29 +1759,15 @@ impl StreamingExportSink {
                     writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
                 }
             }
-            StreamingExportState::Xml { writer, tags, line } => {
+            StreamingExportState::Xml {
+                writer,
+                tags,
+                columns,
+                line,
+            } => {
                 for row in rows {
                     line.clear();
-                    line.push_str("  <row>\n");
-                    for (i, tag) in tags.iter().enumerate() {
-                        match row.get(i).unwrap_or(&CellValue::Null) {
-                            CellValue::Null => {
-                                line.push_str("    <");
-                                line.push_str(tag);
-                                line.push_str(" nil=\"true\"/>\n");
-                            }
-                            val => {
-                                line.push_str("    <");
-                                line.push_str(tag);
-                                line.push('>');
-                                push_stream_xml_escaped(line, &val.as_display_string());
-                                line.push_str("</");
-                                line.push_str(tag);
-                                line.push_str(">\n");
-                            }
-                        }
-                    }
-                    line.push_str("  </row>\n");
+                    write_xml_row_into(line, tags, columns, row);
                     writer.write_all(line.as_bytes()).map_err(Self::map_io)?;
                 }
             }
@@ -1916,32 +1917,6 @@ fn stream_sql_literal(db_type: Option<DbType>, val: &CellValue) -> String {
     }
 }
 
-fn stream_sanitize_xml_tag(name: &str) -> String {
-    let mut out = String::new();
-    for (idx, ch) in name.chars().enumerate() {
-        let valid = if idx == 0 {
-            ch.is_ascii_alphabetic() || ch == '_'
-        } else {
-            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
-        };
-        out.push(if valid { ch } else { '_' });
-    }
-    if out.is_empty() { "col".into() } else { out }
-}
-
-fn push_stream_xml_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
 fn stream_escape_md(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('|', "\\|")
@@ -2062,7 +2037,7 @@ pub(crate) fn classify_column_filter_kind(type_name: &str) -> ColumnFilterKind {
     }
 }
 
-pub(crate) fn is_non_editable_binary_type(type_name: &str) -> bool {
+pub fn is_non_editable_binary_type(type_name: &str) -> bool {
     let lower = type_name.trim().to_ascii_lowercase();
     let base = lower.split(['(', ' ']).next().unwrap_or("").trim();
     matches!(
@@ -2079,6 +2054,27 @@ pub(crate) fn is_non_editable_binary_type(type_name: &str) -> bool {
             | "bfile"
             | "rowversion"
     ) || lower.starts_with("long raw")
+}
+
+/// Returns `true` when column metadata indicates a computed / generated column (VIRTUAL or STORED)
+/// that cannot be directly inserted or updated. Explicitly excludes `IDENTITY` and MySQL 8
+/// `DEFAULT_GENERATED` columns which are normal editable columns.
+pub fn is_generated_column(col: &ColumnInfo) -> bool {
+    let Some(extra) = col.extra.as_deref() else {
+        return false;
+    };
+    let upper = extra.trim().to_ascii_uppercase();
+    if upper.contains("IDENTITY") {
+        return false;
+    }
+    upper.contains("VIRTUAL GENERATED")
+        || upper.contains("STORED GENERATED")
+        || upper.contains("PERSISTENT GENERATED")
+        || upper.contains("GENERATED ALWAYS AS STORED")
+        || upper.contains("GENERATED ALWAYS AS VIRTUAL")
+        || upper == "VIRTUAL"
+        || upper == "STORED"
+        || upper.contains("COMPUTED")
 }
 
 fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> ZqlResult<()> {
@@ -2103,6 +2099,11 @@ fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> Zql
                 op, col_name,
             )));
         };
+        if is_generated_column(meta) {
+            return Err(ZqlError::bad_request(
+                crate::i18n::sql::format_generated_column_not_editable(&meta.name),
+            ));
+        }
         if is_non_editable_binary_type(&meta.type_name) && !val.is_null() {
             return Err(ZqlError::bad_request(format_binary_column_not_editable(
                 &meta.name,
@@ -2504,8 +2505,27 @@ fn same_schema(left: Option<&str>, right: Option<&str>) -> bool {
     }
 }
 
+/// Extract validated even-length uppercase hexadecimal digits from a driver binary display
+/// string (`0x...` or `\x...`). Returns `None` for any non-hex string so plain text values are
+/// never misinterpreted as binary.
+fn extract_hex_binary_digits(s: &str) -> Option<String> {
+    let hex = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .or_else(|| s.strip_prefix("\\x"))
+        .or_else(|| s.strip_prefix("\\X"))?;
+    if hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_optimistic_where_clauses(
     dialect: &dyn zql_dialects::DatabaseDialect,
+    db_type: DbType,
+    columns: &[ColumnInfo],
     pk_keys: &[(String, CellValue)],
     original_values: &HashMap<String, CellValue>,
     numbered: bool,
@@ -2513,6 +2533,10 @@ fn append_optimistic_where_clauses(
     binds: &mut Vec<CellValue>,
     where_parts: &mut Vec<String>,
 ) {
+    let col_types: HashMap<String, &str> = columns
+        .iter()
+        .map(|c| (c.name.to_ascii_lowercase(), c.type_name.as_str()))
+        .collect();
     let mut orig_cols: Vec<&String> = original_values.keys().collect();
     orig_cols.sort();
     for col in orig_cols {
@@ -2522,17 +2546,100 @@ fn append_optimistic_where_clauses(
         let orig_val = &original_values[col];
         let treat_as_null = orig_val.is_null()
             || (empty_is_null && matches!(orig_val, CellValue::String(s) if s.is_empty()));
+        let col_q = dialect.quote_identifier(col);
         if treat_as_null {
-            where_parts.push(format!("{} IS NULL", dialect.quote_identifier(col)));
-        } else {
-            binds.push(orig_val.clone());
-            let p = if numbered {
-                format!("${}", binds.len())
-            } else {
-                "?".into()
-            };
-            where_parts.push(format!("{} = {p}", dialect.quote_identifier(col)));
+            where_parts.push(format!("{col_q} IS NULL"));
+            continue;
         }
+
+        let binary_type = col_types
+            .get(&col.to_ascii_lowercase())
+            .copied()
+            .filter(|ty| is_non_editable_binary_type(ty));
+        if let Some(ty) = binary_type
+            && let CellValue::String(s) = orig_val
+            && let Some(hex_digits) = extract_hex_binary_digits(s)
+        {
+            match db_type {
+                // PostgreSQL driver's `adapt_pg_param` natively decodes `\x`/`0x` into `BYTEA` bytes.
+                DbType::PostgreSql => {
+                    binds.push(orig_val.clone());
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    where_parts.push(format!("{col_q} = {p}"));
+                }
+                DbType::Sqlite => {
+                    binds.push(CellValue::from(hex_digits));
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    where_parts.push(format!("{col_q} = unhex({p})"));
+                }
+                DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql => {
+                    binds.push(CellValue::from(hex_digits));
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    where_parts.push(format!("{col_q} = UNHEX({p})"));
+                }
+                DbType::SqlServer => {
+                    binds.push(CellValue::from(hex_digits));
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    let base = ty
+                        .trim()
+                        .to_ascii_lowercase()
+                        .split(['(', ' '])
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if base == "image" {
+                        where_parts.push(format!(
+                            "CAST({col_q} AS VARBINARY(MAX)) = CONVERT(VARBINARY(MAX), {p}, 2)"
+                        ));
+                    } else {
+                        where_parts.push(format!("{col_q} = CONVERT(VARBINARY(MAX), {p}, 2)"));
+                    }
+                }
+                DbType::H2 | DbType::Oracle | DbType::OceanBaseOracle | DbType::Dameng => {
+                    binds.push(CellValue::from(hex_digits));
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    where_parts.push(format!("{col_q} = HEXTORAW({p})"));
+                }
+                DbType::ClickHouse => {
+                    binds.push(orig_val.clone());
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    where_parts.push(format!("{col_q} = {p}"));
+                }
+            }
+            continue;
+        }
+
+        binds.push(orig_val.clone());
+        let p = if numbered {
+            format!("${}", binds.len())
+        } else {
+            "?".into()
+        };
+        where_parts.push(format!("{col_q} = {p}"));
     }
 }
 
@@ -2552,6 +2659,8 @@ mod tests {
 
         append_optimistic_where_clauses(
             ora.as_ref(),
+            DbType::Oracle,
+            &[],
             &[("id".into(), CellValue::Int(1))],
             &orig,
             false,
@@ -2769,5 +2878,327 @@ mod tests {
         assert!(
             parse_typed_filter_value("amount", ColumnFilterKind::Decimal, "NaN", false).is_err()
         );
+    }
+
+    #[test]
+    fn optimistic_where_handles_binary_columns_per_dialect_without_misclassifying_text_0x() {
+        let reg = DialectRegistry::new();
+        let cols = vec![
+            ColumnInfo {
+                name: "data".into(),
+                type_name: "BLOB".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+            ColumnInfo {
+                name: "note".into(),
+                type_name: "TEXT".into(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: true,
+                default_value: None,
+                primary_key: false,
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+            },
+        ];
+        let mut orig = HashMap::new();
+        orig.insert("data".into(), CellValue::from("0xabcd"));
+        orig.insert("note".into(), CellValue::from("0xABCD"));
+        let pk = vec![("id".to_string(), CellValue::Int(1))];
+
+        // SQLite: BLOB uses unhex(?), plain TEXT starting with 0x stays plain `= ?`
+        let sqlite = reg.dialect_for(DbType::Sqlite, "");
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        append_optimistic_where_clauses(
+            sqlite.as_ref(),
+            DbType::Sqlite,
+            &cols,
+            &pk,
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        );
+        assert_eq!(parts, vec!["\"data\" = unhex(?)", "\"note\" = ?"]);
+        assert_eq!(
+            binds,
+            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+        );
+
+        // MySQL: BLOB uses UNHEX(?), plain TEXT stays `= ?`
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        append_optimistic_where_clauses(
+            mysql.as_ref(),
+            DbType::MySql,
+            &cols,
+            &pk,
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        );
+        assert_eq!(parts, vec!["`data` = UNHEX(?)", "`note` = ?"]);
+        assert_eq!(
+            binds,
+            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+        );
+
+        // MSSQL: VARBINARY/BLOB uses CONVERT(VARBINARY(MAX), ?, 2), plain TEXT stays `= ?`
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        let (mut binds, mut parts) = (Vec::new(), Vec::new());
+        append_optimistic_where_clauses(
+            mssql.as_ref(),
+            DbType::SqlServer,
+            &cols,
+            &pk,
+            &orig,
+            false,
+            false,
+            &mut binds,
+            &mut parts,
+        );
+        assert_eq!(
+            parts,
+            vec![
+                "[data] = CONVERT(VARBINARY(MAX), ?, 2)",
+                "[note] = ?",
+            ]
+        );
+        assert_eq!(
+            binds,
+            vec![CellValue::from("ABCD"), CellValue::from("0xABCD")]
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_generated_columns_blob_delete_and_streaming_xml_regressions() {
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-data-edit-reg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("edit.db");
+
+        let store = Arc::new(Store::open_in_memory("data-edit-reg-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let svc = DataEditService::new(store.clone(), pools.clone(), dialects, metadata);
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "sqlite-edit".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let exec = |sql: &str| {
+            let pools = pools.clone();
+            let cid = conn.id;
+            let sql = sql.to_string();
+            async move {
+                let p = pools.borrow(cid).await.unwrap();
+                p.session()
+                    .execute_update(&sql, &[], 10, CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // #07: Virtual & stored generated columns (including one BEFORE primary key)
+        exec(
+            "CREATE TABLE gen_items (\
+                calc_before INT GENERATED ALWAYS AS (val + 1) VIRTUAL, \
+                id INTEGER PRIMARY KEY, \
+                calc_mid INT GENERATED ALWAYS AS (id + 10) STORED, \
+                val INT NOT NULL\
+            )",
+        )
+        .await;
+        exec("INSERT INTO gen_items (id, val) VALUES (1, 92)").await;
+
+        let req = TableDataRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "gen_items".into(),
+            ..Default::default()
+        };
+        let lazy_page = svc.browse_table_lazy(&req).await.unwrap();
+        assert_eq!(lazy_page.columns.len(), 4);
+        assert_eq!(lazy_page.rows[0].len(), 4);
+        let val_pos = lazy_page.columns.iter().position(|c| c.name == "val").unwrap();
+        let id_pos = lazy_page.columns.iter().position(|c| c.name == "id").unwrap();
+        assert_eq!(lazy_page.rows[0][val_pos], CellValue::Int(92));
+        assert_eq!(lazy_page.rows[0][id_pos], CellValue::Int(1));
+        assert!(is_generated_column(&lazy_page.columns[0]));
+        assert!(is_generated_column(&lazy_page.columns[2]));
+        assert!(!is_generated_column(&lazy_page.columns[val_pos]));
+
+        let full_page = svc.browse_table(&req).await.unwrap();
+        let loc = full_page.row_locators[0].clone().unwrap();
+
+        // Reject updating a generated column
+        let bad_upd = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "gen_items".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: loc.clone(),
+                original_values: HashMap::from([("calc_mid".into(), CellValue::Int(11))]),
+                updates: HashMap::from([("calc_mid".into(), CellValue::Int(99))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.commit_changes(&bad_upd).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+
+        // Updating non-generated `val` succeeds and recalculates generated columns cleanly
+        let good_upd = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "gen_items".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: loc,
+                original_values: HashMap::from([("val".into(), CellValue::Int(92))]),
+                updates: HashMap::from([("val".into(), CellValue::Int(100))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(svc.commit_changes(&good_upd).await.unwrap().updated, 1);
+
+        // #20: BLOB deletion succeeds when unchanged, conflicts when modified, and plain TEXT "0xABCD" stays text
+        exec("CREATE TABLE blob_items (id INTEGER PRIMARY KEY, data BLOB, note TEXT)").await;
+        exec("INSERT INTO blob_items VALUES (1, X'ABCD', '0xABCD')").await;
+        exec("INSERT INTO blob_items VALUES (2, X'', '0x1234')").await;
+        exec("INSERT INTO blob_items VALUES (3, X'ABCD', '0x9999')").await;
+
+        let blob_req = TableDataRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "blob_items".into(),
+            ..Default::default()
+        };
+        let blob_page = svc.browse_table(&blob_req).await.unwrap();
+        let row_map = |idx: usize| -> HashMap<String, CellValue> {
+            blob_page
+                .columns
+                .iter()
+                .zip(&blob_page.rows[idx])
+                .map(|(c, v)| (c.name.clone(), v.clone()))
+                .collect()
+        };
+
+        // Delete unchanged non-empty BLOB + TEXT "0xABCD" -> succeeds
+        let del1 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "blob_items".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: blob_page.row_locators[0].clone().unwrap(),
+                original_values: row_map(0),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(svc.commit_changes(&del1).await.unwrap().deleted, 1);
+
+        // Delete unchanged empty BLOB X'' -> succeeds
+        let del2 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "blob_items".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: blob_page.row_locators[1].clone().unwrap(),
+                original_values: row_map(1),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(svc.commit_changes(&del2).await.unwrap().deleted, 1);
+
+        // Concurrent BLOB mutation on row 3 -> MUST trigger DataEditConflict
+        exec("UPDATE blob_items SET data = X'ABCE' WHERE id = 3").await;
+        let del3 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "blob_items".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: blob_page.row_locators[2].clone().unwrap(),
+                original_values: row_map(2),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.commit_changes(&del3).await.unwrap_err().code,
+            ErrorCode::DataEditConflict
+        );
+
+        // #29: Streaming XML export preserves distinct Chinese columns & strips illegal control chars
+        let xml_path = dir.join("stream.xml");
+        let export_req = QueryExportRequest {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            sql: "SELECT 'A' || char(1) || 'B' AS \"姓名\", '上海' AS \"地址\"".into(),
+            format: ExportFormat::Xml,
+            target_table: None,
+            csv_bom: false,
+            max_rows: Some(100),
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        };
+        let summary = svc
+            .export_query_to_file(&export_req, &xml_path, false)
+            .await
+            .unwrap();
+        assert_eq!(summary.row_count, 1);
+        let xml = std::fs::read_to_string(&xml_path).unwrap();
+        assert!(!xml.contains('\u{1}'), "xml:\n{xml}");
+        assert!(xml.contains("<姓名>AB</姓名>"), "xml:\n{xml}");
+        assert!(xml.contains("<地址>上海</地址>"), "xml:\n{xml}");
+        let expected_cols = ["姓名", "地址"].map(|s| ResultColumn {
+            key: s.into(),
+            label: s.into(),
+            type_name: None,
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+            remarks: None,
+        });
+        let expected_xml = zql_core::sql_export::format_xml(
+            &expected_cols,
+            &[vec![CellValue::from("A\u{1}B"), CellValue::from("上海")]],
+        );
+        assert_eq!(xml, expected_xml);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

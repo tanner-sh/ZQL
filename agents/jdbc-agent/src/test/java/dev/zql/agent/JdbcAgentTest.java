@@ -1786,6 +1786,104 @@ public class JdbcAgentTest {
         assertEquals(-32000, lobErr.code);
         assertTrue(clobFreed.get(), "Oversized DBMS_METADATA Clob must be freed in finally");
         assertEquals(0, getStringCalls.get(), "queryDbmsMetadataDdl must never re-read column 1 via rs.getString(1)");
+
+        // #04: H2 fallback inspectDdl includes standalone unique indexes without duplicating PK index
+        String h2IdxSid = openH2Session();
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2IdxSid,
+            "sql", "CREATE TABLE IDX_USERS (ID INT PRIMARY KEY, CODE VARCHAR(64))"
+        ));
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2IdxSid,
+            "sql", "CREATE UNIQUE INDEX IDX_USERS_CODE ON IDX_USERS (CODE)"
+        ));
+        Map<String, Object> h2IdxDdlRes = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", h2IdxSid,
+            "namespace", "PUBLIC",
+            "objectName", "IDX_USERS",
+            "objectType", "TABLE"
+        ));
+        String h2IdxDdl = (String) h2IdxDdlRes.get("ddl");
+        assertNotNull(h2IdxDdl);
+        assertTrue(h2IdxDdl.contains("CREATE TABLE \"PUBLIC\".\"IDX_USERS\""), h2IdxDdl);
+        assertTrue(h2IdxDdl.contains("CREATE UNIQUE INDEX \"IDX_USERS_CODE\" ON \"PUBLIC\".\"IDX_USERS\" (\"CODE\");"), h2IdxDdl);
+
+        // #04: Oracle/DM DBMS_METADATA TABLE DDL appends standalone non-constraint index DDLs
+        Connection oraIdxConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> {
+                    String sql = (String) args[0];
+                    if (sql.contains("ALL_INDEXES")) {
+                        AtomicInteger idxRow = new AtomicInteger(-1);
+                        ResultSet idxRs = (ResultSet) Proxy.newProxyInstance(
+                            ResultSet.class.getClassLoader(),
+                            new Class<?>[] {ResultSet.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "next" -> idxRow.incrementAndGet() == 0;
+                                case "getString" -> ((Integer) a2[0]) == 1 ? "HR" : "USERS_BY_CODE";
+                                case "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                        yield Proxy.newProxyInstance(
+                            PreparedStatement.class.getClassLoader(),
+                            new Class<?>[] {PreparedStatement.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "executeQuery" -> idxRs;
+                                case "setString", "setNull", "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                    }
+                    AtomicReference<String> objTypeArg = new AtomicReference<>();
+                    yield Proxy.newProxyInstance(
+                        PreparedStatement.class.getClassLoader(),
+                        new Class<?>[] {PreparedStatement.class},
+                        (p2, m2, a2) -> switch (m2.getName()) {
+                            case "setString" -> {
+                                if ((Integer) a2[0] == 1) {
+                                    objTypeArg.set((String) a2[1]);
+                                }
+                                yield null;
+                            }
+                            case "executeQuery" -> {
+                                String body = "INDEX".equals(objTypeArg.get())
+                                    ? "CREATE UNIQUE INDEX \"HR\".\"USERS_BY_CODE\" ON \"HR\".\"USERS\" (\"CODE\")"
+                                    : "CREATE TABLE \"HR\".\"USERS\" (\"ID\" NUMBER PRIMARY KEY, \"CODE\" VARCHAR2(64))";
+                                AtomicInteger r = new AtomicInteger(-1);
+                                yield Proxy.newProxyInstance(
+                                    ResultSet.class.getClassLoader(),
+                                    new Class<?>[] {ResultSet.class},
+                                    (p3, m3, a3) -> switch (m3.getName()) {
+                                        case "next" -> r.incrementAndGet() == 0;
+                                        case "getObject" -> body;
+                                        case "close" -> null;
+                                        default -> defaultReturn(m3.getReturnType());
+                                    }
+                                );
+                            }
+                            case "setNull", "close" -> null;
+                            default -> defaultReturn(m2.getReturnType());
+                        }
+                    );
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String oraIdxSid = manager.registerSessionForTest("oracle", oraIdxConn);
+        Map<String, Object> oraIdxDdlRes = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", oraIdxSid,
+            "namespace", "HR",
+            "objectName", "USERS",
+            "objectType", "TABLE"
+        ));
+        String oraIdxDdl = (String) oraIdxDdlRes.get("ddl");
+        assertNotNull(oraIdxDdl);
+        assertTrue(oraIdxDdl.contains("CREATE TABLE \"HR\".\"USERS\""), oraIdxDdl);
+        assertTrue(oraIdxDdl.contains("CREATE UNIQUE INDEX \"HR\".\"USERS_BY_CODE\""), oraIdxDdl);
     }
 
     private static ResultSet strictOrderedResultSet(

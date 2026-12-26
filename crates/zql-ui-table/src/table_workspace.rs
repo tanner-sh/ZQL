@@ -16,7 +16,8 @@ use crate::{
             format_export_truncated, format_filter_invalid_val, format_filter_unknown_col,
             format_filtered_count_recalc_label, format_filtered_rows_status,
             format_import_file_too_large, format_import_modal_title, format_import_preview_ok,
-            format_import_staged_status, format_import_stream_done, format_loaded_page_status,
+            format_import_staged_status, format_import_stream_done_with_skipped,
+            format_loaded_page_status,
             format_page_size_label, format_page_summary, format_prod_commit_action,
             format_prod_commit_detail, format_prod_count_action, format_prod_count_detail,
             format_prod_export_action, format_prod_export_detail, format_prod_import_action,
@@ -2665,8 +2666,9 @@ impl TableWorkspaceView {
                 }
                 match res {
                     Ok(result) => {
-                        let msg = format_import_stream_done(
+                        let msg = format_import_stream_done_with_skipped(
                             result.rows_imported,
+                            result.rows_skipped,
                             result.statements_executed,
                             status_locale,
                         );

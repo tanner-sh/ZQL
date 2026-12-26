@@ -39,7 +39,11 @@ use zql_core::{
     i18n::{Locale, current_locale},
     sql_export::format_sql_inserts_quoted,
 };
-use zql_engine::{DataChangeBatch, RowDeleteChange, RowUpdateChange};
+use zql_engine::{
+    DataChangeBatch, RowDeleteChange, RowUpdateChange,
+    data_edit::is_generated_column,
+    import::json_raw_value_to_cell,
+};
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, ConflictCellDisplay, ConflictColumnRow, ConflictModalSpec, FONT_GRID,
     FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, MODAL_FORM_WIDTH, ModalShell,
@@ -775,6 +779,9 @@ impl StagedEditStore {
         let Some(col) = self.columns.get(col_idx) else {
             return false;
         };
+        if is_generated_column(col) {
+            return false;
+        }
         if self.cell_value(visual_row, col_idx) == new_val {
             return false;
         }
@@ -970,7 +977,7 @@ impl StagedEditStore {
             return 0;
         };
         let canonical = self.columns[col_idx].name.clone();
-        if self.is_primary_key_column(&canonical) {
+        if self.is_primary_key_column(&canonical) || is_generated_column(&self.columns[col_idx]) {
             return 0;
         }
         let (existing_targets, insert_targets) = self.eligible_batch_targets();
@@ -1008,6 +1015,9 @@ impl StagedEditStore {
         let col = self.columns[col_idx].clone();
         if self.is_primary_key_column(&col.name) {
             return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
+        }
+        if is_generated_column(&col) {
+            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
         }
         let (existing_targets, insert_targets) = self.eligible_batch_targets();
         let total = existing_targets.len() + insert_targets.len();
@@ -1053,6 +1063,9 @@ impl StagedEditStore {
         let col = self.columns[col_idx].clone();
         if self.is_primary_key_column(&col.name) {
             return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
+        }
+        if is_generated_column(&col) {
+            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
         }
         let (existing_targets, insert_targets) = self.eligible_batch_targets();
         let total = existing_targets.len() + insert_targets.len();
@@ -1130,6 +1143,9 @@ impl StagedEditStore {
             }
             let mut map = HashMap::new();
             for (c_idx, col) in self.columns.iter().enumerate() {
+                if is_generated_column(col) {
+                    continue;
+                }
                 if col.auto_increment || self.is_primary_key_column(&col.name) {
                     map.insert(col.name.clone(), CellValue::Null);
                 } else {
@@ -1171,7 +1187,9 @@ impl StagedEditStore {
             let row_key = RowKey::Inserted(ins.client_id.clone());
             for (c_idx, col) in self.columns.iter().enumerate() {
                 let val = lookup_map_ci(&ins.values, &col.name).unwrap_or(&CellValue::Null);
-                if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
+                if (col.auto_increment || col.default_value.is_some() || is_generated_column(col))
+                    && val.is_null()
+                {
                     continue;
                 }
                 if let Err(msg) = validate_cell_value(col, val, db_type, true) {
@@ -1231,7 +1249,9 @@ impl StagedEditStore {
         for (i_idx, ins) in self.inserts.iter().enumerate() {
             for col in &self.columns {
                 let val = lookup_map_ci(&ins.values, &col.name).unwrap_or(&CellValue::Null);
-                if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
+                if (col.auto_increment || col.default_value.is_some() || is_generated_column(col))
+                    && val.is_null()
+                {
                     continue;
                 }
                 if let Err(msg) = validate_cell_value(col, val, self.db_type, true) {
@@ -1266,9 +1286,13 @@ impl StagedEditStore {
             let mut clean = HashMap::new();
             for col in &self.columns {
                 if let Some(val) = lookup_map_ci(&ins.values, &col.name) {
-                    // Omit auto-increment or DEFAULT columns left unset/NULL so the database
-                    // evaluates native DEFAULT expressions (P1-02).
-                    if (col.auto_increment || col.default_value.is_some()) && val.is_null() {
+                    // Omit auto-increment, DEFAULT, or generated columns left unset/NULL so the
+                    // database evaluates native expressions (P1-02 / #07).
+                    if (col.auto_increment
+                        || col.default_value.is_some()
+                        || is_generated_column(col))
+                        && val.is_null()
+                    {
                         continue;
                     }
                     clean.insert(col.name.clone(), val.clone());
@@ -1450,6 +1474,12 @@ pub fn validate_cell_value(
         CellValue::String(s) if s.is_empty() && is_oracle_empty_string_dialect(db_type) => true,
         _ => false,
     };
+    if is_generated_column(col) {
+        if treated_as_null && is_insert {
+            return Ok(());
+        }
+        return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
+    }
     if treated_as_null {
         let has_fallback = is_insert && (col.auto_increment || col.default_value.is_some());
         if !col.nullable && !has_fallback {
@@ -2062,6 +2092,8 @@ pub fn parse_small_csv_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String
 }
 
 /// Parse small JSON bytes (<= 10 MiB, array of objects) into staged insert row maps.
+/// Uses `serde_json::value::RawValue` and shares `json_raw_value_to_cell` with direct import
+/// so unsigned / large integers (> i64::MAX) never suffer silent IEEE-754 f64 precision loss.
 pub fn parse_small_json_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<String, CellValue>>> {
     let locale = current_locale();
     if bytes.len() > SMALL_IMPORT_STAGE_LIMIT_BYTES {
@@ -2069,34 +2101,27 @@ pub fn parse_small_json_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<Strin
             EditableTableMsg::ErrJsonTooLarge.get(locale),
         ));
     }
-    let parsed: serde_json::Value = serde_json::from_slice(bytes)
+    let root: Box<serde_json::value::RawValue> = serde_json::from_slice(bytes)
         .map_err(|e| ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale)))?;
-    let arr = parsed
-        .as_array()
-        .ok_or_else(|| ZqlError::bad_request(EditableTableMsg::ErrJsonNotArray.get(locale)))?;
+    if !root.get().trim_start().starts_with('[') {
+        return Err(ZqlError::bad_request(
+            EditableTableMsg::ErrJsonNotArray.get(locale),
+        ));
+    }
+    let arr: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(root.get())
+        .map_err(|e| ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale)))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let Some(obj) = item.as_object() else {
+        if !item.get().trim_start().starts_with('{') {
             continue;
-        };
-        let mut map = HashMap::new();
-        for (k, v) in obj {
-            let cell = match v {
-                serde_json::Value::Null => CellValue::Null,
-                serde_json::Value::Bool(b) => CellValue::Bool(*b),
-                serde_json::Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        CellValue::Int(i)
-                    } else if let Some(f) = n.as_f64() {
-                        CellValue::Float(f)
-                    } else {
-                        CellValue::from_string(n.to_string())
-                    }
-                }
-                serde_json::Value::String(s) => CellValue::from_string(s.as_str()),
-                other => CellValue::from_string(other.to_string()),
-            };
-            map.insert(k.clone(), cell);
+        }
+        let obj: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(item.get())
+                .map_err(|e| ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale)))?;
+        let mut map = HashMap::with_capacity(obj.len());
+        for (k, raw) in obj {
+            let cell = json_raw_value_to_cell(&raw)?;
+            map.insert(k, cell);
         }
         out.push(map);
     }
@@ -2799,9 +2824,10 @@ impl TableDelegate for EditableTableDelegate {
             .unwrap_or(&CellValue::Null);
         let dirty = self.store.is_cell_dirty(row_ix, data_idx);
         let invalid_err = self.store.validation_error_at(row_ix, data_idx).map(ToString::to_string);
-        let editable = self.store.editable && !is_deleted;
         let oracle_hint = self.store.is_oracle_empty_string_hint();
         let col_info = self.store.columns.get(data_idx);
+        let col_generated = col_info.is_some_and(is_generated_column);
+        let editable = self.store.editable && !is_deleted && !col_generated;
         let col_meta = self
             .store
             .col_meta
@@ -3429,6 +3455,7 @@ impl EditableTableView {
             .iter()
             .find(|c| {
                 !c.primary_key
+                    && !is_generated_column(c)
                     && !page
                         .primary_keys
                         .iter()
@@ -3480,15 +3507,17 @@ impl EditableTableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (editable, is_deleted, current_val, col_type) = self.with_store(cx, |s| {
+        let (editable, is_deleted, is_generated, current_val, col_type) = self.with_store(cx, |s| {
+            let col = s.columns.get(data_idx);
             (
                 s.editable,
                 s.is_row_deleted(row_ix),
+                col.is_some_and(is_generated_column),
                 s.cell_value(row_ix, data_idx),
-                s.columns.get(data_idx).map(|c| c.type_name.clone()),
+                col.map(|c| c.type_name.clone()),
             )
         });
-        if !editable || is_deleted {
+        if !editable || is_deleted || is_generated {
             return;
         }
         let text = current_val.as_display_string();
@@ -3727,6 +3756,7 @@ impl EditableTableView {
                     (
                         c.name.clone(),
                         s.is_primary_key_column(&c.name),
+                        is_generated_column(c),
                         c.nullable,
                         supports_empty_string_value(&c.type_name),
                     )
@@ -3746,11 +3776,12 @@ impl EditableTableView {
             .batch_col
             .as_deref()
             .and_then(|wanted| columns.iter().find(|(n, ..)| n.eq_ignore_ascii_case(wanted)))
-            .or_else(|| columns.iter().find(|(_, is_pk, ..)| !*is_pk))
+            .or_else(|| columns.iter().find(|(_, is_pk, is_gen, ..)| !*is_pk && !*is_gen))
             .or_else(|| columns.first())
             .cloned();
-        let (target_col, target_is_pk, target_nullable, target_supports_empty) = target_col_meta
-            .unwrap_or_else(|| (String::new(), false, false, false));
+        let (target_col, target_is_pk, target_is_gen, target_nullable, target_supports_empty) =
+            target_col_meta.unwrap_or_else(|| (String::new(), false, false, false, false));
+        let target_locked = target_is_pk || target_is_gen;
         let entity = cx.entity().clone();
         let cols_menu = columns;
 
@@ -3811,18 +3842,20 @@ impl EditableTableView {
                                     move |mut menu: PopupMenu, _, _| {
                                         menu =
                                             menu.min_w(px(184.0)).max_h(px(260.0)).scrollable(true);
-                                        for (c, is_pk, _, _) in &cols_menu {
+                                        for (c, is_pk, is_gen, _, _) in &cols_menu {
                                             let cv = c.clone();
                                             let e = entity.clone();
                                             let label = if *is_pk {
                                                 format!("{c} (PK)")
+                                            } else if *is_gen {
+                                                format!("{c} (GEN)")
                                             } else {
                                                 c.clone()
                                             };
                                             menu = menu.item(
                                                 PopupMenuItem::new(label)
                                                     .checked(current_col == *c)
-                                                    .disabled(*is_pk)
+                                                    .disabled(*is_pk || *is_gen)
                                                     .on_click(move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
                                                             this.batch_col = Some(cv.clone());
@@ -3848,7 +3881,7 @@ impl EditableTableView {
                                 .secondary()
                                 .small()
                                 .label(EditableTableMsg::BatchApply.get(locale))
-                                .disabled(!editable || target_col.is_empty() || target_is_pk)
+                                .disabled(!editable || target_col.is_empty() || target_locked)
                                 .on_click(cx.listener({
                                     let col = target_col.clone();
                                     move |this, _, _, cx| {
@@ -3885,7 +3918,7 @@ impl EditableTableView {
                                 .disabled(
                                     !editable
                                         || target_col.is_empty()
-                                        || target_is_pk
+                                        || target_locked
                                         || !target_nullable,
                                 )
                                 .on_click(cx.listener({
@@ -3926,7 +3959,7 @@ impl EditableTableView {
                                 .disabled(
                                     !editable
                                         || target_col.is_empty()
-                                        || target_is_pk
+                                        || target_locked
                                         || !target_supports_empty
                                         || (oracle_hint && !target_nullable),
                                 )
@@ -4018,11 +4051,13 @@ impl EditableTableView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let modal = self.cell_modal.as_ref()?;
-        let (editable, oracle_hint) =
-            self.with_store(cx, |s| (s.editable, s.is_oracle_empty_string_hint()));
+        let col_idx = modal.col_idx;
+        let (editable, oracle_hint) = self.with_store(cx, |s| {
+            let col_generated = s.columns.get(col_idx).is_some_and(is_generated_column);
+            (s.editable && !col_generated, s.is_oracle_empty_string_hint())
+        });
         let col_name = modal.column_name.clone();
         let row_ix = modal.visual_row;
-        let col_idx = modal.col_idx;
         let nullable = modal.nullable;
         let supports_empty = modal.supports_empty;
         let json_mode = modal.json_mode;
@@ -5517,5 +5552,133 @@ mod tests {
         assert!(store2.inserts.is_empty());
         assert!(store2.deletes.is_empty());
         assert!(!store2.has_pending_changes());
+    }
+
+    #[test]
+    fn json_staging_preserves_large_u64_and_generated_columns_are_readonly_with_aligned_locators() {
+        // #09: parse_small_json_for_staging preserves u64 > i64::MAX without f64 rounding
+        let staged = parse_small_json_for_staging(
+            br#"[{"id":18446744073709551615,"neg":-9223372036854775809,"small":42,"ratio":1.5}]"#,
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(
+            staged[0].get("id"),
+            Some(&CellValue::from_string("18446744073709551615"))
+        );
+        assert_eq!(
+            staged[0].get("neg"),
+            Some(&CellValue::from_string("-9223372036854775809"))
+        );
+        assert_eq!(staged[0].get("small"), Some(&CellValue::Int(42)));
+        assert_eq!(staged[0].get("ratio"), Some(&CellValue::Float(1.5)));
+
+        // #07: generated column before primary key keeps cell values & materialized RowLocator aligned
+        let page = TablePage {
+            schema_name: Some("main".into()),
+            table_name: "gen_items".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "calc_v".into(),
+                    type_name: "INT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: Some("VIRTUAL GENERATED".into()),
+                },
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "INTEGER".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+                ColumnInfo {
+                    name: "calc_s".into(),
+                    type_name: "INT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: true,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: Some("STORED GENERATED".into()),
+                },
+                ColumnInfo {
+                    name: "val".into(),
+                    type_name: "INT".into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: false,
+                    default_value: None,
+                    primary_key: false,
+                    auto_increment: false,
+                    remarks: None,
+                    extra: None,
+                },
+            ],
+            rows: CellRows::from_rows(vec![vec![
+                CellValue::Int(93),
+                CellValue::Int(1),
+                CellValue::Int(11),
+                CellValue::Int(92),
+            ]]),
+            row_locators: Vec::new(),
+            primary_keys: vec!["id".into()],
+            editable: true,
+            edit_disabled_reason: None,
+            next_cursor: None,
+            prev_cursor: None,
+            has_more: false,
+            elapsed_ms: 1,
+        };
+        let mut store = StagedEditStore::default();
+        store.load_page(DbType::Sqlite, page, vec![]);
+
+        assert_eq!(store.cell_value(0, 0), CellValue::Int(93));
+        assert_eq!(store.cell_value(0, 1), CellValue::Int(1));
+        assert_eq!(store.cell_value(0, 2), CellValue::Int(11));
+        assert_eq!(store.cell_value(0, 3), CellValue::Int(92));
+
+        // Direct edit & batch edit on generated columns must be blocked
+        assert!(!store.set_cell(0, 0, CellValue::Int(999)));
+        assert!(!store.set_cell(0, 2, CellValue::Int(999)));
+        store.toggle_select_row(0);
+        assert_eq!(store.batch_update_column("calc_v", CellValue::Int(999)), 0);
+        assert!(store.batch_update_column_from_input("calc_s", "999").is_err());
+
+        // Duplicating row omits generated columns
+        assert_eq!(store.batch_duplicate_selected(), 1);
+        assert!(!store.inserts[0].values.contains_key("calc_v"));
+        assert!(!store.inserts[0].values.contains_key("calc_s"));
+        assert_eq!(store.inserts[0].values.get("val"), Some(&CellValue::Int(92)));
+        store.discard_all();
+
+        // Editing `val` and materializing lazy RowLocator encodes PK `id=1` (index 1), not `calc_v=93`
+        assert!(store.set_cell(0, 3, CellValue::Int(100)));
+        let mut captured_pk: Option<(String, CellValue)> = None;
+        store.materialize_missing_locators(7, |_, _, _, row, pk_cols| {
+            assert_eq!(pk_cols, &[("id".to_string(), 1usize)]);
+            captured_pk = Some((pk_cols[0].0.clone(), row[pk_cols[0].1].clone()));
+            Some("tok-1".into())
+        });
+        assert_eq!(captured_pk, Some(("id".into(), CellValue::Int(1))));
+        let batch = store.to_change_batch(7, None).unwrap();
+        assert_eq!(batch.updates.len(), 1);
+        assert_eq!(batch.updates[0].row_locator, "tok-1");
+        assert_eq!(
+            batch.updates[0].original_values.get("val"),
+            Some(&CellValue::Int(92))
+        );
     }
 }

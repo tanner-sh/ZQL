@@ -189,6 +189,8 @@ mod tests {
                 table_workspace::format_prod_import_detail("Insert", "Csv", loc),
                 table_workspace::format_import_stream_done(1, 1, loc),
                 table_workspace::format_import_stream_done(50, 50, loc),
+                table_workspace::format_import_stream_done_with_skipped(1, 1, 1, loc),
+                table_workspace::format_import_stream_done_with_skipped(10, 3, 1, loc),
                 table_workspace::format_badge_insert_count(2, loc),
                 table_workspace::format_badge_update_count(3, loc),
                 table_workspace::format_badge_modify_count(3, loc),

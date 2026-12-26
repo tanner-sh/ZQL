@@ -15,7 +15,7 @@ use gpui_kit::{
 use zql_core::i18n::Locale;
 use zql_core::{
     CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
-    sql_export::{ExportOptions, export_result_to_file_with_dialect},
+    sql_export::{ExportOptions, export_result_to_file_with_cancel},
 };
 use zql_engine::{EngineHub, QueryExportRequest, SqlExecutionRegistry};
 use zql_ui_shell::{
@@ -640,30 +640,29 @@ impl SqlExportModal {
                                 if let Some(parent) = target_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                let bytes = if let Some(ref selected) = selected_override {
-                                    export_result_to_file_with_dialect(
+                                // 取消决策统一在 `.part` 重命名发布前完成：若中途取消仅删除本次 `.part`
+                                // 临时文件并保留既有目标文件；一旦发布成功即返回 `Some(bytes)` 且绝不再删除目标路径。
+                                if let Some(ref selected) = selected_override {
+                                    export_result_to_file_with_cancel(
                                         &target_path,
                                         format,
                                         &res.columns,
                                         selected.as_slice(),
                                         &opts,
                                         db_type,
-                                    )?
+                                        &flag_bg,
+                                    )
                                 } else {
-                                    export_result_to_file_with_dialect(
+                                    export_result_to_file_with_cancel(
                                         &target_path,
                                         format,
                                         &res.columns,
                                         &res.rows,
                                         &opts,
                                         db_type,
-                                    )?
-                                };
-                                if flag_bg.load(Ordering::SeqCst) {
-                                    let _ = std::fs::remove_file(&target_path);
-                                    return Ok(None);
+                                        &flag_bg,
+                                    )
                                 }
-                                Ok::<Option<u64>, zql_core::ZqlError>(Some(bytes))
                             })
                         })
                         .await;
