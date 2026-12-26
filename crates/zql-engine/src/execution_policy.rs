@@ -13,11 +13,10 @@ use zql_dialects::{
 static DIALECT_REGISTRY: OnceLock<DialectRegistry> = OnceLock::new();
 
 fn dialect_ddl_commits_implicitly(db_type: DbType) -> bool {
-    db_type == DbType::H2
-        || DIALECT_REGISTRY
-            .get_or_init(DialectRegistry::new)
-            .dialect_for(db_type, "")
-            .ddl_commits_implicitly()
+    DIALECT_REGISTRY
+        .get_or_init(DialectRegistry::new)
+        .dialect_for(db_type, "")
+        .ddl_commits_implicitly()
 }
 
 fn tokens(sql: &str) -> ZqlResult<Vec<Token>> {

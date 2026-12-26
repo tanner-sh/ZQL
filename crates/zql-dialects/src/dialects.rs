@@ -1578,6 +1578,7 @@ impl DatabaseDialect for H2Dialect {
         db_type == DbType::H2 || jdbc_url.to_ascii_lowercase().starts_with("jdbc:h2:")
     }
     fn fold_unquoted_identifier(&self, ident: &str) -> String { ident.to_ascii_uppercase() }
+    fn ddl_commits_implicitly(&self) -> bool { true }
     fn capabilities(&self) -> DialectCapabilities {
         DialectCapabilities {
             table_browse: true,
@@ -2042,6 +2043,8 @@ mod tests {
         let ch = ClickHouseDialect;
         assert!(!ch.supports_transactions());
         assert!(ch.ddl_commits_implicitly());
+        assert!(H2Dialect.ddl_commits_implicitly());
+        assert!(H2Dialect.supports_transactions());
         assert!(PostgreSqlDialect.supports_transactions());
     }
 
