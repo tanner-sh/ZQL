@@ -878,6 +878,7 @@ impl SqlService {
                     edit_table,
                     warnings: raw.warnings,
                     compilation_errors,
+                    binary_cells: raw.binary_cells,
                 };
                 Ok(MultiSqlResult::new(primary).with_extra_result_sets(raw.extra_result_sets))
             }
@@ -1052,6 +1053,7 @@ impl SqlService {
                             edit_table: None,
                             warnings: raw.warnings,
                             compilation_errors: vec![],
+                            binary_cells: raw.binary_cells,
                         }),
                         error: None,
                     });
@@ -1145,7 +1147,7 @@ impl SqlService {
                             stmt_ast,
                             &mut res.columns,
                             &res.rows,
-                            None,
+                            res.binary_cells.as_deref(),
                             lazy_locators,
                         )
                         .await;
@@ -1352,6 +1354,7 @@ impl SqlService {
             edit_table,
             warnings: raw.warnings,
             compilation_errors: vec![],
+            binary_cells: raw.binary_cells,
         })
     }
 
@@ -1553,6 +1556,7 @@ impl SqlService {
                 edit_table: None,
                 warnings: raw.warnings,
                 compilation_errors: vec![],
+                binary_cells: raw.binary_cells,
             },
             insights,
         })
@@ -1977,6 +1981,7 @@ impl SqlService {
                             edit_table: None,
                             warnings: raw.warnings,
                             compilation_errors: vec![],
+                            binary_cells: raw.binary_cells,
                         }),
                         error: None,
                     });
@@ -2181,12 +2186,11 @@ impl SqlService {
                 .iter()
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
         {
-            raw.columns.remove(pos);
-            raw.rows.remove_column(pos);
+            raw.remove_column(pos);
         }
 
         let has_more = raw.rows.len() > page_size;
-        raw.rows.truncate(page_size);
+        raw.truncate_rows(page_size);
 
         if !raw.columns.is_empty() {
             self.enrich_result_columns_metadata(
@@ -2232,6 +2236,7 @@ impl SqlService {
             edit_table: None,
             warnings: raw.warnings,
             compilation_errors: vec![],
+            binary_cells: raw.binary_cells,
         })
     }
 
@@ -2443,6 +2448,14 @@ impl SqlService {
             }
             column.source_column = Some(meta.name.clone());
             column.source_table = Some(canonical_table.clone());
+            if column
+                .type_name
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+                && !meta.type_name.trim().is_empty()
+            {
+                column.type_name = Some(meta.type_name.clone());
+            }
             if meta.primary_key {
                 pk_indices.push((meta.name.clone(), pos));
             }
@@ -2489,6 +2502,7 @@ impl SqlService {
                     .and_then(|name| detail.columns.iter().find(|m| m.name == name))
             })
             .collect();
+        let has_binary_bitmap = binary_cells.is_some();
         let locators = rows
             .iter()
             .enumerate()
@@ -2506,27 +2520,38 @@ impl SqlService {
                         zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, *i)
                     })
                     .collect();
-                let emit_key_flags = key_is_binary.iter().any(|&b| b)
-                    || (profile.db_type == DbType::Sqlite && pk_has_binary_col);
+                // Defensive fail-closed: only emit explicit `false` on SQLite BLOB columns when
+                // the caller actually supplied a tracked `binary_cells` bitmap (`Some(...)`).
+                // When `binary_cells` is `None`, leave flags empty so `resolve_typed_param`
+                // refuses ambiguous hex-like SQLite BLOB values instead of mis-signing BLOB as TEXT.
+                let emit_key_flags = has_binary_bitmap
+                    && (key_is_binary.iter().any(|&b| b)
+                        || (profile.db_type == DbType::Sqlite && pk_has_binary_col));
                 let mut original_binary_cols = std::collections::BTreeMap::new();
-                for (col_idx, meta_opt) in col_meta_by_pos.iter().enumerate() {
-                    if pk_indices.iter().any(|(_, pk_i)| *pk_i == col_idx) {
-                        continue;
-                    }
-                    let Some(meta) = meta_opt else {
-                        continue;
-                    };
-                    if r.get(col_idx).is_none_or(CellValue::is_null) {
-                        continue;
-                    }
-                    let is_bin =
-                        zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, col_idx);
-                    if is_bin {
-                        original_binary_cols.insert(meta.name.to_ascii_lowercase(), true);
-                    } else if profile.db_type == DbType::Sqlite
-                        && crate::data_edit::is_non_editable_binary_type(&meta.type_name)
-                    {
-                        original_binary_cols.insert(meta.name.to_ascii_lowercase(), false);
+                if has_binary_bitmap {
+                    for (col_idx, meta_opt) in col_meta_by_pos.iter().enumerate() {
+                        if pk_indices.iter().any(|(_, pk_i)| *pk_i == col_idx) {
+                            continue;
+                        }
+                        let Some(meta) = meta_opt else {
+                            continue;
+                        };
+                        if r.get(col_idx).is_none_or(CellValue::is_null) {
+                            continue;
+                        }
+                        let is_bin = zql_core::binary_cell_bit_get(
+                            binary_cells,
+                            col_count,
+                            row_idx,
+                            col_idx,
+                        );
+                        if is_bin {
+                            original_binary_cols.insert(meta.name.to_ascii_lowercase(), true);
+                        } else if profile.db_type == DbType::Sqlite
+                            && crate::data_edit::is_non_editable_binary_type(&meta.type_name)
+                        {
+                            original_binary_cols.insert(meta.name.to_ascii_lowercase(), false);
+                        }
                     }
                 }
                 RowLocatorCodec::encode(
@@ -4047,5 +4072,418 @@ mod tests {
             .finish_transaction(&fresh.id, false, "alice")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_script_preserves_sqlite_binary_cells_and_fails_closed_without_bitmap() {
+        use crate::data_edit::{
+            DataChangeBatch, DataEditService, RowDeleteChange, RowUpdateChange,
+        };
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-sql-script-blob-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("script_blob.db");
+
+        let store = Arc::new(Store::open_in_memory("script-blob-test-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = Arc::new(MetadataCacheService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+        ));
+        let executions = Arc::new(SqlExecutionRegistry::default());
+        let sql_svc = SqlService::new(
+            store.clone(),
+            pools.clone(),
+            dialects.clone(),
+            metadata.clone(),
+            executions,
+        );
+        let edit_svc = DataEditService::new(store.clone(), pools.clone(), dialects, metadata);
+
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "script-blob-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let exec = |sql: &str| {
+            let pools = pools.clone();
+            let cid = conn.id;
+            let sql = sql.to_string();
+            async move {
+                let p = pools.borrow(cid).await.unwrap();
+                p.session()
+                    .execute_update(&sql, &[], 10, CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+        };
+        let query_rows = |sql: &str| {
+            let pools = pools.clone();
+            let cid = conn.id;
+            let sql = sql.to_string();
+            async move {
+                let p = pools.borrow(cid).await.unwrap();
+                p.session()
+                    .execute_query(&sql, &[], 100, 10, CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .rows
+                    .into_vec_rows()
+            }
+        };
+
+        // 1. Mixed BLOB PRIMARY KEY holding both TEXT '0x1234' and BLOB X'1234'
+        exec("CREATE TABLE pk_blob (k BLOB PRIMARY KEY, note TEXT)").await;
+        exec("INSERT INTO pk_blob VALUES ('0x1234', 'same'), (X'1234', 'same')").await;
+
+        // 2. Non-PK BLOB column holding mixed TEXT '0xABCD' and BLOB X'ABCD'
+        exec("CREATE TABLE mixed_blob (id INTEGER PRIMARY KEY, data BLOB, note TEXT)").await;
+        exec(
+            "INSERT INTO mixed_blob VALUES \
+             (1, '0xABCD', 't-ok'), \
+             (2, '0xABCD', 't-flip'), \
+             (3, X'ABCD', 'b-ok'), \
+             (4, X'ABCD', 'b-flip')",
+        )
+        .await;
+
+        // 3. BLOB column holding ONLY TEXT '0xABCD' (zero binary cells in result set)
+        exec("CREATE TABLE text_only_blob (id INTEGER PRIMARY KEY, data BLOB, note TEXT)").await;
+        exec("INSERT INTO text_only_blob VALUES (1, '0xABCD', 'only-text'), (2, '0xABCD', 'only-flip')")
+            .await;
+
+        let script_resp = sql_svc
+            .execute_script(&SqlScriptRequest {
+                connection_id: conn.id,
+                schema_name: Some("main".into()),
+                script: "\
+                    SELECT k, note FROM pk_blob ORDER BY k;\n\
+                    SELECT id, data, note FROM mixed_blob ORDER BY id;\n\
+                    SELECT id, data, note FROM text_only_blob ORDER BY id;\
+                "
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(script_resp.status, "SUCCESS");
+        assert_eq!(script_resp.results.len(), 3);
+
+        let pk_res = script_resp.results[0].result.as_ref().unwrap();
+        let mixed_res = script_resp.results[1].result.as_ref().unwrap();
+        let text_only_res = script_resp.results[2].result.as_ref().unwrap();
+
+        // External JSON serialization must NOT expose #[serde(skip)] binary_cells
+        let pk_json = serde_json::to_string(pk_res).unwrap();
+        assert!(!pk_json.contains("binaryCells"));
+        assert!(!pk_json.contains("binary_cells"));
+
+        // Tracked zero-binary result uses Some(Vec::new()) with zero heap allocation
+        assert_eq!(text_only_res.binary_cells.as_deref(), Some(&[][..]));
+        assert_eq!(text_only_res.binary_cells.as_ref().unwrap().capacity(), 0);
+
+        // --- A: Mixed BLOB PRIMARY KEY edit & delete via execute_script locators ---
+        assert!(pk_res.editable);
+        assert!(!pk_res.is_binary_cell(0, 0));
+        assert!(pk_res.is_binary_cell(1, 0));
+        let pk_blob_loc = pk_res.row_locators[1].clone().unwrap();
+
+        // Update ONLY the BLOB PK row's `note`
+        let upd_pk = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "pk_blob".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: pk_blob_loc.clone(),
+                original_values: HashMap::from([("note".into(), CellValue::from("same"))]),
+                updates: HashMap::from([("note".into(), CellValue::from("blob-edited"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&upd_pk).await.unwrap().updated, 1);
+        assert_eq!(
+            query_rows("SELECT typeof(k), note FROM pk_blob ORDER BY k").await,
+            vec![
+                vec![CellValue::from("text"), CellValue::from("same")],
+                vec![CellValue::from("blob"), CellValue::from("blob-edited")],
+            ]
+        );
+
+        // Delete ONLY the BLOB PK row -> TEXT PK row must survive intact
+        let del_pk = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "pk_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: pk_blob_loc,
+                original_values: HashMap::from([("note".into(), CellValue::from("blob-edited"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&del_pk).await.unwrap().deleted, 1);
+        assert_eq!(
+            query_rows("SELECT typeof(k), k, note FROM pk_blob").await,
+            vec![vec![
+                CellValue::from("text"),
+                CellValue::from("0x1234"),
+                CellValue::from("same"),
+            ]]
+        );
+
+        // --- B: Non-PK BLOB column unchanged & concurrent storage-class flips ---
+        assert!(mixed_res.editable);
+        assert!(!mixed_res.is_binary_cell(0, 1));
+        assert!(!mixed_res.is_binary_cell(1, 1));
+        assert!(mixed_res.is_binary_cell(2, 1));
+        assert!(mixed_res.is_binary_cell(3, 1));
+
+        let mixed_orig = |row_idx: usize| -> HashMap<String, CellValue> {
+            mixed_res
+                .columns
+                .iter()
+                .zip(&mixed_res.rows[row_idx])
+                .map(|(c, v)| (c.label.clone(), v.clone()))
+                .collect()
+        };
+
+        // Row 1 unchanged TEXT '0xABCD' -> update & delete succeed
+        let upd_r1 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: mixed_res.row_locators[0].clone().unwrap(),
+                original_values: mixed_orig(0),
+                updates: HashMap::from([("note".into(), CellValue::from("t-ok-2"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&upd_r1).await.unwrap().updated, 1);
+
+        // Row 2 concurrently flipped TEXT '0xABCD' -> BLOB X'ABCD' -> MUST conflict
+        exec("UPDATE mixed_blob SET data = X'ABCD' WHERE id = 2").await;
+        let del_r2 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: mixed_res.row_locators[1].clone().unwrap(),
+                original_values: mixed_orig(1),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_svc.commit_changes(&del_r2).await.unwrap_err().code,
+            ErrorCode::DataEditConflict
+        );
+
+        // Row 3 unchanged BLOB X'ABCD' -> update succeeds, then delete succeeds
+        let upd_r3 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: mixed_res.row_locators[2].clone().unwrap(),
+                original_values: mixed_orig(2),
+                updates: HashMap::from([("note".into(), CellValue::from("b-ok-2"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&upd_r3).await.unwrap().updated, 1);
+        let mut r3_after = mixed_orig(2);
+        r3_after.insert("note".into(), CellValue::from("b-ok-2"));
+        let del_r3 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: mixed_res.row_locators[2].clone().unwrap(),
+                original_values: r3_after,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&del_r3).await.unwrap().deleted, 1);
+
+        // Row 4 concurrently flipped BLOB X'ABCD' -> TEXT '0xABCD' -> MUST conflict & keep row
+        exec("UPDATE mixed_blob SET data = '0xABCD' WHERE id = 4").await;
+        let upd_r4 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            updates: vec![RowUpdateChange {
+                row_locator: mixed_res.row_locators[3].clone().unwrap(),
+                original_values: mixed_orig(3),
+                updates: HashMap::from([("note".into(), CellValue::from("overwrite"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_svc.commit_changes(&upd_r4).await.unwrap_err().code,
+            ErrorCode::DataEditConflict
+        );
+        assert_eq!(
+            query_rows("SELECT id, typeof(data), note FROM mixed_blob ORDER BY id").await,
+            vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::from("text"),
+                    CellValue::from("t-ok-2"),
+                ],
+                vec![
+                    CellValue::Int(2),
+                    CellValue::from("blob"),
+                    CellValue::from("t-flip"),
+                ],
+                vec![
+                    CellValue::Int(4),
+                    CellValue::from("text"),
+                    CellValue::from("b-flip"),
+                ],
+            ]
+        );
+
+        // --- C: Text-only BLOB column table (zero binary cells in page) ---
+        let text_only_orig = |row_idx: usize| -> HashMap<String, CellValue> {
+            text_only_res
+                .columns
+                .iter()
+                .zip(&text_only_res.rows[row_idx])
+                .map(|(c, v)| (c.label.clone(), v.clone()))
+                .collect()
+        };
+        let del_to1 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "text_only_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: text_only_res.row_locators[0].clone().unwrap(),
+                original_values: text_only_orig(0),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(edit_svc.commit_changes(&del_to1).await.unwrap().deleted, 1);
+
+        exec("UPDATE text_only_blob SET data = X'ABCD' WHERE id = 2").await;
+        let del_to2 = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "text_only_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: text_only_res.row_locators[1].clone().unwrap(),
+                original_values: text_only_orig(1),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_svc.commit_changes(&del_to2).await.unwrap_err().code,
+            ErrorCode::DataEditConflict
+        );
+
+        // --- D: Defensive fail-closed when resolve_result_editability gets binary_cells = None ---
+        // Re-insert X'1234' row so pk_blob has a real BLOB PK again
+        exec("INSERT INTO pk_blob VALUES (X'1234', 'blob-row')").await;
+        let mut pk_cols = pk_res.columns.clone();
+        let (_, _, _, untyped_pk_locs, _) = sql_svc
+            .resolve_result_editability(
+                &conn,
+                Some("main"),
+                "SELECT k, note FROM pk_blob ORDER BY k",
+                None,
+                &mut pk_cols,
+                &pk_res.rows,
+                None,
+                false,
+            )
+            .await;
+        let untyped_pk_payload = RowLocatorCodec::decode(
+            untyped_pk_locs[1].as_deref().unwrap(),
+            store.crypto().key_bytes(),
+        )
+        .unwrap();
+        assert!(
+            untyped_pk_payload.key_is_binary.is_empty(),
+            "binary_cells=None must NEVER sign explicit false on SQLite BLOB PK"
+        );
+        let del_untyped_pk = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "pk_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: untyped_pk_locs[1].clone().unwrap(),
+                original_values: HashMap::from([("note".into(), CellValue::from("blob-row"))]),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_svc
+                .commit_changes(&del_untyped_pk)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let mut mixed_cols = mixed_res.columns.clone();
+        let (_, _, _, untyped_mixed_locs, _) = sql_svc
+            .resolve_result_editability(
+                &conn,
+                Some("main"),
+                "SELECT id, data, note FROM mixed_blob ORDER BY id",
+                None,
+                &mut mixed_cols,
+                &mixed_res.rows,
+                None,
+                false,
+            )
+            .await;
+        let untyped_mixed_payload = RowLocatorCodec::decode(
+            untyped_mixed_locs[1].as_deref().unwrap(),
+            store.crypto().key_bytes(),
+        )
+        .unwrap();
+        assert!(
+            untyped_mixed_payload.original_binary_cols.is_empty(),
+            "binary_cells=None must NEVER sign explicit false on SQLite non-PK BLOB column"
+        );
+        let del_untyped_mixed = DataChangeBatch {
+            connection_id: conn.id,
+            schema_name: Some("main".into()),
+            table_name: "mixed_blob".into(),
+            deletes: vec![RowDeleteChange {
+                row_locator: untyped_mixed_locs[1].clone().unwrap(),
+                original_values: mixed_orig(1),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_svc
+                .commit_changes(&del_untyped_mixed)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

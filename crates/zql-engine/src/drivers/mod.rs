@@ -79,8 +79,9 @@ pub struct RawQueryResult {
     pub warnings: Vec<String>,
     pub extra_result_sets: Vec<ExtraResultSet>,
     /// Optional row-major bitset marking cells whose underlying driver storage value is real
-    /// binary/BLOB (distinguishing e.g. SQLite `X'ABCD'` from `TEXT '0xABCD'`). `None` when
-    /// no binary cell was observed (zero allocation for ordinary queries).
+    /// binary/BLOB (distinguishing e.g. SQLite `X'ABCD'` from `TEXT '0xABCD'`).
+    /// `Some(Vec::new())` means the driver inspected every cell and observed zero binary cells
+    /// (zero heap allocation); `None` means binary tracking was unavailable/not performed.
     pub binary_cells: Option<Vec<u8>>,
 }
 
@@ -921,7 +922,7 @@ pub trait DbSession: Send + Sync {
                 break;
             }
             let chunk_len = chunk.len();
-            let mut batch_bits: Option<Vec<u8>> = None;
+            let mut batch_bits: Option<Vec<u8>> = raw_bits.as_ref().map(|_| Vec::new());
             if let Some(src_bits) = raw_bits.as_deref()
                 && col_count > 0
             {

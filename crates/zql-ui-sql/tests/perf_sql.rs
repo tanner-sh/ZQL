@@ -95,6 +95,7 @@ fn result(rows: usize) -> SqlResult {
         edit_table: None,
         warnings: vec![],
         compilation_errors: vec![],
+        binary_cells: None,
     }
 }
 

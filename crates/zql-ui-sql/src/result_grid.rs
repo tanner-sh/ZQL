@@ -685,6 +685,7 @@ pub fn flatten_multi_sql_result(
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         }));
     }
     (results, labels)
@@ -4562,18 +4563,63 @@ impl ResultGridView {
         if pending.is_empty() {
             return None;
         }
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.db_type)
+            .or_else(|| self.table_state.read(cx).delegate().db_type)
+            .or_else(|| {
+                self.engine
+                    .store
+                    .get_connection(conn_id)
+                    .ok()
+                    .map(|c| c.db_type)
+            });
+        let locator_cols: Vec<zql_core::ColumnInfo> = res
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(ci, col)| zql_core::ColumnInfo {
+                name: col.source_column.clone().unwrap_or_default(),
+                type_name: col.type_name.clone().unwrap_or_default(),
+                column_size: None,
+                decimal_digits: None,
+                nullable: col.nullable,
+                default_value: None,
+                primary_key: res.edit_pk_columns.iter().any(|(_, idx)| *idx == ci),
+                auto_increment: false,
+                remarks: None,
+                extra: None,
+                generated_expression: None,
+            })
+            .collect();
         let resolve_locator = |rix: usize| -> Option<String> {
             if let Some(Some(loc)) = res.row_locators.get(rix) {
                 return Some(loc.clone());
             }
             let row = res.rows.get(rix)?;
-            self.engine.data_edit.encode_row_locator(
-                conn_id,
-                edit_schema.as_deref(),
-                &table_name,
-                row,
-                &res.edit_pk_columns,
-            )
+            if let Some(db_type) = db_type {
+                self.engine.data_edit.encode_row_locator_with_types(
+                    db_type,
+                    conn_id,
+                    edit_schema.as_deref(),
+                    &table_name,
+                    &locator_cols,
+                    row,
+                    rix,
+                    res.binary_cells.as_deref(),
+                    &res.edit_pk_columns,
+                )
+            } else {
+                self.engine.data_edit.encode_row_locator(
+                    conn_id,
+                    edit_schema.as_deref(),
+                    &table_name,
+                    row,
+                    &res.edit_pk_columns,
+                )
+            }
         };
         let locale = self.app_state.read(cx).locale();
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
@@ -6611,6 +6657,7 @@ mod multi_result_tests {
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         let multi = MultiSqlResult::new(primary).with_extra_result_sets(vec![
             ExtraResultSet {
@@ -6670,6 +6717,7 @@ mod multi_result_tests {
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         }))
     }
 
@@ -6767,6 +6815,7 @@ mod multi_result_tests {
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
         del.load(&res, ThemeTokens::light());
@@ -6888,6 +6937,7 @@ mod multi_result_tests {
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
         del.load(&res, ThemeTokens::light());
@@ -7054,6 +7104,7 @@ mod multi_result_tests {
             edit_table: None,
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         let mut del = SqlResultTableDelegate::empty(ThemeTokens::light());
         del.load(&res, ThemeTokens::light());
@@ -7201,6 +7252,7 @@ mod multi_result_tests {
                 edit_table: Some("users".into()),
                 warnings: Vec::new(),
                 compilation_errors: Vec::new(),
+                binary_cells: None,
             }),
             ThemeTokens::dark(),
             false,
@@ -7498,6 +7550,205 @@ mod multi_result_tests {
             assert!(!state.read(cx).has_blocking_overlay());
             assert_eq!(retry_calls.load(Ordering::SeqCst), 0);
             assert_eq!(reload_calls.load(Ordering::SeqCst), 0);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn result_grid_lazy_locator_preserves_sqlite_blob_pk_storage_class(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{base::Root, px, size};
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+        use zql_dialects::DialectRegistry;
+        use zql_store::Store;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-ui-sql-blob-lazy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_url = format!("jdbc:sqlite:{}", dir.join("blob_lazy.sqlite").display());
+        let store = Arc::new(Store::open_in_memory("result-grid-blob-lazy-test").unwrap());
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "grid-blob-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: db_url,
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        let (script_resp, text_only_res) = rt.block_on(async {
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "CREATE TABLE pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "INSERT INTO pk_blob VALUES ('0x1234', 'same'), (X'1234', 'same')"
+                            .into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "CREATE TABLE text_pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "INSERT INTO text_pk_blob VALUES ('0x1234', 'only-text')".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+
+            let script = engine
+                .sql
+                .execute_script_lazy(&zql_engine::SqlScriptRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    script: "SELECT k, note FROM pk_blob ORDER BY k;".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let text_only = engine
+                .sql
+                .execute_multi_lazy(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        schema_name: Some("main".into()),
+                        sql: "SELECT k, note FROM text_pk_blob ORDER BY k".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            (script, text_only.primary)
+        });
+
+        let first_res = script_resp.results[0].result.as_ref().unwrap();
+        assert!(first_res.editable);
+        assert!(
+            first_res.row_locators.is_empty(),
+            "lazy script execution must defer row_locators"
+        );
+        assert!(first_res.binary_cells.is_some());
+
+        let mut grid_slot = None;
+        let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![conn.clone()];
+                s
+            });
+            let grid = cx.new(|cx| ResultGridView::new(engine.clone(), state, window, cx));
+            grid_slot = Some(grid.clone());
+            Root::new(grid, window, cx)
+        });
+        let grid = grid_slot.unwrap();
+
+        // 1. Edit row 1 (BLOB X'1234') in lazy script result and commit
+        let blob_batch = cx.update(|cx| {
+            grid.update(cx, |g, cx| {
+                g.set_script_results(conn.id, Some("main".into()), script_resp.results, cx);
+                g.stage_cell_value(1, 1, CellValue::from("blob-updated"), cx);
+                g.build_pending_change_batch(None, cx).unwrap().batch
+            })
+        });
+        let committed =
+            rt.block_on(async { engine.data_edit.commit_changes(&blob_batch).await.unwrap() });
+        assert_eq!(committed.updated, 1);
+
+        let rows_after = rt.block_on(async {
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "SELECT typeof(k), note FROM pk_blob ORDER BY k".into(),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap()
+                .rows
+                .into_vec_rows()
+        });
+        assert_eq!(
+            rows_after,
+            vec![
+                vec![CellValue::from("text"), CellValue::from("same")],
+                vec![CellValue::from("blob"), CellValue::from("blob-updated")],
+            ]
+        );
+
+        // 2. Edit single TEXT-in-BLOB-PK row in lazy execute_sql result (zero binary cells in page)
+        let text_batch = cx.update(|cx| {
+            grid.update(cx, |g, cx| {
+                g.set_single_result(conn.id, Some("main".into()), text_only_res, cx);
+                g.stage_cell_value(0, 1, CellValue::from("text-updated"), cx);
+                g.build_pending_change_batch(None, cx).unwrap().batch
+            })
+        });
+        let committed_text =
+            rt.block_on(async { engine.data_edit.commit_changes(&text_batch).await.unwrap() });
+        assert_eq!(committed_text.updated, 1);
+
+        cx.update_window(window.into(), |_, window, _| {
             window.remove_window();
         })
         .unwrap();

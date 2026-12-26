@@ -636,7 +636,7 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
     let mut columns: Option<Arc<Vec<ResultColumn>>> =
         (!col_defs.is_empty()).then(|| Arc::new(build_mysql_columns(&col_defs)));
     let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
-    let mut batch_binary: Option<Vec<u8>> = None;
+    let mut batch_binary: Option<Vec<u8>> = Some(Vec::new());
     let mut total_rows = 0u64;
     let mut has_more = false;
 
@@ -662,7 +662,7 @@ async fn stream_mysql_query_result<P: mysql_async::prelude::Protocol>(
         if batch.len() >= step {
             let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
             let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
-            let out_bin = batch_binary.take();
+            let out_bin = batch_binary.replace(Vec::new());
             if tx
                 .send(super::QueryBatch {
                     columns: cols_arc,
@@ -817,7 +817,7 @@ impl DbSession for MySqlSession {
                         if max_rows > 0 { max_rows.min(4096) } else { 0 },
                         col_defs.len(),
                     );
-                    let mut binary_cells: Option<Vec<u8>> = None;
+                    let mut binary_cells: Option<Vec<u8>> = Some(Vec::new());
                     let mut has_more = false;
                     result
                         .for_each(|row: Row| {
@@ -868,7 +868,7 @@ impl DbSession for MySqlSession {
                         if max_rows > 0 { max_rows.min(4096) } else { 0 },
                         col_defs.len(),
                     );
-                    let mut binary_cells: Option<Vec<u8>> = None;
+                    let mut binary_cells: Option<Vec<u8>> = Some(Vec::new());
                     let mut has_more = false;
                     result
                         .for_each(|row: Row| {

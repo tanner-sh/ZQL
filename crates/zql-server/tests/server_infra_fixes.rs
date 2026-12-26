@@ -1093,3 +1093,151 @@ async fn fix_31_web_ui_guards_stale_sql_responses_and_surfaces_truncation() {
     assert_eq!(res["truncated"], true);
     assert_eq!(res["hasMore"], true);
 }
+
+// ---------------------------------------------------------------------------
+// #20 follow-up: MCP truncated cursor preserves SQLite BLOB PK storage class
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fix_20_mcp_truncated_browse_cursor_preserves_sqlite_blob_pk_type() {
+    let env = TestEnv::new("fix20-mcp-blob-cursor");
+    let (conn_id, _) = env.create_sqlite_conn("blob-cursor-db");
+    env.exec(
+        conn_id,
+        "CREATE TABLE mcp_blob_pk (id BLOB PRIMARY KEY, tag TEXT)",
+    )
+    .await;
+    // SQLite sorts TEXT before BLOB: '0x0001', '0x0002', X'0001', X'0002'
+    env.exec(
+        conn_id,
+        "INSERT INTO mcp_blob_pk VALUES \
+         ('0x0001', 'text-1'), \
+         ('0x0002', 'text-2'), \
+         (X'0001', 'blob-1'), \
+         (X'0002', 'blob-2')",
+    )
+    .await;
+
+    let store = &env.services.store;
+    let agent = store
+        .create_mcp_agent(
+            "mcp-blob-pk",
+            false,
+            false,
+            &[(conn_id, McpAccessLevel::ReadOnly)],
+        )
+        .unwrap();
+    // 2 cols * 1 row = 2 cells per page; request pageSize=4 so MCP clips every page and re-encodes cursors
+    let mut cfg = store.get_mcp_settings().unwrap();
+    cfg.max_result_cells = 2;
+    cfg.max_result_text_chars = 1000;
+    cfg.max_cell_text_chars = 1000;
+    store.update_mcp_settings(&cfg).unwrap();
+
+    let handle = ZqlServer::start(env.services.clone(), ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url().to_string();
+    let client = loopback_client();
+    let sid = mcp_initialize(&client, &base, &agent.api_key).await;
+
+    // Forward walk across all 4 rows (TEXT -> TEXT -> BLOB -> BLOB) using clipped nextCursor
+    let mut cursor = Value::Null;
+    let mut forward_tags = Vec::new();
+    let mut last_prev_cursor = Value::Null;
+    for step in 1..=8 {
+        let resp: Value = mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": step,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_browse_table",
+                    "arguments": {
+                        "connectionId": conn_id,
+                        "tableName": "mcp_blob_pk",
+                        "pageSize": 4,
+                        "cursor": cursor
+                    }
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "step={step} resp={resp}");
+        let sc = &resp["result"]["structuredContent"];
+        let rows = sc["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "step={step} sc={sc}");
+        forward_tags.push(rows[0][1].as_str().unwrap().to_string());
+        last_prev_cursor = sc["prevCursor"].clone();
+        cursor = sc["nextCursor"].clone();
+        if cursor.is_null() {
+            assert_eq!(sc["hasMore"], false);
+            break;
+        }
+        assert_eq!(sc["hasMore"], true);
+    }
+    assert_eq!(
+        forward_tags,
+        vec!["text-1", "text-2", "blob-1", "blob-2"],
+        "clipped forward cursor must distinguish TEXT and BLOB primary keys cleanly"
+    );
+
+    // Backward walk from the last page (`blob-2`) back to `text-1` via clipped prevCursor
+    assert!(!last_prev_cursor.is_null());
+    let mut back_cursor = last_prev_cursor;
+    let mut backward_tags = Vec::new();
+    for step in 100..=108 {
+        let resp: Value = mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": step,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_browse_table",
+                    "arguments": {
+                        "connectionId": conn_id,
+                        "tableName": "mcp_blob_pk",
+                        "pageSize": 4,
+                        "cursor": back_cursor
+                    }
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "step={step} resp={resp}");
+        let sc = &resp["result"]["structuredContent"];
+        let rows = sc["rows"].as_array().unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        assert_eq!(rows.len(), 1, "step={step} sc={sc}");
+        backward_tags.push(rows[0][1].as_str().unwrap().to_string());
+        back_cursor = sc["prevCursor"].clone();
+        if back_cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(
+        backward_tags,
+        vec!["blob-1", "text-2", "text-1"],
+        "clipped backward cursor must distinguish BLOB and TEXT primary keys cleanly"
+    );
+
+    handle.shutdown().await;
+}

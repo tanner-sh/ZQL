@@ -1267,7 +1267,8 @@ async fn dispatch_mcp_tool(
             let table_name = arg_str(args, "tableName")?;
             let schema_name = opt_str(args, "schemaName").map(ToOwned::to_owned);
             let cursor = opt_str(args, "cursor").map(ToOwned::to_owned);
-            require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let profile =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
 
             let page_size = opt_usize(args, "pageSize")
                 .unwrap_or(settings.table_page_size.max(1) as usize)
@@ -1288,7 +1289,7 @@ async fn dispatch_mcp_tool(
                 sorts,
                 filter_logic: zql_core::FilterLogic::And,
             };
-            let page = state
+            let mut page = state
                 .services
                 .engine
                 .data_edit
@@ -1315,8 +1316,8 @@ async fn dispatch_mcp_tool(
 
             let limit =
                 apply_mcp_result_limits(&page.rows, page.columns.len(), settings, backwards);
-            let mut next_cursor = page.next_cursor;
-            let mut prev_cursor = page.prev_cursor;
+            let mut next_cursor = page.next_cursor.take();
+            let mut prev_cursor = page.prev_cursor.take();
             let mut has_more = page.has_more;
 
             if limit.rows_omitted {
@@ -1360,22 +1361,38 @@ async fn dispatch_mcp_tool(
                                     .all(|(_, col_i)| row.get(*col_i).is_some_and(|v| !v.is_null()))
                             })
                         });
+                    let pk_has_binary_col = pk_indices.iter().any(|(name, _)| {
+                        page.columns.iter().any(|c| {
+                            c.name.eq_ignore_ascii_case(name)
+                                && zql_engine::data_edit::is_non_editable_binary_type(&c.type_name)
+                        })
+                    });
+                    let has_binary_bitmap = page.binary_cells.is_some();
                     let encode_cursor = |direction: CursorDirection,
                                          row_idx: usize,
                                          offset: usize|
                      -> ZqlResult<String> {
-                        let boundary_values = if keyset {
+                        let (boundary_values, boundary_is_binary) = if keyset {
                             page.rows
                                 .row_at(row_idx)
                                 .map(|row| {
-                                    pk_indices
+                                    let vals = pk_indices
                                         .iter()
                                         .map(|(name, col_i)| (name.clone(), row[*col_i].clone()))
-                                        .collect()
+                                        .collect();
+                                    let bins: Vec<bool> = pk_indices
+                                        .iter()
+                                        .map(|(_, col_i)| page.is_binary_cell(row_idx, *col_i))
+                                        .collect();
+                                    let emit_bins = has_binary_bitmap
+                                        && (bins.iter().any(|&b| b)
+                                            || (profile.db_type == DbType::Sqlite
+                                                && pk_has_binary_col));
+                                    (vals, if emit_bins { bins } else { Vec::new() })
                                 })
                                 .unwrap_or_default()
                         } else {
-                            Vec::new()
+                            (Vec::new(), Vec::new())
                         };
                         TableCursorCodec::encode(
                             &TableCursorPayload {
@@ -1385,7 +1402,7 @@ async fn dispatch_mcp_tool(
                                 direction,
                                 query_hash: Some(query_hash.clone()),
                                 boundary_values,
-                                boundary_is_binary: Vec::new(),
+                                boundary_is_binary,
                                 offset: Some(offset),
                             },
                             hmac_key,

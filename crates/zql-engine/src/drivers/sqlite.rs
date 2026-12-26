@@ -716,7 +716,7 @@ fn run_query(
         if max_rows > 0 { max_rows.min(4096) } else { 0 },
         col_count,
     );
-    let mut binary_cells: Option<Vec<u8>> = None;
+    let mut binary_cells: Option<Vec<u8>> = Some(Vec::new());
     let mut has_more = false;
     while let Some(row) = rows_cursor.next().map_err(map_sqlite_error)? {
         if max_rows > 0 && rows.len() >= max_rows {
@@ -778,7 +778,7 @@ fn run_query_batches(
         .query(rusqlite::params_from_iter(bound.iter()))
         .map_err(map_sqlite_error)?;
     let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
-    let mut batch_binary: Option<Vec<u8>> = None;
+    let mut batch_binary: Option<Vec<u8>> = Some(Vec::new());
     let mut total_rows = 0u64;
     let mut has_more = false;
 
@@ -809,7 +809,7 @@ fn run_query_batches(
 
         if batch.len() >= step {
             let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
-            let out_bin = batch_binary.take();
+            let out_bin = batch_binary.replace(Vec::new());
             if tx
                 .blocking_send(QueryBatch {
                     columns: cols_arc.clone(),

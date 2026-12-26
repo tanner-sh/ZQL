@@ -301,27 +301,32 @@ impl DataEditService {
                 pk_has_binary_col = true;
             }
         }
-        let emit_key_flags =
-            key_is_binary.iter().any(|&b| b) || (db_type == DbType::Sqlite && pk_has_binary_col);
+        let has_binary_bitmap = binary_cells.is_some();
+        let emit_key_flags = has_binary_bitmap
+            && (key_is_binary.iter().any(|&b| b)
+                || (db_type == DbType::Sqlite && pk_has_binary_col));
         let mut original_binary_cols = BTreeMap::new();
-        for (col_idx, col) in columns.iter().enumerate() {
-            if col_idx >= col_count {
-                break;
-            }
-            if pk_columns.iter().any(|(_, pk_i)| *pk_i == col_idx) {
-                continue;
-            }
-            let Some(val) = row.get(col_idx) else {
-                continue;
-            };
-            if val.is_null() {
-                continue;
-            }
-            let is_bin = zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, col_idx);
-            if is_bin {
-                original_binary_cols.insert(col.name.to_ascii_lowercase(), true);
-            } else if db_type == DbType::Sqlite && is_non_editable_binary_type(&col.type_name) {
-                original_binary_cols.insert(col.name.to_ascii_lowercase(), false);
+        if has_binary_bitmap {
+            for (col_idx, col) in columns.iter().enumerate() {
+                if col_idx >= col_count {
+                    break;
+                }
+                if col.name.is_empty() || pk_columns.iter().any(|(_, pk_i)| *pk_i == col_idx) {
+                    continue;
+                }
+                let Some(val) = row.get(col_idx) else {
+                    continue;
+                };
+                if val.is_null() {
+                    continue;
+                }
+                let is_bin =
+                    zql_core::binary_cell_bit_get(binary_cells, col_count, row_idx, col_idx);
+                if is_bin {
+                    original_binary_cols.insert(col.name.to_ascii_lowercase(), true);
+                } else if db_type == DbType::Sqlite && is_non_editable_binary_type(&col.type_name) {
+                    original_binary_cols.insert(col.name.to_ascii_lowercase(), false);
+                }
             }
         }
         RowLocatorCodec::encode(
@@ -584,6 +589,7 @@ impl DataEditService {
                 c.name.eq_ignore_ascii_case(name) && is_non_editable_binary_type(&c.type_name)
             })
         });
+        let has_binary_bitmap = raw.binary_cells.is_some();
         let make_cursor = |direction, row_idx: Option<usize>, offset| {
             let (boundary_values, boundary_is_binary) = row_idx
                 .filter(|_| keyset)
@@ -597,8 +603,9 @@ impl DataEditService {
                         .iter()
                         .map(|(_, i)| raw.is_binary_cell(r_idx, *i))
                         .collect::<Vec<_>>();
-                    let emit_bins = bins.iter().any(|&b| b)
-                        || (profile.db_type == DbType::Sqlite && pk_has_binary_col);
+                    let emit_bins = has_binary_bitmap
+                        && (bins.iter().any(|&b| b)
+                            || (profile.db_type == DbType::Sqlite && pk_has_binary_col));
                     (vals, if emit_bins { bins } else { Vec::new() })
                 })
                 .unwrap_or_default();

@@ -1384,6 +1384,7 @@ mod tests {
                     edit_table,
                     warnings: Vec::new(),
                     compilation_errors: Vec::new(),
+                    binary_cells: None,
                 })
             };
 

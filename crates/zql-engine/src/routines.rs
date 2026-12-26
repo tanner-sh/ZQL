@@ -594,6 +594,7 @@ fn extra_rs_to_sql_result(rs: ExtraResultSet, elapsed_ms: u64, warnings: &[Strin
         edit_table: None,
         warnings: warnings.to_vec(),
         compilation_errors: vec![],
+        binary_cells: None,
     }
 }
 

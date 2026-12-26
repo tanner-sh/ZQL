@@ -165,6 +165,7 @@ mod tests {
             edit_table: Some("users".into()),
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         delegate.load(&res, ThemeTokens::light());
         assert_eq!(delegate.visible_indices.len(), 3);
@@ -267,6 +268,7 @@ mod tests {
             edit_table: Some("users".into()),
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
         delegate.load(&res, ThemeTokens::light());
         assert!(delegate.can_pushdown());
@@ -346,6 +348,7 @@ mod tests {
             edit_table: None,
             warnings: vec![],
             compilation_errors: vec![],
+            binary_cells: None,
         };
         delegate.load(&res, ThemeTokens::light());
 
@@ -518,6 +521,7 @@ mod tests {
             edit_table: Some("users".into()),
             warnings: Vec::new(),
             compilation_errors: Vec::new(),
+            binary_cells: None,
         };
 
         let mut ws_slot = None;

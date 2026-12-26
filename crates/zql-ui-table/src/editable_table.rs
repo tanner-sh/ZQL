@@ -531,7 +531,7 @@ impl StagedEditStore {
                 new_locators.push(loc);
             }
             if let Some(old_bits) = old_binary {
-                let mut new_bits: Option<Vec<u8>> = None;
+                let mut new_bits: Option<Vec<u8>> = Some(Vec::new());
                 for (old_idx, new_idx_opt) in old_to_new.iter().enumerate() {
                     let Some(new_idx) = new_idx_opt else {
                         continue;

@@ -750,7 +750,8 @@ impl DbSession for MsSqlSession {
                             let row_idx = bucket.len();
                             let col_count =
                                 sets_cols.get(&ridx).map_or(row.columns().len(), Vec::len);
-                            let bin_entry = sets_bin.entry(ridx).or_insert(None);
+                            let bin_entry =
+                                sets_bin.entry(ridx).or_insert_with(|| Some(Vec::new()));
                             bucket.push_row_with(|out| {
                                 for (c_idx, c) in row.into_iter().enumerate() {
                                     if matches!(c, ColumnData::Binary(Some(_))) {
@@ -859,7 +860,7 @@ impl DbSession for MsSqlSession {
             let mut primary_ridx: Option<usize> = None;
             let mut columns: Option<Arc<Vec<ResultColumn>>> = None;
             let mut batch: Vec<Vec<CellValue>> = Vec::with_capacity(step.min(4096));
-            let mut batch_binary: Option<Vec<u8>> = None;
+            let mut batch_binary: Option<Vec<u8>> = Some(Vec::new());
             let mut total_rows = 0u64;
             let mut has_more = false;
             let mut aborted_early = false;
@@ -909,7 +910,7 @@ impl DbSession for MsSqlSession {
                             let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
                             let out =
                                 std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
-                            let out_bin = batch_binary.take();
+                            let out_bin = batch_binary.replace(Vec::new());
                             if tx
                                 .send(super::QueryBatch {
                                     columns: cols_arc,

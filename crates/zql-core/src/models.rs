@@ -1181,6 +1181,23 @@ pub struct SqlResult {
     pub edit_table: Option<String>,
     pub warnings: Vec<String>,
     pub compilation_errors: Vec<CompilationError>,
+    /// Optional row-major bitset marking cells whose underlying driver storage value is real
+    /// binary/BLOB. `Some(Vec::new())` means tracked with zero binary cells (zero heap allocation);
+    /// `None` means untracked/unavailable (e.g. after serde deserialization).
+    #[serde(skip)]
+    pub binary_cells: Option<Vec<u8>>,
+}
+
+impl SqlResult {
+    #[inline]
+    pub fn is_binary_cell(&self, row_idx: usize, col_idx: usize) -> bool {
+        binary_cell_bit_get(
+            self.binary_cells.as_deref(),
+            self.columns.len(),
+            row_idx,
+            col_idx,
+        )
+    }
 }
 
 fn default_true() -> bool {
@@ -1417,7 +1434,7 @@ pub fn binary_cell_bits_remove_column(
         return;
     }
     let new_col_count = col_count - 1;
-    let mut rebuilt: Option<Vec<u8>> = None;
+    let mut rebuilt: Option<Vec<u8>> = Some(Vec::new());
     if new_col_count > 0 {
         for r in 0..row_count {
             let mut dst_c = 0usize;
@@ -1446,7 +1463,8 @@ pub fn binary_cell_bits_truncate_rows(
     };
     let keep_bits = new_row_count.saturating_mul(col_count);
     if keep_bits == 0 {
-        *bitset = None;
+        bits.clear();
+        bits.shrink_to_fit();
         return;
     }
     let keep_bytes = keep_bits.div_ceil(8);
@@ -1460,7 +1478,8 @@ pub fn binary_cell_bits_truncate_rows(
         *last &= (1u8 << rem) - 1;
     }
     if bits.iter().all(|&b| b == 0) {
-        *bitset = None;
+        bits.clear();
+        bits.shrink_to_fit();
     }
 }
 
@@ -1476,7 +1495,7 @@ pub fn binary_cell_bits_reverse_rows(
     if row_count <= 1 || col_count == 0 {
         return;
     }
-    let mut rebuilt: Option<Vec<u8>> = None;
+    let mut rebuilt: Option<Vec<u8>> = Some(Vec::new());
     for r in 0..row_count {
         let dst_r = row_count - 1 - r;
         for c in 0..col_count {
@@ -1870,6 +1889,7 @@ mod tests {
             edit_table: None,
             warnings: vec![],
             compilation_errors: vec![],
+            binary_cells: None,
         };
 
         // 旧 SqlResult JSON 可直接反序列化为 MultiSqlResult

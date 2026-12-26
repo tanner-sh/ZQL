@@ -4607,6 +4607,7 @@ mod perf_serializer_tests {
                     position: 2,
                     text: "err".into(),
                 }],
+                binary_cells: Some(vec![0b1]),
             };
 
             let mut legacy = serde_json::to_value(&res).unwrap();
