@@ -37,7 +37,7 @@ use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview, Environment,
-    PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
+    ErrorCode, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
 };
 use zql_store::ConnectionSecrets;
 use zql_engine::TestConnectionRequest;
@@ -2232,14 +2232,21 @@ impl ConnectionsPanelView {
         let services = self.services.clone();
         let editing_id = self.editing_id;
         let expected_gen = self.form_generation;
+        let locale = self.app_state.read(cx).locale();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio_result(async move {
                 let profile = if let Some(id) = editing_id {
+                    if services.has_active_tasks_for_connection(id).await {
+                        return Err(ZqlError::conflict(
+                            ErrorCode::ConnectionBackgroundBusy,
+                            ConnectionsMsg::ErrConnectionHasActiveTasks.get(locale),
+                        ));
+                    }
                     services
                         .engine
-                        .update_connection(id, &req, "desktop")
+                        .update_connection_checked(id, &req, "desktop")
                         .await?
                 } else {
                     services.engine.create_connection(&req, "desktop")?

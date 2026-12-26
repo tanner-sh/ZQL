@@ -231,21 +231,7 @@ fn common_create_table_sql(
         if idx.columns.is_empty() {
             continue;
         }
-        let unique = if idx.unique { "UNIQUE " } else { "" };
-        let cols = idx
-            .columns
-            .iter()
-            .map(|c| dialect.quote_identifier(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let idx_ident = if dialect.db_type().is_oracle_family() {
-            dialect.qualified_name(ns, &idx.name)
-        } else {
-            dialect.quote_identifier(&idx.name)
-        };
-        stmts.push(format!(
-            "CREATE {unique}INDEX {idx_ident} ON {qualified} ({cols})"
-        ));
+        stmts.push(dialect.create_index_sql(ns, table, &idx.name, &idx.columns, idx.unique));
     }
 
     // Separate column comment statements for non-MySQL dialects that support comments
@@ -605,21 +591,7 @@ fn common_alter_table_sql(
             }
         };
         if needs_create {
-            let unique = if idx.unique { "UNIQUE " } else { "" };
-            let cols = idx
-                .columns
-                .iter()
-                .map(|c| dialect.quote_identifier(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let idx_ident = if dialect.db_type().is_oracle_family() {
-                dialect.qualified_name(ns, &idx.name)
-            } else {
-                dialect.quote_identifier(&idx.name)
-            };
-            stmts.push(format!(
-                "CREATE {unique}INDEX {idx_ident} ON {qualified} ({cols})"
-            ));
+            stmts.push(dialect.create_index_sql(ns, table, &idx.name, &idx.columns, idx.unique));
         }
     }
 
@@ -1489,6 +1461,24 @@ impl DatabaseDialect for SqliteDialect {
     }
     fn alter_table_sql(&self, ns: Option<&str>, table: &str, original: &ObjectDetail, design: &TableDesignRequest) -> ZqlResult<Vec<String>> {
         common_alter_table_sql(self, ns, table, original, design, false, "ALTER COLUMN")
+    }
+    fn create_index_sql(
+        &self,
+        ns: Option<&str>,
+        table: &str,
+        index_name: &str,
+        columns: &[String],
+        unique: bool,
+    ) -> String {
+        let unique_kw = if unique { "UNIQUE " } else { "" };
+        let cols = columns
+            .iter()
+            .map(|c| self.quote_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let idx_ident = self.qualified_name(ns, index_name);
+        let table_ident = self.quote_identifier(table);
+        format!("CREATE {unique_kw}INDEX {idx_ident} ON {table_ident} ({cols})")
     }
     fn import_conflict_style(&self, mode: ImportConflictMode, cols: &[String], keys: &[String]) -> Option<ImportConflictStyle> {
         match mode {
@@ -2787,6 +2777,56 @@ mod tests {
         assert_eq!(
             reg.dialect_for(DbType::ClickHouse, "").script_binary_literal(&[0xDE, 0xAD]),
             "unhex('DEAD')"
+        );
+    }
+
+    #[test]
+    fn create_index_sql_follows_dialect_schema_qualification_rules() {
+        let reg = DialectRegistry::new();
+        let cols = vec!["code".to_string(), "tenant_id".to_string()];
+
+        // SQLite MUST qualify the index name, never the table name after ON
+        let sqlite = reg.dialect_for(DbType::Sqlite, "");
+        assert_eq!(
+            sqlite.create_index_sql(Some("main"), "items", "idx_items_code", &cols, true),
+            r#"CREATE UNIQUE INDEX "main"."idx_items_code" ON "items" ("code", "tenant_id")"#
+        );
+        assert_eq!(
+            sqlite.create_index_sql(None, "items", "idx_items_code", &cols, false),
+            r#"CREATE INDEX "idx_items_code" ON "items" ("code", "tenant_id")"#
+        );
+
+        // PostgreSQL qualifies the target table, never the index name
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        assert_eq!(
+            pg.create_index_sql(Some("public"), "items", "idx_items_code", &cols, true),
+            r#"CREATE UNIQUE INDEX "idx_items_code" ON "public"."items" ("code", "tenant_id")"#
+        );
+
+        // MySQL qualifies the target table with backticks
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        assert_eq!(
+            mysql.create_index_sql(Some("app"), "items", "idx_items_code", &cols, false),
+            "CREATE INDEX `idx_items_code` ON `app`.`items` (`code`, `tenant_id`)"
+        );
+
+        // Oracle / Dameng qualify both index name and target table
+        let ora = reg.dialect_for(DbType::Oracle, "");
+        assert_eq!(
+            ora.create_index_sql(Some("HR"), "ITEMS", "IDX_ITEMS_CODE", &cols, true),
+            r#"CREATE UNIQUE INDEX "HR"."IDX_ITEMS_CODE" ON "HR"."ITEMS" ("code", "tenant_id")"#
+        );
+        let dm = reg.dialect_for(DbType::Dameng, "");
+        assert_eq!(
+            dm.create_index_sql(Some("SYSDBA"), "ITEMS", "IDX_ITEMS_CODE", &cols, false),
+            r#"CREATE INDEX "SYSDBA"."IDX_ITEMS_CODE" ON "SYSDBA"."ITEMS" ("code", "tenant_id")"#
+        );
+
+        // SQL Server qualifies the target table with brackets
+        let mssql = reg.dialect_for(DbType::SqlServer, "");
+        assert_eq!(
+            mssql.create_index_sql(Some("dbo"), "items", "idx_items_code", &cols, true),
+            "CREATE UNIQUE INDEX [idx_items_code] ON [dbo].[items] ([code], [tenant_id])"
         );
     }
 }

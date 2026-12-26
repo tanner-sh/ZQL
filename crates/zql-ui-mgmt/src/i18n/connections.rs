@@ -145,6 +145,11 @@ zql_core::define_messages! {
             "連線 URL 不可為空。",
             "Connection URL is required."
         ),
+        ErrConnectionHasActiveTasks => (
+            "该连接当前有正在运行的后台任务，请先等待完成或取消后再修改连接配置。",
+            "此連線目前有正在執行的背景任務，請先等待完成或取消後再修改連線設定。",
+            "This connection has active background tasks; wait for them to finish or cancel them before modifying the connection."
+        ),
         ErrReenterDbPasswordOnTargetChange => (
             "连接目标（类型 / URL / 用户名）已变更，请重新输入数据库密码后再测试，禁止向新主机发送原连接凭据。",
             "連線目標（類型 / URL / 使用者名稱）已變更，請重新輸入資料庫密碼後再測試，禁止向新主機傳送原連線憑證。",

@@ -765,6 +765,29 @@ impl DataDiffService {
         let max_rows = req.max_rows.unwrap_or(50_000).clamp(1, 200_000);
         let shared_bytes = AtomicUsize::new(0);
 
+        // Validate schema-level primary key type compatibility before comparing/generating sync SQL.
+        let mut suppress_sync_script = false;
+        let mut schema_flagged_keys = HashSet::new();
+        for (k_pos, col_name) in key_columns.iter().enumerate() {
+            let lower = col_name.to_lowercase();
+            if let (Some(sc), Some(tc)) = (src_col_map.get(&lower), dst_col_map.get(&lower)) {
+                let src_fam = classify_key_type_family(&sc.type_name);
+                let dst_fam = classify_key_type_family(&tc.type_name);
+                if src_fam != KeyTypeFamily::Unknown
+                    && dst_fam != KeyTypeFamily::Unknown
+                    && src_fam != dst_fam
+                {
+                    suppress_sync_script = true;
+                    schema_flagged_keys.insert(k_pos);
+                    warnings.push(i18n::format_data_diff_key_type_incompatible(
+                        col_name,
+                        &sc.type_name,
+                        &tc.type_name,
+                    ));
+                }
+            }
+        }
+
         // Fetch source & target tables concurrently using compact index-based rows (no per-row
         // HashMap<String, CellValue> column-name duplication).
         let (src_rows, dst_rows) = tokio::try_join!(
@@ -792,6 +815,38 @@ impl DataDiffService {
             ),
         )?;
         let mut estimated_bytes = shared_bytes.load(Ordering::Relaxed);
+
+        // Runtime value-kind check (catches untyped SQLite keys, dynamic affinity mixing, or
+        // cross-driver numeric-as-text vs integer key mismatches without coercing leading zeros).
+        for (k_pos, &col_idx) in key_indices.iter().enumerate() {
+            if schema_flagged_keys.contains(&k_pos) {
+                continue;
+            }
+            let src_kinds: HashSet<KeyValueKind> = src_rows
+                .values()
+                .filter_map(|r| r.get(col_idx).and_then(classify_key_value_kind))
+                .collect();
+            let dst_kinds: HashSet<KeyValueKind> = dst_rows
+                .values()
+                .filter_map(|r| r.get(col_idx).and_then(classify_key_value_kind))
+                .collect();
+            let mixed_within_side = src_kinds.len() > 1 || dst_kinds.len() > 1;
+            let mismatched_across_sides =
+                !src_kinds.is_empty() && !dst_kinds.is_empty() && src_kinds != dst_kinds;
+            if mixed_within_side || mismatched_across_sides {
+                suppress_sync_script = true;
+                warnings.push(i18n::format_data_diff_key_value_mismatch(
+                    &key_columns[k_pos],
+                ));
+            }
+        }
+
+        // Guard against target-coerced key collisions between unmatched source & target keys
+        // (e.g. Int(1) vs String("1")) while preserving meaningful leading zeros like "001" vs "1".
+        if !suppress_sync_script && has_unmatched_display_key_collision(&src_rows, &dst_rows, &key_indices) {
+            suppress_sync_script = true;
+            warnings.push(DiffTransferMsg::DataDiffKeyCollisionSuppressed.text().to_string());
+        }
 
         let mut changes = Vec::new();
         let mut sync_stmts = Vec::new();
@@ -827,17 +882,19 @@ impl DataDiffService {
                         truncated = true;
                         continue;
                     }
-                    let vals = (0..compared_columns.len())
-                        .map(|i| {
-                            dst_dialect
-                                .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    push_sync_stmt(
-                        format!("INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"),
-                        &mut estimated_bytes,
-                    )?;
+                    if !suppress_sync_script {
+                        let vals = (0..compared_columns.len())
+                            .map(|i| {
+                                dst_dialect
+                                    .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        push_sync_stmt(
+                            format!("INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"),
+                            &mut estimated_bytes,
+                        )?;
+                    }
                     changes.push(DataDiffRowChange {
                         key: build_key_pairs(&key_columns, &key_indices, s_row),
                         kind: "SOURCE_ONLY".into(),
@@ -859,32 +916,38 @@ impl DataDiffService {
                             continue;
                         }
                         let pk_vals = build_key_pairs(&key_columns, &key_indices, s_row);
-                        let set_sql = changed_indices
-                            .iter()
-                            .copied()
-                            .filter(|i| !key_index_set.contains(i))
-                            .map(|i| {
-                                format!(
-                                    "{} = {}",
-                                    dst_dialect.quote_identifier(&compared_columns[i]),
-                                    dst_dialect
-                                        .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let where_sql = pk_vals
-                            .iter()
-                            .map(|(k, v)| {
-                                format!("{} = {}", dst_dialect.quote_identifier(k), dst_dialect.script_literal(v))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" AND ");
-                        if !set_sql.is_empty() {
-                            push_sync_stmt(
-                                format!("UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"),
-                                &mut estimated_bytes,
-                            )?;
+                        if !suppress_sync_script {
+                            let set_sql = changed_indices
+                                .iter()
+                                .copied()
+                                .filter(|i| !key_index_set.contains(i))
+                                .map(|i| {
+                                    format!(
+                                        "{} = {}",
+                                        dst_dialect.quote_identifier(&compared_columns[i]),
+                                        dst_dialect
+                                            .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let where_sql = pk_vals
+                                .iter()
+                                .map(|(k, v)| {
+                                    format!(
+                                        "{} = {}",
+                                        dst_dialect.quote_identifier(k),
+                                        dst_dialect.script_literal(v)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" AND ");
+                            if !set_sql.is_empty() {
+                                push_sync_stmt(
+                                    format!("UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"),
+                                    &mut estimated_bytes,
+                                )?;
+                            }
                         }
                         changes.push(DataDiffRowChange {
                             key: pk_vals,
@@ -909,7 +972,7 @@ impl DataDiffService {
                     continue;
                 }
                 let pk_vals = build_key_pairs(&key_columns, &key_indices, t_row);
-                if req.include_delete {
+                if req.include_delete && !suppress_sync_script {
                     let where_sql = pk_vals
                         .iter()
                         .map(|(k, v)| {
@@ -1087,6 +1150,100 @@ fn encode_row_key(keys: &[String], key_indices: &[usize], row: &[CellValue]) -> 
         .collect();
     serde_json::to_string(&refs)
         .map_err(|_| ZqlError::bad_request(DiffTransferMsg::DataDiffSerializeKeyFailed.text()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyTypeFamily {
+    Integer,
+    Decimal,
+    Float,
+    String,
+    Uuid,
+    Boolean,
+    Date,
+    Time,
+    DateTime,
+    Unknown,
+}
+
+fn classify_key_type_family(type_name: &str) -> KeyTypeFamily {
+    use zql_dialects::type_mapping::{CanonicalTypeKind, normalize_type};
+    if type_name.trim().is_empty() {
+        return KeyTypeFamily::Unknown;
+    }
+    match normalize_type(type_name).kind {
+        CanonicalTypeKind::TinyInt
+        | CanonicalTypeKind::SmallInt
+        | CanonicalTypeKind::Int
+        | CanonicalTypeKind::BigInt => KeyTypeFamily::Integer,
+        CanonicalTypeKind::Decimal => KeyTypeFamily::Decimal,
+        CanonicalTypeKind::Float | CanonicalTypeKind::Double => KeyTypeFamily::Float,
+        CanonicalTypeKind::Char
+        | CanonicalTypeKind::Varchar
+        | CanonicalTypeKind::Text
+        | CanonicalTypeKind::Clob
+        | CanonicalTypeKind::Json
+        | CanonicalTypeKind::Xml => KeyTypeFamily::String,
+        CanonicalTypeKind::Uuid => KeyTypeFamily::Uuid,
+        CanonicalTypeKind::Boolean => KeyTypeFamily::Boolean,
+        CanonicalTypeKind::Date => KeyTypeFamily::Date,
+        CanonicalTypeKind::Time => KeyTypeFamily::Time,
+        CanonicalTypeKind::DateTime | CanonicalTypeKind::TimestampTz => KeyTypeFamily::DateTime,
+        CanonicalTypeKind::Binary
+        | CanonicalTypeKind::Varbinary
+        | CanonicalTypeKind::Blob
+        | CanonicalTypeKind::Unknown => KeyTypeFamily::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum KeyValueKind {
+    Int,
+    Float,
+    Bool,
+    String,
+}
+
+fn classify_key_value_kind(val: &CellValue) -> Option<KeyValueKind> {
+    match val {
+        CellValue::Null => None,
+        CellValue::Int(_) => Some(KeyValueKind::Int),
+        CellValue::Float(_) => Some(KeyValueKind::Float),
+        CellValue::Bool(_) => Some(KeyValueKind::Bool),
+        CellValue::String(_) => Some(KeyValueKind::String),
+    }
+}
+
+fn has_unmatched_display_key_collision(
+    src_rows: &BTreeMap<String, Vec<CellValue>>,
+    dst_rows: &BTreeMap<String, Vec<CellValue>>,
+    key_indices: &[usize],
+) -> bool {
+    let mut dst_only_displays: HashSet<Vec<String>> = HashSet::new();
+    for (pk_hash, t_row) in dst_rows {
+        if !src_rows.contains_key(pk_hash) {
+            let tuple: Vec<String> = key_indices
+                .iter()
+                .map(|&i| t_row.get(i).map_or_else(String::new, CellValue::as_display_string))
+                .collect();
+            dst_only_displays.insert(tuple);
+        }
+    }
+    if dst_only_displays.is_empty() {
+        return false;
+    }
+    for (pk_hash, s_row) in src_rows {
+        if !dst_rows.contains_key(pk_hash) {
+            let tuple: Vec<String> = key_indices
+                .iter()
+                .map(|&i| s_row.get(i).map_or_else(String::new, CellValue::as_display_string))
+                .collect();
+            if dst_only_displays.contains(&tuple) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_binary_or_lob(type_name: &str) -> bool {

@@ -117,18 +117,26 @@ impl VerificationLevel {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_migration_concurrency() -> Option<usize> {
+    Some(DEFAULT_MIGRATION_CONCURRENCY)
+}
+
 /// Shared migration options serialized into `migration_job.options_json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationOptions {
-    #[serde(default)]
+    #[serde(default = "default_migration_concurrency")]
     pub concurrency: Option<usize>,
     #[serde(default)]
     pub identifier_case_policy: IdentifierCasePolicy,
     /// Optional per-column type override: key `"table.column"` -> target SQL type string.
     #[serde(default)]
     pub column_type_overrides: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub create_indexes: bool,
     #[serde(default)]
     pub verification_level: VerificationLevel,
@@ -138,7 +146,7 @@ pub struct MigrationOptions {
     #[serde(default)]
     #[serde(skip_serializing)]
     pub production_confirmation: Option<String>,
-    /// 生产源连接的单独确认，不写入持久化任务配置。
+    /// Production source confirmation (not persisted in job options JSON).
     #[serde(default, skip_serializing)]
     pub source_production_confirmation: Option<String>,
 }
@@ -619,7 +627,10 @@ impl MigrationEngine {
                 )
                 .await
             {
-                Ok(TablePrepOutcome::Proceed) => {
+                Ok(TablePrepOutcome::Proceed { index_warnings }) => {
+                    if !index_warnings.is_empty() {
+                        self.append_item_warnings(item.id, &index_warnings)?;
+                    }
                     executable_items.push((item.clone(), tbl.clone()));
                 }
                 Ok(TablePrepOutcome::Skipped) => {
@@ -898,52 +909,60 @@ impl MigrationEngine {
                 package::MAX_PART_BYTES,
             )?;
 
-            let table_err: Option<String> = if pooled.session().supports_streaming_batches() {
-                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+            let table_err: Option<ZqlError> = if pooled.session().supports_streaming_batches() {
+                let read_cancel = cancel.child_token();
+                let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
                 let query_fut = pooled.session().query_batches(
                     &base_sql,
                     &[],
                     0,
                     MIGRATION_STREAM_BATCH_SIZE,
                     3600,
-                    cancel.clone(),
+                    read_cancel.clone(),
                     batch_tx,
                 );
                 let write_fut = async {
-                    let mut cells_buf: Vec<ZqlbCell> = Vec::with_capacity(col_hints.len());
-                    while let Some(batch) = batch_rx.recv().await {
-                        if cancel.is_cancelled() {
-                            drop(batch_rx);
-                            return Err(ZqlError::new(
-                                409,
-                                ErrorCode::SqlCancelled,
-                                MigrationMsg::ExportCancelled.text(),
-                            ));
-                        }
-                        for r in &batch.rows {
-                            cells_buf.clear();
-                            for (ci, v) in r.iter().enumerate() {
-                                cells_buf.push(ZqlbCell::from_cell_value(
-                                    v,
-                                    col_hints.get(ci).copied().flatten(),
+                    let mut rx = batch_rx;
+                    let res: ZqlResult<()> = async {
+                        let mut cells_buf: Vec<ZqlbCell> = Vec::with_capacity(col_hints.len());
+                        while let Some(batch) = rx.recv().await {
+                            if cancel.is_cancelled() {
+                                return Err(ZqlError::new(
+                                    409,
+                                    ErrorCode::SqlCancelled,
+                                    MigrationMsg::ExportCancelled.text(),
                                 ));
                             }
-                            if let Err(err) = tbl_stream.write_row(&cells_buf) {
-                                drop(batch_rx);
-                                return Err(err);
+                            for r in &batch.rows {
+                                cells_buf.clear();
+                                for (ci, v) in r.iter().enumerate() {
+                                    cells_buf.push(ZqlbCell::from_cell_value(
+                                        v,
+                                        col_hints.get(ci).copied().flatten(),
+                                    ));
+                                }
+                                tbl_stream.write_row(&cells_buf)?;
                             }
+                            tokio::task::yield_now().await;
                         }
-                        tokio::task::yield_now().await;
+                        Ok(())
                     }
-                    Ok::<(), ZqlError>(())
+                    .await;
+                    drop(rx);
+                    if res.is_err() {
+                        read_cancel.cancel();
+                    }
+                    res
                 };
                 let (query_res, write_res) = tokio::join!(query_fut, write_fut);
                 match (write_res, query_res) {
-                    (Err(err), _) => Some(err.message),
-                    (Ok(()), Err(err)) => Some(err.message),
-                    (Ok(()), Ok(_)) if cancel.is_cancelled() => {
-                        Some(MigrationMsg::ExportCancelled.text().to_string())
-                    }
+                    (Err(err), _) => Some(err),
+                    (Ok(()), Err(err)) => Some(err),
+                    (Ok(()), Ok(_)) if cancel.is_cancelled() => Some(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        MigrationMsg::ExportCancelled.text(),
+                    )),
                     (Ok(()), Ok(_)) => None,
                 }
             } else {
@@ -951,11 +970,15 @@ impl MigrationEngine {
                 let mut last_pk: Option<CellValue> = None;
                 let mut offset = 0usize;
                 let mut cells_buf: Vec<ZqlbCell> = Vec::with_capacity(col_hints.len());
-                let mut err_out: Option<String> = None;
+                let mut err_out: Option<ZqlError> = None;
 
                 loop {
                     if cancel.is_cancelled() {
-                        err_out = Some(MigrationMsg::ExportCancelled.text().to_string());
+                        err_out = Some(ZqlError::new(
+                            409,
+                            ErrorCode::SqlCancelled,
+                            MigrationMsg::ExportCancelled.text(),
+                        ));
                         break;
                     }
                     let (paged_sql, used_keyset) = match keyset_pk {
@@ -1017,7 +1040,7 @@ impl MigrationEngine {
                                     ));
                                 }
                                 if let Err(err) = tbl_stream.write_row(&cells_buf) {
-                                    err_out = Some(err.message);
+                                    err_out = Some(err);
                                     break;
                                 }
                             }
@@ -1037,7 +1060,7 @@ impl MigrationEngine {
                             }
                         }
                         Err(err) => {
-                            err_out = Some(err.message);
+                            err_out = Some(err);
                             break;
                         }
                     }
@@ -1045,8 +1068,8 @@ impl MigrationEngine {
                 err_out
             };
 
-            if let Some(err_msg) = table_err {
-                self.update_item_failed(item.id, &err_msg)?;
+            if let Some(err) = table_err {
+                self.update_item_failed(item.id, &err.message)?;
                 self.finalize_job_counts(job.id, cancel.is_cancelled())?;
                 return Err(if cancel.is_cancelled() {
                     ZqlError::new(
@@ -1055,7 +1078,11 @@ impl MigrationEngine {
                         MigrationMsg::ExportCancelledSentence.text(),
                     )
                 } else {
-                    ZqlError::internal(i18n::format_export_incomplete_failed(&err_msg))
+                    ZqlError::new(
+                        err.status,
+                        err.code,
+                        i18n::format_export_incomplete_failed(&err.message),
+                    )
                 });
             } else {
                 let meta = tbl_stream.finish()?;
@@ -1320,7 +1347,10 @@ impl MigrationEngine {
                 )
                 .await
             {
-                Ok(TablePrepOutcome::Proceed) => {
+                Ok(TablePrepOutcome::Proceed { index_warnings }) => {
+                    if !index_warnings.is_empty() {
+                        self.append_item_warnings(item.id, &index_warnings)?;
+                    }
                     work_items.push((item.clone(), tbl.clone()));
                 }
                 Ok(TablePrepOutcome::Skipped) => {
@@ -1564,7 +1594,11 @@ impl MigrationEngine {
                 )
                 .await
             {
-                Ok(TablePrepOutcome::Proceed) => {}
+                Ok(TablePrepOutcome::Proceed { index_warnings }) => {
+                    if !index_warnings.is_empty() {
+                        self.append_item_warnings(item.id, &index_warnings)?;
+                    }
+                }
                 Ok(TablePrepOutcome::Skipped) => {
                     self.update_item_status(item.id, "SKIPPED", 0, 0, None)?;
                     continue;
@@ -1728,6 +1762,10 @@ impl MigrationEngine {
             Some(cid) => Some(self.store.get_connection(cid)?),
             None => None,
         };
+        let assessment: Option<MigrationAssessment> = job
+            .assessment_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
 
         let mut results = Vec::new();
         let mut all_passed = true;
@@ -1743,14 +1781,37 @@ impl MigrationEngine {
                 job.target_schema.as_deref(),
                 &item.target_name,
             );
+            let mut binary_cols = binary_mask_from_assessment(assessment.as_ref(), item);
+            if binary_cols.is_empty()
+                && let Ok(dst_detail) = self
+                    .engine
+                    .metadata
+                    .object_detail_shared(target_conn_id, job.target_schema.as_deref(), &item.target_name)
+                    .await
+            {
+                binary_cols = binary_mask_from_detail(&dst_detail);
+            }
             let (source_rows, source_digest) = if let Some(art_path) = artifact_path.as_ref() {
                 let path_owned = art_path.clone();
                 let tid = item.table_id.clone().unwrap_or_default();
+                let source_name = item.source_name.clone();
+                let binary_cols_bg = binary_cols.clone();
                 let cancel_bg = cancel.clone();
                 let locale = zql_core::i18n::current_locale();
                 tokio::task::spawn_blocking(move || -> ZqlResult<(u64, Option<String>)> {
                     zql_core::i18n::with_locale(locale, || {
                         let mut reader = ZqlPackageReader::open(&path_owned)?;
+                        let effective_mask = if !binary_cols_bg.is_empty() {
+                            binary_cols_bg
+                        } else {
+                            reader
+                                .schema
+                                .tables
+                                .iter()
+                                .find(|t| t.name == source_name)
+                                .map(binary_mask_from_detail)
+                                .unwrap_or_default()
+                        };
                         let paths: Vec<String> = reader
                             .manifest
                             .parts
@@ -1760,7 +1821,6 @@ impl MigrationEngine {
                             .collect();
                         let mut acc = RowDigestAccumulator::new();
                         let mut count = 0u64;
-                        let mut row_vals: Vec<CellValue> = Vec::new();
                         for path in paths {
                             check_verification_cancelled(&cancel_bg)?;
                             reader.stream_part_rows(
@@ -1774,9 +1834,7 @@ impl MigrationEngine {
                                             || (level == VerificationLevel::L2Sampled
                                                 && count < L2_SAMPLE_LIMIT as u64)
                                         {
-                                            row_vals.clear();
-                                            row_vals.extend(row.iter().map(ZqlbCell::to_cell_value));
-                                            acc.add_row(&row_vals);
+                                            acc.add_zqlb_row(row, &effective_mask);
                                         }
                                         count += 1;
                                     }
@@ -1803,8 +1861,27 @@ impl MigrationEngine {
                     job.source_schema.as_deref(),
                     &item.source_name,
                 );
-                self.compute_table_verification(src.id, src_dialect.as_ref(), &src_qualified, level, cancel)
-                    .await?
+                let src_mask = if !binary_cols.is_empty() {
+                    binary_cols.clone()
+                } else if let Ok(src_detail) = self
+                    .engine
+                    .metadata
+                    .object_detail_shared(src.id, job.source_schema.as_deref(), &item.source_name)
+                    .await
+                {
+                    binary_mask_from_detail(&src_detail)
+                } else {
+                    Vec::new()
+                };
+                self.compute_table_verification(
+                    src.id,
+                    src_dialect.as_ref(),
+                    &src_qualified,
+                    level,
+                    &src_mask,
+                    cancel,
+                )
+                .await?
             } else {
                 return Err(ZqlError::bad_request(
                     MigrationMsg::VerifyMissingSource.text(),
@@ -1817,6 +1894,7 @@ impl MigrationEngine {
                     target_dialect.as_ref(),
                     &target_qualified,
                     level,
+                    &binary_cols,
                     cancel,
                 )
                 .await?;
@@ -2117,7 +2195,9 @@ impl MigrationEngine {
                         format!("TRUNCATE TABLE {qualified}")
                     };
                     self.exec_ddl(target, sql).await?;
-                    return Ok(TablePrepOutcome::Proceed);
+                    return Ok(TablePrepOutcome::Proceed {
+                        index_warnings: Vec::new(),
+                    });
                 }
                 MigrationConflictMode::Recreate => {
                     let drop_sql = target_dialect.drop_table_sql(target_schema, &tbl.target_name);
@@ -2129,13 +2209,68 @@ impl MigrationEngine {
         self.exec_ddl(target, tbl.target_create_ddl.clone())
             .await?;
 
+        let mut index_warnings = Vec::new();
+        let mut unique_index_errors = Vec::new();
         if options.create_indexes {
             for idx_ddl in &tbl.target_index_ddls {
-                let _ = self.exec_ddl(target, idx_ddl.clone()).await;
+                let is_unique = is_unique_index_ddl(idx_ddl);
+                if let Err(err) = self.exec_ddl(target, idx_ddl.clone()).await {
+                    tracing::warn!(
+                        target_table = %tbl.target_name,
+                        unique = is_unique,
+                        ddl = %idx_ddl,
+                        error = %err.message,
+                        "Migration target index creation failed"
+                    );
+                    if is_unique {
+                        let msg = i18n::format_unique_index_create_failed(
+                            &tbl.target_name,
+                            idx_ddl,
+                            &err.message,
+                        );
+                        unique_index_errors.push(msg);
+                    } else {
+                        index_warnings.push(i18n::format_index_create_failed(
+                            &tbl.target_name,
+                            idx_ddl,
+                            &err.message,
+                        ));
+                    }
+                }
             }
         }
         self.engine.metadata.invalidate_connection(target_conn_id).await;
-        Ok(TablePrepOutcome::Proceed)
+        if !unique_index_errors.is_empty() {
+            return Err(ZqlError::bad_request(unique_index_errors.join("; ")));
+        }
+        Ok(TablePrepOutcome::Proceed { index_warnings })
+    }
+
+    fn append_item_warnings(&self, item_id: i64, new_warnings: &[String]) -> ZqlResult<()> {
+        if new_warnings.is_empty() {
+            return Ok(());
+        }
+        self.store.with_conn(|conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT warnings_json FROM migration_item WHERE id = ?1",
+                    params![item_id],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let mut list: Vec<String> = existing
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            list.extend(new_warnings.iter().cloned());
+            let encoded = serde_json::to_string(&list).ok();
+            conn.execute(
+                "UPDATE migration_item SET warnings_json = ?1 WHERE id = ?2",
+                params![encoded, item_id],
+            )
+            .map_err(sqlite_err)?;
+            Ok(())
+        })
     }
 
     async fn exec_ddl(&self, target: &ConnectionProfile, sql: String) -> ZqlResult<()> {
@@ -2154,6 +2289,7 @@ impl MigrationEngine {
         dialect: &dyn zql_dialects::DatabaseDialect,
         qualified_table: &str,
         level: VerificationLevel,
+        binary_cols: &[bool],
         cancel: &CancellationToken,
     ) -> ZqlResult<(u64, Option<String>)> {
         check_verification_cancelled(cancel)?;
@@ -2193,7 +2329,7 @@ impl MigrationEngine {
                     .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, cancel.clone())
                     .await?;
                 crate::strip_pagination_helper_column(&mut qr, dialect);
-                Some(accumulate_rows_digest(&qr.rows))
+                Some(accumulate_rows_digest_with_binary_mask(&qr.rows, binary_cols))
             }
             VerificationLevel::L3FullHash => {
                 let mut acc = RowDigestAccumulator::new();
@@ -2220,7 +2356,7 @@ impl MigrationEngine {
                                     drop(batch_rx);
                                     return Err(err);
                                 }
-                                acc.add_row(row);
+                                acc.add_row_with_binary_mask(row, binary_cols);
                             }
                         }
                         Ok::<(), ZqlError>(())
@@ -2248,7 +2384,7 @@ impl MigrationEngine {
                         let page_len = qr.rows.len();
                         for row in &qr.rows {
                             check_verification_cancelled(cancel)?;
-                            acc.add_row(row);
+                            acc.add_row_with_binary_mask(row, binary_cols);
                         }
                         if page_len < MIGRATION_READ_CHUNK_SIZE {
                             break;
@@ -2327,8 +2463,54 @@ impl MigrationEngine {
 type LoadedMigrationSource = (DbType, Option<String>, Vec<ObjectDetail>, Vec<String>);
 
 enum TablePrepOutcome {
-    Proceed,
+    Proceed { index_warnings: Vec<String> },
     Skipped,
+}
+
+fn is_unique_index_ddl(sql: &str) -> bool {
+    let mut parts = sql.split_whitespace();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c))
+            if a.eq_ignore_ascii_case("CREATE")
+                && b.eq_ignore_ascii_case("UNIQUE")
+                && c.eq_ignore_ascii_case("INDEX")
+    )
+}
+
+fn binary_mask_from_assessment(
+    assessment: Option<&MigrationAssessment>,
+    item: &MigrationItemRecord,
+) -> Vec<bool> {
+    let Some(a) = assessment else {
+        return Vec::new();
+    };
+    let Some(tbl) = a
+        .tables
+        .iter()
+        .find(|t| t.source_name == item.source_name && t.target_name == item.target_name)
+        .or_else(|| a.tables.iter().find(|t| t.source_name == item.source_name))
+    else {
+        return Vec::new();
+    };
+    tbl.column_mappings
+        .iter()
+        .map(|m| {
+            matches!(
+                m.canonical_kind,
+                CanonicalTypeKind::Binary | CanonicalTypeKind::Varbinary | CanonicalTypeKind::Blob
+            ) || package::is_binary_type_name(&m.source_type)
+                || package::is_binary_type_name(&m.target_type)
+        })
+        .collect()
+}
+
+fn binary_mask_from_detail(detail: &ObjectDetail) -> Vec<bool> {
+    detail
+        .columns
+        .iter()
+        .map(|c| package::is_binary_type_name(&c.type_name))
+        .collect()
 }
 
 fn check_verification_cancelled(cancel: &CancellationToken) -> ZqlResult<()> {
@@ -2460,17 +2642,17 @@ fn build_table_assessment(
             let idx_name = options
                 .identifier_case_policy
                 .apply(&format!("idx_{}_{}", target_name, idx.name));
-            let cols: Vec<String> = idx
+            let mapped_cols: Vec<String> = idx
                 .columns
                 .iter()
-                .map(|c| target_dialect.quote_identifier(&options.identifier_case_policy.apply(c)))
+                .map(|c| options.identifier_case_policy.apply(c))
                 .collect();
-            let unique_kw = if idx.unique { "UNIQUE " } else { "" };
-            target_index_ddls.push(format!(
-                "CREATE {unique_kw}INDEX {} ON {} ({})",
-                target_dialect.quote_identifier(&idx_name),
-                qualified_target,
-                cols.join(", ")
+            target_index_ddls.push(target_dialect.create_index_sql(
+                target_schema,
+                &target_name,
+                &idx_name,
+                &mapped_cols,
+                idx.unique,
             ));
         }
     }
@@ -3340,13 +3522,43 @@ impl RowDigestAccumulator {
     }
 
     pub fn add_row(&mut self, row: &[CellValue]) {
+        self.add_row_with_binary_mask(row, &[]);
+    }
+
+    pub fn add_row_with_binary_mask(&mut self, row: &[CellValue], binary_cols: &[bool]) {
         let mut h = Sha256::new();
-        for cell in row {
-            hash_canonical_cell(&mut h, cell);
+        for (idx, cell) in row.iter().enumerate() {
+            if binary_cols.get(idx).copied().unwrap_or(false) {
+                hash_canonical_binary_cell(&mut h, cell);
+            } else {
+                hash_canonical_cell(&mut h, cell);
+            }
         }
-        let digest = h.finalize();
+        self.fold_row_digest(h.finalize());
+    }
+
+    pub fn add_zqlb_row(&mut self, row: &[ZqlbCell], binary_cols: &[bool]) {
+        let mut h = Sha256::new();
+        for (idx, cell) in row.iter().enumerate() {
+            match cell {
+                ZqlbCell::Null => h.update(b"\x00\x1f"),
+                ZqlbCell::Bytes(b) | ZqlbCell::StreamBlob(b) => hash_binary_bytes(&mut h, b),
+                other => {
+                    let cv = other.to_cell_value();
+                    if binary_cols.get(idx).copied().unwrap_or(false) {
+                        hash_canonical_binary_cell(&mut h, &cv);
+                    } else {
+                        hash_canonical_cell(&mut h, &cv);
+                    }
+                }
+            }
+        }
+        self.fold_row_digest(h.finalize());
+    }
+
+    fn fold_row_digest(&mut self, digest: impl AsRef<[u8]>) {
         self.count = self.count.wrapping_add(1);
-        for (i, chunk) in digest.as_chunks::<8>().0.iter().enumerate() {
+        for (i, chunk) in digest.as_ref().as_chunks::<8>().0.iter().enumerate() {
             let word = u64::from_be_bytes(*chunk);
             self.sum[i] = self.sum[i].wrapping_add(word);
             self.xor[i] ^= word;
@@ -3367,6 +3579,23 @@ impl RowDigestAccumulator {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+}
+
+fn hash_binary_bytes(h: &mut Sha256, bytes: &[u8]) {
+    h.update(b"\x04");
+    h.update(bytes);
+    h.update(b"\x1f");
+}
+
+fn hash_canonical_binary_cell(h: &mut Sha256, cell: &CellValue) {
+    match cell {
+        CellValue::Null => h.update(b"\x00\x1f"),
+        CellValue::String(s) => {
+            let bytes = package::decode_binary_string(s);
+            hash_binary_bytes(h, &bytes);
+        }
+        other => hash_canonical_cell(h, other),
     }
 }
 
@@ -3585,10 +3814,18 @@ fn canonical_decimal_str(raw: &str) -> String {
 
 /// Deterministic, order-independent SHA-256 accumulator over canonicalized rows.
 pub fn accumulate_rows_digest<R: zql_core::CellRowSource + ?Sized>(rows: &R) -> String {
+    accumulate_rows_digest_with_binary_mask(rows, &[])
+}
+
+/// Deterministic, order-independent SHA-256 accumulator with explicit binary-column mask.
+pub fn accumulate_rows_digest_with_binary_mask<R: zql_core::CellRowSource + ?Sized>(
+    rows: &R,
+    binary_cols: &[bool],
+) -> String {
     let mut acc = RowDigestAccumulator::new();
     for i in 0..rows.row_len() {
         if let Some(row) = rows.row_at(i) {
-            acc.add_row(row);
+            acc.add_row_with_binary_mask(row, binary_cols);
         }
     }
     acc.finish()

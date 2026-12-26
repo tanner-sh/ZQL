@@ -63,6 +63,11 @@ zql_core::define_messages! {
             "無法序列化比對鍵。",
             "Failed to serialize comparison key."
         ),
+        DataDiffKeyCollisionSuppressed => (
+            "检测到源端与目标端主键值在目标比较语义下存在冲突或歧义，已停止生成自动同步脚本以避免互相冲突的语句。",
+            "偵測到來源端與目標端主鍵值在目標比對語意下存在衝突或歧義，已停止產生自動同步指令碼以避免互相衝突的陳述式。",
+            "Detected ambiguous or conflicting source/target primary key values under target comparison semantics; automatic sync script generation was suppressed."
+        ),
         SnapshotScheduledLabel => (
             "定时快照",
             "排程快照",
@@ -666,5 +671,104 @@ pub(crate) fn format_schema_export_ddl_failed(kind: &str, name: &str, err: impl 
         Locale::ZhCn => format!("导出 {kind}「{name}」DDL 失败：{err}"),
         Locale::ZhTw => format!("匯出 {kind}「{name}」DDL 失敗：{err}"),
         Locale::En => format!("Failed to export DDL for {kind} \"{name}\": {err}"),
+    }
+}
+
+pub(crate) fn format_transfer_duplicate_target_column(
+    target_col: &str,
+    first_src: &str,
+    second_src: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "多个源列（「{first_src}」、「{second_src}」）同时映射到目标列「{target_col}」，请在源查询中使用唯一列别名后重试。"
+        ),
+        Locale::ZhTw => format!(
+            "多個來源欄位（「{first_src}」、「{second_src}」）同時對應到目標欄位「{target_col}」，請在來源查詢中使用唯一欄位別名後重試。"
+        ),
+        Locale::En => format!(
+            "Multiple source columns (\"{first_src}\", \"{second_src}\") map to the same target column \"{target_col}\"; use distinct column aliases in the source query."
+        ),
+    }
+}
+
+pub(crate) fn format_transfer_ambiguous_target_column(
+    src_col: &str,
+    candidates: &[String],
+) -> String {
+    let joined = candidates.join(", ");
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "源列「{src_col}」按忽略大小写匹配到多个目标列（{joined}），请在源查询中使用与目标列大小写完全一致的别名。"
+        ),
+        Locale::ZhTw => format!(
+            "來源欄位「{src_col}」按忽略大小寫比對到多個目標欄位（{joined}），請在來源查詢中使用與目標欄位大小寫完全一致的別名。"
+        ),
+        Locale::En => format!(
+            "Source column \"{src_col}\" ambiguously matches multiple target columns ({joined}) when ignoring case; use an alias matching the exact target column casing."
+        ),
+    }
+}
+
+pub(crate) fn format_data_diff_key_type_incompatible(
+    col: &str,
+    src_type: &str,
+    dst_type: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "比对键列「{col}」在源端与目标端类型不兼容（源：{src_type}，目标：{dst_type}），无法无损比对，已停止生成自动同步脚本。"
+        ),
+        Locale::ZhTw => format!(
+            "比對鍵欄位「{col}」在來源端與目標端型別不相容（來源：{src_type}，目標：{dst_type}），無法無損比對，已停止產生自動同步指令碼。"
+        ),
+        Locale::En => format!(
+            "Comparison key column \"{col}\" has incompatible source/target types (source: {src_type}, target: {dst_type}); lossless comparison is not possible, so automatic sync script generation was suppressed."
+        ),
+    }
+}
+
+pub(crate) fn format_data_diff_key_value_mismatch(col: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "比对键列「{col}」在源端与目标端返回的值类型不一致（如整型与文本混用），已停止生成自动同步脚本以避免冲突。"
+        ),
+        Locale::ZhTw => format!(
+            "比對鍵欄位「{col}」在來源端與目標端回傳的值型別不一致（如整數與文字混用），已停止產生自動同步指令碼以避免衝突。"
+        ),
+        Locale::En => format!(
+            "Comparison key column \"{col}\" returned mismatched runtime value types across source and target (e.g. integer vs text); automatic sync script generation was suppressed to prevent conflicting statements."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod extra_i18n_tests {
+    use super::*;
+    use zql_core::i18n::{contains_cjk, with_locale};
+
+    fn assert_trilingual(name: &str, f: impl Fn() -> String) {
+        for &loc in Locale::ALL {
+            let text = with_locale(loc, &f);
+            assert!(!text.trim().is_empty(), "{name} empty for {loc:?}");
+            if loc == Locale::En {
+                assert!(!contains_cjk(&text), "{name} leaked CJK in en: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_diff_transfer_formatters_are_trilingual_and_english_is_cjk_free() {
+        let candidates = vec!["id".to_string(), "ID".to_string()];
+        assert_trilingual("dup_target", || {
+            format_transfer_duplicate_target_column("id", "id", "ID")
+        });
+        assert_trilingual("ambig_target", || {
+            format_transfer_ambiguous_target_column("Id", &candidates)
+        });
+        assert_trilingual("key_type", || {
+            format_data_diff_key_type_incompatible("id", "INTEGER", "TEXT")
+        });
+        assert_trilingual("key_val", || format_data_diff_key_value_mismatch("id"));
     }
 }

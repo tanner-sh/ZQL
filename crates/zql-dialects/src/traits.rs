@@ -300,6 +300,35 @@ pub trait DatabaseDialect: Send + Sync {
         format!("DROP TABLE {}", self.qualified_name(ns, table))
     }
 
+    /// Generate a dialect-valid `CREATE [UNIQUE] INDEX` statement.
+    ///
+    /// - SQLite overrides this to place any schema qualifier on the index name rather than
+    ///   the table name after `ON` (`CREATE [UNIQUE] INDEX "main"."idx" ON "tbl" (...)`).
+    /// - Oracle / OceanBase-Oracle / Dameng qualify both index and table names when `ns` is set.
+    /// - Other standard SQL dialects keep the index name unqualified and qualify the table name.
+    fn create_index_sql(
+        &self,
+        ns: Option<&str>,
+        table: &str,
+        index_name: &str,
+        columns: &[String],
+        unique: bool,
+    ) -> String {
+        let unique_kw = if unique { "UNIQUE " } else { "" };
+        let cols = columns
+            .iter()
+            .map(|c| self.quote_identifier(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let idx_ident = if self.db_type().is_oracle_family() {
+            self.qualified_name(ns, index_name)
+        } else {
+            self.quote_identifier(index_name)
+        };
+        let qualified_table = self.qualified_name(ns, table);
+        format!("CREATE {unique_kw}INDEX {idx_ident} ON {qualified_table} ({cols})")
+    }
+
     fn import_conflict_style(
         &self,
         mode: ImportConflictMode,

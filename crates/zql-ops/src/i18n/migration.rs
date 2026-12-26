@@ -751,3 +751,133 @@ pub(crate) fn format_package_zip_err(err: impl Display) -> String {
         Locale::En => format!("Migration package ZIP processing failed: {err}"),
     }
 }
+
+pub(crate) fn format_unique_index_create_failed(
+    table: &str,
+    ddl: &str,
+    err: impl Display,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("表「{table}」创建唯一索引失败（{ddl}）：{err}"),
+        Locale::ZhTw => format!("資料表「{table}」建立唯一索引失敗（{ddl}）：{err}"),
+        Locale::En => format!(
+            "Failed to create unique index on table \"{table}\" ({ddl}): {err}"
+        ),
+    }
+}
+
+pub(crate) fn format_index_create_failed(
+    table: &str,
+    ddl: &str,
+    err: impl Display,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("表「{table}」创建索引失败（{ddl}）：{err}"),
+        Locale::ZhTw => format!("資料表「{table}」建立索引失敗（{ddl}）：{err}"),
+        Locale::En => format!("Failed to create index on table \"{table}\" ({ddl}): {err}"),
+    }
+}
+
+pub(crate) fn format_zqlb_table_cell_limit(
+    table: &str,
+    col: &str,
+    actual_bytes: usize,
+    max_bytes: usize,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」列「{col}」单格原始体积（{actual_bytes} 字节）超过迁移包单格安全上限（{max_bytes} 字节），已拒绝导出。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」欄位「{col}」單格原始大小（{actual_bytes} 位元組）超過遷移封裝套件單格安全上限（{max_bytes} 位元組），已拒絕匯出。"
+        ),
+        Locale::En => format!(
+            "Table \"{table}\" column \"{col}\" raw cell size ({actual_bytes} {}) exceeds the migration package per-cell limit ({max_bytes} {}); export rejected.",
+            en_plural(actual_bytes, "byte", "bytes"),
+            en_plural(max_bytes, "byte", "bytes")
+        ),
+    }
+}
+
+pub(crate) fn format_zqlb_table_row_limit(
+    table: &str,
+    actual_bytes: u64,
+    max_bytes: u64,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」单行解压体积（{actual_bytes} 字节）超过迁移包单分片解码上限（{max_bytes} 字节），已拒绝导出。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」單列解壓縮大小（{actual_bytes} 位元組）超過遷移封裝套件單分片解碼上限（{max_bytes} 位元組），已拒絕匯出。"
+        ),
+        Locale::En => format!(
+            "Table \"{table}\" single-row decoded size ({actual_bytes} {}) exceeds the migration package per-part decoded limit ({max_bytes} {}); export rejected.",
+            en_plural(actual_bytes, "byte", "bytes"),
+            en_plural(max_bytes, "byte", "bytes")
+        ),
+    }
+}
+
+pub(crate) fn format_zqlb_table_part_wire_limit(
+    table: &str,
+    actual_bytes: u64,
+    max_bytes: u64,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」单行写入分片体积（{actual_bytes} 字节）超过迁移包单条目上限（{max_bytes} 字节），已拒绝导出。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」單列寫入分片大小（{actual_bytes} 位元組）超過遷移封裝套件單一條目上限（{max_bytes} 位元組），已拒絕匯出。"
+        ),
+        Locale::En => format!(
+            "Table \"{table}\" single-row encoded part size ({actual_bytes} {}) exceeds the migration package ZIP entry limit ({max_bytes} {}); export rejected.",
+            en_plural(actual_bytes, "byte", "bytes"),
+            en_plural(max_bytes, "byte", "bytes")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod extra_i18n_tests {
+    use super::*;
+    use zql_core::i18n::{contains_cjk, with_locale};
+
+    fn assert_trilingual(name: &str, f: impl Fn() -> String) {
+        for &loc in Locale::ALL {
+            let text = with_locale(loc, &f);
+            assert!(!text.trim().is_empty(), "{name} empty for {loc:?}");
+            if loc == Locale::En {
+                assert!(!contains_cjk(&text), "{name} leaked CJK in en: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_migration_formatters_are_trilingual_and_english_is_cjk_free() {
+        assert_trilingual("unique_idx_err", || {
+            format_unique_index_create_failed(
+                "items",
+                r#"CREATE UNIQUE INDEX "u" ON "items" ("code")"#,
+                "duplicate key",
+            )
+        });
+        assert_trilingual("idx_err", || {
+            format_index_create_failed(
+                "items",
+                r#"CREATE INDEX "i" ON "items" ("name")"#,
+                "name too long",
+            )
+        });
+        assert_trilingual("table_cell_lim", || {
+            format_zqlb_table_cell_limit("items", "body", 67_108_865, 67_108_864)
+        });
+        assert_trilingual("table_row_lim", || {
+            format_zqlb_table_row_limit("items", 600_000_000, 536_870_912)
+        });
+        assert_trilingual("table_part_wire", || {
+            format_zqlb_table_part_wire_limit("items", 300_000_000, 268_435_456)
+        });
+    }
+}

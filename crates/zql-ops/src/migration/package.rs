@@ -63,6 +63,9 @@ pub const MAX_ZQLB_COLUMNS: u32 = 10_000;
 pub const MAX_ZQLB_CELL_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum cumulative decompressed bytes decoded from a single `.zqlb` part (512 MiB).
 pub const MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Writer rollover threshold for cumulative decompressed/decoded bytes per part (480 MiB < 512 MiB cap),
+/// ensuring compressible tables roll over before any part can exceed the reader's 512 MiB budget.
+pub const MAX_PART_DECOMPRESSED_BYTES: u64 = 480 * 1024 * 1024;
 /// Maximum bytes read from a single `.zqlpkg` ZIP entry (256 MiB).
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -134,6 +137,60 @@ impl ZqlbCell {
         }
     }
 
+    /// Raw variable-length payload byte size validated against [`MAX_ZQLB_CELL_BYTES`].
+    pub fn raw_payload_len(&self) -> usize {
+        match self {
+            Self::Null | Self::Int64(_) | Self::Double(_) | Self::Bool(_) => 0,
+            Self::Decimal(s)
+            | Self::String(s)
+            | Self::Date(s)
+            | Self::Time(s)
+            | Self::DateTime(s)
+            | Self::Json(s)
+            | Self::StreamClob(s) => s.len(),
+            Self::Bytes(b) | Self::StreamBlob(b) => b.len(),
+        }
+    }
+
+    /// Exact byte count charged by [`ZqlbPartReader::account_decompressed`] when reading this cell.
+    pub fn reader_decompressed_bytes(&self) -> u64 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int64(_) | Self::Double(_) => 8,
+            _ => self.raw_payload_len() as u64,
+        }
+    }
+
+    /// Exact byte count charged by [`ZqlPackageReader::stream_part_rows`] decoded-bytes accounting.
+    pub fn reader_decoded_bytes(&self) -> u64 {
+        self.approx_bytes().max(std::mem::size_of::<ZqlbCell>()) as u64
+    }
+
+    /// Conservative upper bound on encoded wire bytes emitted for this cell in `.zqlb`.
+    pub fn max_wire_bytes(&self) -> u64 {
+        match self {
+            Self::Null => 1,
+            Self::Bool(_) => 2,
+            Self::Int64(_) | Self::Double(_) => 9,
+            Self::Decimal(s) | Self::Date(s) | Self::Time(s) | Self::DateTime(s) => {
+                5u64.saturating_add(s.len() as u64)
+            }
+            Self::String(s) | Self::Json(s) => 6u64.saturating_add(s.len() as u64),
+            Self::Bytes(b) => 6u64.saturating_add(b.len() as u64),
+            Self::StreamBlob(b) => {
+                let len = b.len() as u64;
+                let chunks = len.div_ceil(STREAM_CHUNK_SIZE as u64);
+                6u64.saturating_add(len).saturating_add(chunks.saturating_mul(4))
+            }
+            Self::StreamClob(s) => {
+                let len = s.len() as u64;
+                let chunks = len.div_ceil(STREAM_CHUNK_SIZE as u64);
+                6u64.saturating_add(len).saturating_add(chunks.saturating_mul(4))
+            }
+        }
+    }
+
     /// Convert a `CellValue` (as returned by `zql-engine`) into a typed `ZqlbCell`
     /// using an optional `ColumnInfo` type hint. Preserves `NULL` vs `""`.
     pub fn from_cell_value(value: &CellValue, col_hint: Option<&ColumnInfo>) -> Self {
@@ -165,12 +222,7 @@ impl ZqlbCell {
                 }
             }
             CellValue::String(s) => {
-                if type_lower.contains("blob")
-                    || type_lower.contains("bytea")
-                    || type_lower.contains("binary")
-                    || type_lower.contains("raw")
-                    || type_lower.contains("image")
-                {
+                if is_binary_type_name(&type_lower) {
                     let bytes = decode_binary_string(s);
                     if bytes.len() > INLINE_LOB_CAP_BYTES {
                         Self::StreamBlob(bytes)
@@ -220,13 +272,37 @@ impl ZqlbCell {
     }
 }
 
-fn decode_binary_string(s: &str) -> Vec<u8> {
+pub(crate) fn is_binary_type_name(type_name: &str) -> bool {
+    let type_lower = type_name.trim().to_ascii_lowercase();
+    if type_lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        zql_dialects::type_mapping::normalize_type(&type_lower).kind,
+        zql_dialects::type_mapping::CanonicalTypeKind::Binary
+            | zql_dialects::type_mapping::CanonicalTypeKind::Varbinary
+            | zql_dialects::type_mapping::CanonicalTypeKind::Blob
+    ) {
+        return true;
+    }
+    type_lower.contains("blob")
+        || type_lower.contains("bytea")
+        || type_lower.contains("binary")
+        || type_lower.contains("raw")
+        || type_lower.contains("image")
+}
+
+pub(crate) fn decode_binary_string(s: &str) -> Vec<u8> {
     if let Some(rest) = s.strip_prefix("base64:")
         && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(rest)
     {
         return bytes;
     }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("\\x"))
+    if let Some(hex) = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .or_else(|| s.strip_prefix("\\x"))
+        .or_else(|| s.strip_prefix("\\X"))
         && hex.len().is_multiple_of(2)
         && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -330,11 +406,18 @@ pub struct ZqlbPartWriter<W: Write> {
     column_count: u32,
     row_count: u64,
     bytes_written: u64,
+    decompressed_bytes: u64,
+    decoded_bytes: u64,
     finished: bool,
 }
 
 impl<W: Write> ZqlbPartWriter<W> {
     pub fn new(mut writer: W, column_count: u32) -> ZqlResult<Self> {
+        if column_count == 0 || column_count > MAX_ZQLB_COLUMNS {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlb_invalid_column_count(column_count, MAX_ZQLB_COLUMNS),
+            ));
+        }
         writer.write_all(ZQLB_MAGIC).map_err(io_err)?;
         writer.write_all(&[ZQLB_FORMAT_VERSION]).map_err(io_err)?;
         writer
@@ -345,6 +428,8 @@ impl<W: Write> ZqlbPartWriter<W> {
             column_count,
             row_count: 0,
             bytes_written: 9,
+            decompressed_bytes: 0,
+            decoded_bytes: 0,
             finished: false,
         })
     }
@@ -355,10 +440,32 @@ impl<W: Write> ZqlbPartWriter<W> {
                 i18n::format_zqlb_column_count_mismatch(self.column_count, cells.len()),
             ));
         }
+        let mut row_decompressed = 0u64;
+        let mut row_decoded = 0u64;
+        for cell in cells {
+            if cell.raw_payload_len() > MAX_ZQLB_CELL_BYTES {
+                return Err(ZqlError::bad_request(i18n::format_zqlb_cell_limit(
+                    MAX_ZQLB_CELL_BYTES,
+                )));
+            }
+            row_decompressed = row_decompressed.saturating_add(cell.reader_decompressed_bytes());
+            row_decoded = row_decoded.saturating_add(cell.reader_decoded_bytes());
+        }
+        let next_decompressed = self.decompressed_bytes.saturating_add(row_decompressed);
+        let next_decoded = self.decoded_bytes.saturating_add(row_decoded);
+        if next_decompressed > MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES
+            || next_decoded > MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES
+        {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlb_total_decompressed_limit(MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES),
+            ));
+        }
         self.write_bytes(&[ROW_PRESENT])?;
         for cell in cells {
             self.write_cell(cell)?;
         }
+        self.decompressed_bytes = next_decompressed;
+        self.decoded_bytes = next_decoded;
         self.row_count += 1;
         Ok(())
     }
@@ -371,8 +478,29 @@ impl<W: Write> ZqlbPartWriter<W> {
         self.bytes_written
     }
 
+    pub fn decompressed_bytes(&self) -> u64 {
+        self.decompressed_bytes
+    }
+
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes
+    }
+
     pub fn should_rollover(&self, max_rows: u64, max_bytes: u64) -> bool {
-        self.row_count >= max_rows || self.bytes_written >= max_bytes
+        self.should_rollover_with_decompressed(max_rows, max_bytes, MAX_PART_DECOMPRESSED_BYTES)
+    }
+
+    pub fn should_rollover_with_decompressed(
+        &self,
+        max_rows: u64,
+        max_bytes: u64,
+        max_decompressed_bytes: u64,
+    ) -> bool {
+        let decomp_cap = max_decompressed_bytes.min(MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES);
+        self.row_count >= max_rows
+            || self.bytes_written >= max_bytes
+            || self.decompressed_bytes >= decomp_cap
+            || self.decoded_bytes >= decomp_cap
     }
 
     pub fn finish(mut self) -> ZqlResult<(W, u64, u64)> {
@@ -785,7 +913,12 @@ impl ZqlPackageWriter {
         max_part_rows: u64,
         max_part_bytes: u64,
     ) -> ZqlResult<ZqlTableStream<'a>> {
-        let col_count = columns.len() as u32;
+        let col_count = u32::try_from(columns.len()).map_err(|_| {
+            ZqlError::bad_request(i18n::format_zqlb_invalid_column_count(
+                u32::MAX,
+                MAX_ZQLB_COLUMNS,
+            ))
+        })?;
         Ok(ZqlTableStream {
             pkg: self,
             table_id: table_id.into(),
@@ -794,6 +927,7 @@ impl ZqlPackageWriter {
             columns,
             max_part_rows,
             max_part_bytes,
+            max_part_decompressed_bytes: MAX_PART_DECOMPRESSED_BYTES,
             part_idx: 1,
             table_rows: 0,
             table_bytes: 0,
@@ -880,6 +1014,7 @@ pub struct ZqlTableStream<'a> {
     columns: Vec<String>,
     max_part_rows: u64,
     max_part_bytes: u64,
+    max_part_decompressed_bytes: u64,
     part_idx: u32,
     table_rows: u64,
     table_bytes: u64,
@@ -887,33 +1022,119 @@ pub struct ZqlTableStream<'a> {
 }
 
 impl<'a> ZqlTableStream<'a> {
+    /// Override the per-part uncompressed/decoded rollover threshold (clamped to the 512 MiB reader cap).
+    pub fn with_max_part_decompressed_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_part_decompressed_bytes =
+            max_bytes.clamp(1, MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES);
+        self
+    }
+
+    fn rollover_part(&mut self) -> ZqlResult<()> {
+        let col_count = self.columns.len() as u32;
+        let finished = std::mem::replace(
+            &mut self.part_writer,
+            ZqlbPartWriter::new(Vec::<u8>::new(), col_count)?,
+        );
+        let (buf, part_rows, _) = finished.finish()?;
+        let entry_path = format!("data/{}/part-{:05}.zqlb", self.table_id, self.part_idx);
+        let sha = self
+            .pkg
+            .write_entry(&entry_path, &buf, CompressionMethod::Stored)?;
+        self.table_bytes += buf.len() as u64;
+        self.pkg.parts.push(PackagePartMeta {
+            table_id: self.table_id.clone(),
+            part_index: self.part_idx,
+            path: entry_path,
+            row_count: part_rows,
+            byte_size: buf.len() as u64,
+            sha256: sha,
+        });
+        self.part_idx += 1;
+        Ok(())
+    }
+
     pub fn write_row(&mut self, row: &[ZqlbCell]) -> ZqlResult<()> {
-        self.part_writer.write_row(row)?;
-        self.table_rows += 1;
-        if self
-            .part_writer
-            .should_rollover(self.max_part_rows, self.max_part_bytes)
+        if row.len() != self.columns.len() {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlb_column_count_mismatch(self.columns.len() as u32, row.len()),
+            ));
+        }
+
+        let mut row_decompressed = 0u64;
+        let mut row_decoded = 0u64;
+        let mut row_max_wire = 1u64; // ROW_PRESENT marker
+        for (idx, cell) in row.iter().enumerate() {
+            let raw_len = cell.raw_payload_len();
+            if raw_len > MAX_ZQLB_CELL_BYTES {
+                let col_name = self.columns.get(idx).map(String::as_str).unwrap_or("?");
+                return Err(ZqlError::bad_request(
+                    i18n::format_zqlb_table_cell_limit(
+                        &self.table_name,
+                        col_name,
+                        raw_len,
+                        MAX_ZQLB_CELL_BYTES,
+                    ),
+                ));
+            }
+            row_decompressed = row_decompressed.saturating_add(cell.reader_decompressed_bytes());
+            row_decoded = row_decoded.saturating_add(cell.reader_decoded_bytes());
+            row_max_wire = row_max_wire.saturating_add(cell.max_wire_bytes());
+        }
+
+        let row_decoded_peak = row_decompressed.max(row_decoded);
+        if row_decoded_peak > MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES {
+            return Err(ZqlError::bad_request(i18n::format_zqlb_table_row_limit(
+                &self.table_name,
+                row_decoded_peak,
+                MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES,
+            )));
+        }
+
+        // Pre-rollover BEFORE writing this row whenever adding it would push the current part
+        // past the reader's decompressed/decoded budget or ZIP entry size budget.
+        let decomp_cap = self
+            .max_part_decompressed_bytes
+            .min(MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES);
+        if self.part_writer.row_count() > 0
+            && (self
+                .part_writer
+                .decompressed_bytes()
+                .saturating_add(row_decompressed)
+                > decomp_cap
+                || self
+                    .part_writer
+                    .decoded_bytes()
+                    .saturating_add(row_decoded)
+                    > decomp_cap
+                || self
+                    .part_writer
+                    .bytes_written()
+                    .saturating_add(row_max_wire)
+                    .saturating_add(1)
+                    > MAX_ZIP_ENTRY_BYTES)
         {
-            let col_count = self.columns.len() as u32;
-            let finished = std::mem::replace(
-                &mut self.part_writer,
-                ZqlbPartWriter::new(Vec::<u8>::new(), col_count)?,
-            );
-            let (buf, part_rows, _) = finished.finish()?;
-            let entry_path = format!("data/{}/part-{:05}.zqlb", self.table_id, self.part_idx);
-            let sha = self
-                .pkg
-                .write_entry(&entry_path, &buf, CompressionMethod::Stored)?;
-            self.table_bytes += buf.len() as u64;
-            self.pkg.parts.push(PackagePartMeta {
-                table_id: self.table_id.clone(),
-                part_index: self.part_idx,
-                path: entry_path,
-                row_count: part_rows,
-                byte_size: buf.len() as u64,
-                sha256: sha,
-            });
-            self.part_idx += 1;
+            self.rollover_part()?;
+        }
+
+        self.part_writer.write_row(row)?;
+        let projected_entry_bytes = self.part_writer.bytes_written().saturating_add(1);
+        if projected_entry_bytes > MAX_ZIP_ENTRY_BYTES {
+            return Err(ZqlError::bad_request(
+                i18n::format_zqlb_table_part_wire_limit(
+                    &self.table_name,
+                    projected_entry_bytes,
+                    MAX_ZIP_ENTRY_BYTES,
+                ),
+            ));
+        }
+
+        self.table_rows += 1;
+        if self.part_writer.should_rollover_with_decompressed(
+            self.max_part_rows,
+            self.max_part_bytes,
+            decomp_cap,
+        ) {
+            self.rollover_part()?;
         }
         Ok(())
     }
