@@ -1,0 +1,1404 @@
+diff --git a/crates/zql-core/tests/review_20261226.rs b/crates/zql-core/tests/review_20261226.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/zql-core/tests/review_20261226.rs
+@@ -0,0 +1,100 @@
++//! 审查报告第 10、29 项。只使用内存生成的样本。
++use std::io::{Cursor, Write};
++use zip::write::SimpleFileOptions;
++use zql_core::CellValue;
++
++fn workbook(use_1904: bool) -> Vec<u8> {
++    // 两种日期系统都表示 2024 年 1 月 1 日，原始序号相差 1462 天。
++    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
++    let entries = [
++        ("[Content_Types].xml",
++            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++                <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
++                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
++                <Default Extension="xml" ContentType="application/xml"/>
++                <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
++                <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
++                <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
++                </Types>"#
++            .to_string()),
++        ("_rels/.rels",
++            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
++                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
++                </Relationships>"#
++            .to_string()),
++        ("xl/_rels/workbook.xml.rels",
++            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
++                <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
++                <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
++                </Relationships>"#
++            .to_string()),
++        ("xl/workbook.xml",
++            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
++                <workbookPr date1904="0"/>
++                <sheets>
++                <sheet name="Sheet" sheetId="1" r:id="rId1"/>
++                </sheets>
++                </workbook>"#
++            .replace("date1904=\"0\"", if use_1904 { "date1904=\"1\"" } else { "date1904=\"0\"" })),
++        ("xl/styles.xml",
++            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
++                <cellXfs count="2">
++                <xf numFmtId="0"/>
++                <xf numFmtId="14" applyNumberFormat="1"/>
++                </cellXfs>
++                </styleSheet>"#
++            .to_string()),
++        ("xl/worksheets/sheet1.xml",
++            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
++                <sheetData>
++                <row r="1">
++                <c r="A1" t="inlineStr">
++                <is>
++                <t>day</t>
++                </is>
++                </c>
++                </row>
++                <row r="2">
++                <c r="A2" s="1">
++                <v>45292</v>
++                </c>
++                </row>
++                </sheetData>
++                </worksheet>"#
++            .replace("45292", if use_1904 { "43830" } else { "45292" })),
++    ];
++    for (name, body) in entries {
++        zip.start_file(name, SimpleFileOptions::default()).unwrap();
++        zip.write_all(body.as_bytes()).unwrap();
++    }
++    zip.finish().unwrap().into_inner()
++}
++
++#[test]
++fn review_10_excel_date_systems_agree() {
++    let a = zql_core::xlsx::read_xlsx(&workbook(false)).unwrap();
++    let b = zql_core::xlsx::read_xlsx(&workbook(true)).unwrap();
++    assert_eq!(a.rows[0][0].as_deref(), Some("2024-01-01"));
++    assert_eq!(b.rows, a.rows);
++}
++#[test]
++fn review_29_xml_preserves_valid_distinct_columns() {
++    let cols = ["姓名", "地址"].map(|s| zql_core::ResultColumn {
++        key: s.into(),
++        label: s.into(),
++        type_name: None,
++        nullable: true,
++        source_table: None,
++        source_column: None,
++        editable: false,
++        remarks: None,
++    });
++    let xml = zql_core::sql_export::format_xml(
++        &cols,
++        &[vec![CellValue::from("A\u{1}B"), CellValue::from("C")]],
++    );
++    assert!(!xml.contains('\u{1}'), "含有 XML 1.0 禁止的字符");
++    assert!(xml.matches("<__>").count() < 2, "中文列名发生碰撞");
++}
+diff --git a/crates/zql-server/tests/review_20261226.rs b/crates/zql-server/tests/review_20261226.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/zql-server/tests/review_20261226.rs
+@@ -0,0 +1,1294 @@
++//! 2026-12-26 全仓审查的隔离复现用例，编号对应审查报告。
++//! 仅在临时目录中使用合成数据及回环服务。环境要求见审查报告。
++use std::collections::BTreeMap;
++use std::path::PathBuf;
++use std::sync::Arc;
++use tokio_util::sync::CancellationToken;
++use zql_core::{
++    CellValue, ConnectionRequest, DbType, Environment, ExportFormat, ImportConflictMode,
++    ScriptEofAction, ScriptTransactionMode,
++};
++use zql_engine::{DataChangeBatch, RowDeleteChange, TableDataRequest};
++use zql_ops::{
++    AppServices, DataDiffRequest, DataTransferRequest, DirectMigrationRequest,
++    ExportArtifactRequest, ImportArtifactRequest, MigrationConflictMode, MigrationOptions,
++    RestoreStartRequest, ScheduledQueryCreateRequest, SqlFileSubmitRequest, VerificationLevel,
++    ZqlPackageReader,
++};
++use zql_store::{AppHome, AuditLogQuery, BackupTaskRequest, CryptoService, Store};
++
++struct TestEnv {
++    root: PathBuf,
++    services: Arc<AppServices>,
++}
++
++impl TestEnv {
++    fn new(prefix: &str) -> Self {
++        let root = std::env::temp_dir().join(format!("zql-ops-{prefix}-{}", uuid::Uuid::new_v4()));
++        let home = AppHome::new(&root);
++        let crypto = Arc::new(CryptoService::new(
++            &std::env::var("ZQL_MASTER_KEY").unwrap(),
++        ));
++        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open test store"));
++        let services = AppServices::from_store(store);
++        Self { root, services }
++    }
++
++    fn create_sqlite_conn(&self, name: &str, env: Environment, readonly: bool) -> (i64, PathBuf) {
++        let db_path = self.root.join(format!("{name}.db"));
++        let conn = self
++            .services
++            .store
++            .create_connection(&ConnectionRequest {
++                name: name.to_string(),
++                db_type: DbType::Sqlite,
++                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
++                username: String::new(),
++                password: None,
++                environment: env,
++                readonly,
++                driver_mode: zql_core::DriverMode::Auto,
++                group_name: None,
++                tags: None,
++                default_schema: Some("main".to_string()),
++                init_sql: None,
++                description: None,
++                ssh: None,
++            })
++            .expect("create sqlite connection");
++        (conn.id, db_path)
++    }
++
++    async fn exec(&self, conn_id: i64, sql: &str) {
++        let pooled = self
++            .services
++            .engine
++            .pools
++            .borrow(conn_id)
++            .await
++            .expect("borrow pool");
++        pooled
++            .session()
++            .execute_update(sql, &[], 30, CancellationToken::new())
++            .await
++            .expect("exec sql");
++    }
++
++    async fn query(&self, conn_id: i64, sql: &str) -> Vec<Vec<CellValue>> {
++        let pooled = self
++            .services
++            .engine
++            .pools
++            .borrow(conn_id)
++            .await
++            .expect("borrow pool");
++        pooled
++            .session()
++            .execute_query(sql, &[], 1000, 30, CancellationToken::new())
++            .await
++            .expect("query sql")
++            .rows
++            .into_vec_rows()
++    }
++}
++
++impl Drop for TestEnv {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.root);
++    }
++}
++
++fn transfer_req(s: i64, d: i64, mode: ImportConflictMode) -> DataTransferRequest {
++    DataTransferRequest {
++        source_connection_id: s,
++        source_table: Some("items".into()),
++        source_sql: None,
++        source_schema: Some("main".into()),
++        target_connection_id: d,
++        target_schema: Some("main".into()),
++        target_table: "dest".into(),
++        conflict_mode: mode,
++        source_production_confirmation: None,
++        target_production_confirmation: None,
++        actor: None,
++    }
++}
++
++#[tokio::test]
++async fn review_16_staging_bad_mapping_returns_promptly() {
++    let e = TestEnv::new("review-transfer");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items (a INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(d, "CREATE TABLE dest (b INTEGER PRIMARY KEY)").await;
++    e.exec(
++        s,
++        concat!(
++            "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL ",
++            "SELECT n+1 FROM x WHERE n<7000) INSERT INTO items SELECT n FROM x"
++        ),
++    )
++    .await;
++    let req = transfer_req(s, d, ImportConflictMode::Insert);
++    let op = &e.services.ops.data_transfer;
++    let t = tokio::time::Duration::from_secs(2);
++    let direct = tokio::time::timeout(t, op.transfer(&req))
++        .await
++        .unwrap()
++        .unwrap_err();
++    println!("direct incompatible mapping result {:?}", direct.code);
++    let staged = tokio::time::timeout(t, op.prepare_transfer(&req))
++        .await
++        .expect("staged mapping check blocked")
++        .unwrap_err();
++    assert_eq!(staged.code, direct.code);
++}
++
++#[tokio::test]
++async fn review_18_skip_counts_actual_transfers() {
++    let e = TestEnv::new("review-skip");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(d, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES (1),(2)").await;
++    e.exec(d, "INSERT INTO dest VALUES (1)").await;
++    let res = e
++        .services
++        .ops
++        .data_transfer
++        .transfer(&transfer_req(s, d, ImportConflictMode::Skip))
++        .await
++        .unwrap();
++    assert_eq!(
++        e.query(d, "SELECT COUNT(*) FROM dest").await[0][0],
++        CellValue::Int(2)
++    );
++    assert_eq!(res.rows_transferred, 1);
++}
++
++#[tokio::test]
++async fn review_07_generated_column_does_not_shift_grid() {
++    let e = TestEnv::new("review-projection");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(
++        s,
++        concat!(
++            "CREATE TABLE items (id INTEGER PRIMARY KEY, ",
++            "calc INT GENERATED ALWAYS AS (id+10) VIRTUAL, val INT NOT NULL)"
++        ),
++    )
++    .await;
++    e.exec(s, "INSERT INTO items(id,val) VALUES (1,92)").await;
++    let q = TableDataRequest {
++        connection_id: s,
++        table_name: "items".into(),
++        schema_name: Some("main".into()),
++        ..Default::default()
++    };
++    let p = e
++        .services
++        .engine
++        .data_edit
++        .browse_table_lazy(&q)
++        .await
++        .unwrap();
++    let val = p.columns.iter().position(|c| c.name == "val").unwrap();
++    println!("cols={} cells={}", p.columns.len(), p.rows[0].len());
++    assert_eq!(p.rows[0][val], CellValue::Int(92));
++}
++
++#[tokio::test]
++async fn review_20_delete_unchanged_blob_row() {
++    let e = TestEnv::new("review-delete-blob");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY, data BLOB)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES (1,X'ABCD')").await;
++    let q = TableDataRequest {
++        connection_id: s,
++        table_name: "items".into(),
++        schema_name: Some("main".into()),
++        ..Default::default()
++    };
++    let p = e.services.engine.data_edit.browse_table(&q).await.unwrap();
++    let batch = DataChangeBatch {
++        connection_id: s,
++        table_name: q.table_name,
++        schema_name: q.schema_name,
++        deletes: vec![RowDeleteChange {
++            row_locator: p.row_locators[0].clone().unwrap(),
++            original_values: p
++                .columns
++                .iter()
++                .zip(&p.rows[0])
++                .map(|(c, v)| (c.name.clone(), v.clone()))
++                .collect(),
++        }],
++        ..Default::default()
++    };
++    let result = e.services.engine.data_edit.commit_changes(&batch).await;
++    assert_eq!(result.map(|res| res.deleted).map_err(|err| err.code), Ok(1));
++}
++
++#[tokio::test]
++async fn review_04_preserve_unique_index_roundtrip() {
++    let env = TestEnv::new("review-backup");
++    let (src_id, _) = env.create_sqlite_conn("src", Environment::Dev, false);
++    let (dst_id, _) = env.create_sqlite_conn("dst", Environment::Dev, false);
++    env.exec(
++        src_id,
++        "CREATE TABLE users(id INTEGER PRIMARY KEY, code TEXT)",
++    )
++    .await;
++    env.exec(src_id, "CREATE UNIQUE INDEX users_by_code ON users(code)")
++        .await;
++    env.exec(src_id, "INSERT INTO users VALUES (1,'a')").await;
++    let task = env
++        .services
++        .ops
++        .backup
++        .create_task(
++            &BackupTaskRequest {
++                name: "nightly-users".into(),
++                connection_id: src_id,
++                scope: "DATABASE".into(),
++                schema_name: Some("main".into()),
++                table_name: None,
++                table_names: vec![],
++                backup_method: "LOGICAL".into(),
++                tool_path: None,
++                extra_args: None,
++                native_connect_name: None,
++                cron: Some("0 2 * * *".into()),
++                schedule_zone: Some("Asia/Shanghai".into()),
++                retention_count: Some(5),
++                storage_profile_id: None,
++                remote_path: None,
++                enabled: true,
++            },
++            "tester",
++        )
++        .expect("create backup task");
++
++    let hist = env
++        .services
++        .ops
++        .backup
++        .run_task(task.id, "tester")
++        .await
++        .expect("run logical backup");
++    assert_eq!(hist.status, "SUCCESS");
++    let latest = env.services.store.get_backup_task(task.id).unwrap();
++    assert_eq!(latest.last_status.as_deref(), Some("SUCCESS"));
++    assert_eq!(latest.last_file_path, hist.file_path);
++    assert_eq!(
++        env.services.store.get_backup_history(hist.id).unwrap(),
++        hist
++    );
++    assert!(
++        hist.checksum_sha256
++            .as_deref()
++            .is_some_and(|c| c.len() == 64)
++    );
++    let backup_path = hist.file_path.clone().expect("backup file path");
++    assert!(std::path::Path::new(&backup_path).exists());
++
++    // 文件校验和三种语言下的说明均应正常，之后再验证实际恢复结果。
++    for &locale in zql_core::i18n::Locale::ALL {
++        let verify_ok = zql_ops::i18n::with_locale_async(
++            locale,
++            env.services.ops.backup.verify_history(&hist, "tester"),
++        )
++        .await
++        .expect("verify backup");
++        assert!(verify_ok.valid);
++        assert_eq!(
++            verify_ok.expected_checksum.as_deref(),
++            Some(verify_ok.actual_checksum.as_str())
++        );
++        assert_eq!(
++            verify_ok.message,
++            zql_ops::i18n::backup_restore::BackupRestoreMsg::BackupVerifyPassed.get(locale)
++        );
++        if locale == zql_core::i18n::Locale::En {
++            assert!(!zql_core::i18n::contains_cjk(&verify_ok.message));
++            assert!(
++                verify_ok
++                    .tail_hint
++                    .as_deref()
++                    .is_some_and(|h| !zql_core::i18n::contains_cjk(h))
++            );
++        }
++    }
++
++    // 在新的空库中核对独立索引。
++    let bytes = std::fs::read(&backup_path).expect("read backup file");
++    let upload = env
++        .services
++        .ops
++        .restore
++        .register_upload("nightly.sql", &bytes, Some("sqlite"), None)
++        .expect("register upload");
++    let preflight = env
++        .services
++        .ops
++        .restore
++        .preflight(
++            std::path::Path::new(&upload.file_path),
++            dst_id,
++            Some("sqlite"),
++        )
++        .expect("preflight");
++    assert!(preflight.valid);
++    assert!(preflight.statement_count >= 2);
++
++    let restore_job = env
++        .services
++        .ops
++        .restore
++        .execute_restore(&RestoreStartRequest {
++            source_kind: "UPLOAD".into(),
++            source_id: upload.id,
++            source_name: upload.original_name.clone(),
++            source_file_path: upload.file_path.clone(),
++            target_connection_id: dst_id,
++            conflict_mode: "RECREATE".into(),
++            namespace_mapping: None,
++            production_confirmation: None,
++            actor: Some("tester".into()),
++        })
++        .await
++        .expect("execute restore");
++    assert_eq!(restore_job.status, "SUCCESS");
++    let count = env
++        .query(
++            dst_id,
++            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='users_by_code'",
++        )
++        .await;
++    assert_eq!(count[0][0], CellValue::Int(1));
++}
++
++#[tokio::test]
++async fn review_02_failed_restore_keeps_transaction_atomic() {
++    let e = TestEnv::new("review-restore");
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(d, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    let restore = &e.services.ops.restore;
++    let f = restore
++        .register_upload(
++            "rollback.sql",
++            b"INSERT INTO items VALUES(1);\nCOMMIT;\nINSERT INTO items VALUES(1);\n",
++            Some("sqlite"),
++            None,
++        )
++        .unwrap();
++    let req = RestoreStartRequest {
++        source_kind: "UPLOAD".into(),
++        source_id: f.id,
++        source_name: f.original_name,
++        source_file_path: f.file_path,
++        target_connection_id: d,
++        conflict_mode: "SAFE".into(),
++        namespace_mapping: None,
++        production_confirmation: None,
++        actor: None,
++    };
++    let job = restore.execute_restore(&req).await;
++    println!(
++        "restore: {:?}",
++        job.as_ref().map(|j| j.status.as_str()).map_err(|e| e.code)
++    );
++    assert_eq!(
++        e.query(d, "SELECT COUNT(*) FROM items").await[0][0],
++        CellValue::Int(0)
++    );
++}
++
++#[tokio::test]
++async fn review_05_migration_with_explicit_schema_creates_unique_index() {
++    let e = TestEnv::new("review-index");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT)")
++        .await;
++    e.exec(s, "CREATE UNIQUE INDEX items_by_code ON items(code)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES (1,'a')").await;
++    let m = e
++        .services
++        .ops
++        .migration
++        .start_direct_migration(DirectMigrationRequest {
++            source_connection_id: s,
++            source_schema: Some("main".into()),
++            target_connection_id: d,
++            target_schema: Some("main".into()),
++            tables: vec![],
++            conflict_mode: MigrationConflictMode::Fail,
++            options: MigrationOptions {
++                create_indexes: true,
++                verification_level: VerificationLevel::L3FullHash,
++                ..Default::default()
++            },
++            actor: "tester".into(),
++        })
++        .await
++        .unwrap();
++    println!(
++        "migration: {} verify={:?}",
++        m.job.status, m.job.verify_status
++    );
++    assert_eq!(m.job.status, "COMPLETED");
++    let sql = concat!(
++        "SELECT count(*) FROM sqlite_master WHERE type='index' ",
++        "AND tbl_name='items' AND sql LIKE 'CREATE UNIQUE%'"
++    );
++    assert_eq!(e.query(d, sql).await[0][0], CellValue::Int(1));
++}
++
++#[tokio::test]
++async fn review_25_pool_wait_cancellation_releases_meter() {
++    let e = TestEnv::new("review-pool");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.services.store.update_remote_pool_settings(1).unwrap();
++    let p = &e.services.engine.pools;
++    let held = p.borrow(s).await.unwrap();
++    let f = tokio::time::timeout(tokio::time::Duration::from_millis(70), p.borrow(s)).await;
++    assert!(f.is_err());
++    drop(held);
++    let overview = p.overview().await;
++    assert_eq!(overview.pools[0].waiting, 0);
++}
++
++#[tokio::test]
++async fn review_09_json_large_natural_is_lossless() {
++    let e = TestEnv::new("review-json");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id TEXT)").await;
++    let req = zql_engine::ImportRequest {
++        connection_id: s,
++        schema_name: Some("main".into()),
++        table_name: "items".into(),
++        format: zql_engine::ImportFormat::Json,
++        conflict_mode: ImportConflictMode::Insert,
++        payload: br#"[{"id":18446744073709551615}]"#.to_vec(),
++        production_confirmation: None,
++        actor: None,
++    };
++    let result = e.services.engine.import.execute_import(&req).await.unwrap();
++    println!("generated: {:?}", result.generated_script_preview);
++    assert_eq!(
++        e.query(s, "SELECT id FROM items").await[0][0],
++        CellValue::from("18446744073709551615")
++    );
++}
++
++#[tokio::test]
++async fn review_28_scheduled_export_detail_is_locale_neutral() {
++    let e = TestEnv::new("review-audit");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    let q = &e.services.ops.scheduled_query;
++    let task = q
++        .create(&ScheduledQueryCreateRequest {
++            connection_id: s,
++            name: "sample".into(),
++            sql_text: "SELECT 1".into(),
++            export_format: ExportFormat::Csv,
++            cron: "0 * * * *".into(),
++            schedule_zone: Some("UTC".into()),
++            enabled: true,
++            production_confirmation: None,
++            actor: None,
++        })
++        .unwrap();
++    for &locale in zql_core::i18n::Locale::ALL {
++        let rec = zql_ops::i18n::with_locale_async(locale, q.run_now(&task, "tester"))
++            .await
++            .unwrap();
++        assert_eq!(rec.status, "SUCCESS");
++    }
++    let events = e
++        .services
++        .store
++        .query_audit_logs(&AuditLogQuery {
++            action: Some("SCHEDULED_QUERY_RUN".into()),
++            ..Default::default()
++        })
++        .unwrap();
++    assert_eq!(events.len(), 3);
++    assert_eq!(events[0].detail, events[2].detail);
++}
++
++#[tokio::test]
++async fn review_21_compare_integer_and_text_key_does_not_create_conflicting_script() {
++    let e = TestEnv::new("review-diff");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
++        .await;
++    e.exec(d, "CREATE TABLE items(id TEXT PRIMARY KEY, name TEXT)")
++        .await;
++    for id in [s, d] {
++        e.exec(id, "INSERT INTO items VALUES (1,'a')").await;
++    }
++    let req = DataDiffRequest {
++        source_connection_id: s,
++        source_schema: Some("main".into()),
++        source_table: "items".into(),
++        target_connection_id: d,
++        target_schema: Some("main".into()),
++        target_table: "items".into(),
++        include_delete: true,
++        max_rows: None,
++        actor: None,
++    };
++    let res = e.services.ops.data_diff.compare_data(&req).await.unwrap();
++    println!(
++        "comparison srcOnly={} dstOnly={} warnings={:?} sync={}",
++        res.source_only_count, res.target_only_count, res.warnings, res.sync_script
++    );
++    assert!(res.sync_script.is_empty());
++}
++
++#[tokio::test]
++async fn review_19_same_database_transfer_handles_limited_query() {
++    let e = TestEnv::new("review-query");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(s, "CREATE TABLE dest(id INTEGER PRIMARY KEY)").await;
++    e.exec(s, "INSERT INTO items VALUES(1),(2)").await;
++    let mut req = transfer_req(s, s, ImportConflictMode::Insert);
++    req.source_table = None;
++    req.source_sql = Some("SELECT id FROM items ORDER BY id LIMIT 1".into());
++    let res = e.services.ops.data_transfer.transfer(&req).await.unwrap();
++    assert_eq!(res.rows_transferred, 1);
++}
++fn loopback_client() -> reqwest::Client {
++    // 使用工作区选定的单一 ring 后端，回环请求不读取系统代理。
++    #[expect(
++        deprecated,
++        reason = "与仓库锁定的 rustls 0.23.49 和现有服务端测试统一使用 ring"
++    )]
++    let provider = rustls::crypto::ring::default_provider();
++    if provider.install_default().is_err() {
++        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
++    }
++    reqwest::Client::builder().no_proxy().build().unwrap()
++}
++
++mod mcp_checks {
++    use reqwest::Client;
++    use serde_json::{Value, json};
++    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++    use zql_core::{Environment, McpAccessLevel};
++    use zql_server::ZqlServer;
++
++    fn ephemeral_loopback() -> SocketAddr {
++        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
++    }
++
++    async fn mcp_call(
++        client: &Client,
++        url: &str,
++        api_key: &str,
++        session_id: Option<&str>,
++        body: Value,
++    ) -> reqwest::Response {
++        let mut req = client
++            .post(format!("{url}/mcp"))
++            .header("Authorization", format!("Bearer {api_key}"))
++            .json(&body);
++        if let Some(sid) = session_id {
++            req = req.header("Mcp-Session-Id", sid);
++        }
++        req.send().await.unwrap()
++    }
++
++    async fn mcp_initialize(client: &Client, url: &str, api_key: &str) -> String {
++        let resp = mcp_call(
++            client,
++            url,
++            api_key,
++            None,
++            json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}),
++        )
++        .await;
++        assert_eq!(resp.status(), 200);
++        resp.headers()
++            .get("mcp-session-id")
++            .unwrap()
++            .to_str()
++            .unwrap()
++            .to_string()
++    }
++
++    async fn pages(cells: i32, text: i32, size: usize) -> Vec<Value> {
++        let e = super::TestEnv::new("review-mcp");
++        let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++        e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
++            .await;
++        e.exec(
++            s,
++            "INSERT INTO items VALUES(1,'abc'), (2,'def'), (3,'ghi'), (4,'jkl')",
++        )
++        .await;
++        let store = &e.services.store;
++        let mut cfg = store.get_mcp_settings().unwrap();
++        cfg.max_result_cells = cells;
++        cfg.max_result_text_chars = text;
++        cfg.max_cell_text_chars = text;
++        store.update_mcp_settings(&cfg).unwrap();
++        let agent = store
++            .create_mcp_agent("reviewer", false, false, &[(s, McpAccessLevel::ReadOnly)])
++            .unwrap();
++        let h = ZqlServer::start(e.services.clone(), ephemeral_loopback())
++            .await
++            .unwrap();
++        let u = h.base_url().to_string();
++        let c = super::loopback_client();
++        let sid = mcp_initialize(&c, &u, &agent.api_key).await;
++        let mut cursor = Value::Null;
++        let mut out = Vec::new();
++        for i in 1..=5 {
++            let body = json!({
++                "jsonrpc":"2.0", "id": i, "method":"tools/call",
++                "params": {
++                    "name":"db_browse_table", "arguments": {
++                        "connectionId":s, "tableName":"items", "pageSize":size, "cursor":cursor
++                    }
++                }
++            });
++            let response: Value = mcp_call(&c, &u, &agent.api_key, Some(&sid), body)
++                .await
++                .json()
++                .await
++                .unwrap();
++            assert_eq!(response["result"]["isError"], false);
++            let page = &response["result"]["structuredContent"];
++            println!(
++                "returned rows={}, truncated={}, hasMore={}",
++                page["rows"].as_array().unwrap().len(),
++                page["truncated"],
++                page["hasMore"]
++            );
++            cursor = page["nextCursor"].clone();
++            out.extend_from_slice(page["rows"].as_array().unwrap());
++            if cursor.is_null() {
++                break;
++            }
++        }
++        h.shutdown().await;
++        out
++    }
++
++    #[tokio::test]
++    async fn review_14_mcp_cursor_after_clipping() {
++        let page = pages(4, 100, 3).await;
++        assert_eq!(
++            page.iter()
++                .map(|r| r[0].as_i64().unwrap())
++                .collect::<Vec<_>>(),
++            [1, 2, 3, 4]
++        );
++    }
++
++    #[tokio::test]
++    async fn review_15_mcp_first_row_text_limit() {
++        let page = pages(100, 3, 1).await;
++        assert!(!page.is_empty());
++        for row in page {
++            let n = row[0].to_string().chars().count() + row[1].as_str().unwrap().chars().count();
++            assert!(n <= 3, "first row character count={n}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn review_18_skip_counts_actual_imports() {
++    let e = TestEnv::new("review-import-count");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES(1)").await;
++    let req = zql_engine::ImportRequest {
++        connection_id: s,
++        schema_name: Some("main".into()),
++        table_name: "items".into(),
++        format: zql_engine::ImportFormat::Json,
++        conflict_mode: ImportConflictMode::Skip,
++        payload: br#"[{"id":1},{"id":2}]"#.to_vec(),
++        production_confirmation: None,
++        actor: None,
++    };
++    let res = e.services.engine.import.execute_import(&req).await.unwrap();
++    assert_eq!(
++        e.query(s, "SELECT COUNT(*) FROM items").await[0][0],
++        CellValue::Int(2)
++    );
++    assert_eq!(res.rows_imported, 1);
++}
++
++#[test]
++fn review_23_empty_options_keep_index_default() {
++    let mut raw = serde_json::json!({
++        "sourceConnectionId":1, "targetConnectionId":2, "conflictMode":MigrationConflictMode::Fail
++    });
++    let req1: DirectMigrationRequest = serde_json::from_value(raw.clone()).unwrap();
++    raw["options"] = serde_json::json!({});
++    let req2: DirectMigrationRequest = serde_json::from_value(raw).unwrap();
++    assert_eq!(req1.options.create_indexes, req2.options.create_indexes);
++}
++
++#[tokio::test]
++async fn review_24_stop_counts_only_attempted_failures() {
++    let e = TestEnv::new("review-http-script");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    let h = zql_server::ZqlServer::start(
++        e.services.clone(),
++        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
++    )
++    .await
++    .unwrap();
++    let url = format!("{}/api/sql-file-executions", h.base_url());
++    let c = loopback_client();
++    let body = serde_json::json!({
++        "connectionId": s,
++        "sql": concat!(
++            "INSERT INTO items VALUES(1); INSERT INTO items VALUES(1); ",
++            "INSERT INTO items VALUES(2); INSERT INTO items VALUES(3);"
++        ),
++        "onError": "STOP"
++    });
++    let rec: serde_json::Value = c
++        .post(format!("{url}/scripts"))
++        .json(&body)
++        .send()
++        .await
++        .unwrap()
++        .error_for_status()
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    let id = rec["id"].as_i64().unwrap();
++    let mut r = rec;
++    for _ in 0..100 {
++        if r["status"] == "FAILED" {
++            break;
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++        r = c
++            .get(format!("{url}/{id}"))
++            .send()
++            .await
++            .unwrap()
++            .error_for_status()
++            .unwrap()
++            .json()
++            .await
++            .unwrap();
++    }
++    h.shutdown().await;
++    println!(
++        "status={} success={} failed={} total={}",
++        r["status"], r["successCount"], r["failedCount"], r["statementTotal"]
++    );
++    assert_eq!(r["status"], "FAILED");
++    assert_eq!(
++        e.query(s, "SELECT COUNT(*) FROM items").await[0][0],
++        CellValue::Int(1)
++    );
++    assert_eq!(r["failedCount"], 1);
++}
++
++#[tokio::test]
++async fn review_11_commit_outcome_survives_late_cancel() {
++    let e = TestEnv::new("review-cancel");
++    let (s, path) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    // 另一条独立的本地读会话持有共享锁，让提交可控地等待。
++    let hold = e.services.engine.pools.borrow(s).await.unwrap();
++    hold.session().begin_transaction().await.unwrap();
++    hold.session()
++        .execute_query("SELECT * FROM items", &[], 1, 10, CancellationToken::new())
++        .await
++        .unwrap();
++    let file = e.root.join("ok.sql");
++    std::fs::write(&file, "INSERT INTO items VALUES(1);").unwrap();
++    let req = SqlFileSubmitRequest {
++        connection_id: s,
++        schema_name: None,
++        file_name: "ok.sql".into(),
++        file_path: file.display().to_string(),
++        delimiter: None,
++        transaction_mode: ScriptTransactionMode::Script,
++        end_of_file_action: ScriptEofAction::Commit,
++        production_confirmation: None,
++        unscoped_mutation_confirmed: false,
++        actor: None,
++    };
++    let services = e.services.clone();
++    let job = tokio::spawn(async move { services.ops.sql_file.execute_file(&req).await.unwrap() });
++    let mut journal = path.as_os_str().to_os_string();
++    journal.push("-journal");
++    for _ in 0..150 {
++        if std::path::Path::new(&journal).exists() {
++            break;
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++    }
++    assert!(std::path::Path::new(&journal).exists());
++    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
++    let coord = &e.services.ops.coordinator;
++    let active = coord.active_tasks_for_connection(s).await;
++    assert_eq!(active.len(), 1);
++    assert!(coord.cancel(&active[0].id).await);
++    hold.session().rollback_transaction().await.unwrap();
++    drop(hold);
++    let rec = job.await.unwrap();
++    println!(
++        "status={} transaction={:?}",
++        rec.status, rec.transaction_outcome
++    );
++    assert_eq!(
++        e.query(s, "SELECT COUNT(*) FROM items").await[0][0],
++        CellValue::Int(1)
++    );
++    assert_eq!(rec.transaction_outcome.as_deref(), Some("COMMITTED"));
++    assert_eq!(rec.status, "SUCCESS");
++}
++fn rename_dev(name: &str, path: &std::path::Path) -> ConnectionRequest {
++    ConnectionRequest {
++        name: name.into(),
++        db_type: DbType::Sqlite,
++        jdbc_url: format!("jdbc:sqlite:{}", path.display()),
++        username: String::new(),
++        password: None,
++        environment: Environment::Dev,
++        readonly: false,
++        driver_mode: zql_core::DriverMode::Auto,
++        group_name: None,
++        tags: None,
++        default_schema: Some("main".to_string()),
++        init_sql: None,
++        description: None,
++        ssh: None,
++    }
++}
++
++#[tokio::test]
++async fn review_01_transfer_keeps_the_confirmed_destination() {
++    let e = TestEnv::new("review-profile-change");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    let (alt, path) = e.create_sqlite_conn("alternate", Environment::Dev, false);
++    e.services.store.update_remote_pool_settings(1).unwrap();
++    e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(d, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(alt, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES(1)").await;
++    let held = e.services.engine.pools.borrow(s).await.unwrap();
++    let services = e.services.clone();
++    let job = tokio::spawn(async move {
++        services
++            .ops
++            .data_transfer
++            .transfer(&transfer_req(s, d, ImportConflictMode::Insert))
++            .await
++    });
++    let mut waiting = false;
++    for _ in 0..150 {
++        waiting = e
++            .services
++            .engine
++            .pools
++            .overview()
++            .await
++            .pools
++            .iter()
++            .any(|x| x.waiting > 0);
++        if waiting {
++            break;
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++    }
++    assert!(waiting);
++    assert!(
++        !e.services
++            .ops
++            .coordinator
++            .has_active_tasks_for_connection(d)
++            .await
++    );
++    e.services
++        .engine
++        .update_connection_checked(d, &rename_dev("dst", &path), "tester")
++        .await
++        .unwrap();
++    drop(held);
++    let res = job.await.unwrap();
++    println!("transfer ok={}", res.is_ok());
++    assert_eq!(
++        e.query(alt, "SELECT COUNT(*) FROM dest").await[0][0],
++        CellValue::Int(0)
++    );
++    assert!(res.is_err(), "连接发生改变后应停止已确认的传输");
++}
++
++#[tokio::test]
++async fn review_13_exported_clob_is_readable() {
++    let e = TestEnv::new("review-large-clob");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES(1,printf('%.*c',67108865,'A'))")
++        .await;
++    assert_eq!(
++        e.query(s, "SELECT length(body) FROM items").await[0][0],
++        CellValue::Int(67108865)
++    );
++    let run = e
++        .services
++        .ops
++        .migration
++        .export_to_artifact(ExportArtifactRequest {
++            source_connection_id: s,
++            source_schema: Some("main".into()),
++            tables: vec![],
++            artifact_name: None,
++            storage_profile_id: None,
++            remote_path: None,
++            options: MigrationOptions::default(),
++            actor: "tester".into(),
++        })
++        .await
++        .unwrap();
++    println!("export status={}", run.job.status);
++    let art = run.artifact.unwrap();
++    let mut reader = ZqlPackageReader::open(std::path::Path::new(&art.file_path)).unwrap();
++    reader.verify_checksums().unwrap();
++    let rows = reader.read_table_rows("t_0001");
++    if let Err(ref err) = rows {
++        println!("error={}", err.message);
++    }
++    assert!(rows.is_ok());
++    assert_eq!(rows.unwrap().len(), 1);
++}
++
++#[tokio::test]
++async fn review_22_package_verifies_identical_blob() {
++    let e = TestEnv::new("review-pkg-blob");
++    let (s, _) = e.create_sqlite_conn("db", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(
++        s,
++        "CREATE TABLE items(id INTEGER PRIMARY KEY, payload BLOB)",
++    )
++    .await;
++    e.exec(s, "INSERT INTO items VALUES(1,X'ABCD')").await;
++    let m = &e.services.ops.migration;
++    let run = m
++        .export_to_artifact(ExportArtifactRequest {
++            source_connection_id: s,
++            source_schema: Some("main".into()),
++            tables: vec![],
++            artifact_name: None,
++            storage_profile_id: None,
++            remote_path: None,
++            options: MigrationOptions::default(),
++            actor: "tester".into(),
++        })
++        .await
++        .unwrap();
++    let art = run.artifact.unwrap();
++    let imported = m
++        .import_from_artifact(ImportArtifactRequest {
++            artifact_id: art.id,
++            target_connection_id: d,
++            target_schema: Some("main".into()),
++            tables: vec![],
++            conflict_mode: MigrationConflictMode::Fail,
++            options: MigrationOptions {
++                verification_level: VerificationLevel::L3FullHash,
++                ..Default::default()
++            },
++            actor: "tester".into(),
++        })
++        .await
++        .unwrap();
++    println!(
++        "import status={} verify={:?}",
++        imported.job.status, imported.job.verify_status
++    );
++    assert_eq!(
++        e.query(s, "SELECT typeof(payload),hex(payload) FROM items")
++            .await,
++        e.query(d, "SELECT typeof(payload),hex(payload) FROM items")
++            .await
++    );
++    assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
++}
++
++#[tokio::test]
++async fn review_26_retention_visits_records_after_the_first_page() {
++    let e = TestEnv::new("review-retention");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    let task = e
++        .services
++        .ops
++        .backup
++        .create_task(
++            &BackupTaskRequest {
++                name: "test".into(),
++                connection_id: s,
++                scope: "DATABASE".into(),
++                schema_name: Some("main".into()),
++                table_name: None,
++                table_names: vec![],
++                backup_method: "LOGICAL".into(),
++                tool_path: None,
++                extra_args: None,
++                native_connect_name: None,
++                cron: None,
++                schedule_zone: None,
++                retention_count: None,
++                storage_profile_id: None,
++                remote_path: None,
++                enabled: true,
++            },
++            "tester",
++        )
++        .unwrap();
++    let mut hist = e
++        .services
++        .ops
++        .backup
++        .run_task(task.id, "tester")
++        .await
++        .unwrap();
++    let mut expired = hist.clone();
++    expired.id = 0;
++    expired.started_at = "2000-01-01T10:00:00Z".into();
++    expired.finished_at = Some(expired.started_at.clone());
++    let path = e.services.store.home().backups_dir().join("only-old.sql");
++    std::fs::write(&path, b"-- old").unwrap();
++    expired.file_path = Some(path.display().to_string());
++    let old = e.services.store.insert_backup_history(&expired).unwrap();
++    hist.id = 0;
++    hist.status = "FAILED".into();
++    hist.file_path = None;
++    for _ in 0..1000 {
++        e.services.store.insert_backup_history(&hist).unwrap();
++    }
++    let result = e
++        .services
++        .ops
++        .backup
++        .prune_retention(task.id, None, Some(30))
++        .await;
++    println!(
++        "pruned={} old_record={} expired_file={}",
++        result,
++        e.services.store.get_backup_history(old.id).is_ok(),
++        path.exists()
++    );
++    assert_eq!(result, 1);
++}
++
++#[tokio::test]
++async fn review_17_transfer_uses_h2_column_spelling() {
++    let e = TestEnv::new("review-h2");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
++        .await;
++    e.exec(s, "INSERT INTO items VALUES(1,'test')").await;
++    let jar = PathBuf::from(std::env::var_os("ZQL_TEST_H2_JAR").expect("需要本地 H2 JAR"));
++    assert!(jar.is_file(), "找不到 H2 JAR");
++    let agent = PathBuf::from(std::env::var_os("ZQL_JDBC_AGENT_JAR").expect("需要本地 JDBC Agent"));
++    assert!(agent.is_file(), "找不到 JDBC Agent JAR");
++    std::fs::copy(
++        &jar,
++        e.services
++            .store
++            .home()
++            .jdbc_drivers_dir()
++            .join(jar.file_name().unwrap()),
++    )
++    .unwrap();
++    let mut c = rename_dev("h2", &e.root);
++    c.db_type = DbType::H2;
++    c.jdbc_url = format!(
++        "jdbc:h2:mem:{};DB_CLOSE_DELAY=-1",
++        uuid::Uuid::new_v4().simple()
++    );
++    c.username = "sa".into();
++    c.default_schema = Some("PUBLIC".to_string());
++    let d = e.services.store.create_connection(&c).unwrap().id;
++    e.exec(
++        d,
++        "CREATE TABLE DEST (ID INT PRIMARY KEY, NAME VARCHAR(20))",
++    )
++    .await;
++    let mut req = transfer_req(s, d, ImportConflictMode::Insert);
++    req.target_schema = Some("PUBLIC".into());
++    req.target_table = "DEST".into();
++    let res = e.services.ops.data_transfer.transfer(&req).await;
++    if let Err(ref err) = res {
++        println!("{} {:?}", err.message, err.code);
++    }
++    assert_eq!(
++        e.query(d, "SELECT ID FROM DEST").await,
++        vec![vec![CellValue::Int(1)]]
++    );
++    assert!(res.is_ok());
++}
++
++#[tokio::test]
++async fn review_08_duplicate_destination_mapping_is_rejected() {
++    let e = TestEnv::new("review-alias");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items (a INTEGER, b INTEGER)").await;
++    e.exec(s, "INSERT INTO items VALUES (1,2)").await;
++    e.exec(d, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
++        .await;
++    let mut req = transfer_req(s, d, ImportConflictMode::Insert);
++    req.source_table = None;
++    req.source_sql = Some("SELECT a AS id,b AS id FROM items".into());
++    let res = e.services.ops.data_transfer.transfer(&req).await;
++    println!(
++        "ambiguous transfer: {:?}, destination={:?}",
++        res.as_ref()
++            .map(|r| (&r.matched_columns, &r.skipped_source_columns)),
++        e.query(d, "SELECT id FROM dest").await
++    );
++    assert!(res.is_err());
++}
++
++#[tokio::test]
++async fn review_06_scheduled_query_requires_confirmation_after_rename() {
++    let e = TestEnv::new("review-sched");
++    let (s, path) = e.create_sqlite_conn("oldname", Environment::Prod, false);
++    let q = &e.services.ops.scheduled_query;
++    let task = q
++        .create(&ScheduledQueryCreateRequest {
++            connection_id: s,
++            name: "sample".into(),
++            sql_text: "SELECT 1".into(),
++            export_format: ExportFormat::Csv,
++            cron: "0 * * * *".into(),
++            schedule_zone: Some("UTC".into()),
++            enabled: true,
++            production_confirmation: Some("oldname".into()),
++            actor: None,
++        })
++        .unwrap();
++    // 这里的生产标志只用于本地临时 SQLite 配置，查询为只读常量。
++    let mut profile = rename_dev("newname", &path);
++    profile.environment = Environment::Prod;
++    e.services
++        .engine
++        .update_connection_checked(s, &profile, "tester")
++        .await
++        .unwrap();
++    let loaded = e.services.store.get_scheduled_query(task.id).unwrap();
++    let result = q.run_now(&loaded, "tester").await;
++    println!(
++        "confirmed={} task enabled={} result={:?}",
++        loaded.production_confirmed,
++        loaded.enabled,
++        result.as_ref().map(|r| &r.status).map_err(|e| e.code)
++    );
++    assert!(!loaded.enabled || !result.is_ok_and(|r| r.status == "SUCCESS"));
++}
++
++#[tokio::test]
++async fn review_03_per_task_retention_overrides_global_days() {
++    let e = TestEnv::new("review-retention-override");
++    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
++    e.exec(s, "CREATE TABLE items(id INTEGER PRIMARY KEY)")
++        .await;
++    let task = e
++        .services
++        .ops
++        .backup
++        .create_task(
++            &BackupTaskRequest {
++                name: "test".into(),
++                connection_id: s,
++                scope: "DATABASE".into(),
++                schema_name: Some("main".into()),
++                table_name: None,
++                table_names: vec![],
++                backup_method: "LOGICAL".into(),
++                tool_path: None,
++                extra_args: None,
++                native_connect_name: None,
++                cron: None,
++                schedule_zone: None,
++                retention_count: None,
++                storage_profile_id: None,
++                remote_path: None,
++                enabled: true,
++            },
++            "tester",
++        )
++        .unwrap();
++    assert_eq!(std::env::var("ZQL_BACKUP_RETENTION_DAYS").unwrap(), "7");
++    let map = BTreeMap::from([(task.id.to_string(), 30u32)]);
++    let f = e
++        .services
++        .store
++        .home()
++        .data_dir()
++        .join("backup-retention-days.json");
++    std::fs::write(f, serde_json::to_vec_pretty(&map).unwrap()).unwrap();
++    let mut hist = e
++        .services
++        .ops
++        .backup
++        .run_task(task.id, "tester")
++        .await
++        .unwrap();
++    let path = e
++        .services
++        .store
++        .home()
++        .backups_dir()
++        .join("two-weeks-old.sql");
++    std::fs::copy(hist.file_path.as_ref().unwrap(), &path).unwrap();
++    hist.id = 0;
++    hist.file_path = Some(path.display().to_string());
++    hist.started_at = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
++    hist.finished_at = Some(hist.started_at.clone());
++    let old = e.services.store.insert_backup_history(&hist).unwrap();
++    let fresh = e
++        .services
++        .ops
++        .backup
++        .run_task(task.id, "scheduler")
++        .await
++        .unwrap();
++    assert_eq!(fresh.status, "SUCCESS");
++    println!(
++        "history={} file={}",
++        e.services.store.get_backup_history(old.id).is_ok(),
++        path.exists()
++    );
++    assert!(path.exists());
++}
