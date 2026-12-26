@@ -40,7 +40,7 @@ use zql_ui_shell::{
     DocumentTabId, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM,
     PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
     TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    hairline_v,
+    elapsed_accent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
     status_beacon, status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar,
     zql_icon_button, zql_tool_button,
@@ -703,7 +703,7 @@ impl SqlWorkspaceView {
         }
         let delim_code = delimiter_code(self.editor.read(cx).delimiter.as_deref());
         // Exact ZQL docked SQL action order:
-        // `Format ⌘⇧F` | `History` | `Snippets` | `EXPLAIN` | `Manual Tx` (or `Commit` / `Rollback`) | `[Cancel]` | `[▶ Run ⌘↵ | ▾]`
+        // `Format ⌘⇧F` | `History` | `Snippets` | `EXPLAIN` | `Manual Tx` (hidden while one is open) | `[Cancel]` | `[▶ Run ⌘↵ | ▾]`
         let mut actions = vec![
             HeaderDockAction {
                 id: "sql.format".into(),
@@ -739,24 +739,9 @@ impl SqlWorkspaceView {
             },
         ];
 
-        if self.active_tx.is_some() {
-            actions.push(HeaderDockAction {
-                id: "sql.tx.commit".into(),
-                label: WorkspaceMsg::DockCommit.get(locale).into(),
-                shortcut: None,
-                primary: false,
-                danger: false,
-                disabled: self.running,
-            });
-            actions.push(HeaderDockAction {
-                id: "sql.tx.rollback".into(),
-                label: WorkspaceMsg::DockRollback.get(locale).into(),
-                shortcut: None,
-                primary: false,
-                danger: true,
-                disabled: self.running,
-            });
-        } else {
+        // While a manual transaction is open, commit / rollback live only in the workspace banner so
+        // the two outcomes always appear once, side by side and fully labelled.
+        if self.active_tx.is_none() {
             actions.push(HeaderDockAction {
                 id: "sql.tx.begin".into(),
                 label: WorkspaceMsg::DockManualTx.get(locale).into(),
@@ -797,19 +782,9 @@ impl SqlWorkspaceView {
             .then_some(self.started_at)
             .flatten()
             .map(|t| t.elapsed().as_secs_f32());
-        let badge_text = match (self.active_tx.as_ref(), running_secs) {
-            (Some(tx), secs) => Some(i18n_ws::format_dock_tx_badge(
-                tx.statement_count,
-                secs,
-                locale,
-            )),
-            (None, Some(secs)) => Some(i18n_ws::format_dock_running(secs, locale)),
-            (None, None) => None,
-        };
+        let badge_text = running_secs.map(|secs| i18n_ws::format_dock_running(secs, locale));
         let badge_tone = if running_secs.is_some() {
             DockBadgeTone::Running
-        } else if self.active_tx.is_some() {
-            DockBadgeTone::Warning
         } else {
             DockBadgeTone::Default
         };
@@ -2219,9 +2194,13 @@ impl Render for SqlWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const EMPTY_RESULTS_HEIGHT: f32 = 96.0;
 
-        let (tokens, locale) = {
+        let (tokens, locale, run_sc) = {
             let s = self.app_state.read(cx);
-            (s.tokens(), s.locale())
+            (
+                s.tokens(),
+                s.locale(),
+                s.effective_shortcut_display("sql.execute"),
+            )
         };
         let viewport = window.viewport_size();
         let viewport_w: f32 = viewport.width.into();
@@ -2245,8 +2224,7 @@ impl Render for SqlWorkspaceView {
         // On narrow screens (< 1200px), render a single TOOLBAR_HEIGHT row sharing the exact action groups;
         // collapse secondary tools to crisp icon-only buttons with tooltips in tight space to prevent clipping.
         let default_delim_label = zql_ui_shell::default_sql_delimiter_label(Some(self.db_type(cx)));
-        let compact_secondary =
-            viewport_w < 1040.0 || self.active_tx.is_some() || locale == Locale::En;
+        let compact_secondary = viewport_w < 1040.0 || locale == Locale::En;
         let inline_toolbar = (!is_wide).then(|| {
             let mut left = div()
                 .flex()
@@ -2257,7 +2235,7 @@ impl Render for SqlWorkspaceView {
                 .child(
                     zql_tool_button(
                         "sql-tb-format",
-                        IconName::Sparkles,
+                        IconName::TextAlignStart,
                         (!compact_secondary).then(|| WorkspaceMsg::DockFormat.get(locale).into()),
                     )
                     .tooltip(WorkspaceMsg::TooltipFormatSql.get(locale))
@@ -2294,38 +2272,9 @@ impl Render for SqlWorkspaceView {
                     .tooltip(WorkspaceMsg::TooltipExplain.get(locale))
                     .disabled(self.running)
                     .on_click(cx.listener(|this, _, _, cx| this.trigger_explain(cx))),
-                )
-                .child(hairline_v(14.0, &tokens));
+                );
 
-            if let Some(ref tx) = self.active_tx {
-                left = left
-                    .child(tinted_badge(
-                        i18n_ws::format_dock_tx_badge(tx.statement_count, None, locale),
-                        tokens.warning,
-                        &tokens,
-                    ))
-                    .child(
-                        zql_tool_button(
-                            "sql-tx-commit",
-                            IconName::Save,
-                            Some(WorkspaceMsg::DockCommit.get(locale).into()),
-                        )
-                        .tooltip(WorkspaceMsg::TooltipCommitTx.get(locale))
-                        .text_color(ThemeTokens::color(tokens.success))
-                        .disabled(self.running)
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
-                    )
-                    .child(
-                        Button::new("sql-tx-rollback")
-                            .danger()
-                            .small()
-                            .icon(IconName::Undo2)
-                            .label(WorkspaceMsg::DockRollback.get(locale))
-                            .tooltip(WorkspaceMsg::TooltipRollbackTx.get(locale))
-                            .disabled(self.running)
-                            .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
-                    );
-            } else {
+            if self.active_tx.is_none() {
                 let readonly = self.is_connection_readonly(cx);
                 let tx_label = if viewport_w < 960.0 {
                     None
@@ -2334,7 +2283,7 @@ impl Render for SqlWorkspaceView {
                 } else {
                     Some(WorkspaceMsg::DockManualTx.get(locale).into())
                 };
-                left = left.child(
+                left = left.child(hairline_v(14.0, &tokens)).child(
                     zql_tool_button("sql-tx-begin", IconName::Lock, tx_label)
                         .tooltip(if readonly {
                             WorkspaceMsg::TooltipManualTxReadonly.get(locale)
@@ -2369,7 +2318,7 @@ impl Render for SqlWorkspaceView {
                                 .text_color(ThemeTokens::color(tokens.primary_foreground()))
                                 .child(WorkspaceMsg::DockRun.get(locale)),
                         )
-                        .child(keycap("⌘↵", true, &tokens)),
+                        .children((!run_sc.is_empty()).then(|| keycap(run_sc, true, &tokens))),
                 );
             let auto_label = i18n_ws::format_auto_delimiter_label(default_delim_label, locale);
             let run_split_menu = Button::new("sql-tb-run-menu")
@@ -2498,11 +2447,7 @@ impl Render for SqlWorkspaceView {
                             None,
                         )
                     } else if let Some(r) = rg.active_result() {
-                        let speed_accent = if r.elapsed_ms >= 1000 {
-                            tokens.warning
-                        } else {
-                            tokens.success
-                        };
+                        let speed_accent = elapsed_accent(r.elapsed_ms, &tokens);
                         (
                             tokens.success,
                             i18n_ws::format_collapsed_rows(r.rows.len(), locale),
@@ -2720,24 +2665,26 @@ impl Render for SqlWorkspaceView {
                         .gap(px(SPACE_XS))
                         .flex_shrink_0()
                         .child(
-                            Button::new("sql-tx-banner-commit")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Save)
-                                .label(WorkspaceMsg::TxBannerCommit.get(locale))
-                                .text_color(ThemeTokens::color(tokens.success))
-                                .disabled(self.running)
-                                .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
-                        )
-                        .child(
                             Button::new("sql-tx-banner-rollback")
                                 .ghost()
                                 .small()
                                 .icon(IconName::Undo2)
                                 .label(WorkspaceMsg::TxBannerRollback.get(locale))
+                                .tooltip(WorkspaceMsg::TooltipRollbackTx.get(locale))
                                 .text_color(ThemeTokens::color(tokens.danger))
                                 .disabled(self.running)
                                 .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
+                        )
+                        .child(
+                            Button::new("sql-tx-banner-commit")
+                                .outline()
+                                .small()
+                                .icon(IconName::Save)
+                                .label(WorkspaceMsg::TxBannerCommit.get(locale))
+                                .tooltip(WorkspaceMsg::TooltipCommitTx.get(locale))
+                                .text_color(ThemeTokens::color(tokens.success))
+                                .disabled(self.running)
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_tx(true, cx))),
                         ),
                 )
         });

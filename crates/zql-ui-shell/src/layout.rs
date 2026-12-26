@@ -1,6 +1,7 @@
 //! Shared Winc minimalist layout, card, form, toolbar, table-header, callout, and progress
 //! primitives consolidated in `zql-ui-shell` for consumption by all workspace UI crates.
 
+use crate::primitives::selection_rail;
 use crate::theme::{
     CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, ICON_MD, ICON_SM, PAGE_HEADER_HEIGHT, ROW_GRID,
     ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
@@ -11,7 +12,9 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::{Icon, Sizable as _, Size, progress::Progress},
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 /// Maximum readable width for form/detail management panels (Winc §4.10).
@@ -488,15 +491,20 @@ pub fn metadata_row(tokens: &ThemeTokens) -> Div {
 /// Interactive hairline-separated list row container (`min_h = ROW_LIST`, 6px rounded).
 pub fn list_row(id: impl Into<ElementId>, selected: bool, tokens: &ThemeTokens) -> Stateful<Div> {
     let hover_bg = if selected {
-        ThemeTokens::color(tokens.surface_active)
+        tokens.selection_bg()
     } else if tokens.mode.is_dark() {
         ThemeTokens::color(tokens.surface_hover)
     } else {
         ThemeTokens::color(tokens.surface_raised)
     };
-    let active_bg = ThemeTokens::color(tokens.surface_active);
+    let active_bg = if selected {
+        tokens.selection_bg()
+    } else {
+        ThemeTokens::color(tokens.surface_active)
+    };
     div()
         .id(id)
+        .relative()
         .w_full()
         .min_w_0()
         .min_h(px(ROW_LIST))
@@ -504,7 +512,7 @@ pub fn list_row(id: impl Into<ElementId>, selected: bool, tokens: &ThemeTokens) 
         .py(px(SPACE_MD))
         .rounded(ThemeTokens::radius_md())
         .bg(if selected {
-            ThemeTokens::color(tokens.surface_active)
+            tokens.selection_bg()
         } else {
             ThemeTokens::transparent()
         })
@@ -516,6 +524,7 @@ pub fn list_row(id: impl Into<ElementId>, selected: bool, tokens: &ThemeTokens) 
         .items_center()
         .justify_between()
         .gap(px(SPACE_LG))
+        .when(selected, |d| d.child(selection_rail(tokens)))
 }
 
 /// Non-interactive list item row with hairline bottom separator (`min_h = ROW_LIST`).

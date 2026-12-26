@@ -40,8 +40,8 @@ use zql_ui_shell::{
     PanelLoading, PlainSelectItem, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
     SegmentedControl, SegmentedOption, ThemeTokens, WorkbenchEvent, active_mono_font,
     connection_avatar, connection_env_badge, db_type_badge_for, form_row, inline_feedback_banner,
-    labeled_field, neutral_badge, progress_bar, readonly_badge_for, status_beacon, status_dot,
-    styled_form_select, tinted_badge, zql_icon_button, zql_tool_button,
+    labeled_field, neutral_badge, progress_bar, readonly_badge_for, selection_rail, status_beacon,
+    status_dot, styled_form_select, tinted_badge, zql_icon_button, zql_tool_button,
 };
 
 const DRAWER_SEARCH_DEBOUNCE_MS: u64 = 150;
@@ -1457,7 +1457,7 @@ impl Render for SqlSnippetDrawer {
                                 }
                             });
 
-                            let active_bg = tokens.table_active_tint();
+                            let active_bg = tokens.selection_bg();
                             let hover_bg = if is_editing {
                                 active_bg
                             } else {
@@ -1481,16 +1481,7 @@ impl Render for SqlSnippetDrawer {
                                 .flex_col()
                                 .gap(px(SPACE_XS));
                             if is_editing {
-                                row = row.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(6.0))
-                                        .bottom(px(6.0))
-                                        .w(px(2.5))
-                                        .rounded(px(2.0))
-                                        .bg(ThemeTokens::color(tokens.primary)),
-                                );
+                                row = row.child(selection_rail(&tokens));
                             }
                             row.child(
                                 div()

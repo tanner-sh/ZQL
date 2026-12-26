@@ -5,7 +5,7 @@ use crate::shortcuts::{
     effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
     register_keybindings_with_overrides, shortcut_descriptor,
 };
-use crate::theme::{FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_typography};
+use crate::theme::{FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_source};
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
 use std::cell::RefCell;
@@ -1278,7 +1278,12 @@ pub fn default_sql_delimiter_label(db_type: Option<DbType>) -> &'static str {
 
 /// Central shared GPUI state entity across `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, and `zql-app`.
 pub struct AppState {
+    /// Effective palette (already resolved when `theme_follow_system` is on).
     pub theme_mode: ThemeMode,
+    /// Follow the OS light / dark appearance instead of a manual choice.
+    pub theme_follow_system: bool,
+    /// Set by "new connection" entry points; the connections panel consumes it to open a blank form.
+    pub pending_new_connection: bool,
     pub connections: Vec<ConnectionProfile>,
     pub active_connection_id: Option<i64>,
     pub favorite_connection_ids: HashSet<i64>,
@@ -1405,6 +1410,7 @@ impl AppState {
         let prefs_saver = prefs_store.as_ref().map(|s| PrefsSaver::new(s.clone()));
 
         let theme_mode = ThemeMode::from_pref(&prefs.theme);
+        let theme_follow_system = prefs.theme.trim().eq_ignore_ascii_case("system");
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
         let system_locale = Locale::resolve_system_tags(sys_locale::get_locales());
         let lang_pref = prefs.language_preference();
@@ -1457,6 +1463,8 @@ impl AppState {
 
         Self {
             theme_mode,
+            theme_follow_system,
+            pending_new_connection: false,
             connections: Vec::new(),
             active_connection_id: prefs.selected_connection_id,
             favorite_connection_ids,
@@ -2572,8 +2580,9 @@ impl AppState {
     }
 
     pub fn apply_gpui_theme(&self, cx: &mut gpui_kit::App) {
-        sync_gpui_theme_with_typography(
+        sync_gpui_theme_with_source(
             self.theme_mode,
+            self.theme_follow_system,
             self.editor_font_family.as_deref(),
             self.editor_font_size,
             cx,
@@ -2581,6 +2590,7 @@ impl AppState {
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_follow_system = false;
         self.theme_mode = self.theme_mode.toggle();
         self.apply_gpui_theme(cx);
         self.persist_preferences();
@@ -2589,13 +2599,51 @@ impl AppState {
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if self.theme_mode != mode {
+        if self.theme_mode != mode || self.theme_follow_system {
+            self.theme_follow_system = false;
             self.theme_mode = mode;
             self.apply_gpui_theme(cx);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::ToggleTheme);
             cx.notify();
         }
+    }
+
+    /// Turn "follow system" on or off. `appearance` is the window's current OS appearance; when it
+    /// still reports a previously forced value, the appearance observer corrects it right after.
+    pub fn set_theme_follow_system(
+        &mut self,
+        follow: bool,
+        appearance: gpui_kit::WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_follow_system == follow {
+            return;
+        }
+        self.theme_follow_system = follow;
+        if follow {
+            self.theme_mode = ThemeMode::from_window_appearance(appearance);
+        }
+        self.apply_gpui_theme(cx);
+        self.persist_preferences();
+        cx.emit(WorkbenchEvent::ToggleTheme);
+        cx.notify();
+    }
+
+    /// React to an OS appearance change; a no-op unless "follow system" is on.
+    pub fn sync_system_appearance(
+        &mut self,
+        appearance: gpui_kit::WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = ThemeMode::from_window_appearance(appearance);
+        if !self.theme_follow_system || self.theme_mode == mode {
+            return;
+        }
+        self.theme_mode = mode;
+        self.apply_gpui_theme(cx);
+        cx.emit(WorkbenchEvent::ToggleTheme);
+        cx.notify();
     }
 
     pub fn locale(&self) -> Locale {
@@ -4137,6 +4185,12 @@ impl AppState {
         }
     }
 
+    /// Open connection management directly on a blank "new connection" form.
+    pub fn open_new_connection(&mut self, cx: &mut Context<Self>) {
+        self.pending_new_connection = true;
+        self.open_management(ManagementSection::Connections, cx);
+    }
+
     pub fn close_management(&mut self, cx: &mut Context<Self>) {
         self.management_open = false;
         self.close_tab(&DocumentTabId::Management, cx);
@@ -4211,7 +4265,11 @@ impl AppState {
             return None;
         }
         let mut prefs = self.prefs_cache.borrow_mut();
-        prefs.theme = self.theme_mode.as_str().to_string();
+        prefs.theme = if self.theme_follow_system {
+            "system".to_string()
+        } else {
+            self.theme_mode.as_str().to_string()
+        };
         prefs.explorer_collapsed = self.preferred_explorer_collapsed();
         prefs.explorer_width = self.explorer_width;
         prefs.selected_connection_id = self.active_connection_id;

@@ -970,12 +970,13 @@ fn render_large_theme_card(
 
 impl Render for AppearanceSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, theme_mode, sidebar_default_open, explorer_width) = {
+        let (tokens, locale, theme_mode, follow_system, sidebar_default_open, explorer_width) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.locale(),
                 st.theme_mode,
+                st.theme_follow_system,
                 !st.preferred_explorer_collapsed(),
                 st.explorer_width,
             )
@@ -1006,7 +1007,7 @@ impl Render for AppearanceSettingsPanelView {
                             ThemeMode::Light,
                             SettingsMsg::AppearanceLightTitle.get(locale),
                             SettingsMsg::AppearanceLightSubtitle.get(locale),
-                            theme_mode == ThemeMode::Light,
+                            !follow_system && theme_mode == ThemeMode::Light,
                             &tokens,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1020,7 +1021,7 @@ impl Render for AppearanceSettingsPanelView {
                             ThemeMode::Dark,
                             SettingsMsg::AppearanceDarkTitle.get(locale),
                             SettingsMsg::AppearanceDarkSubtitle.get(locale),
-                            theme_mode == ThemeMode::Dark,
+                            !follow_system && theme_mode == ThemeMode::Dark,
                             &tokens,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1028,6 +1029,28 @@ impl Render for AppearanceSettingsPanelView {
                                 .update(cx, |s, cx| s.set_theme_mode(ThemeMode::Dark, cx));
                         })),
                     ),
+            )
+            .child(
+                settings_card(&tokens).child(setting_row(
+                    SettingsMsg::AppearanceFollowSystemTitle.get(locale),
+                    Some(
+                        SettingsMsg::AppearanceFollowSystemSubtitle
+                            .get(locale)
+                            .into(),
+                    ),
+                    Switch::new("settings-theme-follow-system")
+                        .checked(follow_system)
+                        .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                            let follow = *checked;
+                            let appearance = window.appearance();
+                            this.app_state.update(cx, |s, cx| {
+                                s.set_theme_follow_system(follow, appearance, cx);
+                            });
+                        }))
+                        .into_any_element(),
+                    true,
+                    &tokens,
+                )),
             );
 
         let sidebar_switch = Switch::new("settings-sidebar-default-open")

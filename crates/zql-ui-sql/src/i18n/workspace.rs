@@ -29,8 +29,6 @@ zql_core::define_messages! {
         DockHistory => ("历史", "歷史", "History"),
         DockSnippets => ("片段", "片段", "Snippets"),
         DockExplain => ("执行计划", "執行計畫", "EXPLAIN"),
-        DockCommit => ("提交", "提交", "Commit"),
-        DockRollback => ("回滚", "回滾", "Rollback"),
         DockManualTx => ("手动事务", "手動交易", "Manual Tx"),
         DockManualTxShort => ("手动事务", "手動交易", "Tx"),
         DockCancel => ("取消", "取消", "Cancel"),
@@ -190,21 +188,6 @@ pub fn format_dock_running(secs: f32, locale: Locale) -> String {
         Locale::ZhCn => format!("运行中 {secs:.1}s"),
         Locale::ZhTw => format!("執行中 {secs:.1}s"),
         Locale::En => format!("Running {secs:.1}s"),
-    }
-}
-
-pub fn format_dock_tx_badge(
-    stmt_count: usize,
-    running_secs: Option<f32>,
-    locale: Locale,
-) -> String {
-    match (locale, running_secs) {
-        (Locale::ZhCn, Some(secs)) => format!("事务中 ({stmt_count} 条) · 运行中 {secs:.1}s"),
-        (Locale::ZhCn, None) => format!("事务中 ({stmt_count} 条)"),
-        (Locale::ZhTw, Some(secs)) => format!("交易中 ({stmt_count} 筆) · 執行中 {secs:.1}s"),
-        (Locale::ZhTw, None) => format!("交易中 ({stmt_count} 筆)"),
-        (Locale::En, Some(secs)) => format!("Tx ({stmt_count}) · {secs:.1}s"),
-        (Locale::En, None) => format!("Tx ({stmt_count})"),
     }
 }
 

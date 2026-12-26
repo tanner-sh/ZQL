@@ -3669,7 +3669,7 @@ impl Render for SqlEditorView {
                     .bordered(false)
                     .gutter_style(
                         GutterStyle::default()
-                            .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                            .with_line_number_color(ThemeTokens::color(tokens.line_number))
                             .with_active_line_number_color(ThemeTokens::color(tokens.primary)),
                     ),
             )
@@ -3747,7 +3747,7 @@ impl Render for SqlEditorView {
                     )
                     .item(
                         PopupMenuItem::new(EditorMsg::CtxFormatSql.get(locale))
-                            .icon(IconName::Sparkles)
+                            .icon(IconName::TextAlignStart)
                             .disabled(!has_sql)
                             .on_click(move |_, _, cx| {
                                 st_fmt.update(cx, |_, cx| {

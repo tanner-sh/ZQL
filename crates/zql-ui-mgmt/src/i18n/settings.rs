@@ -211,6 +211,12 @@ zql_core::define_messages! {
             "深邃鋼藍浮層 · 低眩光對比",
             "Deep steel surfaces · Low-glare contrast"
         ),
+        AppearanceFollowSystemTitle => ("跟随系统", "跟隨系統", "Follow System"),
+        AppearanceFollowSystemSubtitle => (
+            "随操作系统的浅色 / 深色外观自动切换；选择上方卡片即关闭",
+            "隨作業系統的淺色 / 深色外觀自動切換；選擇上方卡片即關閉",
+            "Switch with the OS light / dark appearance; picking a card above turns this off"
+        ),
         AppearanceSidebarGroup => ("侧栏布局", "側邊欄版面", "Sidebar Layout"),
         AppearanceSidebarDefaultOpen => (
             "默认展开左侧资源栏",

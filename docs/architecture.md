@@ -218,7 +218,7 @@
   2. `Accept-Language` 请求头（经 `Locale::from_accept_language` 解析 `q=` 权重；含显式非中/英文标签且无匹配时兜底 `en`，通配 `*` 走模式默认）；
   3. 模式默认：`ServerMode::Desktop` 取 `default_override` 或进程默认 `zql_core::i18n::default_locale()`；`ServerMode::Web` 取 `ZqlServerOptions.default_locale` → `ZQL_LANG` → 兜底 `en`。
   路由内派生的 `tokio::spawn`、`spawn_blocking` 与 SSE 超时回调均显式捕获并透传当前请求 `Locale`，确保并发请求跨 `.await` 零串扰。
-- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。
+- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。配色、圆角与控件高度对齐桌面端 `ThemeTokens`；主题（`#themeSelect`：跟随系统 / 浅色 / 深色）持久化至 `localStorage` 的 `zql_theme`，默认跟随系统；生产确认输入框仅在选中 `PROD` 连接时显示，切换连接即清空，最终校验始终由服务端 `ExecutionGuard` 完成。
 
 ---
 

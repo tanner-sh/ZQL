@@ -1179,6 +1179,17 @@ impl WorkbenchRootView {
         );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
 
+        // "Follow system" theme: resolve once before the first frame, then track OS changes.
+        let initial_appearance = window.appearance();
+        app_state.update(cx, |s, cx| s.sync_system_appearance(initial_appearance, cx));
+        let appearance_sub = {
+            let weak_state = app_state.downgrade();
+            window.observe_window_appearance(move |window, cx| {
+                let appearance = window.appearance();
+                let _ = weak_state.update(cx, |s, cx| s.sync_system_appearance(appearance, cx));
+            })
+        };
+
         let mut view = Self {
             app_state: app_state.clone(),
             services: services.clone(),
@@ -1212,7 +1223,7 @@ impl WorkbenchRootView {
             overlay_focus: OverlayFocusTracker::default(),
             prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
             prev_active_tab_id: app_state.read(cx).active_tab_id.clone(),
-            _subscriptions: vec![app_sub, app_obs],
+            _subscriptions: vec![app_sub, app_obs, appearance_sub],
         };
 
         // Display local CLI / MCP loopback URL in status bar trailing slot
@@ -3427,7 +3438,7 @@ impl WorkbenchRootView {
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (has_any_conns, quick_conns, fav_ids) = {
+        let (has_any_conns, quick_conns, fav_ids, sc_new_sql, sc_objects, sc_palette, sc_sidebar) = {
             let s = self.app_state.read(cx);
             (
                 !s.connections.is_empty(),
@@ -3437,6 +3448,10 @@ impl WorkbenchRootView {
                     .cloned()
                     .collect::<Vec<_>>(),
                 s.favorite_connection_ids.clone(),
+                s.effective_shortcut_display("view.new_sql_tab"),
+                s.effective_shortcut_display("view.object_search"),
+                s.effective_shortcut_display("view.command_palette"),
+                s.effective_shortcut_display("view.toggle_explorer"),
             )
         };
 
@@ -3455,7 +3470,7 @@ impl WorkbenchRootView {
         let cmd_row = |id: &'static str,
                        icon: IconName,
                        label: &'static str,
-                       keys: Option<&'static str>,
+                       keys: Option<String>,
                        emphasize: bool,
                        on_click: WelcomeAction,
                        cx: &mut Context<Self>| {
@@ -3528,7 +3543,10 @@ impl WorkbenchRootView {
                                 .child(label),
                         ),
                 )
-                .children(keys.map(|k| div().flex_shrink_0().child(kbd_chip(k, tokens))))
+                .children(
+                    keys.filter(|k| !k.is_empty())
+                        .map(|k| div().flex_shrink_0().child(kbd_chip(k, tokens))),
+                )
         };
 
         if !has_any_conns {
@@ -3578,9 +3596,7 @@ impl WorkbenchRootView {
                     None,
                     true,
                     Box::new(|this, _, cx| {
-                        this.app_state.update(cx, |s, cx| {
-                            s.open_management(ManagementSection::Connections, cx);
-                        });
+                        this.app_state.update(cx, |s, cx| s.open_new_connection(cx));
                     }),
                     cx,
                 ))
@@ -3588,7 +3604,7 @@ impl WorkbenchRootView {
                     "welcome-cmd-palette",
                     IconName::Search,
                     AppMsg::WelcomeCmdPalette.get(locale),
-                    Some("⌘K"),
+                    Some(sc_palette.clone()),
                     false,
                     Box::new(|this, _, cx| {
                         this.app_state
@@ -3600,7 +3616,7 @@ impl WorkbenchRootView {
                     "welcome-toggle-sidebar",
                     IconName::PanelLeft,
                     AppMsg::WelcomeToggleSidebar.get(locale),
-                    Some("⌘B"),
+                    Some(sc_sidebar.clone()),
                     false,
                     Box::new(|this, _, cx| {
                         this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
@@ -3620,7 +3636,7 @@ impl WorkbenchRootView {
                 .child(first_run_commands);
         }
 
-        let recent_conns_block = (!quick_conns.is_empty()).then(|| {
+        let quick_conns_block = (!quick_conns.is_empty()).then(|| {
             let mut block = div()
                 .w(px(360.0))
                 .pb(px(SPACE_MD))
@@ -3637,7 +3653,7 @@ impl WorkbenchRootView {
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(AppMsg::WelcomeRecentConns.get(locale)),
+                        .child(AppMsg::WelcomeQuickConns.get(locale)),
                 );
             for (ix, conn) in quick_conns.into_iter().enumerate() {
                 let cid = conn.id;
@@ -3756,7 +3772,7 @@ impl WorkbenchRootView {
                 "welcome-new-sql",
                 IconName::FilePlus,
                 AppMsg::WelcomeNewSql.get(locale),
-                Some("⌥N"),
+                Some(sc_new_sql),
                 true,
                 Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
                 cx,
@@ -3765,7 +3781,7 @@ impl WorkbenchRootView {
                 "welcome-obj-search",
                 IconName::Layers,
                 AppMsg::WelcomeJumpToObject.get(locale),
-                Some("⌘P"),
+                Some(sc_objects),
                 false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| s.open_object_search(cx));
@@ -3776,7 +3792,7 @@ impl WorkbenchRootView {
                 "welcome-cmd-palette",
                 IconName::Search,
                 AppMsg::WelcomeCmdPalette.get(locale),
-                Some("⌘K"),
+                Some(sc_palette.clone()),
                 false,
                 Box::new(|this, _, cx| {
                     this.app_state
@@ -3788,7 +3804,7 @@ impl WorkbenchRootView {
                 "welcome-toggle-sidebar",
                 IconName::PanelLeft,
                 AppMsg::WelcomeToggleSidebar.get(locale),
-                Some("⌘B"),
+                Some(sc_sidebar.clone()),
                 false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
@@ -3796,10 +3812,10 @@ impl WorkbenchRootView {
                 cx,
             ))
             .child(cmd_row(
-                "welcome-open-settings",
-                IconName::Settings,
+                "welcome-open-connections",
+                IconName::Plug,
                 AppMsg::WelcomeConnMgmt.get(locale),
-                Some("⌘,"),
+                None,
                 false,
                 Box::new(|this, _, cx| {
                     this.app_state.update(cx, |s, cx| {
@@ -3817,7 +3833,7 @@ impl WorkbenchRootView {
             .items_center()
             .justify_center()
             .child(brand_anchor)
-            .children(recent_conns_block)
+            .children(quick_conns_block)
             .child(commands)
     }
 }

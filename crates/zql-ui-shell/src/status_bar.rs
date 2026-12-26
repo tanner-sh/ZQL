@@ -12,17 +12,17 @@ use crate::{
     overlays::{clamp_modal_width, guard_overlay_backdrop},
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
-        animate_popover_card, is_staging_tags, readonly_short_badge, staging_badge, status_beacon,
-        status_dot, tinted_badge, window_overlay, zql_icon_button,
+        animate_popover_card, inline_spinner, is_staging_tags, readonly_short_badge, staging_badge,
+        status_beacon, status_dot, tinted_badge, window_overlay, zql_icon_button,
     },
     state::{
         ActiveOperations, ActiveTxStatus, AppState, DocumentTabId, EditorCursorModel,
         NotificationKind, NotificationTab, WorkbenchEvent,
     },
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET, SPACE_2XS,
-        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeMode, ThemeTokens,
-        active_mono_font,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SHELL_INSET,
+        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeMode,
+        ThemeTokens, active_mono_font,
     },
 };
 use gpui_kit::{
@@ -33,7 +33,6 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
     },
@@ -346,55 +345,21 @@ impl Render for WorkspaceStatusBarView {
             );
         }
 
-        // Clickable amber manual transaction status pill (Commit / Rollback directly from status bar)
+        // Passive transaction indicator: commit / rollback live only in the SQL workspace banner.
         if let Some(tx) = active_tx {
-            let st_tx = self.app_state.clone();
             let tx_label =
                 format_active_tx_badge(tx.statement_count, tx.schema_name.as_deref(), locale);
-            let (tx_fg, tx_bg, tx_border) = tokens.badge_tint(tokens.warning);
-            let commit_label = StatusBarMsg::TxCommit.get(locale);
-            let rollback_label = StatusBarMsg::TxRollback.get(locale);
             left = left.child(
-                Button::new("status-active-tx-menu")
-                    .ghost()
-                    .small()
-                    .h(px(CONTROL_SM))
-                    .rounded(ThemeTokens::radius_sm())
-                    .bg(tx_bg)
-                    .border_1()
-                    .border_color(tx_border)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
                     .flex_shrink_0()
-                    .icon(IconName::Lock)
-                    .label(tx_label)
-                    .text_color(tx_fg)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu: PopupMenu, _, _| {
-                        let s1 = st_tx.clone();
-                        let s2 = st_tx.clone();
-                        menu.min_w(px(216.0))
-                            .item(
-                                PopupMenuItem::new(commit_label)
-                                    .icon(IconName::Save)
-                                    .on_click(move |_, _, cx| {
-                                        s1.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.tx.commit".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new(rollback_label)
-                                    .icon(IconName::Undo2)
-                                    .on_click(move |_, _, cx| {
-                                        s2.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                                "sql.tx.rollback".into(),
-                                            ));
-                                        });
-                                    }),
-                            )
-                    }),
+                    .text_size(px(FONT_SM))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(ThemeTokens::color(tokens.warning))
+                    .child(Icon::new(IconName::Lock).size(px(ICON_XS)).flex_shrink_0())
+                    .child(tx_label),
             );
         }
 
@@ -429,12 +394,8 @@ impl Render for WorkspaceStatusBarView {
                             .text_color(ThemeTokens::color(tokens.danger)),
                     );
             } else if status.kind == StatusKind::Loading {
-                msg_row = msg_row.child(
-                    Icon::new(ComponentIconName::LoaderCircle)
-                        .size(px(ICON_SM))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.primary)),
-                );
+                msg_row =
+                    msg_row.child(div().flex_shrink_0().child(inline_spinner(tokens.primary)));
             } else if status.kind == StatusKind::Success {
                 msg_row = msg_row.child(
                     Icon::new(IconName::CircleCheck)
@@ -507,11 +468,7 @@ impl Render for WorkspaceStatusBarView {
                             }
                         });
                     }))
-                    .child(
-                        Icon::new(ComponentIconName::LoaderCircle)
-                            .size(px(ICON_SM))
-                            .text_color(fg),
-                    )
+                    .child(div().flex_shrink_0().child(inline_spinner(task_accent)))
                     .child(
                         div()
                             .max_w(px(140.0))
@@ -545,7 +502,7 @@ impl Render for WorkspaceStatusBarView {
                     .text_color(ThemeTokens::color(tokens.text_secondary))
                     .tooltip(move |window, cx| Tooltip::new(schema_tip.clone()).build(window, cx))
                     .child(
-                        Icon::new(IconName::GitBranch)
+                        Icon::new(IconName::Database)
                             .size(px(ICON_SM))
                             .flex_shrink_0()
                             .text_color(ThemeTokens::color(tokens.primary)),

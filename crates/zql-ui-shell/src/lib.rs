@@ -34,7 +34,8 @@ pub use explorer::{ExplorerObjectKind, ResourceExplorerView, build_explorer_prev
 pub use gpui_kit;
 pub use grid_display::{
     ColumnSemanticHint, MAX_GRID_CELL_DISPLAY_CHARS, classify_column_type_hint,
-    format_cell_value_for_grid, format_grid_str_display, format_grid_str_display_with_limit,
+    column_values_align_right, format_cell_value_for_grid, format_grid_str_display,
+    format_grid_str_display_with_limit,
 };
 pub use header::{
     BackgroundTaskTarget, ConnectionClearCallback, ConnectionSelectCallback,
@@ -70,16 +71,16 @@ pub use palettes::{
 };
 pub use primitives::{
     ErrorBanner, OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, OVERLAY_WORKSPACE_PRIORITY,
-    PaneResizer, PanelEmpty, PanelLoading, SectionHeader, SegmentedClickCallback, SegmentedControl,
-    SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel, animate_modal_card,
-    animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
-    db_type_badge, db_type_badge_for, db_type_monogram, env_badge, hairline_h, hairline_h_subtle,
-    hairline_v, inline_feedback_banner, inline_kbd_chip, is_connection_closed_error,
-    is_staging_tags, kbd_chip, key_badge, matched_text, mono_code_badge, neutral_badge, null_pill,
-    object_type_badge, pill_badge, readonly_badge, readonly_badge_for, readonly_short_badge,
-    staging_badge, status_beacon, status_dot, task_kind_badge, task_kind_badge_for, tinted_badge,
-    type_chip, window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button,
-    zql_tool_button,
+    PaneResizer, PanelEmpty, PanelLoading, SLOW_QUERY_MS, SectionHeader, SegmentedClickCallback,
+    SegmentedControl, SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel,
+    animate_modal_card, animate_popover_card, connection_avatar, connection_avatar_with_dot,
+    connection_env_badge, db_type_badge, db_type_badge_for, db_type_monogram, elapsed_accent,
+    env_badge, hairline_h, hairline_h_subtle, hairline_v, inline_feedback_banner, inline_kbd_chip,
+    inline_spinner, is_connection_closed_error, is_staging_tags, kbd_chip, key_badge, matched_text,
+    mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge, readonly_badge,
+    readonly_badge_for, readonly_short_badge, selection_rail, staging_badge, stale_content_overlay,
+    status_beacon, status_dot, task_kind_badge, task_kind_badge_for, tinted_badge, type_chip,
+    window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button, zql_tool_button,
 };
 pub use select::{
     DropdownOption, DropdownSelect, DropdownSelectCallback, DropdownSize, DropdownTone,
@@ -118,7 +119,7 @@ pub use theme::{
     SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT,
     TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
     ThemeTokens, WIDE_DOCK_BREAKPOINT, active_mono_font, apply_gpui_theme_state,
-    apply_highlight_theme_tokens, apply_theme_colors, sync_gpui_theme,
+    apply_highlight_theme_tokens, apply_theme_colors, sync_gpui_theme, sync_gpui_theme_with_source,
     sync_gpui_theme_with_typography,
 };
 pub use zql_core;
@@ -209,6 +210,57 @@ mod tests {
         assert_eq!(ThemeMode::from_pref("dark"), ThemeMode::Dark);
         assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
+    }
+
+    /// 可读性守卫：行号与 SQL 注释必须在各自底色上保持足够对比度，避免回退到置灰色。
+    #[test]
+    fn line_numbers_and_comments_stay_legible_in_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = ThemeTokens::for_mode(mode);
+            for bg in [t.surface, t.table_stripe] {
+                assert!(
+                    wcag_contrast(bg, t.line_number) >= 3.0,
+                    "mode={mode:?} line number contrast too low"
+                );
+            }
+            assert!(
+                wcag_contrast(t.surface, t.code_comment) >= 4.5,
+                "mode={mode:?} SQL comment contrast too low"
+            );
+        }
+    }
+
+    /// 「跟随系统」偏好以 `"system"` 落盘并可恢复；手动选择浅/深色后必须退出跟随。
+    #[test]
+    fn theme_follow_system_preference_round_trips() {
+        let dir = std::env::temp_dir().join(format!("zql-shell-theme-{}", uuid::Uuid::new_v4()));
+        let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
+        let mut state = AppState::new(Some(prefs_store.clone()));
+        assert!(!state.theme_follow_system);
+        state.theme_follow_system = true;
+        state.theme_mode = ThemeMode::Dark;
+        state.persist_preferences();
+        state.flush_preferences_sync();
+
+        let mut reloaded = AppState::new(Some(prefs_store.clone()));
+        assert!(reloaded.theme_follow_system);
+        reloaded.theme_follow_system = false;
+        reloaded.theme_mode = ThemeMode::Dark;
+        reloaded.persist_preferences();
+        reloaded.flush_preferences_sync();
+
+        let manual = AppState::new(Some(prefs_store));
+        assert!(!manual.theme_follow_system);
+        assert_eq!(manual.theme_mode, ThemeMode::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elapsed_accent_flags_only_queries_at_or_above_one_second() {
+        let t = ThemeTokens::light();
+        assert_eq!(elapsed_accent(0, &t), t.success);
+        assert_eq!(elapsed_accent(120, &t), t.success);
+        assert_eq!(elapsed_accent(SLOW_QUERY_MS, &t), t.warning);
     }
 
     #[test]

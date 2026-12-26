@@ -2,7 +2,7 @@
 //!
 //! 组合策略：
 //! - 复用 `gpui_kit::assets::Assets`（107 个 GPUI Component 默认图标，零重复嵌入）；
-//! - 通过 `gpui_kit::assets::icon_assets!` 仅静态内嵌 ZQL 额外实际引用的 38 个 Lucide 图标；
+//! - 通过 `gpui_kit::assets::icon_assets!` 仅静态内嵌 ZQL 额外实际引用的 41 个 Lucide 图标；
 //! - 附带全仓源码守卫单元测试，自动扫描 `crates/*/src/**/*.rs` 中全部 `IconName::*` 使用，
 //!   杜绝任何未注册图标在运行时静默空白，并保证与默认资产集零重叠。
 
@@ -27,7 +27,7 @@ icon_assets!(
         FileCode,
         FilePlus,
         FolderPlus,
-        GitBranch,
+        GitCompare,
         Hash,
         Key,
         Keyboard,
@@ -37,6 +37,7 @@ icon_assets!(
         Lock,
         Maximize2,
         Minimize2,
+        Package,
         Pencil,
         Pin,
         Plug,
@@ -48,7 +49,9 @@ icon_assets!(
         Sparkles,
         Table,
         Table2,
+        TableProperties,
         Terminal,
+        TextAlignStart,
         TextWrap,
         Trash,
         Upload,
@@ -58,7 +61,7 @@ icon_assets!(
 );
 
 /// ZQL 桌面端组合资产源：
-/// - `ZqlExtraIcons`（38 个按需 Lucide 图标）
+/// - `ZqlExtraIcons`（41 个按需 Lucide 图标）
 /// - ZQL 自有 12 个静态产品/品牌 SVG（11 数据库方言图标 + `zql-tray.svg`，供 `svg().path(...)` 零拷贝复用）
 /// - `gpui_kit::assets::Assets`（107 个默认组件图标）
 #[derive(Clone, Copy, Debug, Default)]
@@ -209,7 +212,7 @@ mod tests {
     #[test]
     fn zql_extra_icons_do_not_duplicate_default_assets() {
         let extra = ZqlExtraIcons.list("icons/").expect("list extra icons");
-        assert_eq!(extra.len(), 38);
+        assert_eq!(extra.len(), 41);
         let mut duplicates = Vec::new();
         for path in &extra {
             if Assets.load(path.as_ref()).is_ok_and(|opt| opt.is_some()) {

@@ -66,14 +66,14 @@ use zql_engine::{
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
-    DocumentTabId, ErrorBanner, ExportModalSpec, FONT_SM, FONT_XS, HeaderDockAction,
-    HeaderDockState, ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading,
-    PlainSelectItem, ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, form_row, hairline_v,
+    DocumentTabId, ErrorBanner, ExportModalSpec, FONT_SM, HeaderDockAction, HeaderDockState,
+    ICON_XS, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, ModalShell, PanelLoading, PlainSelectItem,
+    ROW_GRID, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, elapsed_accent, form_row, hairline_v,
     inline_feedback_banner, kbd_chip, labeled_field, render_export_modal_for,
     shortcuts::{CloseModal, SaveActiveTab, TableRedo, TableUndo},
-    status_dot, styled_form_select, tinted_badge, workspace_footer_bar, workspace_toolbar,
-    zql_icon_button, zql_tool_button,
+    stale_content_overlay, status_dot, styled_form_select, tinted_badge, workspace_footer_bar,
+    workspace_toolbar, zql_icon_button, zql_tool_button,
 };
 
 pub const PAGE_SIZE_OPTIONS: &[usize] = &[50, 100, 200, 500];
@@ -3215,9 +3215,13 @@ impl TableWorkspaceView {
 
 impl Render for TableWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale) = {
+        let (tokens, locale, save_sc) = {
             let state = self.app_state.read(cx);
-            (state.tokens(), state.locale())
+            (
+                state.tokens(),
+                state.locale(),
+                state.effective_shortcut_display("sql.save"),
+            )
         };
         let (
             editable,
@@ -3324,7 +3328,7 @@ impl Render for TableWorkspaceView {
                         })
                         .child(hairline_v(14.0, &tokens))
                         .child(
-                            zql_icon_button("tw-structure", IconName::Settings)
+                            zql_icon_button("tw-structure", IconName::TableProperties)
                                 .tooltip(TableWorkspaceMsg::ActionStructure.get(locale))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_object_detail_tab(cx);
@@ -3416,98 +3420,31 @@ impl Render for TableWorkspaceView {
             TableWorkspaceMsg::BtnCountRows.get(locale).into()
         };
 
-        let elapsed_dot_color = if self.elapsed_ms < 100 {
-            tokens.success
-        } else if self.elapsed_ms < 1000 {
-            tokens.warning
-        } else {
-            tokens.danger
-        };
+        let elapsed_dot_color = elapsed_accent(self.elapsed_ms, &tokens);
 
+        // Same reading order as the SQL result grid: facts on the left, paging on the right.
         let footer = workspace_footer_bar(
             div()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))
-                .child(
-                    Button::new("tw-first-page")
-                        .ghost()
-                        .small()
-                        .label(TableWorkspaceMsg::BtnFirstPage.get(locale))
-                        .disabled(self.page_index <= 1 || self.loading)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.load_page(None, 1, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("tw-prev-page")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ChevronLeft)
-                        .label(TableWorkspaceMsg::BtnPrevPage.get(locale))
-                        .disabled(self.prev_cursor.is_none() || self.loading)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(prev) = this.prev_cursor.clone() {
-                                let idx = this.page_index.saturating_sub(1).max(1);
-                                this.load_page(Some(prev), idx, window, cx);
-                            }
-                        })),
-                )
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(status_dot(elapsed_dot_color))
+                .child(div().flex_shrink_0().child(format_page_summary(
+                    self.page_index,
+                    row_count_loaded,
+                    locale,
+                )))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_SM))
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(format_page_summary(
-                            self.page_index,
-                            row_count_loaded,
-                            locale,
-                        ))
-                        .child(
-                            div()
-                                .h(px(BADGE_HEIGHT))
-                                .px(px(SPACE_SM))
-                                .rounded(ThemeTokens::radius_xs())
-                                .bg(ThemeTokens::color(tokens.surface_inset))
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .font_family(active_mono_font())
-                                .text_size(px(FONT_XS))
-                                .text_color(ThemeTokens::color(tokens.text_secondary))
-                                .child(status_dot(elapsed_dot_color))
-                                .child(format!("{} ms", self.elapsed_ms)),
-                        ),
+                        .flex_shrink_0()
+                        .font_family(active_mono_font())
+                        .text_color(ThemeTokens::color(tokens.text_muted))
+                        .child(format!("· {} ms", self.elapsed_ms)),
                 )
-                .child(
-                    Button::new("tw-next-page")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ChevronRight)
-                        .label(TableWorkspaceMsg::BtnNextPage.get(locale))
-                        .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(next) = this.next_cursor.clone() {
-                                let idx = this.page_index + 1;
-                                this.load_page(Some(next), idx, window, cx);
-                            }
-                        })),
-                )
-                .into_any_element(),
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .when_some(self.row_count_error.clone(), |d, err| {
-                    d.child(
-                        div()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.warning))
-                            .child(err),
-                    )
-                })
                 .child(
                     Button::new("tw-count-rows")
                         .ghost()
@@ -3519,7 +3456,21 @@ impl Render for TableWorkspaceView {
                             this.run_on_demand_count(window, cx);
                         })),
                 )
-                .child(hairline_v(12.0, &tokens))
+                .when_some(self.row_count_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.warning))
+                            .child(err),
+                    )
+                })
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .flex_shrink_0()
                 .child(
                     Button::new("tw-page-size")
                         .ghost()
@@ -3553,6 +3504,41 @@ impl Render for TableWorkspaceView {
                                 menu
                             }
                         }),
+                )
+                .child(hairline_v(12.0, &tokens))
+                .when(self.page_index > 1, |d| {
+                    d.child(
+                        Button::new("tw-first-page")
+                            .ghost()
+                            .small()
+                            .label(TableWorkspaceMsg::BtnFirstPage.get(locale))
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.load_page(None, 1, window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    zql_icon_button("tw-prev-page", IconName::ChevronLeft)
+                        .tooltip(TableWorkspaceMsg::BtnPrevPage.get(locale))
+                        .disabled(self.prev_cursor.is_none() || self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(prev) = this.prev_cursor.clone() {
+                                let idx = this.page_index.saturating_sub(1).max(1);
+                                this.load_page(Some(prev), idx, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    zql_icon_button("tw-next-page", IconName::ChevronRight)
+                        .tooltip(TableWorkspaceMsg::BtnNextPage.get(locale))
+                        .disabled(!self.has_more || self.next_cursor.is_none() || self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(next) = this.next_cursor.clone() {
+                                let idx = this.page_index + 1;
+                                this.load_page(Some(next), idx, window, cx);
+                            }
+                        })),
                 )
                 .into_any_element(),
             &tokens,
@@ -3649,7 +3635,7 @@ impl Render for TableWorkspaceView {
                                 },
                             )),
                         )
-                        .child(kbd_chip("⌘S", &tokens)),
+                        .when(!save_sc.is_empty(), |d| d.child(kbd_chip(save_sc, &tokens))),
                 )
         });
 
@@ -3871,8 +3857,15 @@ impl Render for TableWorkspaceView {
                     )
             });
 
+        // Page turns keep the previous rows on screen (dimmed); the full-panel spinner is only for the
+        // first load, when there is nothing to keep.
+        let has_page = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| !s.columns.is_empty());
+        let keep_stale_page = self.loading && has_page;
         let body =
-            if self.loading {
+            if self.loading && !has_page {
                 PanelLoading::render(TableWorkspaceMsg::LoadingTableData.get(locale), &tokens)
                     .into_any_element()
             } else {
@@ -3900,11 +3893,15 @@ impl Render for TableWorkspaceView {
                     })
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(self.editable_table.clone()),
+                            .child(self.editable_table.clone())
+                            .when(keep_stale_page, |d| {
+                                d.child(stale_content_overlay("tw-stale-progress", &tokens))
+                            }),
                     )
                     .into_any_element()
             };

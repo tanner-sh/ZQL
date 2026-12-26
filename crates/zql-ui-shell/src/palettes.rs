@@ -10,10 +10,13 @@ use crate::{
     overlays::{clamp_modal_height, clamp_modal_width, guard_overlay_backdrop},
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, connection_avatar, kbd_chip,
-        matched_text, object_type_badge, tinted_badge, window_overlay,
+        matched_text, object_type_badge, selection_rail, tinted_badge, window_overlay,
     },
     select::{DropdownOption, DropdownSelect, DropdownTone},
-    shortcuts::{ALL_SHORTCUT_DESCRIPTORS, ExecuteSql, OpenCommandPalette, OpenObjectSearch},
+    shortcuts::{
+        ALL_SHORTCUT_DESCRIPTORS, ExecuteSql, OpenCommandPalette, OpenObjectSearch,
+        shortcut_descriptor,
+    },
     state::{
         AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog, WorkbenchEvent,
     },
@@ -65,7 +68,11 @@ const PALETTE_TOP_OFFSET: f32 = 64.0;
 const CMD_PALETTE_HEIGHT: f32 = 430.0;
 const OBJ_SEARCH_HEIGHT: f32 = 450.0;
 
-fn palette_footer_hint(key: &'static str, label: &'static str, tokens: &ThemeTokens) -> Div {
+fn palette_footer_hint(
+    key: impl Into<SharedString>,
+    label: &'static str,
+    tokens: &ThemeTokens,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -599,7 +606,7 @@ fn icon_for_palette_command(id: &str) -> IconName {
     } else if id == "sql.execute" || id == "sql.execute_script" {
         IconName::Play
     } else if id == "sql.format" {
-        IconName::Sparkles
+        IconName::TextAlignStart
     } else if id == "sql.explain" {
         IconName::Zap
     } else if id == "sql.history" {
@@ -702,6 +709,17 @@ impl CommandPaletteModal {
         let state = self.app_state.read(cx);
         let locale = state.locale();
         let mut cmds = default_workbench_commands_for(state.active_connection_id.is_some(), locale);
+        // Keycaps must show the effective binding (custom overrides, platform modifiers).
+        for cmd in &mut cmds {
+            let shortcut_id = match cmd.id.as_str() {
+                "sql.new_tab" => "view.new_sql_tab",
+                other => other,
+            };
+            if shortcut_descriptor(shortcut_id).is_some() {
+                let keys = state.effective_shortcut_display(shortcut_id);
+                cmd.hint = (!keys.is_empty()).then_some(keys);
+            }
+        }
         // Update dynamic disabled reason for reopen_closed_tab
         if state.closed_tabs.is_empty()
             && let Some(cmd) = cmds.iter_mut().find(|c| c.id == "view.reopen_closed_tab")
@@ -941,7 +959,7 @@ impl Render for CommandPaletteModal {
             self.was_open = false;
             return div().into_any_element();
         }
-        let (tokens, locale, recent_ids, conn_icons) = {
+        let (tokens, locale, recent_ids, conn_icons, object_search_sc) = {
             let state = self.app_state.read(cx);
             let conn_icons = state
                 .connections
@@ -953,6 +971,7 @@ impl Render for CommandPaletteModal {
                 state.locale(),
                 state.recent_commands.clone(),
                 conn_icons,
+                state.effective_shortcut_display("view.object_search"),
             )
         };
         if !self.was_open {
@@ -1053,14 +1072,7 @@ impl Render for CommandPaletteModal {
                                 })
                                 .into_any_element(),
                         };
-                        let sel_bg = ThemeTokens::color_alpha(
-                            tokens.primary,
-                            if tokens.mode.is_dark() { 0.16 } else { 0.09 },
-                        );
-                        let sel_border = ThemeTokens::color_alpha(
-                            tokens.primary,
-                            if tokens.mode.is_dark() { 0.30 } else { 0.18 },
-                        );
+                        let sel_bg = tokens.selection_bg();
 
                         let mut row = div()
                             .id(SharedString::from(format!("palette-cmd-{}", cmd.id)))
@@ -1074,18 +1086,7 @@ impl Render for CommandPaletteModal {
                             } else {
                                 ThemeTokens::transparent()
                             })
-                            .when(is_sel && !disabled, |d| {
-                                d.border_1().border_color(sel_border).child(
-                                    div()
-                                        .absolute()
-                                        .left(px(1.0))
-                                        .top(px(SPACE_SM))
-                                        .bottom(px(SPACE_SM))
-                                        .w(px(2.0))
-                                        .rounded(px(1.0))
-                                        .bg(ThemeTokens::color(tokens.primary)),
-                                )
-                            })
+                            .when(is_sel && !disabled, |d| d.child(selection_rail(&tokens)))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1311,7 +1312,7 @@ impl Render for CommandPaletteModal {
                                         )),
                                 )
                                 .child(palette_footer_hint(
-                                    "⌘P",
+                                    object_search_sc,
                                     PaletteMsg::FooterObjectSearch.get(locale),
                                     &tokens,
                                 )),
@@ -1629,9 +1630,14 @@ impl ObjectSearchModal {
 
 impl Render for ObjectSearchModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, locale) = {
+        let (open, tokens, locale, open_structure_sc) = {
             let state = self.app_state.read(cx);
-            (state.object_search_open, state.tokens(), state.locale())
+            (
+                state.object_search_open,
+                state.tokens(),
+                state.locale(),
+                state.effective_shortcut_display("sql.execute"),
+            )
         };
         if !open {
             self.was_open = false;
@@ -1682,14 +1688,7 @@ impl Render for ObjectSearchModal {
                     let it_struct = item.clone();
                     let hover_bg = ThemeTokens::color(tokens.surface_hover);
                     let (obj_icon, obj_color) = object_kind_icon_and_color(item.kind, &tokens);
-                    let sel_bg = ThemeTokens::color_alpha(
-                        tokens.primary,
-                        if tokens.mode.is_dark() { 0.16 } else { 0.09 },
-                    );
-                    let sel_border = ThemeTokens::color_alpha(
-                        tokens.primary,
-                        if tokens.mode.is_dark() { 0.30 } else { 0.18 },
-                    );
+                    let sel_bg = tokens.selection_bg();
 
                     div()
                         .id(("obj-search-row", ix))
@@ -1703,18 +1702,7 @@ impl Render for ObjectSearchModal {
                         } else {
                             ThemeTokens::transparent()
                         })
-                        .when(is_sel, |d| {
-                            d.border_1().border_color(sel_border).child(
-                                div()
-                                    .absolute()
-                                    .left(px(1.0))
-                                    .top(px(SPACE_SM))
-                                    .bottom(px(SPACE_SM))
-                                    .w(px(2.0))
-                                    .rounded(px(1.0))
-                                    .bg(ThemeTokens::color(tokens.primary)),
-                            )
-                        })
+                        .when(is_sel, |d| d.child(selection_rail(&tokens)))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1997,7 +1985,7 @@ impl Render for ObjectSearchModal {
                                             &tokens,
                                         ))
                                         .child(palette_footer_hint(
-                                            "⌘↵",
+                                            open_structure_sc,
                                             PaletteMsg::FooterStructureOrSource.get(locale),
                                             &tokens,
                                         )),

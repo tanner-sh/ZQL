@@ -2505,7 +2505,7 @@ impl Render for ObjectDetailWorkspaceView {
                         designer.clone().into_any_element()
                     } else {
                         PanelEmpty::render(
-                            IconName::Settings,
+                            IconName::TableProperties,
                             ObjectDetailMsg::DesignerNotInitialized.get(locale),
                             None,
                             &tokens,

@@ -5,90 +5,170 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>ZQL Web Workbench &amp; Admin Console</title>
 <style>
+/* Palette, radii and control heights mirror crates/zql-ui-shell/src/theme.rs (ThemeTokens). */
 :root {
-  --bg: #14161a;
-  --surface: #1b1e24;
-  --surface-subtle: #171a20;
-  --border: #2a2f3a;
-  --text: #e6e9ef;
-  --muted: #8c95a6;
-  --accent: #4c8dff;
-  --danger: #e5534b;
-  --ok: #3fb950;
-  --warn: #d29922;
+  color-scheme: light;
+  --app-bg: #dfe4ee;
+  --surface: #fbfcfe;
+  --surface-raised: #ffffff;
+  --surface-subtle: #f2f5fa;
+  --surface-inset: #e7ecf5;
+  --surface-hover: #ecf0f8;
+  --surface-active: #e2e8f4;
+  --stripe: #f4f7fc;
+  --border: #dce2ee;
+  --border-strong: #c5cfdf;
+  --border-subtle: #e8edf6;
+  --text: #141821;
+  --text-secondary: #434c5e;
+  --muted: #5e697d;
+  --accent: #1f5eff;
+  --accent-hover: #184bd6;
+  --on-accent: #ffffff;
+  --selection: rgba(31, 94, 255, 0.10);
+  --danger: #c81e2f;
+  --ok: #0d743e;
+  --warn: #a34806;
+  --test: #03669c;
+  --readonly: #5b3ce6;
+  --panel-shadow: 0 0 0 1px rgba(20, 24, 33, 0.05), 0 1px 3px rgba(5, 8, 17, 0.05);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
-[data-theme="light"] {
-  --bg: #f4f5f7;
-  --surface: #ffffff;
-  --surface-subtle: #f8f9fb;
-  --border: #d9dde4;
-  --text: #1c2128;
-  --muted: #57606a;
-  --accent: #0969da;
-  --danger: #cf222e;
-  --ok: #1a7f37;
-  --warn: #9a6700;
+[data-theme="dark"] {
+  color-scheme: dark;
+  --app-bg: #0c0e13;
+  --surface: #151821;
+  --surface-raised: #1d2230;
+  --surface-subtle: #1a1e29;
+  --surface-inset: #10131a;
+  --surface-hover: #222736;
+  --surface-active: #293042;
+  --stripe: #181c26;
+  --border: #262c3a;
+  --border-strong: #384156;
+  --border-subtle: #1e2330;
+  --text: #e8edf5;
+  --text-secondary: #a9b3c6;
+  --muted: #7e8a9f;
+  --accent: #5c9dff;
+  --accent-hover: #75adff;
+  --on-accent: #080d1a;
+  --selection: rgba(92, 157, 255, 0.16);
+  --danger: #f87171;
+  --ok: #3dd68c;
+  --warn: #f5a623;
+  --test: #38bdf8;
+  --readonly: #a78bfa;
+  --panel-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05), 0 1px 3px rgba(5, 8, 17, 0.36);
 }
 * { box-sizing: border-box; }
 body {
   margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "PingFang TC", "Microsoft JhengHei", sans-serif;
-  background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45;
+  background: var(--app-bg); color: var(--text); font-size: 14px; line-height: 1.5;
 }
-header {
-  height: 40px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
-  background: var(--surface-subtle); border-bottom: 1px solid var(--border);
+header { height: 44px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; white-space: nowrap; }
+.badge {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 3px;
+  font-size: 11px; font-weight: 500; line-height: 1; color: var(--muted); background: var(--surface-inset);
 }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; letter-spacing: 0.4px; }
-.badge { font-size: 11px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); }
-.badge.prod { border-color: var(--danger); color: var(--danger); }
-.badge.ro { border-color: var(--warn); color: var(--warn); }
-.layout { display: grid; grid-template-columns: 200px 1fr; height: calc(100vh - 40px); }
-nav {
-  background: var(--surface-subtle); border-right: 1px solid var(--border); padding: 8px;
-  display: flex; flex-direction: column; gap: 4px; overflow-y: auto;
-}
+.badge.prod { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.badge.test { color: var(--test); background: color-mix(in srgb, var(--test) 12%, transparent); }
+.badge.ro { color: var(--readonly); background: color-mix(in srgb, var(--readonly) 12%, transparent); }
+.layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 6px; height: calc(100vh - 44px); padding: 0 6px 6px; }
+nav, main { background: var(--surface); border-radius: 10px; box-shadow: var(--panel-shadow); overflow-y: auto; }
+nav { padding: 8px 6px; display: flex; flex-direction: column; gap: 2px; }
 nav button {
-  text-align: left; background: transparent; color: var(--text); border: 1px solid transparent;
-  padding: 7px 10px; border-radius: 4px; cursor: pointer; font-size: 13px;
+  position: relative; flex-shrink: 0; min-height: 32px; padding: 0 12px; text-align: left; cursor: pointer;
+  background: transparent; color: var(--text-secondary); border: 0; border-radius: 6px; font: inherit;
 }
-nav button:hover { background: var(--surface); }
-nav button.active { background: var(--surface); border-color: var(--border); color: var(--accent); font-weight: 600; }
-main { padding: 14px; overflow-y: auto; background: var(--surface); }
+nav button:hover { background: var(--surface-hover); }
+nav button.active { background: var(--selection); color: var(--text); font-weight: 500; }
+nav button.active::before {
+  content: ""; position: absolute; left: 1px; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: var(--accent);
+}
+main { padding: 16px; }
 .panel { display: none; }
 .panel.active { display: block; }
-h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
-h3 { margin: 14px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
-.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
-.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+h2 { margin: 0 0 16px; font-size: 18px; font-weight: 600; line-height: 1.3; }
+h3 { margin: 24px 0 8px; font-size: 15px; font-weight: 600; }
+.card h3:first-child { margin-top: 0; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 12px; }
+.row:last-child { margin-bottom: 0; }
+header .row { align-items: center; flex-wrap: nowrap; margin: 0; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 16px; }
 .between h2 { margin: 0; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 13px; color: var(--text-secondary); }
+.field.grow { flex: 1 1 260px; }
+.field.wide > input { width: 240px; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.stack input { width: 100%; }
+.check { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-size: 13px; color: var(--text-secondary); }
 input, select, textarea {
-  background: var(--bg); color: var(--text); border: 1px solid var(--border);
-  border-radius: 4px; padding: 6px 8px; font-size: 13px;
+  height: 32px; padding: 0 8px; font: inherit; color: var(--text); background: var(--surface-raised);
+  border: 1px solid var(--border-strong); border-radius: 6px;
 }
-.lang-select { padding: 4px 8px; font-size: 12px; }
-textarea { width: 100%; font-family: var(--mono); min-height: 120px; }
+[data-theme="dark"] input, [data-theme="dark"] select, [data-theme="dark"] textarea { background: var(--surface-inset); }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--accent); }
+textarea { display: block; width: 100%; height: auto; min-height: 140px; padding: 8px; line-height: 1.55; font-family: var(--mono); resize: vertical; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.danger-field > input { border-color: var(--danger); }
+.compact-select { height: 28px; font-size: 13px; }
 button.btn {
-  background: var(--surface-subtle); color: var(--text); border: 1px solid var(--border);
-  border-radius: 4px; padding: 6px 10px; cursor: pointer; font-size: 12px;
+  height: 32px; padding: 0 12px; font: inherit; white-space: nowrap; cursor: pointer; color: var(--text);
+  background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: 6px;
 }
-button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.btn.danger { border-color: var(--danger); color: var(--danger); }
-button.btn:hover { opacity: 0.9; }
-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
-th, td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
-th { background: var(--surface-subtle); font-weight: 600; color: var(--muted); }
+button.btn:hover { background: var(--surface-hover); }
+button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.btn.danger { color: var(--danger); }
+header button.btn { height: 28px; font-size: 13px; }
+td button.btn { height: 24px; padding: 0 8px; font-size: 13px; background: transparent; border-color: transparent; }
+td button.btn:hover { background: var(--surface-active); }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; margin-top: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 5px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border-subtle); }
+th { background: var(--surface-subtle); font-weight: 500; white-space: nowrap; border-bottom-color: var(--border); }
+tbody tr:nth-child(even) { background: var(--stripe); }
+tbody tr:hover { background: var(--surface-hover); }
+tbody tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+th.num { font-family: inherit; }
+.null { color: var(--muted); font-family: var(--mono); font-style: italic; }
+.hint { margin: 8px 0; font-size: 13px; color: var(--muted); }
 pre {
-  background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 10px;
-  overflow: auto; max-height: 320px; font-family: var(--mono); font-size: 12px;
+  margin: 12px 0 0; padding: 12px; overflow: auto; max-height: 420px; font-family: var(--mono); font-size: 13px;
+  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px;
 }
-.card { border: 1px solid var(--border); border-radius: 4px; padding: 12px; background: var(--surface-subtle); margin-bottom: 12px; }
-.login-wrap { max-width: 380px; margin: 10vh auto; }
-.msg { padding: 8px 10px; border-radius: 4px; margin-bottom: 10px; font-size: 12px; border: 1px solid var(--border); }
-.msg.err { border-color: var(--danger); color: var(--danger); }
-.msg.ok { border-color: var(--ok); color: var(--ok); }
+code { font-family: var(--mono); }
+.card { padding: 16px; margin-bottom: 16px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.login-wrap { max-width: 380px; margin: 12vh auto; padding: 24px; background: var(--surface); border: 0; border-radius: 10px; box-shadow: var(--panel-shadow); }
+.msg { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; }
+.msg.err { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.msg.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.msg.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
 .hidden { display: none !important; }
+@media (max-width: 760px) {
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  nav { flex-direction: row; overflow-x: auto; }
+  nav button { white-space: nowrap; }
+}
 </style>
+<script>
+/* Resolve the theme before first paint so a saved dark preference never flashes light. */
+const THEME_STORAGE_KEY = 'zql_theme';
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+let themePref = 'system';
+try { themePref = localStorage.getItem(THEME_STORAGE_KEY) || 'system'; } catch {}
+if (!['system', 'light', 'dark'].includes(themePref)) themePref = 'system';
+function applyTheme() {
+  const dark = themePref === 'dark' || (themePref === 'system' && systemDark.matches);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+}
+applyTheme();
+systemDark.addEventListener('change', applyTheme);
+</script>
 </head>
 <body>
 <header>
@@ -97,22 +177,26 @@ pre {
     <span id="sysVersion" class="badge">v1</span>
     <span id="authBadge" class="badge" data-i18n="notLoggedIn">Signed out</span>
   </div>
-  <div class="row" style="margin:0">
-    <select id="langSelect" class="lang-select" aria-label="Language">
+  <div class="row">
+    <select id="langSelect" class="compact-select" aria-label="Language">
       <option value="system" data-i18n="langFollowSystem">Follow System</option>
       <option value="zh-CN">简体中文</option>
       <option value="zh-TW">繁體中文</option>
       <option value="en">English</option>
     </select>
-    <button class="btn" id="themeBtn" type="button" data-i18n="toggleTheme">Toggle Theme</button>
+    <select id="themeSelect" class="compact-select" data-i18n-label="themeLabel" aria-label="Theme">
+      <option value="system" data-i18n="themeSystem">System Theme</option>
+      <option value="light" data-i18n="themeLight">Light</option>
+      <option value="dark" data-i18n="themeDark">Dark</option>
+    </select>
     <button class="btn hidden" id="logoutBtn" type="button" data-i18n="logout">Sign Out</button>
   </div>
 </header>
 
-<div id="loginView" class="login-wrap card hidden">
+<div id="loginView" class="login-wrap hidden">
   <div class="between">
     <h2 data-i18n="loginTitle">Local Account Sign In</h2>
-    <select id="loginLangSelect" class="lang-select" aria-label="Language">
+    <select id="loginLangSelect" class="compact-select" aria-label="Language">
       <option value="system" data-i18n="langFollowSystem">Follow System</option>
       <option value="zh-CN">简体中文</option>
       <option value="zh-TW">繁體中文</option>
@@ -120,16 +204,12 @@ pre {
     </select>
   </div>
   <div id="loginMsg" class="msg err hidden"></div>
-  <form id="loginForm">
-    <div style="margin-bottom:8px">
-      <label for="loginUser" data-i18n="labelUsername">Username</label><br/>
-      <input id="loginUser" style="width:100%" autocomplete="username" required />
-    </div>
-    <div style="margin-bottom:12px">
-      <label for="loginPass" data-i18n="labelPassword">Password</label><br/>
-      <input id="loginPass" type="password" style="width:100%" autocomplete="current-password" required />
-    </div>
-    <button class="btn primary" style="width:100%" type="submit" data-i18n="btnLogin">Sign In</button>
+  <form id="loginForm" class="stack">
+    <label class="field"><span data-i18n="labelUsername">Username</span>
+      <input id="loginUser" autocomplete="username" required /></label>
+    <label class="field"><span data-i18n="labelPassword">Password</span>
+      <input id="loginPass" type="password" autocomplete="current-password" required /></label>
+    <button class="btn primary" type="submit" data-i18n="btnLogin">Sign In</button>
   </form>
 </div>
 
@@ -149,16 +229,24 @@ pre {
     <section id="tab-sql" class="panel active">
       <h2 data-i18n="sqlTitle">SQL Execution &amp; History</h2>
       <div class="row">
-        <select id="sqlConn"></select>
-        <input id="sqlProdConfirm" data-i18n-placeholder="sqlProdConfirmPlaceholder" placeholder="Production confirmation (connection name)" />
-        <label><input id="sqlUnscoped" type="checkbox" /> <span data-i18n="sqlUnscopedLabel">Confirm unscoped mutation (no WHERE)</span></label>
+        <label class="field"><span data-i18n="fieldConnection">Connection</span>
+          <select id="sqlConn"></select></label>
+        <label class="field wide danger-field hidden" id="sqlProdField"><span data-i18n="sqlProdConfirmPlaceholder">Production confirmation (connection name)</span>
+          <input id="sqlProdConfirm" autocomplete="off" /></label>
+      </div>
+      <div class="row">
+        <textarea id="sqlInput" aria-label="SQL" spellcheck="false" placeholder="SELECT 1;"></textarea>
+      </div>
+      <div class="row">
         <button class="btn primary" id="btnSqlQuery" type="button" data-i18n="btnSqlQuery">Read-Only Query</button>
         <button class="btn" id="btnSqlExec" type="button" data-i18n="btnSqlExec">Execute SQL</button>
+        <label class="check"><input id="sqlUnscoped" type="checkbox" /> <span data-i18n="sqlUnscopedLabel">Confirm unscoped mutation (no WHERE)</span></label>
+      </div>
+      <div id="sqlResult"></div>
+      <div class="between" style="margin:24px 0 8px">
+        <h3 style="margin:0" data-i18n="sqlRecentHistory">Recent Execution History</h3>
         <button class="btn" id="btnSqlHistory" type="button" data-i18n="btnSqlHistory">Refresh History</button>
       </div>
-      <textarea id="sqlInput" placeholder="SELECT 1;"></textarea>
-      <div id="sqlResult"></div>
-      <h3 data-i18n="sqlRecentHistory">Recent Execution History</h3>
       <div id="sqlHistory"></div>
     </section>
 
@@ -167,7 +255,9 @@ pre {
       <div class="card">
         <h3 data-i18n="connNewTitle">New Connection</h3>
         <div class="row">
-          <input id="cName" data-i18n-placeholder="connNamePlaceholder" placeholder="Connection name" />
+          <label class="field grow"><span data-i18n="connNamePlaceholder">Connection name</span>
+            <input id="cName" /></label>
+          <label class="field"><span data-i18n="thType">Type</span>
           <select id="cType">
             <option value="sqlite">sqlite</option>
             <option value="postgresql">postgresql</option>
@@ -178,20 +268,28 @@ pre {
             <option value="oracle">oracle</option>
             <option value="dm">dm</option>
             <option value="h2">h2</option>
-          </select>
+          </select></label>
+          <label class="field"><span data-i18n="thEnv">Environment</span>
           <select id="cEnv">
             <option value="dev">dev</option>
             <option value="test">test</option>
             <option value="prod">prod</option>
-          </select>
-          <label><input id="cRo" type="checkbox" /> <span data-i18n="labelReadOnly">Read-Only</span></label>
+          </select></label>
+          <label class="check"><input id="cRo" type="checkbox" /> <span data-i18n="labelReadOnly">Read-Only</span></label>
         </div>
         <div class="row">
-          <input id="cUrl" style="flex:1;min-width:260px" data-i18n-placeholder="connUrlPlaceholder" placeholder="JDBC URL (e.g. jdbc:sqlite:/path/to.db)" />
-          <input id="cUser" data-i18n-placeholder="labelUsername" placeholder="Username" />
-          <input id="cPass" type="password" data-i18n-placeholder="labelPassword" placeholder="Password" />
-          <button class="btn" id="btnConnTestDraft" type="button" data-i18n="btnConnTestDraft">Test Draft</button>
+          <label class="field grow"><span>JDBC URL</span>
+            <input id="cUrl" placeholder="jdbc:sqlite:/path/to.db" spellcheck="false" /></label>
+        </div>
+        <div class="row">
+          <label class="field grow"><span data-i18n="labelUsername">Username</span>
+            <input id="cUser" autocomplete="off" /></label>
+          <label class="field grow"><span data-i18n="labelPassword">Password</span>
+            <input id="cPass" type="password" autocomplete="new-password" /></label>
+        </div>
+        <div class="row">
           <button class="btn primary" id="btnConnCreate" type="button" data-i18n="btnConnCreate">Create Connection</button>
+          <button class="btn" id="btnConnTestDraft" type="button" data-i18n="btnConnTestDraft">Test Draft</button>
         </div>
       </div>
       <div id="connList"></div>
@@ -200,8 +298,10 @@ pre {
     <section id="tab-tokens" class="panel">
       <h2 data-i18n="patTitle">Personal Access Tokens (PAT)</h2>
       <div class="row">
-        <input id="patName" data-i18n-placeholder="patNamePlaceholder" placeholder="Token name" />
-        <input id="patDays" type="number" min="1" max="365" value="30" style="width:90px" />
+        <label class="field wide"><span data-i18n="patNamePlaceholder">Token name</span>
+          <input id="patName" /></label>
+        <label class="field"><span data-i18n="fieldValidDays">Valid for (days)</span>
+          <input id="patDays" type="number" min="1" max="365" value="30" style="width:110px" /></label>
         <button class="btn primary" id="btnPatCreate" type="button" data-i18n="btnPatCreate">Create Token</button>
         <button class="btn" id="btnPatReload" type="button" data-i18n="btnRefresh">Refresh</button>
       </div>
@@ -214,14 +314,18 @@ pre {
       <div class="card">
         <h3 data-i18n="userCreateTitle">Create Local User</h3>
         <div class="row">
-          <input id="uName" data-i18n-placeholder="labelUsername" placeholder="Username" />
-          <input id="uDisplay" data-i18n-placeholder="userDisplayPlaceholder" placeholder="Display name" />
-          <input id="uPass" type="password" data-i18n-placeholder="userPassPlaceholder" placeholder="Password (>=12 chars)" />
-          <select id="uRole">
-            <option value="VIEWER">VIEWER</option>
-            <option value="OPERATOR">OPERATOR</option>
-            <option value="ADMIN">ADMIN</option>
-          </select>
+          <label class="field grow"><span data-i18n="labelUsername">Username</span>
+            <input id="uName" autocomplete="off" /></label>
+          <label class="field grow"><span data-i18n="userDisplayPlaceholder">Display name</span>
+            <input id="uDisplay" autocomplete="off" /></label>
+          <label class="field grow"><span data-i18n="userPassPlaceholder">Password (&gt;=12 chars)</span>
+            <input id="uPass" type="password" autocomplete="new-password" /></label>
+          <label class="field"><span data-i18n="thRole">Role</span>
+            <select id="uRole">
+              <option value="VIEWER">VIEWER</option>
+              <option value="OPERATOR">OPERATOR</option>
+              <option value="ADMIN">ADMIN</option>
+            </select></label>
           <button class="btn primary" id="btnUserCreate" type="button" data-i18n="btnUserCreate">Create User</button>
           <button class="btn" id="btnUsersReload" type="button" data-i18n="btnRefresh">Refresh</button>
         </div>
@@ -234,8 +338,9 @@ pre {
       <div class="card">
         <h3 data-i18n="archiveExportTitle">Export Encrypted Archive</h3>
         <div class="row">
-          <input id="archExpPass" type="password" data-i18n-placeholder="archiveExpPassPlaceholder" placeholder="Archive passphrase (min 12 chars)" />
-          <label><input id="archExpMcp" type="checkbox" checked /> <span data-i18n="archiveIncludeMcp">Include MCP settings &amp; agents</span></label>
+          <label class="field wide"><span data-i18n="archiveExpPassPlaceholder">Archive passphrase (min 12 chars)</span>
+            <input id="archExpPass" type="password" autocomplete="new-password" /></label>
+          <label class="check"><input id="archExpMcp" type="checkbox" checked /> <span data-i18n="archiveIncludeMcp">Include MCP settings &amp; agents</span></label>
           <button class="btn primary" id="btnArchExport" type="button" data-i18n="btnArchExport">Export Archive</button>
         </div>
         <textarea id="archPayload" data-i18n-placeholder="archivePayloadPlaceholder" placeholder="Exported or incoming encrypted JSON archive payload"></textarea>
@@ -243,13 +348,15 @@ pre {
       <div class="card">
         <h3 data-i18n="archiveImportTitle">Import Encrypted Archive</h3>
         <div class="row">
-          <input id="archImpPass" type="password" data-i18n-placeholder="archiveImpPassPlaceholder" placeholder="Decryption passphrase" />
+          <label class="field wide"><span data-i18n="archiveImpPassPlaceholder">Decryption passphrase</span>
+            <input id="archImpPass" type="password" autocomplete="off" /></label>
+          <label class="field"><span data-i18n="fieldConflictStrategy">On name conflict</span>
           <select id="archStrategy">
             <option value="skip" data-i18n="archOptSkip">skip (skip duplicates)</option>
             <option value="rename" data-i18n="archOptRename">rename (auto-rename)</option>
             <option value="overwrite" data-i18n="archOptOverwrite">overwrite (overwrite duplicates)</option>
-          </select>
-          <label><input id="archImpMcp" type="checkbox" checked /> <span data-i18n="archiveImportMcp">Import MCP</span></label>
+          </select></label>
+          <label class="check"><input id="archImpMcp" type="checkbox" checked /> <span data-i18n="archiveImportMcp">Import MCP</span></label>
           <button class="btn primary" id="btnArchImport" type="button" data-i18n="btnArchImport">Import Archive</button>
         </div>
         <pre id="archResult" class="hidden"></pre>
@@ -268,10 +375,12 @@ pre {
     <section id="tab-audit" class="panel">
       <h2 data-i18n="auditTitle">Tamper-Evident Audit Log &amp; Hash Chain</h2>
       <div class="row">
-        <input id="auditKeyword" data-i18n-placeholder="auditKeywordPlaceholder" placeholder="Filter by keyword" />
-        <input id="auditFromId" type="number" data-i18n-placeholder="auditFromIdPlaceholder" placeholder="Incremental verify fromId (optional)" style="width:200px" />
-        <button class="btn" id="btnAuditReload" type="button" data-i18n="btnAuditReload">Query Logs</button>
-        <button class="btn primary" id="btnAuditVerify" type="button" data-i18n="btnAuditVerify">Verify Hash Chain</button>
+        <label class="field wide"><span data-i18n="auditKeywordPlaceholder">Filter by keyword</span>
+          <input id="auditKeyword" /></label>
+        <label class="field wide"><span data-i18n="auditFromIdPlaceholder">Incremental verify fromId (optional)</span>
+          <input id="auditFromId" type="number" /></label>
+        <button class="btn primary" id="btnAuditReload" type="button" data-i18n="btnAuditReload">Query Logs</button>
+        <button class="btn" id="btnAuditVerify" type="button" data-i18n="btnAuditVerify">Verify Hash Chain</button>
         <button class="btn" id="btnAuditExport" type="button" data-i18n="btnAuditExport">Export CSV</button>
       </div>
       <pre id="auditChainOut" class="hidden"></pre>
@@ -289,7 +398,13 @@ const I18N = {
     pageTitle: 'ZQL Web 工作台与管理控制台',
     langFollowSystem: '跟随系统',
     notLoggedIn: '未登录',
-    toggleTheme: '切换主题',
+    themeLabel: '主题',
+    themeSystem: '跟随系统主题',
+    themeLight: '浅色',
+    themeDark: '深色',
+    fieldConnection: '连接',
+    fieldValidDays: '有效期（天）',
+    fieldConflictStrategy: '同名处理',
     logout: '退出登录',
     loginTitle: '本地账号登录',
     labelUsername: '用户名',
@@ -313,7 +428,6 @@ const I18N = {
     connNewTitle: '新建连接',
     connNamePlaceholder: '连接名',
     labelReadOnly: '只读',
-    connUrlPlaceholder: 'JDBC URL（如 jdbc:sqlite:/path/to.db）',
     btnConnTestDraft: '测试草稿',
     btnConnCreate: '创建连接',
     patTitle: '个人访问令牌（PAT）',
@@ -398,7 +512,13 @@ const I18N = {
     pageTitle: 'ZQL Web 工作台與管理主控台',
     langFollowSystem: '跟隨系統',
     notLoggedIn: '未登入',
-    toggleTheme: '切換主題',
+    themeLabel: '主題',
+    themeSystem: '跟隨系統主題',
+    themeLight: '淺色',
+    themeDark: '深色',
+    fieldConnection: '連線',
+    fieldValidDays: '有效期（天）',
+    fieldConflictStrategy: '同名處理',
     logout: '登出',
     loginTitle: '本機帳號登入',
     labelUsername: '使用者名稱',
@@ -422,7 +542,6 @@ const I18N = {
     connNewTitle: '新增連線',
     connNamePlaceholder: '連線名稱',
     labelReadOnly: '唯讀',
-    connUrlPlaceholder: 'JDBC URL（例如 jdbc:sqlite:/path/to.db）',
     btnConnTestDraft: '測試草稿',
     btnConnCreate: '建立連線',
     patTitle: '個人存取權杖（PAT）',
@@ -507,7 +626,13 @@ const I18N = {
     pageTitle: 'ZQL Web Workbench & Admin Console',
     langFollowSystem: 'Follow System',
     notLoggedIn: 'Signed out',
-    toggleTheme: 'Toggle Theme',
+    themeLabel: 'Theme',
+    themeSystem: 'System Theme',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    fieldConnection: 'Connection',
+    fieldValidDays: 'Valid for (days)',
+    fieldConflictStrategy: 'On name conflict',
     logout: 'Sign Out',
     loginTitle: 'Local Account Sign In',
     labelUsername: 'Username',
@@ -531,7 +656,6 @@ const I18N = {
     connNewTitle: 'New Connection',
     connNamePlaceholder: 'Connection name',
     labelReadOnly: 'Read-Only',
-    connUrlPlaceholder: 'JDBC URL (e.g. jdbc:sqlite:/path/to.db)',
     btnConnTestDraft: 'Test Draft',
     btnConnCreate: 'Create Connection',
     patTitle: 'Personal Access Tokens (PAT)',
@@ -700,43 +824,59 @@ function renderAuthBadge() {
   }
 }
 
+function envBadge(env) {
+  const e = String(env || 'dev').toLowerCase();
+  return `<span class="badge ${e === 'prod' || e === 'test' ? e : ''}">${esc(e.toUpperCase())}</span>`;
+}
+
+/* The production confirmation is only asked for when the selected connection is a production one.
+   This is presentation only: the server-side ExecutionGuard stays authoritative. */
+function syncProdField() {
+  const connId = Number(document.getElementById('sqlConn').value);
+  const conn = (lastConns || []).find(c => Number(c.id) === connId);
+  const isProd = !!conn && String(conn.environment).toLowerCase() === 'prod';
+  document.getElementById('sqlProdField').classList.toggle('hidden', !isProd);
+  if (!isProd) document.getElementById('sqlProdConfirm').value = '';
+}
+
 function renderConnectionsTable() {
   if (!lastConns) return;
   const sel = document.getElementById('sqlConn');
   const prev = sel.value;
   sel.innerHTML = lastConns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
   if (prev) sel.value = prev;
+  syncProdField();
   if (lastSqlConnId !== null && Number(sel.value) !== lastSqlConnId) {
     resetSqlResultState();
   }
-  document.getElementById('connList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thType'))}</th><th>${esc(t('thEnv'))}</th><th>${esc(t('thReadOnly'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
-    lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${esc(c.environment)}</td><td>${c.readonly ? esc(t('yes')) : esc(t('no'))}</td><td>` +
+  document.getElementById('connList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thType'))}</th><th>${esc(t('thEnv'))}</th><th>${esc(t('thReadOnly'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${envBadge(c.environment)}</td><td>${c.readonly ? `<span class="badge ro">${esc(t('labelReadOnly'))}</span>` : esc(t('no'))}</td><td>` +
       `<button class="btn" onclick="testConn(${c.id})">${esc(t('btnTest'))}</button> ` +
-      `<button class="btn danger" onclick="delConn(${c.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table>`;
+      `<button class="btn danger" onclick="delConn(${c.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table></div>`;
 }
 
 function renderSqlHistoryTable() {
   if (!lastSqlHistory) return;
-  document.getElementById('sqlHistory').innerHTML = `<table><thead><tr><th>${esc(t('thTime'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thElapsed'))}</th><th>${esc(t('thSql'))}</th></tr></thead><tbody>` +
-    lastSqlHistory.map(r => `<tr><td>${esc(r.createdAt)}</td><td>${esc(r.status)}</td><td>${r.elapsedMs||0}ms</td><td><code>${esc(r.sql || r.sqlText)}</code></td></tr>`).join('') + `</tbody></table>`;
+  document.getElementById('sqlHistory').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thTime'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thElapsed'))}</th><th>${esc(t('thSql'))}</th></tr></thead><tbody>` +
+    lastSqlHistory.map(r => `<tr><td>${esc(r.createdAt)}</td><td>${esc(r.status)}</td><td>${r.elapsedMs||0}ms</td><td><code>${esc(r.sql || r.sqlText)}</code></td></tr>`).join('') + `</tbody></table></div>`;
 }
 
 function renderTokensTable() {
   if (!lastTokens) return;
-  document.getElementById('patList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thScope'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thExpires'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
-    lastTokens.map(tok => `<tr><td>${esc(tok.id)}</td><td>${esc(tok.name)}</td><td>${esc(tok.connectionScope)}</td><td>${tok.active ? esc(t('statusActive')) : esc(t('statusInactive'))}</td><td>${esc(tok.expiresAt)}</td><td><button class="btn danger" onclick="revokePat('${esc(tok.id)}')">${esc(t('btnRevoke'))}</button></td></tr>`).join('') + `</tbody></table>`;
+  document.getElementById('patList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thScope'))}</th><th>${esc(t('thStatus'))}</th><th>${esc(t('thExpires'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastTokens.map(tok => `<tr><td>${esc(tok.id)}</td><td>${esc(tok.name)}</td><td>${esc(tok.connectionScope)}</td><td>${tok.active ? esc(t('statusActive')) : esc(t('statusInactive'))}</td><td>${esc(tok.expiresAt)}</td><td><button class="btn danger" onclick="revokePat('${esc(tok.id)}')">${esc(t('btnRevoke'))}</button></td></tr>`).join('') + `</tbody></table></div>`;
 }
 
 function renderUsersTable() {
   if (!lastUsers) return;
-  document.getElementById('userList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thUsername'))}</th><th>${esc(t('thDisplayName'))}</th><th>${esc(t('thRole'))}</th><th>${esc(t('thEnabled'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
-    lastUsers.map(u => `<tr><td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.displayName)}</td><td>${esc(u.role)}</td><td>${u.enabled ? esc(t('yes')) : esc(t('no'))}</td><td><button class="btn danger" onclick="delUser(${u.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table>`;
+  document.getElementById('userList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thUsername'))}</th><th>${esc(t('thDisplayName'))}</th><th>${esc(t('thRole'))}</th><th>${esc(t('thEnabled'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
+    lastUsers.map(u => `<tr><td>${u.id}</td><td>${esc(u.username)}</td><td>${esc(u.displayName)}</td><td>${esc(u.role)}</td><td>${u.enabled ? esc(t('yes')) : esc(t('no'))}</td><td><button class="btn danger" onclick="delUser(${u.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table></div>`;
 }
 
 function renderAuditTable() {
   if (!lastAuditItems) return;
-  document.getElementById('auditList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thTime'))}</th><th>${esc(t('thActor'))}</th><th>${esc(t('thAction'))}</th><th>${esc(t('thIp'))}</th><th>${esc(t('thRequestId'))}</th><th>${esc(t('thTarget'))}</th></tr></thead><tbody>` +
-    lastAuditItems.map(e => `<tr><td>${e.id}</td><td>${esc(e.createdAt)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.remoteAddress)}</td><td><code>${esc(e.requestId)}</code></td><td>${esc(e.target)}</td></tr>`).join('') + `</tbody></table>`;
+  document.getElementById('auditList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thTime'))}</th><th>${esc(t('thActor'))}</th><th>${esc(t('thAction'))}</th><th>${esc(t('thIp'))}</th><th>${esc(t('thRequestId'))}</th><th>${esc(t('thTarget'))}</th></tr></thead><tbody>` +
+    lastAuditItems.map(e => `<tr><td>${e.id}</td><td>${esc(e.createdAt)}</td><td>${esc(e.actor)}</td><td>${esc(e.action)}</td><td>${esc(e.remoteAddress)}</td><td><code>${esc(e.requestId)}</code></td><td>${esc(e.target)}</td></tr>`).join('') + `</tbody></table></div>`;
 }
 
 function applyI18n() {
@@ -748,6 +888,9 @@ function applyI18n() {
   });
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
     el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+  });
+  document.querySelectorAll('[data-i18n-label]').forEach(el => {
+    el.setAttribute('aria-label', t(el.getAttribute('data-i18n-label')));
   });
   syncLangSelectors();
   renderAuthBadge();
@@ -789,7 +932,7 @@ function showMsg(text, isErr = false) {
 }
 function clearMsg() { document.getElementById('globalMsg').className = 'msg hidden'; }
 function esc(v) {
-  if (v === null || v === undefined) return '<span style="color:var(--muted)">NULL</span>';
+  if (v === null || v === undefined) return '<span class="null">NULL</span>';
   return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
@@ -921,15 +1064,21 @@ function renderSqlTable(res) {
     const rowUnit = rows === 1 ? 'row' : 'rows';
     return `<div class="msg ok">${esc(t('msgSqlExecOk', { rows, rowUnit, ms: res.elapsedMs || 0 }))}</div>`;
   }
-  const head = res.columns.map(c => `<th>${esc(c.label || c.key)}</th>`).join('');
-  const body = (res.rows || []).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('');
+  // Numeric columns are right-aligned together with their header (first non-null value decides).
+  const numeric = res.columns.map((_, i) => {
+    const row = (res.rows || []).find(r => r[i] !== null && r[i] !== undefined);
+    return !!row && typeof row[i] === 'number';
+  });
+  const cls = i => numeric[i] ? ' class="num"' : '';
+  const head = res.columns.map((c, i) => `<th${cls(i)}>${esc(c.label || c.key)}</th>`).join('');
+  const body = (res.rows || []).map(r => `<tr>${r.map((v, i) => `<td${cls(i)}>${esc(v)}</td>`).join('')}</tr>`).join('');
   const count = (res.rows || []).length;
   const rowUnit = count === 1 ? 'row' : 'rows';
   const isTruncated = !!(res.truncated || res.hasMore);
   const truncBanner = isTruncated
-    ? `<div class="msg" data-truncated="true" style="border-color:var(--warn);color:var(--warn);margin:6px 0">${esc(t('msgSqlTruncatedHint', { rows: count, rowUnit }))}</div>`
+    ? `<div class="msg warn" data-truncated="true">${esc(t('msgSqlTruncatedHint', { rows: count, rowUnit }))}</div>`
     : '';
-  return `<div style="margin:6px 0;color:var(--muted)">${esc(t('msgSqlRowsSummary', { rows: count, rowUnit, ms: res.elapsedMs || 0 }))}</div>${truncBanner}<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  return `<div class="hint">${esc(t('msgSqlRowsSummary', { rows: count, rowUnit, ms: res.elapsedMs || 0 }))}</div>${truncBanner}<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
 async function runSql(endpoint) {
@@ -1013,9 +1162,12 @@ async function loadAudit() {
   renderAuditTable();
 }
 
-document.getElementById('themeBtn').onclick = () => {
-  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', next);
+const themeSelect = document.getElementById('themeSelect');
+themeSelect.value = themePref;
+themeSelect.onchange = () => {
+  themePref = themeSelect.value;
+  try { localStorage.setItem(THEME_STORAGE_KEY, themePref); } catch {}
+  applyTheme();
 };
 
 document.getElementById('loginForm').onsubmit = async (ev) => {
@@ -1064,6 +1216,8 @@ document.querySelectorAll('nav button').forEach(btn => {
 
 document.getElementById('sqlConn').onchange = () => {
   clearMsg();
+  document.getElementById('sqlProdConfirm').value = '';
+  syncProdField();
   resetSqlResultState();
 };
 document.getElementById('btnSqlQuery').onclick = () => runSql('/api/sql/query');

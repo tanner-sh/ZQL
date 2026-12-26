@@ -2640,7 +2640,7 @@ impl TableDelegate for EditableTableDelegate {
                     div()
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .text_color(ThemeTokens::color(tokens.line_number))
                         .group_hover(th_group.clone(), |s| s.opacity(0.0))
                         .child("#"),
                 )
@@ -2679,6 +2679,16 @@ impl TableDelegate for EditableTableDelegate {
             .and_then(|idx| self.store.foreign_keys.get(idx));
         let is_fk = fk_info.is_some();
         let tip_text = format_column_header_tooltip(col, fk_info);
+        // Header follows the cells: numeric columns are right-aligned.
+        let align_right = self
+            .store
+            .col_meta
+            .get(data_idx)
+            .is_some_and(|m| m.semantic == EditableColumnSemantic::Numeric)
+            || zql_ui_shell::column_values_align_right(
+                (0..self.store.rows.len())
+                    .filter_map(|r| self.store.rows.get(r).and_then(|row| row.get(data_idx))),
+            );
 
         let mut name_group = div()
             .flex_1()
@@ -2687,6 +2697,7 @@ impl TableDelegate for EditableTableDelegate {
             .items_center()
             .gap(px(2.0))
             .overflow_hidden()
+            .when(align_right, |d| d.justify_end())
             .child(
                 div()
                     .min_w_0()
@@ -2877,7 +2888,7 @@ impl TableDelegate for EditableTableDelegate {
                     .text_right()
                     .font_family(active_mono_font())
                     .text_size(px(FONT_XS))
-                    .text_color(ThemeTokens::color(tokens.text_disabled))
+                    .text_color(ThemeTokens::color(tokens.line_number))
                     .group_hover(tr_group.clone(), |s| s.opacity(0.0))
                     .child(format!("{}", row_ix + 1))
                     .into_any_element()
@@ -3004,29 +3015,32 @@ impl TableDelegate for EditableTableDelegate {
                 })
                 .into_any_element(),
             CellValue::Bool(b) if !is_deleted => {
-                let (bfg, bbg) = if dirty {
-                    let (f, bg, _) = tokens.badge_tint(tokens.warning);
-                    (f, bg)
-                } else if *b {
-                    let (f, bg, _) = tokens.badge_tint(tokens.success);
-                    (f, bg)
+                let label = if *b { "true" } else { "false" };
+                if dirty {
+                    let (fg, bg, _) = tokens.badge_tint(tokens.warning);
+                    div()
+                        .px(px(SPACE_XS + 1.0))
+                        .py(px(1.0))
+                        .rounded(ThemeTokens::radius_xs())
+                        .bg(bg)
+                        .font_family(active_mono_font())
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_size(px(FONT_XS))
+                        .text_color(fg)
+                        .child(label)
+                        .into_any_element()
                 } else {
-                    (
-                        ThemeTokens::color(tokens.text_muted),
-                        ThemeTokens::color(tokens.surface_inset),
-                    )
-                };
-                div()
-                    .px(px(SPACE_XS + 1.0))
-                    .py(px(1.0))
-                    .rounded(ThemeTokens::radius_xs())
-                    .bg(bbg)
-                    .font_family(active_mono_font())
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_size(px(FONT_XS))
-                    .text_color(bfg)
-                    .child(if *b { "true" } else { "false" })
-                    .into_any_element()
+                    div()
+                        .font_family(active_mono_font())
+                        .text_size(px(FONT_GRID))
+                        .text_color(ThemeTokens::color(if *b {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        }))
+                        .child(label)
+                        .into_any_element()
+                }
             }
             other => {
                 // 单行网格缩略展示：安全按 UTF-8 字符上限截断并折叠换行/制表，完整原文保留供行内编辑、双击查看与复制。
@@ -4169,7 +4183,7 @@ impl EditableTableView {
 
         let fmt_json_btn = zql_tool_button(
             "cell-modal-fmt-json",
-            IconName::Sparkles,
+            IconName::TextAlignStart,
             Some(EditableTableMsg::BtnFormatJson.get(locale).into()),
         )
         .on_click(cx.listener(|this, _, window, cx| {

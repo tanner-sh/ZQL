@@ -135,13 +135,13 @@ impl DocumentTabStripView {
             DocumentTabId::Sql(_) => IconName::FileCode,
             DocumentTabId::CommandWindow(_) => IconName::Terminal,
             DocumentTabId::TableData { .. } => IconName::Table2,
-            DocumentTabId::ObjectDetail { .. } => IconName::Layers,
+            DocumentTabId::ObjectDetail { .. } => IconName::TableProperties,
             DocumentTabId::SchemaObject { .. } => IconName::Code,
             DocumentTabId::Tool(kind) => match kind {
                 WorkspaceToolKind::Connections => IconName::Database,
                 WorkspaceToolKind::Backups => IconName::HardDrive,
                 WorkspaceToolKind::Diagnostics => IconName::Server,
-                WorkspaceToolKind::Compare => IconName::Layers,
+                WorkspaceToolKind::Compare => IconName::GitCompare,
                 WorkspaceToolKind::ExportTransfer => IconName::Download,
                 WorkspaceToolKind::DataSearch => IconName::Search,
                 WorkspaceToolKind::Audit => IconName::ShieldCheck,
@@ -316,7 +316,7 @@ impl Render for DocumentTabStripView {
             let hover_bg = if is_active {
                 active_bg
             } else {
-                ThemeTokens::color(tokens.surface_hover)
+                tokens.strip_hover_bg()
             };
             let active_border = if is_prod_tab {
                 ThemeTokens::color_alpha(tokens.danger, 0.42)
@@ -344,11 +344,15 @@ impl Render for DocumentTabStripView {
                 .pr(px(SPACE_XS))
                 .rounded(ThemeTokens::radius_md())
                 .bg(bg)
-                .when(is_active, |d| {
-                    d.border_1()
-                        .border_color(active_border)
-                        .shadow(tokens.thumb_shadow())
+                // The border is always laid out (transparent when idle) so activating a tab never
+                // nudges its icon and title by 1px.
+                .border_1()
+                .border_color(if is_active {
+                    active_border
+                } else {
+                    ThemeTokens::transparent()
                 })
+                .when(is_active, |d| d.shadow(tokens.thumb_shadow()))
                 .flex()
                 .items_center()
                 .gap(px(SPACE_SM))

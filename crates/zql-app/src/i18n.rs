@@ -177,11 +177,11 @@ zql_core::define_messages! {
         WelcomeNewConn => ("新建数据库连接", "新增資料庫連線", "New Database Connection"),
         WelcomeCmdPalette => ("命令面板", "命令面板", "Command Palette"),
         WelcomeToggleSidebar => ("显示或隐藏侧栏", "顯示或隱藏側邊欄", "Toggle Sidebar"),
-        WelcomeRecentConns => ("最近连接", "最近連線", "Recent Connections"),
+        WelcomeQuickConns => ("常用连接", "常用連線", "Your Connections"),
         WelcomeSubtitle => ("数据库工作台", "資料庫工作台", "Database Workbench"),
         WelcomeNewSql => ("新建 SQL 查询", "新增 SQL 查詢", "New SQL Query"),
         WelcomeJumpToObject => ("跳转到对象", "跳至物件", "Go to Object"),
-        WelcomeConnMgmt => ("连接与管理中心", "連線與管理中心", "Connections & Management"),
+        WelcomeConnMgmt => ("连接管理", "連線管理", "Manage Connections"),
     }
 }
 

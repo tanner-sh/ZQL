@@ -38,8 +38,6 @@ zql_core::define_messages! {
         ),
 
         // Transaction dropdown
-        TxCommit => ("提交事务 (COMMIT)", "提交交易 (COMMIT)", "Commit Transaction (COMMIT)"),
-        TxRollback => ("回滚事务 (ROLLBACK)", "回滾交易 (ROLLBACK)", "Rollback Transaction (ROLLBACK)"),
 
         // Running / status / theme / settings tooltips
         TaskRunning => ("运行中", "執行中", "Running"),

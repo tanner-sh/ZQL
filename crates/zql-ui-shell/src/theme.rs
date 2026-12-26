@@ -74,8 +74,13 @@ pub const MODAL_WIDE_WIDTH: f32 = 860.0;
 pub const SHELL_INSET: f32 = 6.0;
 pub const SIDEBAR_HEAD_HEIGHT: f32 = 40.0;
 pub const SIDEBAR_CONN_ROW_HEIGHT: f32 = 36.0;
-/// Left safe area reserved for macOS traffic lights inside the first panel row.
-pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = 82.0;
+/// Left safe area reserved for macOS traffic lights inside the first panel row. Other platforms
+/// draw no controls there, so they only keep the regular row padding.
+pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = if cfg!(target_os = "macos") {
+    82.0
+} else {
+    SPACE_MD
+};
 /// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
 pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
 pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 14.0;
@@ -101,6 +106,14 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    /// Map an OS window appearance onto ZQL's two palettes.
+    pub fn from_window_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::Light,
+        }
+    }
+
     pub fn toggle(self) -> Self {
         match self {
             Self::Light => Self::Dark,
@@ -174,8 +187,10 @@ pub struct ThemeTokens {
     pub text_secondary: u32,
     /// Muted hints, NULL markers, metadata.
     pub text_muted: u32,
-    /// Disabled items, system schemas, line numbers.
+    /// Disabled items and decorative separators (never for text the user has to read).
     pub text_disabled: u32,
+    /// Row / line numbers: quieter than `text_muted`, still >= 3:1 on grid and editor surfaces.
+    pub line_number: u32,
     /// Electric cobalt brand & focus accent (aligned with `brand.rs`).
     pub primary: u32,
     /// Soft tint reserved for small badges, primary action rows & focus highlights.
@@ -239,6 +254,7 @@ impl ThemeTokens {
             text_secondary: 0x434c5e,
             text_muted: 0x5e697d,
             text_disabled: 0x9aa3b5,
+            line_number: 0x7a859a,
             primary: 0x1f5eff,
             primary_soft: 0xe6eeff,
             success: 0x0d743e,
@@ -295,6 +311,7 @@ impl ThemeTokens {
             text_secondary: 0xa9b3c6,
             text_muted: 0x7e8a9f,
             text_disabled: 0x4e576a,
+            line_number: 0x68738a,
             primary: 0x5c9dff,
             primary_soft: 0x192842,
             success: 0x3dd68c,
@@ -311,7 +328,7 @@ impl ThemeTokens {
             code_keyword: 0x7aa2f7,
             code_string: 0x9ece6a,
             code_number: 0xff9e64,
-            code_comment: 0x6e7894,
+            code_comment: 0x7f8aa8,
             code_operator: 0x89ddff,
             code_function: 0xbb9af7,
             code_type: 0x2dd4bf,
@@ -723,6 +740,22 @@ impl ThemeTokens {
         }]
     }
 
+    /// Unified selected-row tint for trees, lists, palettes and navigation. Pair it with
+    /// `selection_rail`; do not add extra borders or shadows on top.
+    pub fn selection_bg(&self) -> Hsla {
+        Self::color_alpha(self.primary, if self.mode.is_dark() { 0.16 } else { 0.10 })
+    }
+
+    /// Hover fill for items sitting on `surface_subtle` strips (tab strip, sub-toolbars), where
+    /// `surface_hover` is nearly indistinguishable from the strip itself.
+    pub fn strip_hover_bg(&self) -> Hsla {
+        Self::color(if self.mode.is_dark() {
+            self.surface_hover
+        } else {
+            self.surface_active
+        })
+    }
+
     /// Translucent active cell/row tint used by `DataTable` (`alpha = 0.09 / 0.15 <= 0.20` so the
     /// selection overlay painted above `render_td` never obscures colored cell text).
     pub fn table_active_tint(&self) -> Hsla {
@@ -749,7 +782,7 @@ pub fn apply_highlight_theme_tokens(
         tokens.primary,
         if tokens.mode.is_dark() { 0.09 } else { 0.055 },
     ));
-    style.editor_line_number = Some(ThemeTokens::color(tokens.text_disabled));
+    style.editor_line_number = Some(ThemeTokens::color(tokens.line_number));
     style.editor_active_line_number = Some(ThemeTokens::color(tokens.primary));
     style.editor_invisible = Some(ThemeTokens::color_alpha(tokens.text_disabled, 0.42));
 
@@ -1147,11 +1180,23 @@ pub fn sync_gpui_theme_with_typography(
     mono_font_size: f32,
     cx: &mut App,
 ) {
+    sync_gpui_theme_with_source(mode, false, mono_font_family, mono_font_size, cx);
+}
+
+/// Same as [`sync_gpui_theme_with_typography`], but when `follow_system` is set the forced window
+/// appearance is released so the OS keeps reporting its own light / dark changes.
+pub fn sync_gpui_theme_with_source(
+    mode: ThemeMode,
+    follow_system: bool,
+    mono_font_family: Option<&str>,
+    mono_font_size: f32,
+    cx: &mut App,
+) {
     let (gpui_mode, window_appearance) = match mode {
         ThemeMode::Light => (GpuiThemeMode::Light, WindowAppearance::Light),
         ThemeMode::Dark => (GpuiThemeMode::Dark, WindowAppearance::Dark),
     };
-    cx.set_window_appearance(Some(window_appearance));
+    cx.set_window_appearance((!follow_system).then_some(window_appearance));
     Theme::change(gpui_mode, None, cx);
 
     let tokens = ThemeTokens::for_mode(mode);

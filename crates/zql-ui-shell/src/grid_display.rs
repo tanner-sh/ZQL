@@ -43,6 +43,16 @@ pub fn classify_column_type_hint(col_type: Option<&str>) -> ColumnSemanticHint {
     }
 }
 
+/// 列首个非空值为数值时，单元格按右对齐渲染；表头据此跟随对齐。仅探测前若干行，可在 `render_th` 中直接调用。
+pub fn column_values_align_right<'a>(cells: impl IntoIterator<Item = &'a CellValue>) -> bool {
+    const PROBE_ROWS: usize = 50;
+    cells
+        .into_iter()
+        .take(PROBE_ROWS)
+        .find(|c| !matches!(c, CellValue::Null))
+        .is_some_and(|c| matches!(c, CellValue::Int(_) | CellValue::Float(_)))
+}
+
 /// 将任意字符串格式化为单行网格缩略展示文本：
 /// - 若字符数 `<= max_chars` 且不含 `\r`/`\n`/`\t`，零拷贝返回 `Cow::Borrowed(raw)`；
 /// - 若含控制换行/制表符或超出 `max_chars`，安全按 UTF-8 字符边界折叠空白并截断加 `…`。
@@ -116,6 +126,16 @@ pub fn format_cell_value_for_grid(cell: &CellValue) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_alignment_follows_first_non_null_value() {
+        let nums = [CellValue::Null, CellValue::Int(7)];
+        let text = [CellValue::Null, CellValue::String("7".into())];
+        let empty = [CellValue::Null, CellValue::Null];
+        assert!(column_values_align_right(&nums));
+        assert!(!column_values_align_right(&text));
+        assert!(!column_values_align_right(&empty));
+    }
 
     #[test]
     fn clean_short_string_is_borrowed_zero_copy() {

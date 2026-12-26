@@ -118,7 +118,7 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
     } else if low == "sql.cancel" || low.ends_with(".cancel") || low.ends_with(".stop") {
         Some(IconName::Square)
     } else if low == "sql.format" || low.ends_with(".format") {
-        Some(IconName::Sparkles)
+        Some(IconName::TextAlignStart)
     } else if low == "sql.history" || low.ends_with(".history") {
         Some(IconName::Clock)
     } else if low == "sql.more" || low.ends_with(".more") {
@@ -148,7 +148,7 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
     } else if low.contains("add") || low.contains("new") || low.contains("insert") {
         Some(IconName::Plus)
     } else if low.contains("structure") || low.contains("design") {
-        Some(IconName::Layers)
+        Some(IconName::TableProperties)
     } else if low.contains("data") || low.contains("browse") {
         Some(IconName::Table2)
     } else if low.contains("backup") {
@@ -256,6 +256,7 @@ impl Render for HeaderDockView {
             default_delim_label,
             sql_run_sc,
             sql_fmt_sc,
+            save_sc,
         ) = {
             let state = self.app_state.read(cx);
             (
@@ -268,6 +269,7 @@ impl Render for HeaderDockView {
                 default_sql_delimiter_label(state.execution_connection().map(|c| c.db_type)),
                 state.effective_shortcut_display("sql.execute"),
                 state.effective_shortcut_display("sql.format"),
+                state.effective_shortcut_display("sql.save"),
             )
         };
 
@@ -312,56 +314,38 @@ impl Render for HeaderDockView {
                 );
             }
 
-            let has_active_tx_pair = header_dock
-                .actions
-                .iter()
-                .any(|a| a.id == "sql.tx.commit" || a.id == "sql.tx.rollback");
-
             let mut current_group_id: Option<u8> = None;
-            let mut current_group_is_tx = false;
             let mut current_group_els: Vec<gpui_kit::AnyElement> = Vec::new();
-            let flush_group = |els: &mut Vec<gpui_kit::AnyElement>,
-                               is_tx_well: bool,
-                               dock: gpui_kit::Div,
-                               tokens: &ThemeTokens|
-             -> gpui_kit::Div {
-                if els.is_empty() {
-                    return dock;
-                }
-                let drained = std::mem::take(els);
-                let grp = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2XS))
-                    .flex_shrink_0()
-                    .when(is_tx_well, |d| {
-                        d.px(px(SPACE_2XS))
-                            .py(px(1.0))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(ThemeTokens::color(tokens.surface_inset))
-                            .border_1()
-                            .border_color(ThemeTokens::color_alpha(tokens.warning, 0.30))
-                    })
-                    .children(drained);
-                dock.child(grp)
-            };
+            let flush_group =
+                |els: &mut Vec<gpui_kit::AnyElement>, dock: gpui_kit::Div| -> gpui_kit::Div {
+                    if els.is_empty() {
+                        return dock;
+                    }
+                    let drained = std::mem::take(els);
+                    let grp = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2XS))
+                        .flex_shrink_0()
+                        .children(drained);
+                    dock.child(grp)
+                };
 
             for action in header_dock.actions {
                 let group_id = dock_action_group(&action);
                 if let Some(pg) = current_group_id
                     && pg != group_id
                 {
-                    dock = flush_group(&mut current_group_els, current_group_is_tx, dock, &tokens);
+                    dock = flush_group(&mut current_group_els, dock);
                 }
                 current_group_id = Some(group_id);
-                current_group_is_tx =
-                    group_id == 2 && has_active_tx_pair && action.id.starts_with("sql.tx.");
                 let action_id = action.id.clone();
 
                 let icon = icon_for_dock_action(&action_id);
                 let resolved_shortcut = match action_id.as_str() {
                     "sql.run" if !sql_run_sc.is_empty() => Some(sql_run_sc.clone()),
                     "sql.format" if !sql_fmt_sc.is_empty() => Some(sql_fmt_sc.clone()),
+                    "table.commit" if !save_sc.is_empty() => Some(save_sc.clone()),
                     _ => action.shortcut.clone(),
                 };
                 // Plan 3A: secondary tools stay crisp icon-only buttons with tooltips across all
@@ -459,14 +443,6 @@ impl Render for HeaderDockView {
                         });
                     }
                 }));
-
-                if !action.primary && !action.danger {
-                    if action_id == "sql.tx.commit" {
-                        btn = btn.text_color(ThemeTokens::color(tokens.success));
-                    } else if action_id == "sql.tx.rollback" {
-                        btn = btn.text_color(ThemeTokens::color(tokens.danger));
-                    }
-                }
 
                 if show_label && show_keycap {
                     let keycap = resolved_shortcut.clone().unwrap_or_default();
@@ -648,7 +624,7 @@ impl Render for HeaderDockView {
                     current_group_els.push(btn.into_any_element());
                 }
             }
-            dock = flush_group(&mut current_group_els, current_group_is_tx, dock, &tokens);
+            dock = flush_group(&mut current_group_els, dock);
         }
 
         dock

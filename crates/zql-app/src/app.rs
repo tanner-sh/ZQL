@@ -19,7 +19,7 @@ use zql_ui_shell::{
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
         OpenCommandPalette, OpenManagementCenter, OpenObjectSearch, ToggleExplorer, ToggleTheme,
     },
-    sync_gpui_theme_with_typography,
+    sync_gpui_theme_with_source,
 };
 
 pub const WINDOW_DEFAULT_WIDTH: f32 = 1440.0;
@@ -92,6 +92,7 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                 AppState::new_with_preloaded_prefs(Some(prefs_store), preloaded_prefs);
             if let Some(mode) = theme_override {
                 initial_state.theme_mode = mode;
+                initial_state.theme_follow_system = false;
             }
             // Bind app-level and shell-level shortcuts BEFORE building OS menus so every
             // native NSMenuItem picks up its effective key equivalent (⌘Q, ⌘W, ⌘,, ⌘H, ⌘M…).
@@ -99,8 +100,9 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
             register_app_keybindings(cx);
             register_keybindings_with_overrides(&initial_state.custom_shortcuts, cx);
             sync_menus(initial_locale, cx);
-            sync_gpui_theme_with_typography(
+            sync_gpui_theme_with_source(
                 initial_state.theme_mode,
+                initial_state.theme_follow_system,
                 initial_state.editor_font_family.as_deref(),
                 initial_state.editor_font_size,
                 cx,

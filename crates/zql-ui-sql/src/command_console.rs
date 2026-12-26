@@ -1212,7 +1212,7 @@ impl Render for CommandConsoleView {
             .bordered(false)
             .gutter_style(
                 GutterStyle::default()
-                    .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                    .with_line_number_color(ThemeTokens::color(tokens.line_number))
                     .with_active_line_number_color(ThemeTokens::color(tokens.primary)),
             );
 

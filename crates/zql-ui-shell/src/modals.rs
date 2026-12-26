@@ -1155,7 +1155,7 @@ impl Render for CellViewerModal {
         let fmt_btn = Button::new("res-cv-fmt-json")
             .ghost()
             .small()
-            .icon(IconName::Sparkles)
+            .icon(IconName::TextAlignStart)
             .label(ModalMsg::CellFormatJsonButton.get(locale))
             .on_click(cx.listener(|this, _, window, cx| {
                 let loc = this.app_state.read(cx).locale();
@@ -1190,7 +1190,7 @@ impl Render for CellViewerModal {
                     .readonly(true)
                     .gutter_style(
                         GutterStyle::default()
-                            .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                            .with_line_number_color(ThemeTokens::color(tokens.line_number))
                             .with_active_line_number_color(ThemeTokens::color(
                                 tokens.text_secondary,
                             )),

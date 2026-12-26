@@ -43,10 +43,11 @@ use zql_ui_shell::{
     ConflictColumnRow, ConflictModalSpec, DocumentTabId, DropdownOption, DropdownSelect,
     DropdownTone, ErrorBanner, FONT_GRID, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM,
     ICON_XS, MODAL_FORM_WIDTH, ModalShell, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST,
-    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, classify_conflict_column,
-    hairline_v, inline_feedback_banner, null_pill, render_conflict_modal_for, status_dot,
-    sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
+    SLOW_QUERY_MS, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent,
+    classify_conflict_column, elapsed_accent, hairline_v, inline_feedback_banner, null_pill,
+    render_conflict_modal_for, stale_content_overlay, status_dot, sub_toolbar, tinted_badge,
+    workspace_footer_bar, zql_icon_button,
 };
 
 pub type RetryCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
@@ -550,18 +551,21 @@ fn render_bool_pill(
     mono_font: SharedString,
     tokens: &ThemeTokens,
 ) -> gpui_kit::Div {
-    let (fg, bg) = if edited {
-        let (f, b, _) = tokens.badge_tint(tokens.warning);
-        (f, b)
-    } else if val {
-        let (f, b, _) = tokens.badge_tint(tokens.success);
-        (f, b)
-    } else {
-        (
-            ThemeTokens::color(tokens.text_muted),
-            ThemeTokens::color(tokens.surface_inset),
-        )
-    };
+    // Plain text at rest (a filled pill per row turns boolean columns into noise); staged edits keep
+    // the amber fill.
+    if !edited {
+        return div()
+            .flex_shrink_0()
+            .font_family(mono_font)
+            .text_size(px(FONT_GRID))
+            .text_color(ThemeTokens::color(if val {
+                tokens.text
+            } else {
+                tokens.text_muted
+            }))
+            .child(if val { "true" } else { "false" });
+    }
+    let (fg, bg, _) = tokens.badge_tint(tokens.warning);
     div()
         .h(px(BADGE_HEIGHT - SPACE_2XS))
         .px(px(SPACE_XS + 1.0))
@@ -1601,7 +1605,7 @@ impl TableDelegate for SqlResultTableDelegate {
                     div()
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .text_color(ThemeTokens::color(tokens.line_number))
                         .group_hover(th_group.clone(), |s| s.opacity(0.0))
                         .child("#"),
                 )
@@ -1629,6 +1633,11 @@ impl TableDelegate for SqlResultTableDelegate {
         let col_meta = self.columns.get(col_ix - 1);
         let label = col_meta.map(|c| c.label.clone()).unwrap_or_default();
         let is_readonly_col = self.editable && col_meta.is_some_and(|c| !c.editable);
+        let align_right = zql_ui_shell::column_values_align_right(
+            self.visible_indices
+                .iter()
+                .filter_map(|&raw| self.effective_cell_ref(raw, col_ix - 1)),
+        );
         let tip_text = col_meta
             .map(|c| format_result_column_tooltip_for(c, self.editable, self.locale))
             .unwrap_or_else(|| label.clone());
@@ -1645,17 +1654,18 @@ impl TableDelegate for SqlResultTableDelegate {
             .items_center()
             .justify_between()
             .gap(px(SPACE_XS))
-            .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(FONT_SM))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(ThemeTokens::color(self.tokens.text))
-                    .child(label),
-            );
+            .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx));
+        let mut label_el = div()
+            .min_w_0()
+            .flex_1()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(ThemeTokens::color(self.tokens.text));
+        if align_right {
+            label_el = label_el.text_right();
+        }
+        th = th.child(label_el.child(label));
         if is_readonly_col {
             th = th.child(
                 Icon::new(IconName::Lock)
@@ -1744,7 +1754,7 @@ impl TableDelegate for SqlResultTableDelegate {
                         .text_right()
                         .font_family(mono_font)
                         .text_size(px(FONT_XS))
-                        .text_color(ThemeTokens::color(tokens.text_disabled))
+                        .text_color(ThemeTokens::color(tokens.line_number))
                         .group_hover(tr_group.clone(), |s| s.opacity(0.0))
                         .child(format!("{}", raw_row + 1)),
                 )
@@ -5425,8 +5435,11 @@ impl Render for ResultGridView {
                         Button::new("res-inline-commit")
                             .primary()
                             .small()
-                            .compact()
                             .icon(IconName::Save)
+                            .label(i18n_grid::format_inline_commit_label(
+                                pending_edit_count,
+                                locale,
+                            ))
                             .tooltip(i18n_grid::format_commit_pending_tooltip(
                                 pending_edit_count,
                                 locale,
@@ -5484,11 +5497,7 @@ impl Render for ResultGridView {
             let page_num = res.offset / page_size + 1;
             let disable_prev = res.offset == 0;
             let disable_next = !res.has_more;
-            let speed_dot = if res.elapsed_ms >= 1000 {
-                tokens.warning
-            } else {
-                tokens.success
-            };
+            let speed_dot = elapsed_accent(res.elapsed_ms, &tokens);
             let elapsed_prefix = if self.active_result_is_shared_elapsed() {
                 ResultGridMsg::SharedElapsedPrefix.get(locale)
             } else {
@@ -5515,7 +5524,7 @@ impl Render for ResultGridView {
                 .text_color(ThemeTokens::color(tokens.text_secondary))
                 .child(status_dot(speed_dot))
                 .child(range_text)
-                .child(if res.elapsed_ms >= 1000 {
+                .child(if res.elapsed_ms >= SLOW_QUERY_MS {
                     tinted_badge(
                         format!("{elapsed_prefix}{} ms", res.elapsed_ms),
                         tokens.warning,
@@ -5757,7 +5766,12 @@ impl Render for ResultGridView {
                 ))
         });
 
-        let content = if self.loading {
+        // Re-runs and page turns keep the previous grid on screen (dimmed) instead of flashing a
+        // full-panel spinner; the spinner is only for the very first result.
+        let keep_stale_grid = self.loading
+            && self.sub_tab == ResultSubTab::Grid
+            && active_res.is_some_and(|r| !r.columns.is_empty());
+        let content = if self.loading && !keep_stale_grid {
             PanelLoading::render(ResultGridMsg::LoadingQuery.get(locale), &tokens)
                 .into_any_element()
         } else {
@@ -6553,11 +6567,16 @@ impl Render for ResultGridView {
             .children(error_strip)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(content),
+                    .child(content)
+                    .children(
+                        keep_stale_grid
+                            .then(|| stale_content_overlay("res-stale-progress", &tokens)),
+                    ),
             )
             .children(footer_bar)
             .children(conflict_overlay)

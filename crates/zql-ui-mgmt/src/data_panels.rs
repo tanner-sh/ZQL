@@ -688,7 +688,7 @@ impl Render for SchemaDiffPanelView {
                             .into_any_element()
                     } else {
                         PanelEmpty::render(
-                            IconName::Layers,
+                            IconName::GitCompare,
                             DataMsg::SchemaDiffEmptyTitle.get(locale),
                             Some(DataMsg::SchemaDiffEmptySubtitle.get(locale).into()),
                             &tokens,

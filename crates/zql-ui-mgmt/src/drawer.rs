@@ -37,7 +37,7 @@ use zql_ui_shell::{
     AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT,
     PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
     SegmentedOption, SettingsSection, ThemeTokens, WorkspaceToolKind, connection_avatar,
-    connection_env_badge, readonly_badge_for,
+    connection_env_badge, readonly_badge_for, selection_rail,
 };
 
 /// Width of the System Settings left navigation rail (`docs/agents/gpui.md` §1).
@@ -271,15 +271,7 @@ impl Render for ManagementDrawerView {
             let st = self.app_state.read(cx);
             (st.settings_section, st.tokens(), st.locale())
         };
-        let is_dark = tokens.mode.is_dark();
-
-        let active_pill_bg = if is_dark {
-            ThemeTokens::color_alpha(tokens.primary, 0.14)
-        } else {
-            ThemeTokens::color(tokens.surface_raised)
-        };
-        let active_pill_border =
-            ThemeTokens::color_alpha(tokens.primary, if is_dark { 0.32 } else { 0.24 });
+        let active_pill_bg = tokens.selection_bg();
 
         let nav_scroll = div()
             .id("mgmt-nav-scroll")
@@ -323,7 +315,7 @@ impl Render for ManagementDrawerView {
                                         if is_active {
                                             s
                                         } else {
-                                            s.bg(ThemeTokens::color(tokens.surface_hover))
+                                            s.bg(tokens.strip_hover_bg())
                                         }
                                     })
                                     .active({
@@ -336,20 +328,7 @@ impl Render for ManagementDrawerView {
                                         this.select_settings_section(sec, cx);
                                     }));
                                 if is_active {
-                                    row = row
-                                        .border_1()
-                                        .border_color(active_pill_border)
-                                        .shadow(tokens.thumb_shadow())
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(1.5))
-                                                .top(px(6.0))
-                                                .bottom(px(6.0))
-                                                .w(px(3.0))
-                                                .rounded(px(2.0))
-                                                .bg(ThemeTokens::color(tokens.primary)),
-                                        );
+                                    row = row.child(selection_rail(&tokens));
                                 }
                                 row.child(
                                     Icon::new(settings_section_icon(sec))

@@ -55,7 +55,8 @@ use zql_ui_shell::{
     db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row, form_cell, form_row,
     form_section, inline_feedback_banner, is_staging_tags, labeled_field,
     labeled_field_with_action, matched_text, mono_code_badge, neutral_badge, panel_toolbar,
-    readonly_badge_for, settings_card, styled_form_select, tinted_badge, zql_icon_button,
+    readonly_badge_for, selection_rail, settings_card, styled_form_select, tinted_badge,
+    zql_icon_button,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -1161,6 +1162,10 @@ impl ConnectionsPanelView {
             },
         );
         let sub_app_state = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
+            if app_state.read(cx).pending_new_connection {
+                app_state.update(cx, |s, _| s.pending_new_connection = false);
+                this.request_new_connection(window, cx);
+            }
             let (theme_mode, locale, tokens) = {
                 let st = app_state.read(cx);
                 (st.theme_mode, st.locale(), st.tokens())
@@ -1315,6 +1320,12 @@ impl ConnectionsPanelView {
             ],
         };
         view.form_baseline = Some(view.capture_form_snapshot(cx));
+        // Opened through a "new connection" entry point: a fresh panel already holds a blank form.
+        let shared_state = view.app_state.clone();
+        if shared_state.read(cx).pending_new_connection {
+            shared_state.update(cx, |s, _| s.pending_new_connection = false);
+            view.sub_tab = ConnPanelTab::Form;
+        }
         view.refresh_pool_status(window, cx);
         view
     }
@@ -2578,18 +2589,21 @@ impl ConnectionsPanelView {
         } else {
             None
         };
-        let selected_bg = ThemeTokens::color_alpha(
-            tokens.primary,
-            if tokens.mode.is_dark() { 0.14 } else { 0.08 },
-        );
+        let selected_bg = tokens.selection_bg();
         let hover_bg = if is_selected {
             selected_bg
         } else {
-            ThemeTokens::color(tokens.surface_hover)
+            tokens.strip_hover_bg()
         };
+        // Row actions stay out of the way until the row is hovered or selected; the `…` menu is always
+        // there, and a favourite keeps its star so the state remains readable at rest.
+        let row_group = SharedString::from(format!("conn-row-g-{cid}"));
+        let actions_at_rest = if is_selected { 1.0 } else { 0.0 };
+        let fav_at_rest = if is_selected || is_fav { 1.0 } else { 0.0 };
 
         div()
             .id(("conn-item-row", cid as usize))
+            .group(row_group.clone())
             .relative()
             .w_full()
             .min_w_0()
@@ -2611,18 +2625,7 @@ impl ConnectionsPanelView {
             .flex_col()
             .justify_center()
             .gap(px(SPACE_XS))
-            .when(is_selected, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(1.5))
-                        .top(px(7.0))
-                        .bottom(px(7.0))
-                        .w(px(3.0))
-                        .rounded(px(2.0))
-                        .bg(ThemeTokens::color(tokens.primary)),
-                )
-            })
+            .when(is_selected, |d| d.child(selection_rail(tokens)))
             .child(
                 div()
                     .w_full()
@@ -2714,60 +2717,82 @@ impl ConnectionsPanelView {
                             .gap(px(SPACE_2XS))
                             .flex_shrink_0()
                             .child(
-                                zql_icon_button(("conn-row-fav", cid as usize), IconName::Star)
-                                    .text_color(ThemeTokens::color(if is_fav {
-                                        tokens.warning
-                                    } else {
-                                        tokens.text_muted
-                                    }))
-                                    .tooltip(if is_fav {
-                                        ConnectionsMsg::RemoveFavoriteTooltip.get(locale)
-                                    } else {
-                                        ConnectionsMsg::AddFavoriteTooltip.get(locale)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.app_state.update(cx, |s, cx| {
-                                            s.toggle_favorite_connection(cid, cx);
-                                        });
-                                    })),
+                                div()
+                                    .opacity(fav_at_rest)
+                                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                    .child(
+                                        zql_icon_button(
+                                            ("conn-row-fav", cid as usize),
+                                            IconName::Star,
+                                        )
+                                        .text_color(ThemeTokens::color(if is_fav {
+                                            tokens.warning
+                                        } else {
+                                            tokens.text_muted
+                                        }))
+                                        .tooltip(if is_fav {
+                                            ConnectionsMsg::RemoveFavoriteTooltip.get(locale)
+                                        } else {
+                                            ConnectionsMsg::AddFavoriteTooltip.get(locale)
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.app_state.update(cx, |s, cx| {
+                                                    s.toggle_favorite_connection(cid, cx);
+                                                });
+                                            }),
+                                        ),
+                                    ),
                             )
-                            .when(!compact_pane, |d| {
-                                d.child(
-                                    Button::new(("conn-row-test", cid as usize))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Plug)
-                                        .label(ConnectionsMsg::BtnTestShort.get(locale))
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.test_saved(cid, window, cx);
-                                        })),
-                                )
-                            })
                             .child(
-                                Button::new(("conn-row-use", cid as usize))
-                                    .ghost()
-                                    .small()
-                                    .when(compact_pane, |b| {
-                                        b.compact().icon(IconName::Play).tooltip(
-                                            ConnectionsMsg::TooltipSwitchAndOpen.get(locale),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_2XS))
+                                    .opacity(actions_at_rest)
+                                    .group_hover(row_group, |s| s.opacity(1.0))
+                                    .when(!compact_pane, |d| {
+                                        d.child(
+                                            Button::new(("conn-row-test", cid as usize))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Plug)
+                                                .label(ConnectionsMsg::BtnTestShort.get(locale))
+                                                .disabled(busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.test_saved(cid, window, cx);
+                                                    },
+                                                )),
                                         )
                                     })
-                                    .when(!compact_pane, |b| {
-                                        b.icon(IconName::Play).label(if is_active {
-                                            ConnectionsMsg::BtnActive.get(locale)
-                                        } else {
-                                            ConnectionsMsg::BtnConnect.get(locale)
-                                        })
-                                    })
-                                    .disabled(is_active)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.app_state
-                                            .update(cx, |s, cx| s.select_connection(cid, cx));
-                                    })),
+                                    .child(
+                                        Button::new(("conn-row-use", cid as usize))
+                                            .ghost()
+                                            .small()
+                                            .when(compact_pane, |b| {
+                                                b.compact().icon(IconName::Play).tooltip(
+                                                    ConnectionsMsg::TooltipSwitchAndOpen
+                                                        .get(locale),
+                                                )
+                                            })
+                                            .when(!compact_pane, |b| {
+                                                b.icon(IconName::Play).label(if is_active {
+                                                    ConnectionsMsg::BtnActive.get(locale)
+                                                } else {
+                                                    ConnectionsMsg::BtnConnect.get(locale)
+                                                })
+                                            })
+                                            .disabled(is_active)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.app_state.update(cx, |s, cx| {
+                                                    s.select_connection(cid, cx)
+                                                });
+                                            })),
+                                    ),
                             )
                             .child(more_menu),
                     ),
@@ -2970,7 +2995,7 @@ impl ConnectionsPanelView {
                 Button::new("cf-open-driver-runtime")
                     .ghost()
                     .small()
-                    .icon(IconName::Layers)
+                    .icon(IconName::Package)
                     .label(ConnectionsMsg::BtnManageDrivers.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_drivers(window, cx);
@@ -4288,7 +4313,7 @@ impl ConnectionsPanelView {
         let icon = if ok {
             IconName::CircleCheck
         } else if is_diag {
-            IconName::Layers
+            IconName::Package
         } else {
             IconName::CircleAlert
         };
@@ -4354,7 +4379,7 @@ impl ConnectionsPanelView {
                 Button::new("cf-diag-open-drivers")
                     .secondary()
                     .small()
-                    .icon(IconName::Layers)
+                    .icon(IconName::Package)
                     .label(ConnectionsMsg::BtnGoToDrivers.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_drivers(window, cx);
@@ -4426,7 +4451,7 @@ impl Render for ConnectionsPanelView {
                             Button::new("conn-open-drivers")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Layers)
+                                .icon(IconName::Package)
                                 .label(ConnectionsMsg::BtnDrivers.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_drivers(window, cx);
@@ -4476,7 +4501,7 @@ impl Render for ConnectionsPanelView {
                             Button::new("conn-open-drivers")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Layers)
+                                .icon(IconName::Package)
                                 .label(ConnectionsMsg::BtnDrivers.get(locale))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_drivers(window, cx);

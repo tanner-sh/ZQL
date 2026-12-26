@@ -217,6 +217,14 @@ zql_core::define_messages! {
     }
 }
 
+pub fn format_inline_commit_label(pending: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("提交 {pending} 处修改"),
+        Locale::ZhTw => format!("提交 {pending} 處修改"),
+        Locale::En => format!("Commit ({pending})"),
+    }
+}
+
 pub fn format_col_type(ty: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("类型: {ty}"),

@@ -1,5 +1,6 @@
 use crate::db_icons::db_type_icon;
 use crate::i18n::{ShellMsg, is_connection_closed_message};
+use crate::layout::progress_bar;
 use crate::theme::{
     BADGE_HEIGHT, CONTROL_MD, CONTROL_SM, FONT_LG, FONT_MD, FONT_SM, FONT_XS, FOOTER_BAR_HEIGHT,
     ICON_LG, ICON_SM, KBD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
@@ -12,7 +13,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, WindowControlArea, anchored,
     assets::IconName,
     component::{
-        Icon, Sizable as _, Theme,
+        Icon, IconName as ComponentIconName, Sizable as _, Size, Theme,
         button::{Button, ButtonVariants as _},
         separator::Separator,
         spinner::Spinner,
@@ -392,8 +393,9 @@ pub fn inline_kbd_chip(
         .child(label.into())
 }
 
-/// Borderless recessed italic `NULL` micro-pill so SQL `NULL` is instantaneously distinguishable from `""`
-/// (strictly borderless per `docs/agents/gpui.md`).
+/// Quiet italic `NULL` mark: unedited cells render plain muted text so sparse columns do not turn into
+/// a wall of pills; only a staged edit keeps the amber fill. Italic + muted already separates it from
+/// a literal string (strictly borderless per `docs/agents/gpui.md`).
 pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
     let (bg, fg) = if edited {
         (
@@ -405,14 +407,14 @@ pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
         )
     } else {
         (
-            ThemeTokens::color(tokens.surface_inset),
+            ThemeTokens::transparent(),
             ThemeTokens::color(tokens.text_muted),
         )
     };
     mark_frame()
+        .when(!edited, |d| d.px(px(0.0)))
         .bg(bg)
         .font_family(active_mono_font())
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .italic()
         .text_color(fg)
         .child("NULL")
@@ -689,6 +691,56 @@ pub fn hairline_h_subtle(tokens: &ThemeTokens) -> Separator {
         .h(px(1.0))
         .color(ThemeTokens::color(tokens.border_subtle))
         .flex_shrink_0()
+}
+
+/// Unified `2px` leading rail marking the selected row (the parent must be `.relative()`).
+pub fn selection_rail(tokens: &ThemeTokens) -> Div {
+    div()
+        .absolute()
+        .left(px(1.0))
+        .top(px(SPACE_SM))
+        .bottom(px(SPACE_SM))
+        .w(px(2.0))
+        .rounded(px(1.0))
+        .bg(ThemeTokens::color(tokens.primary))
+}
+
+/// Compact rotating loading mark for status bars, tree rows and pills.
+pub fn inline_spinner(accent_hex: u32) -> Spinner {
+    Spinner::new()
+        .icon(ComponentIconName::LoaderCircle)
+        .color(ThemeTokens::color(accent_hex))
+        .with_size(Size::Size(px(ICON_SM)))
+}
+
+/// Queries slower than this are flagged as slow everywhere (result grid, table data, history).
+pub const SLOW_QUERY_MS: u64 = 1000;
+
+/// Shared elapsed-time semantics: green below [`SLOW_QUERY_MS`], amber at or above it.
+pub fn elapsed_accent(elapsed_ms: u64, tokens: &ThemeTokens) -> u32 {
+    if elapsed_ms >= SLOW_QUERY_MS {
+        tokens.warning
+    } else {
+        tokens.success
+    }
+}
+
+/// Keeps the previous rows on screen while a page reloads: dims them, blocks pointer input and
+/// shows a slim indeterminate progress bar on the top edge (the parent must be `.relative()`).
+pub fn stale_content_overlay(id: impl Into<ElementId>, tokens: &ThemeTokens) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(ThemeTokens::color_alpha(tokens.surface, 0.55))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .child(progress_bar(id, None, tokens.primary, 2.0)),
+        )
 }
 
 /// Centered minimal empty-state placeholder panel.
